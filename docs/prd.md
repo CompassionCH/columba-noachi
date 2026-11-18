@@ -1,0 +1,313 @@
+# Columba Noachi — PRD
+
+_Living document. First drafted whole by the planner from `brief.md` +
+`evidence.md`, then sharpened by `/spec` rounds: the agent integrates answers,
+the human decides. Same grading as the brief: **[E]** / **[H]**, vibes never
+land. Phase: Spec — IN PROGRESS (weight: light).
+No infrastructure details in this repo (see AGENTS.md)._
+
+## Goals & context
+
+- **G1 — Every eligible PR gets a full review with nobody launching agents.**
+  Code review plus end-to-end tests, posted on the PR. (← brief Vision;
+  evidence 2026-11-04 "semi-automated reviews")
+- **G2 — Better than Noé's own review today.** He reviews with agents and E2E
+  from his own workspace, launched by hand (evidence 2026-11-18). v1 must find
+  what he finds, test more than he would by hand, and run on its own; nothing
+  ships without E2E. The go-live bar is set in round 1 (Q1). (← brief Tech,
+  r4 Q1)
+- **G3 — Safe on public repos.** Employees only, one trust boundary, nothing
+  from the anonymized DB on GitHub. (← brief Legal)
+- **G4 — Inside the monthly API cap, never a half review.** (← brief Numbers,
+  Tech)
+- **G5 — Odoo- and Compassion-aware.** Odoo 18 conventions, the repo's own
+  agent docs, multi-company and shared-module impact. (← brief Vision wedge)
+- **G6 — Cheap to build and run.** ≤4 h/week of Noé while building, ≤1 h/week
+  once running; the IT team's agents maintain it from this repo. (← brief Ops)
+
+## Functional requirements
+
+### Trigger and eligibility
+
+- **FR1** — Columba watches the repos on its allowlist (v1:
+  `CompassionCH/compassion-website`) and starts work when a PR becomes ready
+  for review or a ready PR gets a new head. (← brief ICP trigger)
+- **FR2** — Columba works on a PR only if its author is in the employee roster
+  (a GitHub team, read through the API on every run), the PR is open and not a
+  draft, and its base is an approved branch (v1: `18.0`). Bots are refused
+  unless allowlisted. If membership can't be read, Columba does nothing. An
+  ineligible PR gets no model call and no comment. (← brief Tech Eligibility,
+  ICP disqualifier)
+- **FR3** — Columba runs PR code (any E2E) only if, on top of FR2, the latest
+  push of that exact repo, branch and head SHA came from a roster member; it
+  re-checks this before starting E2E and again before publishing. (← brief
+  Tech Eligibility)
+
+### What the PR receives
+
+- **FR4** — When work on a head starts, Columba posts one comment saying the
+  review has started, naming the head SHA. It edits that same comment to show
+  any wait or blocker (funds, Noé's OK, E2E blocked, superseded by a newer
+  head). (← brief Legal/UX Started notice)
+- **FR5** — Columba publishes one final `COMMENT` review per completed head.
+  It never approves, never uses GitHub's "request changes" state, and never
+  merges; the pilot branch already requires one human approval to merge
+  (evidence 2026-11-18). (← brief Tech Advisory, r3 Q7)
+- **FR6** — The review opens with a plain-word verdict ("No blocking issues"
+  or "Changes requested"), then findings ranked blocker, concern, info (the
+  team's existing scale). Each finding says what is wrong, why (the
+  convention, rule or risk), and how to fix it, with file and line. No emojis;
+  no mentions, links or images produced by the model. (← brief Tone)
+- **FR7** — The review ends with an E2E section: head SHA; each case with its
+  layer, dataset (fixture or anonymized copy) and company context; outcome
+  (pass, fail, missing, blocked) or "not applicable" with the reason; and what
+  remains for a human tester. A fixture-only pass says so. (← brief Tech E2E)
+- **FR8** — "No blocking issues" requires every required E2E case to have
+  run. A confirmed failure is enough for "Changes requested". If a required
+  case can't run (head pushed by a non-employee, anonymized copy too old,
+  case blocked), Columba publishes no verdict; the started comment says what
+  is missing and why. (← brief Tech "never a half review")
+- **FR9** — Nothing derived from the anonymized DB reaches GitHub: not in
+  reviews, comments, alert issues, logs or artifacts. GitHub gets case names,
+  outcomes, and explanations derived from source code or fixture runs only.
+  (← brief Legal)
+- **FR10** — If a review can't finish (funds, the large-review gate, the
+  runaway guard), Columba keeps the finished parts, shows the reason in the
+  started comment, and resumes on the same head. (← brief Tech)
+- **FR11** — A result for an old head is never shown as valid for a newer
+  one; a new head supersedes unfinished work on the old one. (← brief Tech)
+- **FR12** — After a restart, Columba reconciles with the comments and
+  reviews it already posted and never posts a duplicate. (← brief Tech)
+- **FR13** — The review flags **human needed**, with the reason, for changes to
+  business rules and to publicly visible critical flows (donation, payment,
+  sponsorship). (← brief Legal/UX)
+
+### Code review
+
+- **FR14** — Columba reviews with Claude through the Messages API, using only
+  tools the controller implements: read a file at the PR's base or head SHA,
+  search the repo, delegate a focused child review, choose a registered E2E
+  case. No shell, no web tools; nothing in the PR (skills, agent config,
+  instructions) is loaded as configuration. (← brief Tech Static review)
+- **FR15** — A deterministic triage runs first: it lists every changed file,
+  estimates size and cost, splits the work into areas, and picks the E2E
+  cases and layers. (← brief Tech)
+- **FR16** — A PR too large for one pass fans out into child reviews per
+  module or area. Before the verdict, Columba checks how the areas interact,
+  and the review lists coverage per area. (← brief Tech "never a half review")
+- **FR17** — Sonnet 5.5 runs the review and its children; Opus 5.5 is called
+  only for a second opinion on a consequential, ambiguous finding. (← brief
+  Tech)
+- **FR18** — On a new head, Columba reviews what changed since its last
+  reviewed head and says what it re-checked; if the branch history was
+  rewritten, it reviews the full diff again. (← brief Tech)
+- **FR19** — Columba reads the repo's agent docs (ADRs, coding rules, business
+  rules) from the base branch, never from the PR head, as they are, with no
+  Columba-specific configuration. It keeps no business rules of its own; with
+  no docs, it judges from the code. (← brief Tech Business rules, r4 Q2)
+- **FR20** — Columba asks a business-rule question in the review only when the
+  answer is needed to judge the change, quoting the file and line. (← r4 Q2)
+- **FR21** — For changes to shared or company-dependent code, the review
+  states the expected impact per instance (Switzerland–Poland, Nordic) and per
+  company, from an inventory of installed modules, separately from the cases
+  actually run; unknown data is reported as unknown. It checks multi-company
+  correctness: company-dependent fields, record rules, `company_id` domains.
+  (← brief Tech Multi-company)
+
+### End-to-end tests
+
+- **FR22** — **Scripted layer:** Columba picks the Odoo tour tests
+  (`HttpCase.start_tour`) from the base branch by the flows the change
+  affects, including flows in other modules that call the changed code (the
+  donation and contact tours live in `my_compassion`). It runs them by class
+  name and records pass, fail, missing or blocked per case. A PR that edits a
+  tour's own assertions is flagged. (← brief Tech E2E; evidence 2026-11-18)
+- **FR23** — Scripted runs install the PR's modules on a fresh database with
+  fixture data and, once the anonymized copy exists, upgrade a disposable
+  clone of it with the PR's code. (← brief Tech E2E)
+- **FR24** — The scripted runner is Alexandre's `tours.yml`, adopted into
+  Columba and fixed: only the controller starts it, no token lives in a source
+  repo, and code under test has no access to Columba's GitHub tokens or
+  Anthropic key. (← r3 Q2)
+- **FR25** — **Agent-driven layer:** for the PRs the triage selects (round 1
+  Q2), Claude drives the changed flow in a real browser (`agent-browser`) and
+  reads the database through read-only SQL, on fixture data and on an
+  anonymized clone, and reports one line per case with what it checked.
+  (← brief Tech E2E)
+- **FR26** — E2E of shared or company-dependent code runs in each relevant
+  company context of the Switzerland–Poland instance: a user limited to each
+  company, then a user allowed both with each company active in turn. The
+  report names the contexts that ran; Nordic is reported "untested". (← brief
+  Tech Multi-company)
+- **FR27** — E2E never reaches a real external service. Crons and queued jobs
+  are off before the first boot and after every upgrade. On fixture runs the
+  payment provider runs in its public sandbox with invented data [H] (round 1
+  Q3); on anonymized-clone runs it is stubbed, so clone data goes nowhere but
+  Anthropic. Other integrations are stubbed. (← evidence 2026-11-18 Noé's
+  harness; brief Legal)
+- **FR28** — Agent-driven checks worth keeping are written as local draft tour
+  tests with invented values. [H] (default) (← brief Tech E2E)
+
+### Anonymized database
+
+- **FR29** — Weekly, on the trusted side, a job builds an anonymized copy of
+  the Switzerland–Poland DB with the team's anonymizer plus a CI profile. It
+  promotes the copy only if the audit passes **and** a separate check of the
+  restored copy finds none of the known gaps (integration credentials in
+  system parameters, derived donor views, residual identifiers). A planted
+  forbidden value must make the check fail, and a schema change the CI profile
+  doesn't cover blocks promotion. On failure the last approved copy stays in
+  use and its age is reported. (← brief Ops; evidence 2026-11-18 anonymizer)
+- **FR30** — E2E on the anonymized copy stops when the approved copy is older
+  than 4 weeks. (← brief Ops)
+- **FR31** — Every E2E run gets its own writable clone, destroyed afterwards;
+  the agent reads it through a read-only database user limited to that clone.
+  (← brief Legal anonymized data)
+
+### Spend
+
+- **FR32** — Every model call is recorded in a spend ledger. Before work on a
+  head starts, Columba reserves its estimated cost (children, retries and the
+  final pass included) and admits it only if settled spend + open
+  reservations + this reservation stays under 95% of the monthly cap. Each
+  call's maximum cost is covered before it is sent; if the reservation runs
+  short, the work checkpoints (FR10). (← brief Numbers)
+- **FR33** — Columba alerts when the month's spend reaches 75% of the cap.
+  (← brief Numbers)
+- **FR34** — A review estimated above 20% of the monthly cap waits for Noé's
+  OK: a comment from his account on that PR, for that head. (← r3 Q5)
+- **FR35** — A runaway guard stops a run that costs more than 3× its estimate
+  [H] (default) and checkpoints it. (← brief Tech)
+- **FR36** — The monthly cap, thresholds, repo allowlist, roster team and mode
+  are values in one config file; changing them needs no code change. The
+  Anthropic workspace spend limit is set to match the cap. (← brief Numbers)
+
+### Running it
+
+- **FR37** — Modes: **dry run** writes nothing to GitHub (no comments,
+  reviews or issues) and saves reviews to local files; **replay** runs past PR
+  revisions through the same logic locally, judging eligibility as it was at
+  the time. (← brief Numbers 20-PR replay)
+- **FR38** — Columba alerts when the anonymized-copy build fails, when the
+  scripted runner fails for a reason other than the PR, when the roster can't
+  be read, and at 75% spend; an outside check notices when Columba itself has
+  not polled for 2 h. Alert channel: round 1 Q5. Alerts carry no
+  infrastructure details and nothing from the anonymized DB. (← brief Ops)
+- **FR39** — Local E2E evidence (screenshots, logs, query results) is deleted
+  after 14 days; the spend ledger is kept 1 year. (← brief Legal retention)
+
+## Non-functional requirements
+
+- **NFR1 — Spend.** Monthly Anthropic spend never exceeds the cap (200 USD
+  today, config). Alert at 75%, admission stops at 95%. (← brief Numbers)
+- **NFR2 — Speed (targets, not launch gates).** Started comment within
+  5 minutes of the trigger; full review including E2E within 60 minutes for a
+  PR of up to 500 changed lines [H] (round 1 Q4). Measured in the replay.
+- **NFR3 — Volume.** ≈24 merged PRs per 30 days on the pilot (87 merged
+  2026-08-01 → 2026-11-18), plus unmerged PRs and repeated heads, not yet
+  measured. [E] (evidence 2026-11-18)
+- **NFR4 — Availability.** Best effort, no guarantee; an alert after 2 h
+  without a successful poll. (← brief Ops)
+- **NFR5 — Security.** Zero Columba secrets or workflows in source repos.
+  GitHub access only through App installation tokens (1-hour lifetime): the
+  reader has Contents, Pull requests and Members read on the pilot; the
+  dispatcher has Actions write on the harness repo only; the publisher has
+  Pull requests write on the pilot only. Neither tokens nor the Anthropic key
+  are reachable from code under test. The dedicated machine's outbound
+  traffic goes to GitHub, Anthropic and, for fixture runs only, the payment
+  sandbox. (← brief Tech)
+- **NFR6 — Data.** Anonymized-DB content goes to Anthropic only, through the
+  Messages API, never Managed Agents or the Files API; to no other outside
+  service. Local evidence 14 days, ledger 1 year. (← brief Legal)
+- **NFR7 — Publishing correctness.** Exactly one started comment and at most
+  one final review per head; zero model calls for ineligible PRs. (← brief
+  Tech)
+- **NFR8 — Freshness.** Anonymized copy rebuilt weekly; never used when older
+  than 4 weeks. (← brief Ops)
+- **NFR9 — People's time.** ≤4 h/week of Noé while building, ≤1 h/week once
+  running [H] accepted risk; second maintainers: the IT team, through this
+  repo's docs. (← brief Ops)
+- **NFR10 — Confidentiality.** No infrastructure details in this repo.
+  (← AGENTS.md)
+
+## Epic list
+
+Build order. Nothing is live on real PRs before E6 (r4 Q1): until then
+Columba runs in dry-run mode on real PRs and live only on Noé's test PRs. A
+real browser result arrives in E2, before the code review is complete.
+
+1. **E1 — Walking skeleton: a code review on a test PR.** Noé opens a test PR
+   on the pilot and gets a started comment and a review.
+   1.1 GitHub App and controller skeleton, config file, dry-run mode (FR36,
+   FR37) · 1.2 Polling, roster and eligibility (FR1, FR2) · 1.3 Publisher:
+   started comment, one review per head, reconciliation (FR4, FR5, FR6, FR9,
+   FR12) · 1.4 Code review with bounded tools and triage (FR14, FR15, FR17) ·
+   1.5 Spend ledger, admission, large-review gate (FR32–FR35).
+2. **E2 — First E2E: one tour and one browser check on fixture data.** The
+   test PR's review shows the donation tour's result and a browser check of
+   the checkout. 2.1 Adopt and fix `tours.yml`: start by the controller, run
+   by class name, per-case results (FR22, FR24) · 2.2 Run on the dedicated
+   machine, code under test cut off from credentials, push check (FR3, FR23) ·
+   2.3 One browser check of checkout in the payment sandbox (FR25, FR27) ·
+   2.4 E2E section and verdict rule (FR7, FR8).
+3. **E3 — Complete code review.** Large PRs, new heads, docs, multi-company.
+   3.1 Fan-out with cross-area check (FR16) · 3.2 Checkpoint, resume,
+   supersede (FR10, FR11) · 3.3 Delta reviews (FR18) · 3.4 Agent docs from
+   the base branch, rule questions (FR19, FR20) · 3.5 Module inventory and
+   multi-company impact (FR21) · 3.6 Human-needed flag (FR13).
+4. **E4 — Anonymized copy.** 4.1 Fix the anonymizer's audit exit code
+   (`CompassionCH/tools`) · 4.2 CI profile closing the known gaps · 4.3 Weekly
+   build, separate check, planted value, schema block, age (FR29, FR30) ·
+   4.4 Per-run clone, read-only user, crons and jobs off, payment stub (FR27,
+   FR31).
+5. **E5 — Complete E2E.** 5.1 Case selection by affected flow across modules
+   (FR22) · 5.2 Scripted and browser E2E on the clone (FR23, FR25) ·
+   5.3 Company contexts (FR26) · 5.4 Draft tour tests (FR28).
+6. **E6 — Go live on compassion-website.** 6.1 Replay 20 past pilot PRs,
+   large and repeatedly updated ones included: cost per PR, speed, and the
+   go-live comparison with Noé's reviews (FR37, round 1 Q1) · 6.2 Switch to
+   live; alerts; evidence purge (FR38, FR39) · 6.3 Close the per-repo
+   dispatcher PRs CompassionCH/compassion-switzerland#1827 and
+   CompassionCH/compassion-modules#2159 (a human; r3 Q2).
+
+## Out of scope (v1 anti-scope)
+
+- **Approving or merging.** Self-merge is the long-term direction, not v1.
+  (← brief Vision, Tech Advisory)
+- **`/columba review` on outsiders' PRs.** (← r3 Q8)
+- **Repos other than compassion-website.** Next repos come after the pilot.
+  (← brief pilot)
+- **Nordic E2E.** It needs its own anonymized DB and the Enterprise setup;
+  until then reviews mark Nordic "untested". (← brief Tech Multi-company)
+- **A static-only release or fallback.** Nothing ships without E2E. (← r4 Q1)
+- **Columba-owned business rules.** (← r4 Q2)
+- **Anything about Greptile.** Noé manages it. (← r3 Q6)
+- **Webhooks.** Polling first. (← brief Tech)
+- **Automating the manual layer.** Humans keep testing "human needed" PRs;
+  Columba hands over what it tested. (← brief Tech E2E)
+- **Turning draft tour tests into repo PRs.** After go-live. (← FR28)
+- **Screenshots on GitHub.** No official API to attach images, and they could
+  show anonymized data. (← evidence 2026-11-18, brief Legal)
+- **Metrics dashboards, success or kill criteria.** (← AGENTS.md deviation)
+
+## Open Questions
+
+- [ ] Round 1 (Skeptic): go-live bar (G2, 6.1), which PRs get the browser
+  agent (FR25), payment sandbox (FR27), speed target (NFR2), alert channel
+  (FR38).
+- [ ] Anthropic credit renewal date and workspace spend cap (Noé, no round
+  needed).
+
+## Decisions Log
+
+- 2026-11-18 — Codex reviewed the draft independently (13 findings); folded
+  in: verdict only when required E2E ran, wider disclosure boundary (stub
+  payments on clone runs), separate check of the restored copy, case
+  selection by affected flow, funded calls, Noé-only large-review OK, replay
+  mode, explicit App permissions, base-revision reads, a real browser result
+  in E2, corrected volume. Its three questions for Noé merged into round 1.
+- 2026-11-18 — Static-only fallback retired (follows r4 Q1); brief Tech
+  updated upstream.
+- 2026-11-18 — PRD drafted whole from the brief (Discover COMPLETE
+  2026-11-18) and the evidence log; Noé's own review workspace read as the bar
+  to beat (evidence 2026-11-18).
