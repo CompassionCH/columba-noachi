@@ -63,8 +63,9 @@ Details live in the future Design phase (ADRs)._
   successful poll for 2 h. Accepted risk.
 - [H] **Where:** a dedicated on-premises machine Noé provides, separate from
   production, on an isolated network with egress limited to GitHub and
-  Anthropic. Validation: measure its fit for the E2E workload in slice 2.
-  Fallback: a scheduled workflow in a central repo, public static review only.
+  Anthropic. Validation: measure its fit for the E2E workload before E2E runs
+  on every head. Fallback: a scheduled workflow in a central repo, public
+  static review only.
 - [H] **GitHub App permissions split:** reader (contents, PRs, members read),
   dispatcher (Actions write on the test harness only), publisher (PR write on
   the source repo only, short-lived tokens).
@@ -72,7 +73,8 @@ Details live in the future Design phase (ADRs)._
   API, sees private membership; never `author_association` or fork status);
   open, non-draft, approved base. **Running PR code** additionally needs proof
   that an employee pushed the exact head SHA, re-checked before dispatch and
-  before publication.
+  before publication. No on-demand review of outsiders' PRs
+  (`/columba review`) in v1.
 - [H] **Static review:** Claude through the Messages API with bounded,
   controller-implemented tools (read files at the exact SHA, search, delegate a
   focused child review, pick a registered test scenario). No shell, no
@@ -85,12 +87,17 @@ Details live in the future Design phase (ADRs)._
   review can't finish (funds or a runaway guard), only a status notice is
   posted and the review resumes on the same head. A result for an old head
   never certifies a new one.
+- [E] **E2E is part of v1** (Noé, 2026-11-18). [H] (default) v1 runs the
+  scripted and agent-driven layers on the pilot, Switzerland–Poland context;
+  the manual layer is today's process.
 - [H] **E2E in three layers:**
   1. **Scripted** — the team's Odoo tour tests (`HttpCase.start_tour`) through
-     Alexandre's CI harness, reused and fixed (evidence.md): controller-dispatched,
-     no tokens in source repos, PR code isolated from credentials, per-case
-     pass/fail/missing results. Runs on a fresh fixture DB and on a clone of the
-     anonymized DB.
+     Alexandre's CI harness. Columba adopts its central workflow (`tours.yml`)
+     and fixes it (evidence.md): test tags, controller dispatch, no tokens in
+     source repos, PR code isolated from credentials, per-case
+     pass/fail/missing results. The per-repo dispatcher PRs are closed once
+     this lands. Runs on a fresh fixture DB and on a clone of the anonymized
+     DB.
   2. **Agent-driven** — on flagged PRs, Sonnet explores the changed flow in a
      real browser and reads the DB, on fixture data and on a disposable clone
      of the anonymized DB. Checks worth keeping become candidate tour tests
@@ -110,8 +117,10 @@ Details live in the future Design phase (ADRs)._
   branch, never the PR head. An undocumented or conflicting rule produces one
   concrete question in the review. Until the docs exist: a critical-path list
   plus model judgment. Accepted risk: rule checks are shallow until then.
-- [H] **Advisory:** Columba never merges in v1; a human approves every merge,
-  enforced by required review on the repos.
+- [H] **Advisory:** Columba never merges and never approves in v1. It posts a
+  `COMMENT` review carrying its verdict; a human approves every merge,
+  enforced by required review on the repos. (An App's APPROVE would count
+  toward required approvals; evidence.md.)
 - [H] **Reuse:** `compassion-agent-toolkit` plugins (e.g. `agent-browser`)
   where they fit.
 
@@ -120,6 +129,16 @@ Details live in the future Design phase (ADRs)._
 - [H] Owner: Noé (IT team, Compassion Switzerland). Hours/week: [H] (default)
   ≤4 h/week while building, ≤1 h/week while running. Validation: track actual
   hours for the first 4 weeks.
+- [H] **Second maintainers: the Compassion IT team** (Noé, 2026-11-18). The
+  developers already have repo access; the docs in this repo must let their
+  agents run, fix and extend Columba without Noé. So every recurring chore
+  gets a runbook here, and machine-specific details stay in the team's
+  confidential infrastructure source, referenced, never copied. Validation:
+  before v1 is declared done, a developer other than Noé completes one
+  maintenance task (e.g. change the cap, recover a failed template refresh)
+  from the repo docs alone.
+- [E] **Greptile is out of scope** (Noé, 2026-11-18): he manages it; it stays
+  on as a free small review alongside Columba.
 - [H] Bottleneck: the maintainer's time; cap: the monthly spend config. Every
   recurring chore (template refresh, harness upkeep, roster) must alert on
   failure rather than need watching.
@@ -151,8 +170,11 @@ Details live in the future Design phase (ADRs)._
   year. Anthropic-side retention per its commercial policy.
 - [H] The review flags **"human needed"** for business-rule changes and
   publicly visible critical systems (e.g. the donation platform).
-- [H] Tone: findings are bounded, cite file/line, no mentions, links or
-  images from the model.
+- [E] **Tone (Noé, 2026-11-18): professional, pedagogical, well-crafted; no
+  emojis.** [H] Each finding says what is wrong, why (the convention, rule or
+  risk behind it) and how to fix it, cites file and line, and is ranked by
+  severity. The verdict is plain words (e.g. "No blocking issues" /
+  "Changes requested"). No mentions, links or images from the model.
 - Payment provider: N/A (internal tool, free credits).
 
 ## Numbers
@@ -168,6 +190,9 @@ Free internal project: time budget instead of revenue.
 - [H] Spend control: atomic admission against settled spend + reservations;
   alert at 75%, stop admitting new work at 95% of the cap; deferred work
   resumes when funds allow.
+- [E] **Large-review gate** (Noé, 2026-11-18): a review estimated above 20% of
+  the monthly cap waits for Noé's OK, given in one PR comment. The threshold
+  is a share of the cap, so it follows any cap change.
 - [H] Cost per PR: unknown under the "never a half review" policy. Validation:
   replay 20 past PRs (including large and repeatedly updated ones) before
   expanding paid work; earlier estimates (≈ $1/PR static) are a lower bound.
@@ -175,19 +200,29 @@ Free internal project: time budget instead of revenue.
 
 ## Risks
 
-_3–5 after round 3 (Cynic)._ Seeded:
+1. [H] **Nobody maintains it** — severity high, likelihood medium. Several
+   moving parts (controller, harness, weekly anonymized DB) and a busy owner.
+   Mitigation: the IT team are second maintainers through the repo docs and
+   runbooks (Ops); every recurring chore alerts on failure instead of needing
+   watching.
+2. [H] **Anonymization gap leaks personal data to the model** — severity high,
+   likelihood low once the CI profile exists. Mitigation: fail-closed audit
+   with a negative control; prerequisite before any agent access.
+3. [H] **Scope delays the first useful review** — severity medium, likelihood
+   high. E2E is in v1, and its scripted layer must be fixed before its first
+   result (evidence.md); multi-company adds contexts. Mitigation: build order
+   inside v1 (static review, then scripted, then agent-driven), Nordic later;
+   whether static review goes live before E2E is open (round 4).
+4. [H] **One large PR or a busy month uses up the cap** — severity medium,
+   likelihood medium. Mitigation: atomic admission, 75% alert, the 20%
+   large-review gate; the cap is config and can be raised.
+5. [H] **Business-rule checks stay shallow** — severity medium, likelihood
+   high until Noé's docs system ships. Mitigation: open (round 4); meanwhile a
+   critical-path list plus model judgment, and "human needed" on business-rule
+   changes.
 
-- [H] **Nobody maintains it** (Q10, most likely death): single owner, several
-  moving parts (controller, harness, weekly anonymized DB). Mitigation: TBD
-  round 3.
-- [H] **Anonymization gap leaks personal data to the model** — severity high,
-  likelihood low once the CI profile exists. Mitigation: fail-closed audit with
-  a negative control; prerequisite before any agent access.
-- [H] **Scope sprawl delays the first useful review** — three E2E layers,
-  multi-company, a docs-system dependency. Mitigation: slice order (static
-  review first).
-- [H] **No external quality baseline** (no interviews, no CodeRabbit trial).
-  Accepted risk; the Greptile comparison is the check.
+The missing external quality baseline is accepted (Skeptic sign-off,
+2026-11-09); the Greptile comparison is the check.
 
 ## Kill criteria
 
@@ -197,6 +232,27 @@ beneficial and it's currently highly requested by management."
 
 ## Decisions Log
 
+- 2026-11-18 — **Engineer signs off.** Strongest surviving objection: nobody
+  has measured whether the dedicated machine can run Odoo, a browser and
+  anonymized-DB clones per PR at the team's PR rate, and cost per PR under
+  "never a half review" is unknown. Proceeding is acceptable because the
+  scripted layer is measured before E2E runs on every head, the 20-PR replay
+  precedes paid expansion, and admission control prevents overspending.
+- 2026-11-18 — Round 3 Q3 (business-rule docs arrive late) came back as a
+  question ("what do you mean by slips?") → re-asked in plain words, round 4.
+- 2026-11-18 — **Bot verdict** (r3 Q7): `COMMENT` review with a plain-word
+  verdict, never APPROVE in v1. No emojis; professional, pedagogical,
+  well-crafted.
+- 2026-11-18 — **`/columba review` on outsiders' PRs** (r3 Q8): off in v1.
+- 2026-11-18 — **Greptile** (r3 Q6): out of scope, managed by Noé; stays on.
+- 2026-11-18 — **Large-review gate** (r3 Q5): above 20% of the monthly cap,
+  wait for Noé's OK.
+- 2026-11-18 — **E2E is part of v1** (r3 Q4, override of "after 2 weeks of
+  static review").
+- 2026-11-18 — **Alexandre's harness** (r3 Q2): Columba adopts `tours.yml`,
+  fixed; the per-repo dispatcher PRs are closed once it lands.
+- 2026-11-18 — **Second maintainers: the IT team** (r3 Q1, override), through
+  the repo docs and their agents.
 - 2026-11-18 — **Kill criteria and success metric dropped** (Q1, Q2): Noé —
   management demand, Greptile already showed gains. Recorded as a methodology
   deviation in AGENTS.md.
@@ -249,11 +305,8 @@ beneficial and it's currently highly requested by management."
 
 ## Open Questions
 
-- [ ] Bot verdict: `COMMENT` only, or a real APPROVE? (round 3)
-- [ ] `/columba review` by an employee on an outsider's PR? (round 3)
-- [ ] When E2E starts relative to the static review (round 3).
-- [ ] A second maintainer (round 3).
-- [ ] Greptile on repos where Columba runs (round 3).
+- [ ] Does the static review go live on the pilot before E2E works? (round 4)
+- [ ] Where business-rule questions go while Noé's docs system isn't there
+  yet (round 4).
 - [ ] Anthropic credit renewal date and workspace spend cap (Noé, no round
   needed).
-- [ ] Who adopts Alexandre's open harness PRs (an employee owner).
