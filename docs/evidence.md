@@ -25,6 +25,16 @@ _None yet._
 
 ## Research findings
 
+- **2026-11-18 — Leading reviewers run the repo's own linters.** CodeRabbit
+  runs ruff, ESLint, Semgrep and secret scanners in a sandbox on every PR,
+  using the repo's configuration when present. Source:
+  [CodeRabbit tools](https://docs.coderabbit.ai/tools/). Confidence: medium
+  (vendor docs).
+- **2026-11-18 — Claude Code can run without non-essential traffic.**
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` opts out of telemetry, error
+  reporting, feedback and surveys at once (it also disables auto-update).
+  Source: [Claude Code data usage](https://code.claude.com/docs/en/data-usage).
+  Confidence: medium (verify against the pinned version).
 - **2026-11-18 — Noé's own review practice today (the bar v1 must beat).**
   In his Odoo 18 workspace he launches agents by hand: an E2E tester (Opus)
   upgrades a test copy of the database with the code under test, switches

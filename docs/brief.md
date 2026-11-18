@@ -100,8 +100,10 @@ Details live in the future Design phase (ADRs)._
      pass/fail/missing results. The per-repo dispatcher PRs are closed once
      this lands. Runs on a fresh fixture DB and on a clone of the anonymized
      DB.
-  2. **Agent-driven** — on flagged PRs, Sonnet explores the changed flow in a
-     real browser and reads the DB, on fixture data and on a disposable clone
+  2. **Agent-driven** — available on every PR (Noé, 2026-11-18: the agent
+     must not be limited); the agent tests what the PR affects, across
+     modules, where pertinent, without over-testing. Sonnet explores the
+     changed flow in a real browser and reads the DB, on fixture data and on a disposable clone
      of the anonymized DB. Checks worth keeping become candidate tour tests
      (recreated with invented values) that a human approves into the scripted
      layer.
@@ -144,10 +146,13 @@ Details live in the future Design phase (ADRs)._
   recurring chore (template refresh, harness upkeep, roster) must alert on
   failure rather than need watching.
 - [H] (default) **Anonymized test DB:** rebuilt weekly on the trusted side with
-  the team's anonymizer plus a CI profile; promotion is fail-closed; on failure
+  the team's anonymizer plus a CI profile that wires it to staging systems;
+  promotion is fail-closed; on failure
   the last approved copy is kept and its age reported. Template-based E2E
   stops when the copy is older than 4 weeks.
-- [H] (default) Service level: best effort; no guarantee. Reviews wait while
+- [E] Timing (Noé, 2026-11-18): a review is never too late while the PR is
+  unmerged; no deadline. [H] (default) Service level: best effort; no
+  guarantee. Reviews wait while
   the controller is down; an alert fires after 2 h without a successful poll.
 - Refund trigger: N/A (internal tool).
 
@@ -163,6 +168,10 @@ Details live in the future Design phase (ADRs)._
   known gaps and the audit fails closed. Use the Messages API, not stateful
   features that keep transcripts (Managed Agents, Files API), for that
   content. Accepted risk.
+- [E] **The anonymized copy is a staging database** (Noé, 2026-11-18): fully
+  usable, its integrations point at staging systems (e.g. the payment
+  provider's staging, as on Noé's dev databases), never at production.
+  Anonymized data may reach those staging systems.
 - [H] **Nothing derived from the anonymized DB goes to GitHub** — no records,
   free text or generated scripts in PR comments (public repos!), logs or
   artifacts. The publisher posts scenario IDs, revisions and outcomes.
@@ -197,8 +206,8 @@ Free internal project: time budget instead of revenue.
   the monthly cap waits for Noé's OK, given in one PR comment. The threshold
   is a share of the cap, so it follows any cap change.
 - [H] Cost per PR: unknown under the "never a half review" policy. Validation:
-  replay 20 past PRs (including large and repeatedly updated ones) before
-  expanding paid work; earlier estimates (≈ $1/PR static) are a lower bound.
+  replay 3 past pilot PRs Noé reviewed, adjust, then judge on live PRs (Noé,
+  2026-11-18); earlier estimates (≈ $1/PR static) are a lower bound.
 - Success metric: none for now — deviation, see Kill criteria.
 
 ## Risks
@@ -234,6 +243,12 @@ beneficial and it's currently highly requested by management."
 
 ## Decisions Log
 
+- 2026-11-18 — From Spec round 1 (Noé): the anonymized copy is a staging DB
+  wired to staging systems; the browser agent is available on every PR and
+  tests what the PR affects where pertinent; replay 3 past PRs, not 20; no
+  review deadline while unmerged. Whether agents may use a shell and docs
+  tools (Context7) is open (Spec round 2): it touches the Tech line "no
+  shell ... no web tools".
 - 2026-11-18 — Static-only fallback deployment retired: it follows from r4 Q1
   (nothing ships without E2E). Recorded during Spec.
 - 2026-11-18 — **Discover COMPLETE.** Next phase: `/spec`.
