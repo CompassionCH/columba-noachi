@@ -1,0 +1,149 @@
+# Columba Noachi — Evidence Log
+
+_External reality only — the founder's own beliefs do not go here. This file is
+what lets a brief claim earn its **[E]** grade; it is also what the Discover
+evidence bar counts (see playbook → Project weight). Newest first in every
+section._
+
+## Conversations
+
+_(One entry per conversation with a real person: date, who (and whether they
+match the ICP — yes/no), the trigger quote **verbatim in their words**, what
+they do today instead, what they said about price. Your summary of your own
+pitch is not evidence; their words are.)_
+
+_None yet. Standard weight needs ≥3 — here: IT-team members who author or
+review PRs in CompassionCH, asked what they do with today's Greptile comments
+and what a review would have to contain for them to act on it._
+
+## Channel tests
+
+_(For an internal tool: a pilot on a few repos, with the success number written
+down before starting.)_
+
+_None yet._
+
+## Research findings
+
+- **2026-11-18 — Anthropic API data is not used for training by default;
+  stateful features keep data longer.** "Retained data is never used for model
+  training without your express permission." Zero-data-retention (ZDR)
+  arrangements exist for eligible Messages API features; Claude Managed Agents
+  (cloud) is not ZDR-eligible and "transcripts persist until you delete them";
+  Files API files persist until deleted. Source:
+  [API and data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention).
+  Confidence: high.
+- **2026-11-18 — Two Odoo 18 instances share modules.** Nordic (with Odoo
+  Enterprise) and Switzerland–Poland (one multi-company instance); shared base
+  modules (e.g. compassion-modules) run in both. Source: Noé (system owner),
+  consistent with the org's repos (compassion-nordic, compassion-modules, the
+  base aggregator). Confidence: high.
+- **2026-11-18 — The team's DB anonymizer works on the real Odoo 18 DB, with
+  known gaps.** `CompassionCH/tools` → `db_anonymizer`, merged f23eaf1
+  (2026-09-23); verified on a full restore of the production DB on 2026-09-02
+  (every policy step passed). Its handover lists gaps a CI copy must close
+  (system parameters holding integration credentials, derived donor views,
+  some residual identifiers). Its non-interactive `--audit` returns exit 0 even
+  when the report says `AUDIT FAILED` (`anonymizer/cli.py`, both
+  non-interactive paths), so automation can't rely on it as is. Source: the
+  tool's code and its T1910 verification notes. Confidence: high.
+- **2026-11-18 — Odoo tour tests and a CI harness already exist.** Merged tour
+  tests (`HttpCase.start_tour`): compassion-switzerland (new donor onboarding,
+  create a sponsorship, Write & Pray sponsorship, event registration),
+  compassion-modules (interaction resume), compassion-website (donation flow,
+  contact us), plus a fake Compassion Connect API for tests
+  (CompassionCH/compassion-modules#2148). Open since 2026-09-17, blocked on
+  secrets setup: CompassionCH/addons-compassion-switzerland#3 (`tours.yml`,
+  `workflow_dispatch`, fresh Odoo 18 DB without demo, `--test-tags tours`),
+  CompassionCH/compassion-switzerland#1827 and
+  CompassionCH/compassion-modules#2159 (per-repo dispatchers holding a PAT).
+  Gap: on `18.0` the tour test classes are tagged only
+  `post_install`/`-at_install`, so `--test-tags tours` selects none. Source:
+  `gh` and the files on `18.0`. Confidence: high.
+- **2026-11-18 — A per-repo `pull_request` workflow can't protect a secret
+  from a branch writer.** For same-repo branches the workflow definition comes
+  from the PR head, so anyone with write access can edit it to read its
+  secrets; fork PRs get no secrets. Source:
+  [GitHub Actions secure use](https://docs.github.com/en/actions/reference/security/secure-use).
+  Confidence: high.
+- **2026-11-09 — Budget is free, API-only credits.** The 200 USD/month are
+  Anthropic API credits granted to Compassion Switzerland; they cannot buy
+  any other product (e.g. Greptile). Source: Noé (account owner), checkable
+  in the Anthropic console. Confidence: high.
+- **2026-11-09 — Baseline open → merge time (Oct 2026).** 125 merged PRs
+  created in Oct: median 3.1 h, p75 41.3 h, p90 94.2 h, mean 31.6 h.
+  Source: `gh search prs --owner CompassionCH --created 2026-10-01..2026-10-31
+  --merged` (createdAt → closedAt; includes drafts' time as draft).
+  Confidence: medium (open, not ready-for-review, is the start point).
+- **2026-11-09 — AlexandrePhilibert and loris-fab are outside
+  collaborators**, not private members (`orgs/CompassionCH/members/<login>`
+  → 404; both listed in `outside_collaborators`, 28 in total). Source:
+  GitHub API. Confidence: high.
+- **2026-11-09 — No test CI.** The four busiest repos (compassion-switzerland,
+  compassion-modules, compassion-website, compassion-accounting) have only
+  `.github/workflows/pre-commit.yml`; no workflow runs Odoo tests. Source:
+  GitHub contents API. Confidence: high.
+- **2026-11-09 — Bot approvals and branch protection.** An approval from a
+  GitHub App (or machine user) counts toward "required approvals"; one
+  posted with Actions' `GITHUB_TOKEN` does not (GitHub blocked that in
+  2022). Sources: [GitHub changelog 2022-01-13](https://github.blog/changelog/2022-01-13-github-actions-prevent-github-actions-from-approving-pull-requests),
+  [community #181487](https://github.com/orgs/community/discussions/181487),
+  [CodeRabbit approval policies](https://docs.coderabbit.ai/pr-reviews/approval-policies).
+  Confidence: medium (forum + vendor docs; verify in Design).
+- **2026-11-09 — OCA ships a CI image for Odoo tests.** `ghcr.io/oca/oca-ci/
+  py3.x-odoo<ver>` runs as a GitHub Actions job container with a Postgres
+  service; helper commands install addons, init the DB and run tests.
+  Source: [OCA/oca-ci](https://github.com/OCA/oca-ci). Confidence: medium.
+- **2026-11-04 — PR volume is growing fast.** CompassionCH opened 65 PRs in
+  Aug 2026, 101 in Sep, 142 in Oct; 124 merged in Oct. Source: GitHub search
+  API (`org:CompassionCH is:pr created:<month>`). Confidence: high.
+- **2026-11-04 — Repos: 57 total, 40 public, 17 private.** Most active
+  (Sep–Nov): compassion-switzerland (public), compassion-website (public),
+  compassion-modules (public), compassion-accounting (public), tools (private).
+  Source: `gh repo list CompassionCH`. Confidence: high.
+- **2026-11-04 — Authors are a small, known set.** Since Aug 2026 on public
+  repos: danpa32 88, Danielgergely 87, ecino 46, davidwul 30,
+  AlexandrePhilibert 23, NoeBerdoz 14, loris-fab 13, jordyBSK 2, Copilot 2,
+  dependabot 1. Org members (public list): Danielgergely, danpa32, davidwul,
+  duvenhage, ecino, jordyBSK, lmarklund, NoeBerdoz, valentin-fmr —
+  **AlexandrePhilibert and loris-fab are not public org members** (confirmed
+  outside collaborators 2026-11-09, see above). Source: GitHub API. Confidence: high
+  on counts, medium on membership (private memberships are hidden).
+- **2026-11-04 — Greptile already covers most PRs.** greptile-apps[bot]
+  commented on 96 of the 142 PRs opened in Oct 2026 (≈68%). Source: GitHub
+  search `commenter:greptile-apps[bot]`. Confidence: high.
+- **2026-11-04 — Manual reviews are deep and multi-round.** Example:
+  CompassionCH/compassion-website#443 got three review rounds from NoeBerdoz
+  (each with "what we tested"), a correction comment, author replies with
+  fix commits, then approval. Source: PR reviews API. Confidence: high.
+- **2026-11-04 — Greptile pricing: ~$1 per review credit** (reported move in
+  Oct 2026 to org-pooled credits, no seat fee; earlier $30/seat for 50
+  reviews + $1 overage). Heavier review tiers cost 3–10 credits. Sources:
+  [usagepricing timeline](https://www.usagepricing.com/blueprint/activity/greptile-2026-10-23-pro-seat-fee-dropped),
+  [usagepricing blueprint](https://www.usagepricing.com/blueprint/greptile),
+  [dev.to review](https://dev.to/jovan_chan_9500711396d4e6/greptile-review-2026-82-bug-catch-rate-the-1review-trap-and-who-should-pay-30month-4jao).
+  Confidence: medium (third-party trackers; verify on greptile.com/pricing).
+- **2026-11-04 — CodeRabbit is free on public repos.** Private repos need a
+  paid plan (~$24/dev/month yearly). Sources:
+  [aicodereview.cc](https://aicodereview.cc/blog/is-coderabbit-free),
+  [toolradar](https://toolradar.com/compare/coderabbit-vs-codex-cli).
+  Confidence: medium (verify on coderabbit.ai/pricing).
+- **2026-11-04 — Anthropic's own Claude Code Review costs ~$15–25 per PR**
+  (token-billed, Team/Enterprise, GA reported 2026-10-15). At 142 PRs/month
+  that is ~$2,100–3,500/month — 10–17× this project's budget. Sources:
+  [The Register](https://www.theregister.com/2026/03/09/anthropic_debuts_code_review/),
+  [aicodereview.cc](https://aicodereview.cc/blog/claude-code-review),
+  [digitalapplied](https://www.digitalapplied.com/blog/claude-code-review-generally-available-levels-cost).
+  Confidence: medium.
+- **2026-11-04 — Claude API prices (per MTok, input/output):** Opus 5.5
+  $4/$20 (cache read $0.20); Sonnet 5.5 $2/$10 (cache read $0.20); Haiku 5.5
+  $0.10/$0.50. Batch API is 50% off (async). Source: Anthropic claude-api
+  skill model table, cached 2026-10-06. Confidence: high.
+- **2026-11-04 — Fork-PR secret safety.** `claude-code-action` on
+  `pull_request` gets no secrets on fork PRs (safe, but skips community PRs);
+  `pull_request_target` gets secrets and must never execute PR code. Common
+  gating: author association MEMBER/OWNER. Sources:
+  [stellar/actions#103](https://github.com/stellar/actions/pull/103),
+  [Uniswap/docs#1139](https://github.com/Uniswap/docs/pull/1139),
+  [systemprompt guide](https://systemprompt.io/guides/claude-code-github-actions).
+  Confidence: medium (read the action's `docs/security.md` in Design).
