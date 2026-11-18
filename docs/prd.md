@@ -3,7 +3,7 @@
 _Living document. First drafted whole by the planner from `brief.md` +
 `evidence.md`, then sharpened by `/spec` rounds: the agent integrates answers,
 the human decides. Same grading as the brief: **[E]** / **[H]**, vibes never
-land. Phase: Spec — IN PROGRESS (weight: light).
+land. Phase: Spec — COMPLETE 2026-11-18 (weight: light).
 No infrastructure details in this repo (see AGENTS.md)._
 
 ## Goals & context
@@ -98,9 +98,10 @@ No infrastructure details in this repo (see AGENTS.md)._
 - **FR16** — A PR too large for one pass fans out into child reviews per
   module or area. Before the verdict, Columba checks how the areas interact,
   and the review lists coverage per area. (← brief Tech "never a half review")
-- **FR17** — Sonnet 5.5 runs the review and its children; Opus 5.5 is called
-  only for a second opinion on a consequential, ambiguous finding. (← brief
-  Tech)
+- **FR17** — The latest Sonnet runs the review and its children; the latest
+  Opus is called for a second opinion on a consequential, ambiguous finding.
+  Models are named by alias, so a new model is used as soon as it ships.
+  (← brief Tech, spec r3 Q3)
 - **FR18** — On a new head, Columba reviews what changed since its last
   reviewed head and says what it re-checked; if the branch history was
   rewritten, it reviews the full diff again. (← brief Tech)
@@ -205,8 +206,11 @@ No infrastructure details in this repo (see AGENTS.md)._
   so the IT team sees them; Noé's existing monitoring watches that Columba is
   alive (spec r1 Q5). Alerts carry no infrastructure details and nothing from
   the anonymized DB. (← brief Ops)
-- **FR39** — Local E2E evidence (screenshots, logs, query results) is deleted
-  after 14 days; the spend ledger is kept 1 year. (← brief Legal retention)
+- **FR39** — Agent transcripts, E2E evidence (screenshots, logs, query
+  results), review results and the spend ledger are kept 1 year on the
+  machine by default (config), then deleted. Claude Code's own 30-day
+  transcript cleanup is overridden. (← brief Legal retention, spec r3:
+  "golden data")
 - **FR40** — Work on a PR stops when it is merged or closed. (← spec r1 Q4)
 
 ### Agent environment
@@ -225,12 +229,22 @@ No infrastructure details in this repo (see AGENTS.md)._
   review") updated live with the current step (e.g. "installing modules",
   "running donation tour", "browser: checkout as a Polish user"); it ends with
   the verdict. The full agent transcripts stay on the machine, readable by the
-  IT team, kept 14 days. Step names carry nothing from the anonymized DB.
+  IT team, kept per FR39. While queued, the check shows the queue position.
+  Step names carry nothing from the anonymized DB.
   (← spec r2 Q2 "no magic black box")
 - **FR44** — Reviews share one database server and run at most N at a time
   (config, default 2 [H]); further reviews wait in a queue, newest head first
   per PR. No deadline makes waiting acceptable. (← spec r2 Q1 machine
   capacity, spec r1 Q4)
+- **FR45** — Claude Code, its plugins and the agents' tools update
+  automatically (at least daily [H]); every review records the tool versions
+  and models it used. Spend is priced per model from a price table in config;
+  a model not yet in the table is priced as the most expensive known model
+  until it is added. (← spec r3 Q3)
+- **FR46** — Columba records, per review, its queue wait, run time and the
+  machine's peak CPU, memory and disk use. When queue waits pass one working
+  day, it opens an alert issue with those figures, so a bigger machine can be
+  justified. (← spec r3 Q2)
 
 ## Non-functional requirements
 
@@ -255,8 +269,8 @@ No infrastructure details in this repo (see AGENTS.md)._
 - **NFR6 — Data.** Anonymized-DB content goes to Anthropic through the
   Messages API (never Managed Agents or the Files API) and to staging
   systems; never to GitHub or production. Accepted risk: an agent with open
-  web access could put some in a web request. Local evidence and transcripts
-  14 days, ledger 1 year. (← brief Legal)
+  web access could put some in a web request. Transcripts, evidence and
+  ledger kept 1 year (config). (← brief Legal)
 - **NFR7 — Publishing correctness.** Exactly one started comment and at most
   one final review per head; zero model calls for ineligible PRs. (← brief
   Tech)
@@ -273,6 +287,9 @@ No infrastructure details in this repo (see AGENTS.md)._
 Build order. Nothing is live on real PRs before E6 (r4 Q1): until then
 Columba runs in dry-run mode on real PRs and live only on Noé's test PRs. A
 real browser result arrives in E2, before the code review is complete.
+If time runs short, cut first: the draft tour tests (FR28), then the
+per-instance module inventory (FR21; reviews still flag shared-module impact
+from the code) (spec r3 Q1).
 
 1. **E1 — Walking skeleton: a code review on a test PR.** Noé opens a test PR
    on the pilot and gets a started comment and a review.
@@ -280,7 +297,8 @@ real browser result arrives in E2, before the code review is complete.
    FR37) · 1.2 Polling, roster and eligibility (FR1, FR2) · 1.3 Publisher:
    started comment, live check, one review per head, reconciliation (FR4,
    FR5, FR6, FR9, FR12, FR43) · 1.4 Review agent environment, metering proxy,
-   full-auto Claude Code, triage (FR14, FR15, FR17, FR41, FR42, FR44) ·
+   full-auto Claude Code, auto-update, triage (FR14, FR15, FR17, FR41, FR42,
+   FR44, FR45) ·
    1.5 Spend ledger, admission, large-review gate (FR32–FR35).
 2. **E2 — First E2E: one tour and one browser check on fixture data.** The
    test PR's review shows the donation tour's result and a browser check of
@@ -307,7 +325,7 @@ real browser result arrives in E2, before the code review is complete.
    reviewed (e.g. CompassionCH/compassion-website#443): Columba raises his
    blocking issues and runs at least one useful test he didn't; cost per PR
    noted; adjust if needed (FR37, spec r1 Q1) · 6.2 Switch to live, judge on
-   live PRs; alerts; evidence purge (FR38, FR39, FR40) · 6.3 Close the per-repo
+   live PRs; alerts; retention; capacity figures (FR38, FR39, FR40, FR46) · 6.3 Close the per-repo
    dispatcher PRs CompassionCH/compassion-switzerland#1827 and
    CompassionCH/compassion-modules#2159 (a human; r3 Q2).
 
@@ -333,12 +351,26 @@ real browser result arrives in E2, before the code review is complete.
 
 ## Open Questions
 
-- [ ] Round 3 (Cynic): what dies first if time halves; machine capacity.
 - [ ] Anthropic credit renewal date and workspace spend cap (Noé, no round
   needed).
 
 ## Decisions Log
 
+- 2026-11-18 — **Spec COMPLETE.** Next phase: `/design`.
+- 2026-11-18 — **Cynic signs off.** Strongest surviving objection: an
+  unattended reviewer on auto-updated tools and models can change behavior or
+  cost between two reviews of the same PR with nobody noticing, on one modest
+  machine holding a year of the only copy of its transcripts. Proceeding is
+  acceptable because every review records its versions and models (FR45),
+  spend stays capped and priced pessimistically for unknown models, a human
+  still approves every merge, and capacity problems surface as alert issues
+  with figures (FR46).
+- 2026-11-18 — **Spec round 3 integrated** (Noé, in chat): cut order if time
+  halves (FR28, then FR21's inventory); queue, then a bigger machine when
+  waits pass a working day, with the bottleneck made visible (FR46); latest
+  tools and models, auto-updated (FR17, FR45); retention raised to 1 year
+  for transcripts and evidence, "golden data" (FR39, FR43, NFR6; brief
+  updated upstream).
 - 2026-11-18 — **Engineer signs off.** Strongest surviving objection:
   full-auto agents with open web access, a shell and the anonymized copy can
   leak anonymized data to any site, and the dedicated machine's capacity for
