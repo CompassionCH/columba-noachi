@@ -234,7 +234,7 @@ No infrastructure details in this repo (see AGENTS.md)._
   Step names carry nothing from the anonymized DB.
   (← spec r2 Q2 "no magic black box")
 - **FR44** — Reviews share one database server and run at most N at a time
-  (config, default 2 [H]); further reviews wait in a queue, newest head first
+  (config; 1 on the current machine [H]); further reviews wait in a queue, newest head first
   per PR. No deadline makes waiting acceptable. (← spec r2 Q1 machine
   capacity, spec r1 Q4)
 - **FR45** — Claude Code, its plugins and the agents' tools update
