@@ -25,11 +25,17 @@ An always-on AI pull-request reviewer for Compassion Switzerland's GitHub organi
 
 ## Tech Stack
 
-- TBD — let `/discover` and `/design` pin these down.
+- Python 3.12 controller with SQLite; review agents are Claude Code via the
+  Python Agent SDK; PostgreSQL and Odoo 18 for tests; containers on the
+  dedicated machine. See `docs/design.md`.
+- Decisions: `docs/adr/`. Read the ADR of an area before changing its pattern
+  or deviating from it.
 
 ## Coding Conventions
 
-- TBD — per-project; nothing is inherited from the methodology repo.
+- ruff for lint and format; pytest for tests.
+- Library and SDK APIs (Agent SDK, GitHub, Anthropic) change fast: check them
+  with `find-docs` before writing code against them.
 
 ## Git
 
@@ -52,6 +58,9 @@ is forbidden — see the playbook.)
   than the playbook's 8–12 questions: only those whose answer changes the design.
   Noé's standing feedback (2026-11-09): rounds were too nitpicky; he answers
   inline in chat.
+- **2026-11-18 — Design written directly, without a `/design` skill.** The
+  playbook's Design phase has no skill yet; Noé: "no need to over engineer".
+  `docs/design.md` and `docs/adr/` are the phase's output; no Q&A rounds.
 - **2026-11-18 — Design debated before Design.** Big architecture decisions
   were settled during Discover in a Claude ⇄ Codex debate, because they drive
   scope and security. The debate notes stay local (`docs/_collab/`, gitignored);

@@ -54,8 +54,8 @@ No infrastructure details in this repo (see AGENTS.md)._
   merges; the pilot branch already requires one human approval to merge
   (evidence 2026-11-18). (← brief Tech Advisory, r3 Q7)
 - **FR6** — The review opens with a plain-word verdict ("No blocking issues"
-  or "Changes requested"), then findings ranked blocker, concern, info (the
-  team's existing scale). Each finding says what is wrong, why (the
+  or "Changes requested"), then findings ranked Must fix, Should fix,
+  Suggestion (the levels of the team's `code-rules`). Each finding says what is wrong, why (the
   convention, rule or risk), and how to fix it, with file and line. No emojis;
   no mentions, links or images produced by the model. (← brief Tone)
 - **FR7** — The review ends with an E2E section: head SHA; each case with its
@@ -107,8 +107,9 @@ No infrastructure details in this repo (see AGENTS.md)._
   rewritten, it reviews the full diff again. (← brief Tech)
 - **FR19** — Columba reads the repo's agent docs (ADRs, coding rules, business
   rules) from the base branch, never from the PR head, as they are, with no
-  Columba-specific configuration. It keeps no business rules of its own; with
-  no docs, it judges from the code. (← brief Tech Business rules, r4 Q2)
+  Columba-specific configuration, and runs the team's `code-rules` /
+  `odoo-rules` plugins and their `rules-reviewer` once released. It keeps no
+  business rules of its own; with no docs, it judges from the code. (← brief Tech Business rules, r4 Q2)
 - **FR20** — Columba asks a business-rule question in the review only when the
   answer is needed to judge the change, quoting the file and line. (← r4 Q2)
 - **FR21** — For changes to shared or company-dependent code, the review
@@ -356,7 +357,12 @@ from the code) (spec r3 Q1).
 
 ## Decisions Log
 
-- 2026-11-18 — **Spec COMPLETE.** Next phase: `/design`.
+- 2026-11-18 — (Design) FR6 levels aligned with the team's `code-rules`
+  (Must fix / Should fix / Suggestion); FR19 names the `code-rules` /
+  `odoo-rules` plugins and `rules-reviewer` Columba will run (docs/design.md,
+  ADR 0008).
+- 2026-11-18 — **Spec COMPLETE.** Next phase: Design (written directly, no
+  `/design` skill — AGENTS.md deviation).
 - 2026-11-18 — **Cynic signs off.** Strongest surviving objection: an
   unattended reviewer on auto-updated tools and models can change behavior or
   cost between two reviews of the same PR with nobody noticing, on one modest
