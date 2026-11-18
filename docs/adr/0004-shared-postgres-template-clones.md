@@ -1,6 +1,6 @@
 # Reviews share one PostgreSQL server and clone template databases
 
-All review containers use one PostgreSQL server on the machine. The fixture database (per base revision) and the anonymized staging copy are kept as template databases; each review gets its own clones (`CREATE DATABASE … TEMPLATE …`), owned by a database role that can reach only that review's databases, dropped when the review ends. At most N reviews run at once (config, default 2); the rest queue.
+All review containers use one PostgreSQL server on the machine. The fixture database (per base revision) and the anonymized staging copy are kept as template databases; each review gets its own clones (`CREATE DATABASE … TEMPLATE …`), owned by a database role that can reach only that review's databases, dropped when the review ends. At most N reviews run at once (config; 1 on the current machine); the rest queue.
 
 **Considered options:** one Odoo and PostgreSQL container pair per PR, rejected because it would overload the dedicated machine (Noé, Spec round 2).
 

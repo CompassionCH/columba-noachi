@@ -49,7 +49,8 @@ everything the agents need to dig is in the review container.
    (config, recalibrated after the replay). Admit if settled + reserved +
    estimate < 95% of the cap; else "waiting for funds". Estimate above 20% of
    the cap → wait for Noé's comment `/columba go <head-sha>` from his account.
-4. **Queue** (FR44). At most N running (default 2); newest head per PR wins.
+4. **Queue** (FR44). At most N running (1 on the current dedicated machine,
+   raised when the capacity figures allow); newest head per PR wins.
 5. **Publish start** (FR4, FR43). Started comment and a "Columba review"
    check (queued → in progress, queue position while waiting).
 6. **Prepare** (FR23, FR31, FR41). Create the review's databases for a
@@ -174,6 +175,11 @@ Anthropic workspace spend limit is set to the same cap (FR36).
 - **Deploy:** containers on the dedicated machine (controller, PostgreSQL,
   review image). The machine-specific setup lives in the confidential
   infrastructure repo.
+- **Local mirror:** the same compose stack runs on a developer's Mac under
+  OrbStack for building and debugging. Images are built for `linux/amd64`
+  (the dedicated machine's architecture; Odoo's PDF tool and Google Chrome
+  have no Linux arm64 build) and run under Rosetta. Only the config differs
+  (concurrency, secrets, repo allowlist).
 
 ## 7. Repository layout
 
