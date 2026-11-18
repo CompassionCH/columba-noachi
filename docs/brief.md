@@ -85,8 +85,10 @@ Details live in the future Design phase (ADRs)._
   dig gives bad reviews. [H] The GitHub App keys and the Anthropic key stay
   outside the agents' environment (a proxy meters model calls; Columba posts),
   which limits nothing the agents do. Review instructions come from Columba
-  and the base branch, not from the PR. Sonnet 5.5 by default; Opus 5.5 as a
-  second opinion on a consequential, ambiguous finding. Failure mode: model
+  and the base branch, not from the PR. The latest Sonnet by default, the
+  latest Opus as a second opinion on a consequential, ambiguous finding; tools
+  and models update automatically, so a new model is used as soon as it ships
+  (Noé, Spec r3: accepted risk of silent behavior change). Failure mode: model
   misses a bug → humans still approve every merge (accepted risk).
 - [H] **Never a half review.** Budget per review scales with the PR's measured
   size; big PRs fan out per module and post once, with coverage per area. If a
@@ -152,6 +154,9 @@ Details live in the future Design phase (ADRs)._
 - [H] Bottleneck: the maintainer's time; cap: the monthly spend config. Every
   recurring chore (template refresh, harness upkeep, roster) must alert on
   failure rather than need watching.
+- [E] **Machine capacity** (Noé, Spec r3): reviews queue when the machine is
+  busy; Columba makes the bottleneck easy to see, and when queue waits pass a
+  working day Noé provides or buys a bigger machine if justified.
 - [H] (default) **Anonymized test DB:** rebuilt weekly on the trusted side with
   the team's anonymizer plus a CI profile that wires it to staging systems;
   promotion is fail-closed; on failure
@@ -186,9 +191,10 @@ Details live in the future Design phase (ADRs)._
 - [H] **Nothing derived from the anonymized DB goes to GitHub** — no records,
   free text or generated scripts in PR comments (public repos!), logs or
   artifacts. The publisher posts scenario IDs, revisions and outcomes.
-- [H] (default) Retention: local E2E evidence (screenshots, logs, query
-  results) kept 14 days, then purged by a scheduled job; spend ledger kept 1
-  year. Anthropic-side retention per its commercial policy.
+- [E] Retention (Noé, Spec r3: "golden data" to improve Columba later):
+  agent transcripts, E2E evidence (screenshots, logs, query results) and
+  review results kept 1 year by default (config) on the machine, like the
+  spend ledger; Claude Code's own 30-day transcript cleanup is overridden. Anthropic-side retention per its commercial policy.
 - [H] The review flags **"human needed"** for business-rule changes and
   publicly visible critical systems (e.g. the donation platform).
 - [E] **Tone (Noé, 2026-11-18): professional, pedagogical, well-crafted; no
@@ -254,6 +260,10 @@ beneficial and it's currently highly requested by management."
 
 ## Decisions Log
 
+- 2026-11-18 — From Spec round 3 (Noé): retention of transcripts and E2E
+  evidence raised from 14 days to 1 year (golden data); latest tools and
+  models, auto-updated; machine capacity made visible, bigger machine when
+  queue waits pass a working day.
 - 2026-11-18 — From Spec round 2 (Noé): review agents are independent and
   not limited (shell, web, Context7, full-auto Claude Code) — supersedes the
   Tech line "bounded tools, no shell, no web tools"; tours run locally on the

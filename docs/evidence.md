@@ -25,6 +25,13 @@ _None yet._
 
 ## Research findings
 
+- **2026-11-18 — Claude Code deletes its own transcripts after 30 days by
+  default.** `cleanupPeriodDays` (default 30) removes session transcripts at
+  startup; set it higher to keep them. Source:
+  [Claude Code settings](https://code.claude.com/docs/en/settings); several
+  user reports of silent deletion (e.g.
+  [claude-code #62959](https://github.com/anthropics/claude-code/issues/62959)).
+  Confidence: high.
 - **2026-11-18 — Agent SDK full-auto mode.** `permissionMode:
   "bypassPermissions"` skips permission prompts and subagents inherit it; a
   matching `ask` rule in settings still routes to the approval callback. So an
