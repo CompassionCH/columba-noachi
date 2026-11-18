@@ -25,6 +25,12 @@ _None yet._
 
 ## Research findings
 
+- **2026-11-18 — Agent SDK full-auto mode.** `permissionMode:
+  "bypassPermissions"` skips permission prompts and subagents inherit it; a
+  matching `ask` rule in settings still routes to the approval callback. So an
+  unattended reviewer must run without interactive ask rules. Source:
+  [Agent SDK permissions](https://code.claude.com/docs/en/agent-sdk/permissions).
+  Confidence: high.
 - **2026-11-18 — Leading reviewers run the repo's own linters.** CodeRabbit
   runs ruff, ESLint, Semgrep and secret scanners in a sandbox on every PR,
   using the repo's configuration when present. Source:

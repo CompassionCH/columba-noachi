@@ -84,13 +84,14 @@ No infrastructure details in this repo (see AGENTS.md)._
 
 ### Code review
 
-- **FR14** — Columba reviews with Claude through the Messages API, using only
-  tools the controller implements: read a file at the PR's base or head SHA,
-  search the repo, delegate a focused child review, choose a registered E2E
-  case. No shell, no web tools; nothing in the PR (skills, agent config,
-  instructions) is loaded as configuration. [H] Open: Noé wants agents "not
-  limited" (shell, docs tools such as Context7), spec round 2 Q1. (← brief
-  Tech Static review)
+- **FR14** — Each review runs independent Claude Code agents (Agent SDK) in
+  full-auto mode in their own environment on the dedicated machine (FR41).
+  They may do anything a senior reviewer would: shell, web search and fetch,
+  Context7 docs, the team's plugins, write test scripts, query and change
+  their own test databases, start Odoo servers, test migrations. Their
+  instructions come from Columba and the base branch; nothing in the PR
+  (skills, agent config, hooks) changes how they review. (← spec r2 Q1,
+  brief Tech "Review agents")
 - **FR15** — A deterministic triage runs first: it lists every changed file,
   estimates size and cost, splits the work into areas, and picks the E2E
   cases and layers. (← brief Tech)
@@ -129,14 +130,14 @@ No infrastructure details in this repo (see AGENTS.md)._
   fixture data and, once the anonymized copy exists, upgrade a disposable
   clone of it with the PR's code. (← brief Tech E2E)
 - **FR24** — The scripted runner is Alexandre's `tours.yml`, adopted into
-  Columba and fixed: only the controller starts it, no token lives in a source
-  repo, and code under test has no access to Columba's GitHub tokens or
-  Anthropic key. (← r3 Q2)
+  Columba: its test steps run locally on the dedicated machine (no GitHub
+  Actions, no Actions token, no test logs on GitHub), with explicit test
+  selection and per-case results. (← r3 Q2, spec r2 Q2)
 - **FR25** — **Agent-driven layer, on every PR** (spec r1 Q2): the agent
   always has the browser and decides what to test: what the PR affects,
   across modules, dependencies and edge cases, where pertinent, without
   over-testing. Claude drives the flow in a real browser (`agent-browser`) and
-  reads the database through read-only SQL, on fixture data and on an
+  queries its own database clones, on fixture data and on an
   anonymized clone, and reports one line per case with what it checked.
   (← brief Tech E2E)
 - **FR26** — E2E of shared or company-dependent code runs in each relevant
@@ -148,9 +149,10 @@ No infrastructure details in this repo (see AGENTS.md)._
   and anonymized copy) are staging databases: the payment provider is its
   staging system, as on Noé's dev databases (spec r1 Q3), on both datasets;
   anonymized data may reach staging systems. Crons and queued jobs are off
-  before the first boot and after every upgrade. Integrations without a
-  staging system: spec round 2 Q3. (← brief Legal staging DB; evidence
-  2026-11-18 Noé's harness)
+  before the first boot and after every upgrade. Every integration with a
+  staging system uses it, Compassion's Connect API included (spec r2 Q3);
+  only an integration with no staging system is stubbed. (← brief Legal
+  staging DB)
 - **FR28** — Agent-driven checks worth keeping are written as local draft tour
   tests with invented values. [H] (default) (← brief Tech E2E)
 
@@ -167,9 +169,10 @@ No infrastructure details in this repo (see AGENTS.md)._
   use and its age is reported. (← brief Ops; evidence 2026-11-18 anonymizer)
 - **FR30** — E2E on the anonymized copy stops when the approved copy is older
   than 4 weeks. (← brief Ops)
-- **FR31** — Every E2E run gets its own writable clone, destroyed afterwards;
-  the agent reads it through a read-only database user limited to that clone.
-  (← brief Legal anonymized data)
+- **FR31** — Every review gets its own clones (fixture and anonymized),
+  destroyed afterwards; the agents have full access to their own clones and
+  none to other reviews' databases. (← brief Legal anonymized data, spec
+  r2 Q1)
 
 ### Spend
 
@@ -206,6 +209,29 @@ No infrastructure details in this repo (see AGENTS.md)._
   after 14 days; the spend ledger is kept 1 year. (← brief Legal retention)
 - **FR40** — Work on a PR stops when it is merged or closed. (← spec r1 Q4)
 
+### Agent environment
+
+- **FR41** — A review's environment holds: the PR at base and head; the full
+  Odoo 18 stack the pilot runs with (Odoo, Compassion and OCA addons at their
+  deployed versions); a read-only GitHub token for the organization's repos;
+  a Context7 API key; open web access; the shared database server. It holds no
+  GitHub write token and no Anthropic key: model calls go through Columba's
+  metering proxy, and Columba posts. No sudo unless a task needs it.
+  (← spec r2 Q1, brief Tech)
+- **FR42** — Agents never wait for a human: no permission prompt, no
+  approval question; anything they can't do is reported as blocked in the
+  review. (← spec r2 Q1)
+- **FR43** — While a review runs, the PR shows a GitHub check ("Columba
+  review") updated live with the current step (e.g. "installing modules",
+  "running donation tour", "browser: checkout as a Polish user"); it ends with
+  the verdict. The full agent transcripts stay on the machine, readable by the
+  IT team, kept 14 days. Step names carry nothing from the anonymized DB.
+  (← spec r2 Q2 "no magic black box")
+- **FR44** — Reviews share one database server and run at most N at a time
+  (config, default 2 [H]); further reviews wait in a queue, newest head first
+  per PR. No deadline makes waiting acceptable. (← spec r2 Q1 machine
+  capacity, spec r1 Q4)
+
 ## Non-functional requirements
 
 - **NFR1 — Spend.** Monthly Anthropic spend never exceeds the cap (200 USD
@@ -220,15 +246,17 @@ No infrastructure details in this repo (see AGENTS.md)._
   without a successful poll. (← brief Ops)
 - **NFR5 — Security.** Zero Columba secrets or workflows in source repos.
   GitHub access only through App installation tokens (1-hour lifetime): the
-  reader has Contents, Pull requests and Members read on the pilot; the
-  dispatcher has Actions write on the harness repo only; the publisher has
-  Pull requests write on the pilot only, plus Issues write on columba-noachi
-  for alerts. Neither tokens nor the Anthropic key are reachable from code
-  under test. The dedicated machine's outbound traffic goes to GitHub,
-  Anthropic and the staging systems of the test databases. (← brief Tech)
-- **NFR6 — Data.** Anonymized-DB content goes only to Anthropic, through the
-  Messages API (never Managed Agents or the Files API), and to staging
-  systems; never to GitHub or production. Local evidence 14 days, ledger 1 year. (← brief Legal)
+  reader has Contents, Pull requests and Members read (agents get a read-only
+  token); the publisher has Pull requests and Checks write on the pilot, plus
+  Issues write on columba-noachi for alerts. No Actions token. The GitHub
+  App keys and the Anthropic key are never in the agents' environment. The
+  dedicated machine has no route to production systems or the internal
+  network; the open web is reachable. (← brief Tech)
+- **NFR6 — Data.** Anonymized-DB content goes to Anthropic through the
+  Messages API (never Managed Agents or the Files API) and to staging
+  systems; never to GitHub or production. Accepted risk: an agent with open
+  web access could put some in a web request. Local evidence and transcripts
+  14 days, ledger 1 year. (← brief Legal)
 - **NFR7 — Publishing correctness.** Exactly one started comment and at most
   one final review per head; zero model calls for ineligible PRs. (← brief
   Tech)
@@ -250,14 +278,15 @@ real browser result arrives in E2, before the code review is complete.
    on the pilot and gets a started comment and a review.
    1.1 GitHub App and controller skeleton, config file, dry-run mode (FR36,
    FR37) · 1.2 Polling, roster and eligibility (FR1, FR2) · 1.3 Publisher:
-   started comment, one review per head, reconciliation (FR4, FR5, FR6, FR9,
-   FR12) · 1.4 Code review with bounded tools and triage (FR14, FR15, FR17) ·
+   started comment, live check, one review per head, reconciliation (FR4,
+   FR5, FR6, FR9, FR12, FR43) · 1.4 Review agent environment, metering proxy,
+   full-auto Claude Code, triage (FR14, FR15, FR17, FR41, FR42, FR44) ·
    1.5 Spend ledger, admission, large-review gate (FR32–FR35).
 2. **E2 — First E2E: one tour and one browser check on fixture data.** The
    test PR's review shows the donation tour's result and a browser check of
-   the checkout. 2.1 Adopt and fix `tours.yml`: start by the controller, run
-   by class name, per-case results (FR22, FR24) · 2.2 Run on the dedicated
-   machine, code under test cut off from credentials, push check (FR3, FR23) ·
+   the checkout. 2.1 Adopt `tours.yml` as a local runner: test selection,
+   per-case results (FR22, FR24) · 2.2 Fixture DB on the shared database
+   server, push check (FR3, FR23, FR31) ·
    2.3 One browser check of checkout with the staging payment provider
    (FR25, FR27) ·
    2.4 E2E section and verdict rule (FR7, FR8).
@@ -304,13 +333,33 @@ real browser result arrives in E2, before the code review is complete.
 
 ## Open Questions
 
-- [ ] Round 2 (Engineer): what the agents may use (FR14), where the tours
-  run (FR24), integrations without a staging system (FR27).
+- [ ] Round 3 (Cynic): what dies first if time halves; machine capacity.
 - [ ] Anthropic credit renewal date and workspace spend cap (Noé, no round
   needed).
 
 ## Decisions Log
 
+- 2026-11-18 — **Engineer signs off.** Strongest surviving objection:
+  full-auto agents with open web access, a shell and the anonymized copy can
+  leak anonymized data to any site, and the dedicated machine's capacity for
+  parallel Odoo + browser runs is unmeasured. Proceeding is acceptable
+  because authors are employees only, the anonymization is fail-closed, keys
+  stay outside the agents' environment, and the queue absorbs slow runs (no
+  deadline).
+- 2026-11-18 — **Skeptic signs off.** Strongest surviving objection: the
+  go-live bar rests on 3 replayed PRs, a thin sample. Proceeding is
+  acceptable because v1 is then judged on live PRs and a human still
+  approves every merge.
+- 2026-11-18 — **Spec round 2 integrated** (Noé, in chat): agents are
+  independent and not limited — shell, web, Context7 with its key, full-auto
+  Claude Code, test scripts, SQL, Odoo servers, migrations (FR14, FR41,
+  FR42; brief updated upstream); tours run locally, no Actions token (FR24,
+  NFR5); live progress as a GitHub check, transcripts on the machine (FR43);
+  shared database server and a review queue for the machine's capacity
+  (FR44); every integration with staging uses it, Connect API included
+  (FR27); agents get full access to their own clones (FR31). The two-sandbox
+  split from the Claude + Codex design is dropped: Noé wants one unlimited
+  environment per review; the GitHub-text rule (FR9) stays.
 - 2026-11-18 — Agent tools debated by Claude and Codex (notes local): they
   agree on Claude Code via the Agent SDK in two credential-free sandboxes
   (code; E2E with clone access), a metering proxy holding the key,

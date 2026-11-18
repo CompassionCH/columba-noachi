@@ -62,25 +62,32 @@ Details live in the future Design phase (ADRs)._
   secrets. Failure mode: the controller is down → reviews wait; alert when no
   successful poll for 2 h. Accepted risk.
 - [H] **Where:** a dedicated on-premises machine Noé provides, separate from
-  production, on an isolated network with egress limited to GitHub and
-  Anthropic. Validation: measure its fit for the E2E workload before E2E runs
+  production and with no route to production systems or the internal
+  network; the open web is reachable (agents read docs, Spec r2). Validation: measure its fit for the E2E workload before E2E runs
   on every head. No static-only fallback: nothing ships without E2E (r4 Q1).
-- [H] **GitHub App permissions split:** reader (contents, PRs, members read),
-  dispatcher (Actions write on the test harness only), publisher (PR write on
-  the source repo only, short-lived tokens).
+- [H] **GitHub App permissions split:** reader (contents, PRs, members read;
+  the agents get a read-only token), publisher (PR and checks write on the
+  source repo only, issues write on columba-noachi for alerts), short-lived
+  tokens. No Actions token: the tours run locally (Spec r2).
 - [H] **Eligibility:** PR author on the employee roster (checked through the
   API, sees private membership; never `author_association` or fork status);
   open, non-draft, approved base. **Running PR code** additionally needs proof
   that an employee pushed the exact head SHA, re-checked before dispatch and
   before publication. No on-demand review of outsiders' PRs
   (`/columba review`) in v1.
-- [H] **Static review:** Claude through the Messages API with bounded,
-  controller-implemented tools (read files at the exact SHA, search, delegate a
-  focused child review, pick a registered test scenario). No shell, no
-  PR-supplied skills or agent config, no web tools. Sonnet 5.5 for review and
-  the business-rules child; Opus 5.5 only as a second opinion on a
-  consequential, ambiguous finding. Deterministic triage first. Failure mode:
-  model misses a bug → humans still approve every merge (accepted risk).
+- [E] **Review agents are independent and not limited** (Noé, 2026-11-18,
+  Spec r2; supersedes "bounded tools, no shell, no web tools"): Claude Code
+  through the Agent SDK, in full-auto mode, never blocked by a permission
+  prompt, each review in its own environment on the dedicated machine. Shell,
+  web search and fetch, Context7 (own API key), the team's plugins; they write
+  test scripts, query the DB, start Odoo servers, test migrations. No sudo
+  unless needed. Rationale: authors are employees only; a reviewer that can't
+  dig gives bad reviews. [H] The GitHub App keys and the Anthropic key stay
+  outside the agents' environment (a proxy meters model calls; Columba posts),
+  which limits nothing the agents do. Review instructions come from Columba
+  and the base branch, not from the PR. Sonnet 5.5 by default; Opus 5.5 as a
+  second opinion on a consequential, ambiguous finding. Failure mode: model
+  misses a bug → humans still approve every merge (accepted risk).
 - [H] **Never a half review.** Budget per review scales with the PR's measured
   size; big PRs fan out per module and post once, with coverage per area. If a
   review can't finish (funds or a runaway guard), only a status notice is
@@ -95,8 +102,8 @@ Details live in the future Design phase (ADRs)._
 - [H] **E2E in three layers:**
   1. **Scripted** — the team's Odoo tour tests (`HttpCase.start_tour`) through
      Alexandre's CI harness. Columba adopts its central workflow (`tours.yml`)
-     and fixes it (evidence.md): test tags, controller dispatch, no tokens in
-     source repos, PR code isolated from credentials, per-case
+     and runs its test steps locally on the dedicated machine (Spec r2), fixed
+     (evidence.md): test selection, no tokens in source repos, per-case
      pass/fail/missing results. The per-repo dispatcher PRs are closed once
      this lands. Runs on a fresh fixture DB and on a clone of the anonymized
      DB.
@@ -170,8 +177,12 @@ Details live in the future Design phase (ADRs)._
   content. Accepted risk.
 - [E] **The anonymized copy is a staging database** (Noé, 2026-11-18): fully
   usable, its integrations point at staging systems (e.g. the payment
-  provider's staging, as on Noé's dev databases), never at production.
-  Anonymized data may reach those staging systems.
+  provider's staging, as on Noé's dev databases; Compassion's Connect API
+  staging too, Spec r2), never at production; only an integration with no
+  staging system is stubbed. Anonymized data may reach those staging systems.
+  [H] Accepted risk (Noé, Spec r2): agents with open web access could put
+  anonymized data in a web request; the fail-closed anonymization is the
+  protection.
 - [H] **Nothing derived from the anonymized DB goes to GitHub** — no records,
   free text or generated scripts in PR comments (public repos!), logs or
   artifacts. The publisher posts scenario IDs, revisions and outcomes.
@@ -243,6 +254,11 @@ beneficial and it's currently highly requested by management."
 
 ## Decisions Log
 
+- 2026-11-18 — From Spec round 2 (Noé): review agents are independent and
+  not limited (shell, web, Context7, full-auto Claude Code) — supersedes the
+  Tech line "bounded tools, no shell, no web tools"; tours run locally on the
+  dedicated machine; every integration with a staging system uses it,
+  Connect API included; open web access accepted as a residual data risk.
 - 2026-11-18 — From Spec round 1 (Noé): the anonymized copy is a staging DB
   wired to staging systems; the browser agent is available on every PR and
   tests what the PR affects where pertinent; replay 3 past PRs, not 20; no

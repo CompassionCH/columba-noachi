@@ -6,7 +6,7 @@ collides with a security line in the brief, so it comes back as a decision.
 Claude and Codex debated it and agree on one design (Q1). The other two
 questions decide what gets built for the test runs.
 
-Reply: <!-- `ok` = accept every default · `ok, Q2 b` = override some -->
+Reply: answered in chat 2026-11-18 (see A-lines).
 
 ## Research annex (agent-verified, cited)
 
@@ -39,14 +39,14 @@ Reply: <!-- `ok` = accept every default · `ok, Q2 b` = override some -->
 
 **Q1. [KEY]** Brief: "No shell ... no web tools". You want agents not limited. Replace that line with the joint design above?
 → Default: **(a) yes: Claude Code with the team's plugins, a shell and docs lookups, in two credential-free sandboxes; key and posting stay with Columba** · (b) keep the brief's controller-built tools only
-A1:
+A1: (a) "and even beyond". Shell and web tools; independent agents that write test scripts, run SQL, start Odoo servers, test migrations, read docs on the web and Context7 (with its free API key); full-auto Claude Code, never blocked by an approval prompt; no sudo unless needed. Containers maybe, but one Odoo + Postgres container per PR may overload the small machine. Asked what "only test results leave the E2E sandbox" means → explained in chat (it governs only what is posted on public GitHub).
 
 ## Test runs
 
 **Q2. [KEY]** FR24: "The scripted runner is Alexandre's `tours.yml` ... only the controller starts it." On GitHub Actions or at home?
 → Default: **(a) run its test steps locally on the dedicated machine: no Actions token, no test logs on public GitHub** · (b) GitHub Actions with a runner on the machine
-A2:
+A2: (a), but the agents must not become a black box: he wants to see, like in CI, what is running right now → FR43 (live GitHub check).
 
 **Q3. [KEY]** FR27: "Integrations without a staging system: spec round 2." What do the test databases do with them?
 → Default: **(a) stub them; the Connect API gets the existing fake one, as your harness avoids even its staging** · (b) use every staging system that exists, Connect API staging included
-A3:
+A3: (b): every staging system that exists, Connect API staging included.
