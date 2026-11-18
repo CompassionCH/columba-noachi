@@ -14,8 +14,8 @@ No infrastructure details in this repo (see AGENTS.md)._
 - **G2 — Better than Noé's own review today.** He reviews with agents and E2E
   from his own workspace, launched by hand (evidence 2026-11-18). v1 must find
   what he finds, test more than he would by hand, and run on its own; nothing
-  ships without E2E. The go-live bar is set in round 1 (Q1). (← brief Tech,
-  r4 Q1)
+  ships without E2E. Go-live check: 3 past pilot PRs he reviewed, adjust,
+  then judge on live PRs (spec r1 Q1). (← brief Tech, r4 Q1)
 - **G3 — Safe on public repos.** Employees only, one trust boundary, nothing
   from the anonymized DB on GitHub. (← brief Legal)
 - **G4 — Inside the monthly API cap, never a half review.** (← brief Numbers,
@@ -88,7 +88,9 @@ No infrastructure details in this repo (see AGENTS.md)._
   tools the controller implements: read a file at the PR's base or head SHA,
   search the repo, delegate a focused child review, choose a registered E2E
   case. No shell, no web tools; nothing in the PR (skills, agent config,
-  instructions) is loaded as configuration. (← brief Tech Static review)
+  instructions) is loaded as configuration. [H] Open: Noé wants agents "not
+  limited" (shell, docs tools such as Context7), spec round 2 Q1. (← brief
+  Tech Static review)
 - **FR15** — A deterministic triage runs first: it lists every changed file,
   estimates size and cost, splits the work into areas, and picks the E2E
   cases and layers. (← brief Tech)
@@ -118,9 +120,10 @@ No infrastructure details in this repo (see AGENTS.md)._
 
 - **FR22** — **Scripted layer:** Columba picks the Odoo tour tests
   (`HttpCase.start_tour`) from the base branch by the flows the change
-  affects, including flows in other modules that call the changed code (the
-  donation and contact tours live in `my_compassion`). It runs them by class
-  name and records pass, fail, missing or blocked per case. A PR that edits a
+  affects: other modules that call or depend on the changed code, and the
+  edge cases it opens (the donation and contact tours live in
+  `my_compassion`). Pertinent tests only, no over-testing (Noé). It runs them
+  by class name and records pass, fail, missing or blocked per case. A PR that edits a
   tour's own assertions is flagged. (← brief Tech E2E; evidence 2026-11-18)
 - **FR23** — Scripted runs install the PR's modules on a fresh database with
   fixture data and, once the anonymized copy exists, upgrade a disposable
@@ -129,8 +132,10 @@ No infrastructure details in this repo (see AGENTS.md)._
   Columba and fixed: only the controller starts it, no token lives in a source
   repo, and code under test has no access to Columba's GitHub tokens or
   Anthropic key. (← r3 Q2)
-- **FR25** — **Agent-driven layer:** for the PRs the triage selects (round 1
-  Q2), Claude drives the changed flow in a real browser (`agent-browser`) and
+- **FR25** — **Agent-driven layer, on every PR** (spec r1 Q2): the agent
+  always has the browser and decides what to test: what the PR affects,
+  across modules, dependencies and edge cases, where pertinent, without
+  over-testing. Claude drives the flow in a real browser (`agent-browser`) and
   reads the database through read-only SQL, on fixture data and on an
   anonymized clone, and reports one line per case with what it checked.
   (← brief Tech E2E)
@@ -139,12 +144,13 @@ No infrastructure details in this repo (see AGENTS.md)._
   company, then a user allowed both with each company active in turn. The
   report names the contexts that ran; Nordic is reported "untested". (← brief
   Tech Multi-company)
-- **FR27** — E2E never reaches a real external service. Crons and queued jobs
-  are off before the first boot and after every upgrade. On fixture runs the
-  payment provider runs in its public sandbox with invented data [H] (round 1
-  Q3); on anonymized-clone runs it is stubbed, so clone data goes nowhere but
-  Anthropic. Other integrations are stubbed. (← evidence 2026-11-18 Noé's
-  harness; brief Legal)
+- **FR27** — E2E never reaches a production system. Test databases (fixture
+  and anonymized copy) are staging databases: the payment provider is its
+  staging system, as on Noé's dev databases (spec r1 Q3), on both datasets;
+  anonymized data may reach staging systems. Crons and queued jobs are off
+  before the first boot and after every upgrade. Integrations without a
+  staging system: spec round 2 Q3. (← brief Legal staging DB; evidence
+  2026-11-18 Noé's harness)
 - **FR28** — Agent-driven checks worth keeping are written as local draft tour
   tests with invented values. [H] (default) (← brief Tech E2E)
 
@@ -153,8 +159,9 @@ No infrastructure details in this repo (see AGENTS.md)._
 - **FR29** — Weekly, on the trusted side, a job builds an anonymized copy of
   the Switzerland–Poland DB with the team's anonymizer plus a CI profile. It
   promotes the copy only if the audit passes **and** a separate check of the
-  restored copy finds none of the known gaps (integration credentials in
-  system parameters, derived donor views, residual identifiers). A planted
+  restored copy finds none of the known gaps (production credentials or
+  endpoints in system parameters, derived donor views, residual identifiers)
+  and its integrations point at staging systems. A planted
   forbidden value must make the check fail, and a schema change the CI profile
   doesn't cover blocks promotion. On failure the last approved copy stays in
   use and its age is reported. (← brief Ops; evidence 2026-11-18 anonymizer)
@@ -191,18 +198,21 @@ No infrastructure details in this repo (see AGENTS.md)._
 - **FR38** — Columba alerts when the anonymized-copy build fails, when the
   scripted runner fails for a reason other than the PR, when the roster can't
   be read, and at 75% spend; an outside check notices when Columba itself has
-  not polled for 2 h. Alert channel: round 1 Q5. Alerts carry no
-  infrastructure details and nothing from the anonymized DB. (← brief Ops)
+  not polled for 2 h. Alerts are issues in the private columba-noachi repo,
+  so the IT team sees them; Noé's existing monitoring watches that Columba is
+  alive (spec r1 Q5). Alerts carry no infrastructure details and nothing from
+  the anonymized DB. (← brief Ops)
 - **FR39** — Local E2E evidence (screenshots, logs, query results) is deleted
   after 14 days; the spend ledger is kept 1 year. (← brief Legal retention)
+- **FR40** — Work on a PR stops when it is merged or closed. (← spec r1 Q4)
 
 ## Non-functional requirements
 
 - **NFR1 — Spend.** Monthly Anthropic spend never exceeds the cap (200 USD
   today, config). Alert at 75%, admission stops at 95%. (← brief Numbers)
-- **NFR2 — Speed (targets, not launch gates).** Started comment within
-  5 minutes of the trigger; full review including E2E within 60 minutes for a
-  PR of up to 500 changed lines [H] (round 1 Q4). Measured in the replay.
+- **NFR2 — Speed.** Started comment within 5 minutes of the trigger [H]
+  (default). No deadline for the full review: it is useful until the PR is
+  merged (Noé, spec r1 Q4).
 - **NFR3 — Volume.** ≈24 merged PRs per 30 days on the pilot (87 merged
   2026-08-01 → 2026-11-18), plus unmerged PRs and repeated heads, not yet
   measured. [E] (evidence 2026-11-18)
@@ -212,13 +222,13 @@ No infrastructure details in this repo (see AGENTS.md)._
   GitHub access only through App installation tokens (1-hour lifetime): the
   reader has Contents, Pull requests and Members read on the pilot; the
   dispatcher has Actions write on the harness repo only; the publisher has
-  Pull requests write on the pilot only. Neither tokens nor the Anthropic key
-  are reachable from code under test. The dedicated machine's outbound
-  traffic goes to GitHub, Anthropic and, for fixture runs only, the payment
-  sandbox. (← brief Tech)
-- **NFR6 — Data.** Anonymized-DB content goes to Anthropic only, through the
-  Messages API, never Managed Agents or the Files API; to no other outside
-  service. Local evidence 14 days, ledger 1 year. (← brief Legal)
+  Pull requests write on the pilot only, plus Issues write on columba-noachi
+  for alerts. Neither tokens nor the Anthropic key are reachable from code
+  under test. The dedicated machine's outbound traffic goes to GitHub,
+  Anthropic and the staging systems of the test databases. (← brief Tech)
+- **NFR6 — Data.** Anonymized-DB content goes only to Anthropic, through the
+  Messages API (never Managed Agents or the Files API), and to staging
+  systems; never to GitHub or production. Local evidence 14 days, ledger 1 year. (← brief Legal)
 - **NFR7 — Publishing correctness.** Exactly one started comment and at most
   one final review per head; zero model calls for ineligible PRs. (← brief
   Tech)
@@ -248,7 +258,8 @@ real browser result arrives in E2, before the code review is complete.
    the checkout. 2.1 Adopt and fix `tours.yml`: start by the controller, run
    by class name, per-case results (FR22, FR24) · 2.2 Run on the dedicated
    machine, code under test cut off from credentials, push check (FR3, FR23) ·
-   2.3 One browser check of checkout in the payment sandbox (FR25, FR27) ·
+   2.3 One browser check of checkout with the staging payment provider
+   (FR25, FR27) ·
    2.4 E2E section and verdict rule (FR7, FR8).
 3. **E3 — Complete code review.** Large PRs, new heads, docs, multi-company.
    3.1 Fan-out with cross-area check (FR16) · 3.2 Checkpoint, resume,
@@ -258,15 +269,16 @@ real browser result arrives in E2, before the code review is complete.
 4. **E4 — Anonymized copy.** 4.1 Fix the anonymizer's audit exit code
    (`CompassionCH/tools`) · 4.2 CI profile closing the known gaps · 4.3 Weekly
    build, separate check, planted value, schema block, age (FR29, FR30) ·
-   4.4 Per-run clone, read-only user, crons and jobs off, payment stub (FR27,
-   FR31).
+   4.4 Per-run clone, read-only user, crons and jobs off, staging wiring
+   (FR27, FR31).
 5. **E5 — Complete E2E.** 5.1 Case selection by affected flow across modules
    (FR22) · 5.2 Scripted and browser E2E on the clone (FR23, FR25) ·
    5.3 Company contexts (FR26) · 5.4 Draft tour tests (FR28).
-6. **E6 — Go live on compassion-website.** 6.1 Replay 20 past pilot PRs,
-   large and repeatedly updated ones included: cost per PR, speed, and the
-   go-live comparison with Noé's reviews (FR37, round 1 Q1) · 6.2 Switch to
-   live; alerts; evidence purge (FR38, FR39) · 6.3 Close the per-repo
+6. **E6 — Go live on compassion-website.** 6.1 Replay 3 past pilot PRs Noé
+   reviewed (e.g. CompassionCH/compassion-website#443): Columba raises his
+   blocking issues and runs at least one useful test he didn't; cost per PR
+   noted; adjust if needed (FR37, spec r1 Q1) · 6.2 Switch to live, judge on
+   live PRs; alerts; evidence purge (FR38, FR39, FR40) · 6.3 Close the per-repo
    dispatcher PRs CompassionCH/compassion-switzerland#1827 and
    CompassionCH/compassion-modules#2159 (a human; r3 Q2).
 
@@ -292,14 +304,25 @@ real browser result arrives in E2, before the code review is complete.
 
 ## Open Questions
 
-- [ ] Round 1 (Skeptic): go-live bar (G2, 6.1), which PRs get the browser
-  agent (FR25), payment sandbox (FR27), speed target (NFR2), alert channel
-  (FR38).
+- [ ] Round 2 (Engineer): what the agents may use (FR14), where the tours
+  run (FR24), integrations without a staging system (FR27).
 - [ ] Anthropic credit renewal date and workspace spend cap (Noé, no round
   needed).
 
 ## Decisions Log
 
+- 2026-11-18 — Agent tools debated by Claude and Codex (notes local): they
+  agree on Claude Code via the Agent SDK in two credential-free sandboxes
+  (code; E2E with clone access), a metering proxy holding the key,
+  public-identifier docs lookups, tours run locally. Put to Noé as spec
+  round 2 Q1–Q2.
+- 2026-11-18 — **Spec round 1 integrated** (Noé, in chat): go-live after a
+  3-PR replay, then judged live (G2, 6.1); browser agent on every PR, testing
+  what the PR affects where pertinent (FR22, FR25); test DBs are staging DBs,
+  payments on the provider's staging (FR27, NFR5, NFR6; brief updated
+  upstream); no review deadline while unmerged (NFR2, new FR40); alerts as
+  issues in columba-noachi (FR38). His wish for unlimited agent tools
+  conflicts with the brief's "no shell, no web tools" → spec round 2 Q1.
 - 2026-11-18 — Codex reviewed the draft independently (13 findings); folded
   in: verdict only when required E2E ran, wider disclosure boundary (stub
   payments on clone runs), separate check of the restored copy, case
