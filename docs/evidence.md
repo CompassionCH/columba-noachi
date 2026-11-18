@@ -25,6 +25,40 @@ _None yet._
 
 ## Research findings
 
+- **2026-11-18 — Noé's own review practice today (the bar v1 must beat).**
+  In his Odoo 18 workspace he launches agents by hand: an E2E tester (Opus)
+  upgrades a test copy of the database with the code under test, switches
+  crons off and cancels queued jobs before any boot and again after an
+  upgrade, drives the real pages in a browser through `agent-browser`, runs
+  payment flows in the provider's public sandbox, stops before any real
+  external service, and reports one line per scenario (pass / fail / blocked)
+  with screenshots. A review-comment triage agent (Sonnet, read-only) rates
+  findings `info` / `concern` / `blocker` and proposes fixes. Source: the
+  agent definitions in that workspace. Confidence: high.
+- **2026-11-18 — Pilot repo facts.** `CompassionCH/compassion-website`:
+  public, default branch `18.0`, 17 modules, among them donation
+  (`website_sale_donation`) and a PayU payment module
+  (`my_compassion_payment_payu_gpo`); tour tests in `my_compassion`
+  (donation flow, contact us); 87 PRs merged 2026-08-01 → 2026-11-18 (≈24
+  per 30 days). Branch protection on `18.0` requires 1 approving review (not
+  enforced for admins). Source: `gh`. Confidence: high.
+- **2026-11-18 — No official API attaches images to a PR comment.** GitHub
+  has no REST or GraphQL endpoint for comment attachments; the CLI's
+  `--attach` (gh 2.99) needs write permission on the repo. Sources:
+  [GitHub CLI changelog 2026-09-01](https://github.blog/changelog/2026-09-01-github-cli-media-in-issues-pull-requests-and-comments),
+  [community #28219](https://github.com/orgs/community/discussions/28219).
+  Confidence: medium.
+- **2026-11-18 — Odoo selects tests by class without retagging.** The
+  `--test-tags` spec is `[-][tag][/module][:class][.method]`, e.g.
+  `/account:TestAccountMove.test_x`. So the harness can run named tour classes
+  even though they are tagged only `post_install`. Sources:
+  [Odoo 16 testing reference](https://cdn.odooapp.cn/documentation/16.0/developer/reference/backend/testing.html),
+  [Odoo 17 unit-test tutorial](https://www.odoo.com/documentation/17.0/developer/tutorials/unit_tests.html),
+  [Odoo 18 testing reference](https://www.odoo.com/documentation/18.0/developer/reference/backend/testing.html).
+  Confidence: medium (spec unchanged 16 → 18; confirm on an 18.0 run).
+- **2026-11-18 — GitHub App installation tokens expire after 1 hour.**
+  Source: [Authenticating as a GitHub App installation](https://docs.github.com/en/enterprise-cloud@latest/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation).
+  Confidence: high.
 - **2026-11-18 — Anthropic API data is not used for training by default;
   stateful features keep data longer.** "Retained data is never used for model
   training without your express permission." Zero-data-retention (ZDR)

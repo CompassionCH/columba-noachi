@@ -64,8 +64,7 @@ Details live in the future Design phase (ADRs)._
 - [H] **Where:** a dedicated on-premises machine Noé provides, separate from
   production, on an isolated network with egress limited to GitHub and
   Anthropic. Validation: measure its fit for the E2E workload before E2E runs
-  on every head. Fallback: a scheduled workflow in a central repo, public
-  static review only.
+  on every head. No static-only fallback: nothing ships without E2E (r4 Q1).
 - [H] **GitHub App permissions split:** reader (contents, PRs, members read),
   dispatcher (Actions write on the test harness only), publisher (PR write on
   the source repo only, short-lived tokens).
@@ -235,6 +234,8 @@ beneficial and it's currently highly requested by management."
 
 ## Decisions Log
 
+- 2026-11-18 — Static-only fallback deployment retired: it follows from r4 Q1
+  (nothing ships without E2E). Recorded during Spec.
 - 2026-11-18 — **Discover COMPLETE.** Next phase: `/spec`.
 - 2026-11-18 — **Cynic signs off.** Strongest surviving objection: nothing
   goes live until E2E works, and E2E is the part that already stalled once
