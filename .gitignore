@@ -1,0 +1,5 @@
+# Add project ignores here as it grows code (node_modules/, .env, dist/, …).
+
+# Working notes from the Claude <-> Codex design debate: local only, never pushed.
+# Decisions that serve agents land in docs/ (brief, ADRs) without confidential details.
+docs/_collab/
