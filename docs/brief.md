@@ -3,7 +3,7 @@
 _Living document. Sharpened by `/discover` rounds: the agent integrates answers,
 the human decides. Claims are graded: **[E]** evidence-backed (cites
 `evidence.md`), **[H]** hypothesis (carries a validation plan or accepted-risk
-tag). Vibes never land here. Phase: Discover — IN PROGRESS (weight: light).
+tag). Vibes never land here. Phase: Discover — COMPLETE 2026-11-18 (weight: light).
 No infrastructure details in this repo (see AGENTS.md)._
 
 ## Vision
@@ -87,7 +87,10 @@ Details live in the future Design phase (ADRs)._
   review can't finish (funds or a runaway guard), only a status notice is
   posted and the review resumes on the same head. A result for an old head
   never certifies a new one.
-- [E] **E2E is part of v1** (Noé, 2026-11-18). [H] (default) v1 runs the
+- [E] **E2E is part of v1, and nothing goes live without it** (Noé,
+  2026-11-18). Noé already reviews PRs with agents and E2E from his own
+  harness, launched by hand; v1 must be better than that, and automated. A
+  static-only release would be a step back. [H] (default) v1 runs the
   scripted and agent-driven layers on the pilot, Switzerland–Poland context;
   the manual layer is today's process.
 - [H] **E2E in three layers:**
@@ -114,9 +117,13 @@ Details live in the future Design phase (ADRs)._
   "untested" until its own anonymized DB and Enterprise setup exist (later).
 - [H] **Business rules:** read from the per-repo agent-driven documentation
   Noé is building (ADRs, coding rules, business rules), always from the base
-  branch, never the PR head. An undocumented or conflicting rule produces one
-  concrete question in the review. Until the docs exist: a critical-path list
-  plus model judgment. Accepted risk: rule checks are shallow until then.
+  branch, never the PR head. They live in each repo and are written for
+  agents, so Columba reads them as they are, with no Columba-specific
+  configuration. **Columba keeps no business rules of its own** (Noé,
+  2026-11-18): a second copy would drift from the ones developers' agents
+  maintain. It asks a business-rule question in the review only when the
+  answer is needed to judge the change. Until the docs exist: model judgment
+  on the code. Accepted risk: rule checks are shallow until then.
 - [H] **Advisory:** Columba never merges and never approves in v1. It posts a
   `COMMENT` review carrying its verdict; a human approves every merge,
   enforced by required review on the repos. (An App's APPROVE would count
@@ -129,14 +136,9 @@ Details live in the future Design phase (ADRs)._
 - [H] Owner: Noé (IT team, Compassion Switzerland). Hours/week: [H] (default)
   ≤4 h/week while building, ≤1 h/week while running. Validation: track actual
   hours for the first 4 weeks.
-- [H] **Second maintainers: the Compassion IT team** (Noé, 2026-11-18). The
-  developers already have repo access; the docs in this repo must let their
-  agents run, fix and extend Columba without Noé. So every recurring chore
-  gets a runbook here, and machine-specific details stay in the team's
-  confidential infrastructure source, referenced, never copied. Validation:
-  before v1 is declared done, a developer other than Noé completes one
-  maintenance task (e.g. change the cap, recover a failed template refresh)
-  from the repo docs alone.
+- [E] **Second maintainers: the Compassion IT team** (Noé, 2026-11-18). The
+  developers already have repo access; their agents maintain and extend
+  Columba from the docs in this repo.
 - [E] **Greptile is out of scope** (Noé, 2026-11-18): he manages it; it stays
   on as a free small review alongside Columba.
 - [H] Bottleneck: the maintainer's time; cap: the monthly spend config. Every
@@ -175,6 +177,8 @@ Details live in the future Design phase (ADRs)._
   risk behind it) and how to fix it, cites file and line, and is ranked by
   severity. The verdict is plain words (e.g. "No blocking issues" /
   "Changes requested"). No mentions, links or images from the model.
+- [E] **Started notice** (Noé, 2026-11-18): when Columba starts a review, it
+  posts a comment on the PR saying the review has started.
 - Payment provider: N/A (internal tool, free credits).
 
 ## Numbers
@@ -202,24 +206,23 @@ Free internal project: time budget instead of revenue.
 
 1. [H] **Nobody maintains it** — severity high, likelihood medium. Several
    moving parts (controller, harness, weekly anonymized DB) and a busy owner.
-   Mitigation: the IT team are second maintainers through the repo docs and
-   runbooks (Ops); every recurring chore alerts on failure instead of needing
-   watching.
+   Mitigation: the IT team are second maintainers through the repo docs
+   (Ops); recurring chores alert on failure instead of needing watching.
 2. [H] **Anonymization gap leaks personal data to the model** — severity high,
    likelihood low once the CI profile exists. Mitigation: fail-closed audit
    with a negative control; prerequisite before any agent access.
-3. [H] **Scope delays the first useful review** — severity medium, likelihood
-   high. E2E is in v1, and its scripted layer must be fixed before its first
-   result (evidence.md); multi-company adds contexts. Mitigation: build order
-   inside v1 (static review, then scripted, then agent-driven), Nordic later;
-   whether static review goes live before E2E is open (round 4).
+3. [H] **Scope delays the first review** — severity medium, likelihood high.
+   Nothing goes live until E2E works, and the scripted layer must be fixed
+   before its first result (evidence.md). Accepted risk (Noé): the team
+   already runs manual agent + E2E reviews, so a static-only release would be
+   worse than today. Nordic comes later.
 4. [H] **One large PR or a busy month uses up the cap** — severity medium,
    likelihood medium. Mitigation: atomic admission, 75% alert, the 20%
    large-review gate; the cap is config and can be raised.
 5. [H] **Business-rule checks stay shallow** — severity medium, likelihood
-   high until Noé's docs system ships. Mitigation: open (round 4); meanwhile a
-   critical-path list plus model judgment, and "human needed" on business-rule
-   changes.
+   high until Noé's docs system ships. Accepted risk: the docs land in each
+   repo, agent-friendly, and Columba reads them with no extra configuration;
+   meanwhile "human needed" on business-rule changes.
 
 The missing external quality baseline is accepted (Skeptic sign-off,
 2026-11-09); the Greptile comparison is the check.
@@ -232,6 +235,22 @@ beneficial and it's currently highly requested by management."
 
 ## Decisions Log
 
+- 2026-11-18 — **Discover COMPLETE.** Next phase: `/spec`.
+- 2026-11-18 — **Cynic signs off.** Strongest surviving objection: nothing
+  goes live until E2E works, and E2E is the part that already stalled once
+  (Alexandre's harness), so a slow E2E means no automated review at all for a
+  long time. Proceeding is acceptable because the team keeps its manual agent
+  + E2E reviews meanwhile, and the IT team can carry the work through the
+  repo docs.
+- 2026-11-18 — **Columba keeps no business rules of its own** (r4 Q2 b): it
+  reads the per-repo docs as they are and asks a rule question only when the
+  answer is needed to judge the change.
+- 2026-11-18 — **Nothing goes live before E2E works** (r4 Q1 b): v1 must beat
+  Noé's manual agent + E2E reviews and be automated.
+- 2026-11-18 — **Started notice:** Columba comments on the PR when a review
+  starts (Noé).
+- 2026-11-18 — Maintenance runbooks and the "second developer drill" removed
+  as process overhead (Noé: ship the product, don't overengineer).
 - 2026-11-18 — **Engineer signs off.** Strongest surviving objection: nobody
   has measured whether the dedicated machine can run Odoo, a browser and
   anonymized-DB clones per PR at the team's PR rate, and cost per PR under
@@ -305,8 +324,7 @@ beneficial and it's currently highly requested by management."
 
 ## Open Questions
 
-- [ ] Does the static review go live on the pilot before E2E works? (round 4)
-- [ ] Where business-rule questions go while Noé's docs system isn't there
-  yet (round 4).
 - [ ] Anthropic credit renewal date and workspace spend cap (Noé, no round
   needed).
+- [ ] Noé's own agent + E2E review harness: where it lives, what to reuse,
+  and what "better" means against it (Spec).
