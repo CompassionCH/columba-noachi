@@ -36,7 +36,7 @@ def prices():
     return config.load("config/columba.yaml").prices
 
 
-# --- AC1: token store ---------------------------------------------------------
+# --- AC1: token store --------------------------------------------------------
 
 
 def test_issue_stores_only_the_hash_and_lookup_finds_it(state):
@@ -99,7 +99,7 @@ def test_issue_refuses_a_non_positive_ttl(state):
         TokenStore(state).issue("r1", budget_usd=1.0, ttl_seconds=0)
 
 
-# --- AC7: pricing ---------------------------------------------------------------
+# --- AC7: pricing ------------------------------------------------------------
 
 
 def test_basic_cost_with_web_search(prices):
@@ -220,7 +220,7 @@ def test_malformed_usage_raises(prices, usage):
         cost_usd("claude-sonnet-5-5", usage, prices)
 
 
-# --- AC2: worst case --------------------------------------------------------------
+# --- AC2: worst case ---------------------------------------------------------
 
 
 def test_worst_case_known_model(prices):
@@ -271,7 +271,7 @@ def test_worst_case_unknown_model_uses_the_highest_rates(prices):
     assert got == pytest.approx((1000 * 20 + 1000 * 50) / M)
 
 
-# --- AC6: call rows ------------------------------------------------------------------
+# --- AC6: call rows ----------------------------------------------------------
 
 
 def _settle(book: Ledger, call_id: int, **kw):

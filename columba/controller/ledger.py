@@ -48,7 +48,7 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-# --- tokens --------------------------------------------------------------------
+# --- tokens ------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -123,7 +123,7 @@ class TokenStore:
         return None if row is None else row[0]
 
 
-# --- usage and prices ------------------------------------------------------------
+# --- usage and prices --------------------------------------------------------
 
 
 def _count(value: Any) -> int:
@@ -299,7 +299,7 @@ def worst_case_usd(
     )
 
 
-# --- call rows ----------------------------------------------------------------------
+# --- call rows ---------------------------------------------------------------
 
 
 @dataclass(frozen=True)
