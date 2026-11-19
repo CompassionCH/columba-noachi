@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "head_sha": "0123456789abcdef0123456789abcdef01234567",
+  "summary": "Adds a donation amount check to the checkout controller. One blocking problem: the new check trusts a value the visitor controls.",
+  "findings": [
+    {
+      "level": "must_fix",
+      "title": "Amount read from the request without validation",
+      "path": "website_compassion/controllers/checkout.py",
+      "line": 42,
+      "what": "The amount comes straight from the form and is used to create the invoice line.",
+      "why": "A visitor can submit a negative or zero amount; the team's rules require server-side validation of every user input.",
+      "fix": "Parse the amount with float(), reject values below the minimum donation, and raise a ValidationError with a translated message.",
+      "area": "checkout"
+    },
+    {
+      "level": "should_fix",
+      "title": "Missing translation wrapper",
+      "path": "website_compassion/controllers/checkout.py",
+      "start_line": 50,
+      "line": 51,
+      "what": "The error message is a plain string.",
+      "why": "User-facing strings must be wrapped in _() so they can be translated.",
+      "fix": "Wrap the message in self.env._(...).",
+      "area": "checkout"
+    },
+    {
+      "level": "suggestion",
+      "title": "Name the minimum amount",
+      "path": null,
+      "line": null,
+      "what": "The minimum amount 10 appears in two places.",
+      "why": "A named constant keeps them in sync.",
+      "fix": "Define MIN_DONATION once at module level."
+    }
+  ],
+  "coverage": [
+    {
+      "area": "checkout",
+      "files": ["website_compassion/controllers/checkout.py"],
+      "status": "reviewed"
+    }
+  ],
+  "human_needed": [
+    {"reason": "Changes the public donation flow."}
+  ]
+}
