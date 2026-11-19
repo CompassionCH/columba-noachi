@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import httpx
@@ -115,6 +116,36 @@ class _Token:
     expires_at: datetime
 
 
+class _WritePacer:
+    def __init__(self, sleep: Callable[[float], None], clock: Callable[[], float]):
+        self.sleep = sleep
+        self.clock = clock
+        self.lock = Lock()
+        self.last_write: float | None = None
+
+    def send(self, send: Callable[[], httpx.Response]) -> httpx.Response:
+        with self.lock:
+            delay = 0
+            for attempt in range(2):
+                if self.last_write is not None:
+                    wait = max(delay, 1 - (self.clock() - self.last_write))
+                    if wait > 0:
+                        self.sleep(wait)
+                try:
+                    response = send()
+                finally:
+                    self.last_write = self.clock()
+                if attempt or response.status_code not in (403, 429):
+                    return response
+                retry_after = response.headers.get("retry-after", "")
+                delay = (
+                    int(retry_after)
+                    if retry_after.isascii() and retry_after.isdigit()
+                    else 60
+                )
+            raise AssertionError("unreachable")
+
+
 class GitHubApp:
     """Mints scoped installation tokens for one organization's installation."""
 
@@ -127,6 +158,8 @@ class GitHubApp:
         scopes: dict[Role, dict[str, Any]],
         http: httpx.Client,
         clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
     ):
         self._app_id = app_id
         self._org = org
@@ -134,6 +167,7 @@ class GitHubApp:
         self._scopes = scopes
         self._http = http
         self._clock = clock
+        self._writes = _WritePacer(sleep, monotonic)
         self._installation_id: int | None = None
         self._tokens: dict[Role, _Token] = {}
 
@@ -180,15 +214,24 @@ class GitHubApp:
         return data["token"]
 
     def client(self, role: Role) -> GitHub:
-        return GitHub(self._http, lambda: self.token(role))
+        return GitHub(self._http, lambda: self.token(role), _writes=self._writes)
 
 
 class GitHub:
     """A small REST client that authenticates every call with one role's token."""
 
-    def __init__(self, http: httpx.Client, token: Callable[[], str]):
+    def __init__(
+        self,
+        http: httpx.Client,
+        token: Callable[[], str],
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        _writes: _WritePacer | None = None,
+    ):
         self._http = http
         self._token = token
+        self._writes = _writes or _WritePacer(sleep, clock)
 
     def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         headers = {"Authorization": f"Bearer {self._token()}"}
@@ -196,6 +239,19 @@ class GitHub:
 
     def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         return self._request("GET", path, params=params).json()
+
+    def _write(self, method: str, path: str, json: dict[str, Any]) -> Any:
+        headers = {"Authorization": f"Bearer {self._token()}"}
+        response = self._writes.send(
+            lambda: self._http.request(method, path, headers=headers, json=json)
+        )
+        return _check(response).json()
+
+    def post(self, path: str, json: dict[str, Any]) -> Any:
+        return self._write("POST", path, json)
+
+    def patch(self, path: str, json: dict[str, Any]) -> Any:
+        return self._write("PATCH", path, json)
 
     def paginate(
         self, path: str, params: dict[str, Any] | None = None, *, key: str | None = None
