@@ -260,6 +260,8 @@ def cmd_review_local(
         print(f"Cannot launch: {e}")
         return 1
     print(f"Outcome: {result.outcome}" + (f" ({result.error})" if result.error else ""))
+    if result.cleanup:
+        print(f"Cleanup unresolved: {', '.join(result.cleanup)}")
     if result.frozen is not None:
         print(f"Frozen files: {result.frozen.dir}")
     print(f"Session: {result.session_dir}")

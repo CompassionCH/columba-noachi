@@ -36,8 +36,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+import httpx
+
 from columba.config import Config
 from columba.controller.eligibility import PullHead
+from columba.controller.github import GitHubError
 from columba.schemas import SchemaError, validate_findings
 
 log = logging.getLogger(__name__)
@@ -47,7 +50,9 @@ CONTAINER_UID = 1000
 # them too; they are mounted read-only into the container.
 AGENTS_DIR = Path(__file__).resolve().parents[1] / "agents"
 AGENT_FILES = ("orchestrator.md", "code-reviewer.md", "second-opinion.md")
-RM_ATTEMPTS = 3
+# Cleanup and revocation: tries, with a pause between them.
+CLEANUP_ATTEMPTS = 3
+CLEANUP_PAUSE_SECONDS = 2
 MAX_TIMEOUT_MINUTES = 55  # the GitHub token lives an hour (renewal: story 3.2)
 PROXY_TTL_MARGIN_MINUTES = 15
 
@@ -67,7 +72,6 @@ PROGRESS_LINE_MAX = 1024
 PROGRESS_MAX_LINES = 10_000
 
 _CONTAINER_ID = re.compile(r"^[0-9a-f]{64}$")
-EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 # What the controller may show of an agent's progress step: a fixed label,
 # never the agent's own words (they may quote the PR or a secret).
@@ -147,6 +151,10 @@ class RunResult:
     exit_code: int | None
     frozen: Frozen | None
     session_dir: Path
+    # What could not be confirmed ended: container_not_removed,
+    # container_state_unknown, proxy_token_not_revoked,
+    # github_token_not_revoked. Any of them makes the outcome an error.
+    cleanup: tuple[str, ...] = ()
     # Every secret issued to this review, for the publisher's credential
     # check. Never logged or stored.
     secrets: tuple[str, ...] = field(default=(), repr=False)
@@ -293,10 +301,11 @@ _GIT_ENV_KEPT = (
 
 def _git_env(state: Path) -> dict[str, str]:
     """Git as the controller runs it on PR content: no system, global or
-    user configuration, no templates, no hooks, no fsmonitor, and attributes
-    from the empty tree (no filter or conversion the PR could ask for). The
-    controller holds credentials: nothing configured on the host or shipped in
-    the PR may run here."""
+    user configuration, no configuration from the environment, no templates,
+    no hooks, no fsmonitor. The controller holds credentials: nothing
+    configured on the host or shipped in the PR may run here. Git's built-in
+    conversions (eol, working-tree-encoding) still apply; external filter
+    drivers cannot, as nothing defines one (checked before each checkout)."""
     empty = state / "git-empty"
     empty.mkdir(mode=0o700, exist_ok=True)
     env = {k: os.environ[k] for k in _GIT_ENV_KEPT if k in os.environ}
@@ -306,7 +315,6 @@ def _git_env(state: Path) -> dict[str, str]:
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_ATTR_NOSYSTEM": "1",
-        "GIT_ATTR_SOURCE": EMPTY_TREE,
         "GIT_TEMPLATE_DIR": str(empty),
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_NO_REPLACE_OBJECTS": "1",
@@ -391,7 +399,34 @@ def _clone(mirror: Path, dest: Path, sha: str, env: Mapping[str, str]) -> None:
         ["clone", "--quiet", "--no-hardlinks", "--no-checkout", str(mirror), str(dest)],
         env=env,
     )
+    _refuse_filter_drivers(dest, env)
     _git(["-C", str(dest), "checkout", "--quiet", "--detach", sha], env=env)
+
+
+def _refuse_filter_drivers(repo: Path, env: Mapping[str, str]) -> None:
+    """No filter.<driver>.* setting may be in effect where PR files are
+    written: a .gitattributes in the PR could name it and run a program."""
+    try:
+        found = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "config",
+                "--name-only",
+                "--get-regexp",
+                r"^filter\.",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=dict(env),
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise LaunchError("git config check failed") from e
+    if found.returncode == 1 and not found.stdout.strip():
+        return  # git config: no match
+    raise LaunchError("a git filter driver is configured; refusing to check out")
 
 
 def _grant_reviewer(dirs: ReviewDirs) -> None:
@@ -524,9 +559,16 @@ def container_args(dirs: ReviewDirs) -> list[str]:
     return args
 
 
+GONE, RUNNING, STOPPED, UNKNOWN = "gone", "running", "stopped", "unknown"
+
+
 class Docker:
     """The docker CLI. Acts on a container by the id `create` returned, or by
-    one `find` verified. Never attaches: container output is not kept."""
+    one `find` verified. Never attaches: container output is not kept.
+
+    A container's state is confirmed (gone, running, stopped) only by an
+    answer from the daemon; a failure to reach it is unknown, never absence.
+    """
 
     def __init__(self, binary: str = "docker"):
         self.binary = binary
@@ -568,52 +610,76 @@ class Docker:
         except OSError as e:
             raise DockerError("docker wait failed") from e
 
-    def find(self, review_id: str) -> list[str]:
+    def state(self, container_id: str) -> str:
+        try:
+            done = self._run("inspect", "--format", "{{.State.Running}}", container_id)
+        except DockerError:
+            return UNKNOWN
+        if done.returncode == 0:
+            answer = done.stdout.strip()
+            return {"true": RUNNING, "false": STOPPED}.get(answer, UNKNOWN)
+        if _no_such_object(done.stderr):
+            return GONE
+        return UNKNOWN
+
+    def find(self, review_id: str) -> list[str] | None:
         """Containers of this review, each verified by its unique name and
-        label: for one created while `create` was interrupted."""
-        done = self._run(
-            "ps",
-            "--all",
-            "--no-trunc",
-            "--filter",
-            f"label=columba.review_id={review_id}",
-            "--format",
-            "{{.ID}}",
-        )
+        label; None when the daemon could not answer."""
+        try:
+            done = self._run(
+                "ps",
+                "--all",
+                "--no-trunc",
+                "--filter",
+                f"label=columba.review_id={review_id}",
+                "--format",
+                "{{.ID}}",
+            )
+        except DockerError:
+            return None
+        if done.returncode:
+            return None
         found = []
         for container_id in done.stdout.split():
             if not _CONTAINER_ID.match(container_id):
-                continue
-            identity = self._run(
-                "inspect",
-                "--format",
-                '{{.Name}} {{index .Config.Labels "columba.review_id"}}',
-                container_id,
-            ).stdout.split()
-            if identity == [f"/columba-review-{review_id}", review_id]:
+                return None
+            try:
+                identity = self._run(
+                    "inspect",
+                    "--format",
+                    '{{.Name}} {{index .Config.Labels "columba.review_id"}}',
+                    container_id,
+                )
+            except DockerError:
+                return None
+            if identity.returncode:
+                if _no_such_object(identity.stderr):
+                    continue  # gone since ps listed it
+                return None
+            if identity.stdout.split() == [f"/columba-review-{review_id}", review_id]:
                 found.append(container_id)
         return found
-
-    def exists(self, container_id: str) -> bool:
-        done = self._run("inspect", "--format", "{{.Id}}", container_id)
-        return done.returncode == 0 and done.stdout.strip() == container_id
-
-    def running(self, container_id: str) -> bool:
-        done = self._run("inspect", "--format", "{{.State.Running}}", container_id)
-        return done.returncode == 0 and done.stdout.strip() == "true"
 
     def kill(self, container_id: str) -> None:
         self._run("kill", container_id)
 
-    def rm(self, container_id: str) -> bool:
-        """True once the container is gone (rm --force exits 0 either way)."""
+    def rm(self, container_id: str) -> None:
+        """Ask for removal; only `state` says whether it happened."""
         self._run("rm", "--force", container_id)
-        return not self.exists(container_id)
+
+
+def _no_such_object(stderr: str) -> bool:
+    text = stderr.lower()
+    return "no such object" in text or "no such container" in text
+
+
+UNKNOWN_EXIT = -1
 
 
 class _Waiter:
-    """`docker wait`: poll() is None while the container runs, then its exit
-    code (125 if docker did not report one)."""
+    """`docker wait`: poll() is None while it waits, then the container's
+    exit code, or UNKNOWN_EXIT if docker did not report one (the container
+    may still run)."""
 
     def __init__(self, process: subprocess.Popen[str]):
         self.process = process
@@ -622,7 +688,7 @@ class _Waiter:
     def poll(self) -> int | None:
         if self.code is None and self.process.poll() is not None:
             out = (self.process.stdout.read() if self.process.stdout else "").strip()
-            self.code = int(out) if out.isdigit() else 125
+            self.code = int(out) if out.isdigit() else UNKNOWN_EXIT
         return self.code
 
     def wait(self, timeout: float | None = None) -> int | None:
@@ -636,8 +702,16 @@ class _Waiter:
 @dataclasses.dataclass
 class _Containers:
     ids: list[str] = dataclasses.field(default_factory=list)
-    stuck: list[str] = dataclasses.field(default_factory=list)
+    states: dict[str, str] = dataclasses.field(default_factory=dict)
     process: Any = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _Ended:
+    """How the supervised run ended, before cleanup decides what to keep."""
+
+    kind: str  # exited | timeout | create_failed | start_failed
+    code: int | None = None
 
 
 def run(
@@ -652,8 +726,9 @@ def run(
     sleep: Callable[[float], None] = time.sleep,
     poll_seconds: float = 1.0,
 ) -> RunResult:
-    """Run the review container to its end, then collect what it wrote. The
-    container is removed on every path; one that cannot be is reported."""
+    """Run the review container, remove it, and only then collect what it
+    wrote. A container not confirmed gone is a cleanup error: nothing is
+    collected while it may still write."""
     cfg = dirs.cfg
     check_timeout(cfg)
     check_agents()
@@ -667,31 +742,41 @@ def run(
         "CONTEXT7_API_KEY": context7_key or "",
     }
 
-    def result(outcome: str, error: str | None, code: int | None, frozen=None):
+    def result(outcome, error, code=None, frozen=None, cleanup=()):
         return RunResult(
-            dirs.review_id, outcome, error, code, frozen, dirs.session, issued
+            dirs.review_id, outcome, error, code, frozen, dirs.session, cleanup, issued
         )
 
     containers = _Containers()
     try:
-        outcome = _supervise(
-            dirs,
-            docker,
-            env,
-            containers,
-            result,
-            on_progress,
-            clock,
-            sleep,
-            poll_seconds,
+        ended = _supervise(
+            dirs, docker, env, containers, on_progress, clock, sleep, poll_seconds
         )
-    finally:
-        _end(docker, containers, sleep)
-    if containers.stuck:
-        return dataclasses.replace(
-            outcome, outcome="error", error="container_not_removed"
-        )
-    return outcome
+    except BaseException as e:
+        problem = _end(docker, dirs.review_id, containers, sleep)
+        if problem:
+            _report_unresolved(e, dirs.review_id, (problem,))
+        raise
+    problem = _end(docker, dirs.review_id, containers, sleep)
+    if problem:
+        return result("error", problem, ended.code, cleanup=(problem,))
+    if ended.kind == "create_failed":
+        return result("error", "docker_create_failed")
+    if ended.kind == "start_failed":
+        return result("error", "docker_start_failed")
+    frozen = collect(dirs)  # the container is confirmed gone: nothing writes
+    if ended.kind == "timeout":
+        return result("error", "timeout", None, frozen)
+    code = ended.code
+    # ok needs both the frozen check and a clean exit; the runner's exit
+    # code can only make a result worse, never good.
+    if frozen.findings_ok and code == 0:
+        return result("ok", None, code, frozen)
+    if code in (0, EXIT_INVALID_FINDINGS):
+        return result("invalid_findings", "findings_invalid", code, frozen)
+    if code == UNKNOWN_EXIT:
+        return result("error", "runner_exit_unknown", None, frozen)
+    return result("error", f"runner_exit_{code}", code, frozen)
 
 
 def _supervise(
@@ -699,27 +784,23 @@ def _supervise(
     docker: Any,
     env: Mapping[str, str],
     containers: _Containers,
-    result: Callable[..., RunResult],
     on_progress: Callable[[str], None],
     clock: Callable[[], float],
     sleep: Callable[[float], None],
     poll_seconds: float,
-) -> RunResult:
+) -> _Ended:
+    """Create, start and watch the container. Cleanup is the caller's: it
+    finds a container whose id never came back by its review identity."""
     try:
         containers.ids.append(docker.create(container_args(dirs), env))
-    except BaseException as e:
-        # docker may have created it before failing or being interrupted.
-        with contextlib.suppress(Exception):
-            containers.ids.extend(docker.find(dirs.review_id))
-        if isinstance(e, DockerError):
-            return result("error", "docker_create_failed", None)
-        raise
+    except DockerError:
+        return _Ended("create_failed")
     container_id = containers.ids[0]
     try:
         docker.start(container_id)
         containers.process = docker.wait(container_id)
     except DockerError:
-        return result("error", "docker_start_failed", None)
+        return _Ended("start_failed")
     reader = ProgressReader(dirs.out)
     deadline = clock() + dirs.cfg.review.timeout_minutes * 60
     while True:
@@ -727,46 +808,63 @@ def _supervise(
         for step in reader.read_new():
             on_progress(step)
         if code is not None:
-            break
+            return _Ended("exited", code)
         if clock() >= deadline:
-            _end(docker, containers, sleep)  # before collect: no more writes
-            return result("error", "timeout", None, collect(dirs))
+            return _Ended("timeout")
         sleep(poll_seconds)
-    frozen = collect(dirs)
-    # ok needs both the frozen check and a clean exit; the runner's exit
-    # code can only make a result worse, never good.
-    if frozen.findings_ok and code == 0:
-        return result("ok", None, code, frozen)
-    if code in (0, EXIT_INVALID_FINDINGS):
-        return result("invalid_findings", "findings_invalid", code, frozen)
-    return result("error", f"runner_exit_{code}", code, frozen)
 
 
-def _end(docker: Any, containers: _Containers, sleep: Callable[[float], None]) -> None:
-    """Kill each container if it still runs, remove it by id, and check that
-    it is gone; retry, then record the ones that stay."""
-    for container_id in list(containers.ids):
-        with contextlib.suppress(Exception):
-            if docker.running(container_id):
-                docker.kill(container_id)
-        removed = False
-        for attempt in range(RM_ATTEMPTS):
-            with contextlib.suppress(Exception):
-                removed = bool(docker.rm(container_id))
-            if removed:
-                break
-            if attempt + 1 < RM_ATTEMPTS:
-                sleep(1)
-        containers.ids.remove(container_id)
-        if not removed:
-            containers.stuck.append(container_id)
-            log.error("review container %s could not be removed", container_id)
-    process = containers.process
-    if process is not None and process.poll() is None:
-        try:
-            process.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            process.kill()
+def _end(
+    docker: Any, review_id: str, containers: _Containers, sleep: Callable[[float], None]
+) -> str | None:
+    """End every container of this review: kill, remove, and confirm by a
+    daemon answer that each is gone and that none with this review identity
+    is left. Retried; returns None when confirmed, else the cleanup code."""
+    for attempt in range(CLEANUP_ATTEMPTS):
+        if attempt:
+            sleep(CLEANUP_PAUSE_SECONDS)
+        for container_id in list(containers.ids):
+            state = docker.state(container_id)
+            if state == RUNNING:
+                with contextlib.suppress(Exception):
+                    docker.kill(container_id)
+            if state != GONE:
+                with contextlib.suppress(Exception):
+                    docker.rm(container_id)
+                state = docker.state(container_id)
+            containers.states[container_id] = state
+            if state == GONE:
+                containers.ids.remove(container_id)
+        found = docker.find(review_id)
+        if found is None:
+            containers.states[""] = UNKNOWN  # discovery could not answer
+            continue
+        containers.states.pop("", None)
+        containers.ids.extend(c for c in found if c not in containers.ids)
+        if not containers.ids:
+            _stop_waiter(containers.process)
+            return None
+    _stop_waiter(containers.process)
+    left = [containers.states.get(c, UNKNOWN) for c in containers.ids]
+    if any(state in (RUNNING, STOPPED) for state in left):
+        return "container_not_removed"
+    return "container_state_unknown"
+
+
+def _stop_waiter(process: Any) -> None:
+    if process is None or process.poll() is not None:
+        return
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+
+
+def _report_unresolved(error: BaseException, review_id: str, problems: tuple) -> None:
+    """While an exception (Ctrl-C) propagates, no result can carry them."""
+    text = ", ".join(problems)
+    log.error("review %s: cleanup unresolved: %s", review_id, text)
+    error.add_note(f"columba review {review_id}: cleanup unresolved: {text}")
 
 
 def launch(
@@ -784,10 +882,12 @@ def launch(
     **run_kwargs: Any,
 ) -> RunResult:
     """Prepare, issue this review's credentials, run, and end them all: the
-    proxy token and the review's GitHub token are revoked on every path."""
+    proxy token and the review's GitHub token are revoked on every path, and
+    a revocation that cannot be confirmed makes the result an error."""
     check_timeout(cfg)
     check_agents()
     dirs = prepare(head, cfg, reader_token, model=model, remote_url=remote_url)
+    sleep = run_kwargs.get("sleep", time.sleep)
     github_token: str | None = None
     try:
         github_token = app.mint(review_scope(cfg))
@@ -795,7 +895,7 @@ def launch(
         proxy_token = tokens.issue(
             dirs.review_id, budget_usd=cfg.review.budget_usd, ttl_seconds=ttl
         )
-        return run(
+        result = run(
             dirs,
             proxy_token=proxy_token,
             github_token=github_token,
@@ -804,19 +904,64 @@ def launch(
             docker=docker,
             **run_kwargs,
         )
-    finally:
+    except BaseException as e:
+        problems = _revoke_all(app, tokens, dirs.review_id, github_token, sleep)
+        if problems:
+            _report_unresolved(e, dirs.review_id, problems)
+        raise
+    problems = _revoke_all(app, tokens, dirs.review_id, github_token, sleep)
+    if not problems:
+        return result
+    cleanup = result.cleanup + problems
+    return dataclasses.replace(
+        result, outcome="error", error=cleanup[0], cleanup=cleanup
+    )
+
+
+def _revoke_all(
+    app: Any,
+    tokens: TokenIssuer,
+    review_id: str,
+    github_token: str | None,
+    sleep: Callable[[float], None],
+) -> tuple[str, ...]:
+    problems = []
+    if not _retried(lambda: tokens.revoke(review_id), sleep):
+        problems.append("proxy_token_not_revoked")
+    if github_token is not None and not _revoke_github(app, github_token, sleep):
+        problems.append("github_token_not_revoked")
+    return tuple(problems)
+
+
+def _retried(action: Callable[[], None], sleep: Callable[[float], None]) -> bool:
+    for attempt in range(CLEANUP_ATTEMPTS):
+        if attempt:
+            sleep(CLEANUP_PAUSE_SECONDS)
         try:
-            tokens.revoke(dirs.review_id)
-        finally:
-            if github_token is not None:
-                _revoke_github(app, github_token)
+            action()
+        except Exception:  # noqa: BLE001 - retried, then reported
+            continue
+        return True
+    return False
 
 
-def _revoke_github(app: Any, token: str) -> None:
-    try:
-        app.revoke(token)
-    except Exception:  # noqa: BLE001 - it still expires within the hour
-        log.warning("could not revoke the review's GitHub token; it expires soon")
+def _revoke_github(app: Any, token: str, sleep: Callable[[float], None]) -> bool:
+    """True once GitHub confirms the token no longer works."""
+    for attempt in range(CLEANUP_ATTEMPTS):
+        if attempt:
+            sleep(CLEANUP_PAUSE_SECONDS)
+        try:
+            app.revoke(token)
+        except GitHubError as e:
+            if e.status == 401:
+                return True  # already invalid: it cannot be used
+            if e.status in (408, 429) or e.status >= 500:
+                continue  # transient
+            return False
+        except httpx.HTTPError:
+            continue
+        return True
+    return False
 
 
 # --- reading what the container wrote --------------------------------------
@@ -907,7 +1052,7 @@ def _step(line: bytes) -> str | None:
         return None
     try:
         entry = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nesting too deep
         return None
     if not isinstance(entry, dict) or not isinstance(entry.get("step"), str):
         return None

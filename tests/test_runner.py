@@ -97,6 +97,7 @@ def result_message(
     input_tokens=100,
     is_error=False,
     api_error_status=None,
+    num_turns=3,
 ):
     usage = {
         "inputTokens": input_tokens,
@@ -113,7 +114,7 @@ def result_message(
         duration_ms=1000,
         duration_api_ms=900,
         is_error=is_error,
-        num_turns=3,
+        num_turns=num_turns,
         session_id=session_id,
         total_cost_usd=cost,
         usage={"input_tokens": input_tokens},
@@ -147,10 +148,11 @@ class FakeSession:
     after attempt i (cost 0.005 USD per 1000 tokens here).
     """
 
-    def __init__(self, paths, attempts, cumulative=None, during=None):
+    def __init__(self, paths, attempts, cumulative=None, during=None, turns=None):
         self.paths = paths
         self.attempts = list(attempts)  # each: findings to write, or an error
         self.cumulative = cumulative or [100 * (i + 1) for i in range(5)]
+        self.turns = turns or [3] * 5  # per attempt, as the real CLI reports
         self.during = during  # called with the options inside each attempt
         self.calls = []
         self.run_json_after_init = None
@@ -189,8 +191,11 @@ class FakeClient:
             if not isinstance(text, str):
                 text = json.dumps(text)
             (session.paths.out / "findings.json").write_text(text)
-        tokens = session.cumulative[len(session.calls) - 1]
-        yield result_message(cost=tokens / 200, input_tokens=tokens)
+        attempt = len(session.calls) - 1
+        tokens = session.cumulative[attempt]
+        yield result_message(
+            cost=tokens / 200, input_tokens=tokens, num_turns=session.turns[attempt]
+        )
 
     async def get_mcp_status(self):
         return MCP_STATUS
@@ -520,6 +525,39 @@ def test_a_resumed_session_reports_cumulative_usage_once(paths):
     assert record["total_cost_usd"] == 2.5
 
 
+def test_turns_add_up_across_attempts(paths):
+    # The CLI reports usage and cost per session, but turns per attempt.
+    fake = FakeSession(paths, [None, findings()], cumulative=[200, 500], turns=[2, 3])
+    assert run(paths, fake) == 0
+    record = json.loads((paths.out / "run.json").read_text())
+    assert record["num_turns"] == 5
+    assert record["model_usage"]["claude-sonnet-5-5"]["inputTokens"] == 500
+
+
+def test_the_run_record_never_chmods_a_path(paths, monkeypatch):
+    # The temporary name is in a directory the agents can write: set its
+    # mode through the open descriptor, never by resolving the name again.
+    def refuse(*args, **kwargs):
+        raise AssertionError("chmod by path")
+
+    monkeypatch.setattr(runner.os, "chmod", refuse)
+    record = runner.RunRecord(review_id="r")
+    record.write(paths.out)
+    assert (paths.out / "run.json").stat().st_mode & 0o777 == 0o644
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"],
+)
+def test_another_model_provider_refuses_to_run(paths, name):
+    fake = FakeSession(paths, [findings()])
+    assert run(paths, fake, environ={**PROXY_ENV, name: "1"}) == 4
+    assert fake.calls == []
+    record = json.loads((paths.out / "run.json").read_text())
+    assert record["error"] == "provider_selected"
+
+
 def test_an_error_result_is_an_error_with_a_short_code(paths):
     failed = result_message(is_error=True, api_error_status=529)
     fake = FakeSession(paths, [failed])
@@ -651,6 +689,7 @@ class FakeServers:
     def __init__(self, findings_path, findings_text, usage=(100, 10)):
         self.calls = []
         self.mcp = []
+        self.other = []  # any other request: another provider's API, say
         self.findings_path = str(findings_path)
         self.findings_text = findings_text
         self.usage = usage
@@ -753,6 +792,13 @@ class FakeServers:
             {"jsonrpc": "2.0", "id": message["id"], "result": result}
         )
 
+    async def anything(self, request):
+        from aiohttp import web
+
+        await request.read()
+        self.other.append(f"{request.method} {request.path}")
+        return web.json_response({"message": "fake"}, status=400)
+
     def __enter__(self):
         from aiohttp import web
 
@@ -760,6 +806,7 @@ class FakeServers:
         app = web.Application()
         app.router.add_post("/v1/messages", self.messages)
         app.router.add_post("/mcp", self.mcp_endpoint)
+        app.router.add_route("*", "/{tail:.*}", self.anything)
         self.runner = web.AppRunner(app)
         self.loop.run_until_complete(self.runner.setup())
         site = web.TCPSite(self.runner, "127.0.0.1", 0)
@@ -774,25 +821,79 @@ class FakeServers:
         self.thread.join(5)
 
 
+# What a configured host may hold: another provider, keys, a proxy. The smoke
+# must reach none of it.
+HOSTILE_HOST_ENV = {
+    "CLAUDE_CODE_USE_BEDROCK": "1",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH": "1",
+    "AWS_REGION": "us-east-1",
+    "AWS_ACCESS_KEY_ID": "AKIAFAKEFAKEFAKE",
+    "AWS_SECRET_ACCESS_KEY": "fake",
+    "ANTHROPIC_API_KEY": "sk-ant-host-key",
+    "CLAUDE_CODE_OAUTH_TOKEN": "host-oauth",
+    "CLAUDE_CODE_USE_VERTEX": "1",
+    "CLOUD_ML_REGION": "us-east5",
+    "ANTHROPIC_VERTEX_PROJECT_ID": "fake",
+    "CLAUDE_CODE_SKIP_VERTEX_AUTH": "1",
+}
+
+
+def smoke_environment(monkeypatch, tmp_path, **needed):
+    """Replace the whole process environment with only what the smoke needs:
+    no provider selection, no key, and every non-loopback request sent to a
+    proxy that refuses connections."""
+    home = tmp_path / "home"
+    home.mkdir()
+    for name in list(os.environ):
+        monkeypatch.delenv(name)
+    explicit = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(home),
+        "TMPDIR": str(tmp_path),
+        "HTTPS_PROXY": "http://127.0.0.1:9",
+        "HTTP_PROXY": "http://127.0.0.1:9",
+        "NO_PROXY": "127.0.0.1,localhost",
+        **needed,
+    }
+    for name, value in explicit.items():
+        monkeypatch.setenv(name, value)
+    return explicit
+
+
 @pytest.mark.skipif(
     os.environ.get("COLUMBA_CLI_SMOKE") != "1"
     and os.environ.get("COLUMBA_DOCKER_SMOKE") != "1",
     reason="set COLUMBA_CLI_SMOKE=1 to drive the real bundled CLI",
 )
-def test_real_cli_correction_run_matches_the_wire(paths, monkeypatch):
+def test_real_cli_correction_run_matches_the_wire(paths, monkeypatch, tmp_path):
     token = "proxy-wire-" + "1" * 12
     c7_key = "c7-wire-" + "2" * 12
-    with FakeServers(paths.out / "findings.json", json.dumps(findings())) as fakes:
+    decoy_path = paths.out / "decoy-findings.json"
+    with (
+        FakeServers(paths.out / "findings.json", json.dumps(findings())) as fakes,
+        FakeServers(decoy_path, json.dumps(findings())) as decoy,
+    ):
+        # A host configured for another provider, pointing at a decoy.
+        decoy_url = f"http://127.0.0.1:{decoy.port}"
+        for name, value in HOSTILE_HOST_ENV.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setenv("ANTHROPIC_BEDROCK_BASE_URL", decoy_url)
+        monkeypatch.setenv("ANTHROPIC_VERTEX_BASE_URL", decoy_url)
         base = f"http://127.0.0.1:{fakes.port}"
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", base)
-        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", token)
-        monkeypatch.setenv("CONTEXT7_API_KEY", c7_key)
+        smoke_environment(
+            monkeypatch,
+            tmp_path,
+            ANTHROPIC_BASE_URL=base,
+            ANTHROPIC_AUTH_TOKEN=token,
+            CONTEXT7_API_KEY=c7_key,
+        )
         monkeypatch.setattr(runner, "CONTEXT7_URL", f"{base}/mcp")
         job = runner.load_job(paths.job)
         code = asyncio.run(runner.run_review(job, paths, environ=os.environ))
+    assert decoy.calls == [] and decoy.mcp == [] and decoy.other == []
     record = json.loads((paths.out / "run.json").read_text())
     assert (code, record["outcome"], record["attempts"]) == (0, "ok", 2)
+    assert fakes.calls
     assert all(c["authorization"] == f"Bearer {token}" for c in fakes.calls)
     wire = {}
     for call in fakes.calls:
