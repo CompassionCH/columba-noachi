@@ -99,9 +99,10 @@ def _check(response: httpx.Response) -> httpx.Response:
     if response.is_success:
         return response
     try:
-        message = response.json().get("message", "")
+        data = response.json()
     except ValueError:
-        message = response.text[:200]
+        data = None
+    message = data.get("message", "") if isinstance(data, dict) else response.text[:200]
     raise GitHubError(
         response.status_code,
         response.request.method,
