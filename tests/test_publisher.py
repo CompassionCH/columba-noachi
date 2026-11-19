@@ -304,6 +304,8 @@ def test_started_comment_is_edited_with_typed_templates(setup, fake):
         "two\nlines",
         "emoji 😀",
         "a" * 200,
+        None,
+        {"step": "Unexpected object"},
     ],
 )
 def test_untrusted_progress_cannot_change_last_valid_step(raw):
@@ -701,3 +703,163 @@ def test_rate_limit_retry_rechecks_the_target_before_sending_again(setup, fake):
     assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.SUPERSEDED
     assert len(fake.calls("POST", REVIEWS)) == 1
     assert "The base branch moved" in remote.comments[1][0]["body"]
+
+
+@pytest.fixture
+def publish_test(setup, fake, monkeypatch):
+    from columba import cli
+
+    cfg, app, _ = setup
+    fake.on("GET", "/orgs/acme/teams/staff/members", [{"login": "person"}])
+    monkeypatch.setattr(cli, "new_http_client", fake.http)
+    monkeypatch.setattr(
+        cli.GitHubApp, "from_config", classmethod(lambda cls, cfg, http: app)
+    )
+
+    def run(source, *, mode="live", steps=None):
+        monkeypatch.setattr(
+            cli.config_mod, "load", lambda path: replace(cfg, mode=mode)
+        )
+        args = ["publish-test", "--pr", "1", "--findings", str(source)]
+        if steps:
+            args.extend(["--steps", steps])
+        return cli.main(args)
+
+    return run
+
+
+def test_cli_sample_dry_run_runs_steps_and_writes_body_only(setup, fake, publish_test):
+    cfg, _, _ = setup
+    fake.on(
+        "GET",
+        FILES,
+        [
+            {
+                "filename": "website_compassion/controllers/checkout.py",
+                "patch": "@@ -42 +42 @@\n-old\n+new",
+            }
+        ],
+    )
+    assert publish_test("sample", mode="dry-run", steps="Indexing,Linting") == 0
+    assert not publication_requests(fake)
+    directory = cfg.state_dir / "dry-run" / "site" / "1" / SHA
+    payload = json.loads((directory / "review.json").read_text())
+    assert payload["commit_id"] == SHA
+    assert not payload.get("comments")
+    assert "Waiting in the queue" not in (directory / "started.md").read_text()
+    history = [
+        json.loads(line)
+        for line in (directory / "check.jsonl").read_text().splitlines()
+    ]
+    assert [item["output"]["title"] for item in history] == [
+        "Queued",
+        "Indexing",
+        "Changes requested",
+    ]
+
+
+def test_cli_sample_live_run_is_idempotent(setup, fake, publish_test):
+    _, _, remote = setup
+    assert publish_test("sample") == 0
+    assert len(fake.calls("POST", STARTED)) == 1
+    assert len(fake.calls("POST", CHECKS)) == 1
+    assert len(fake.calls("POST", REVIEWS)) == 1
+    assert remote.checks[0]["status"] == "completed"
+    assert remote.checks[0]["conclusion"] == "failure"
+    assert URL in remote.comments[1][0]["body"]
+    before = publication_bodies(fake)
+    assert publish_test("sample", steps="Different step") == 0
+    assert publication_bodies(fake) == before
+
+
+@pytest.mark.parametrize(
+    ("state", "status", "code", "comment", "title"),
+    [
+        (SHA, "reviewed", 0, "no blocking issues", "No blocking issues"),
+        (
+            SHA,
+            "partial",
+            0,
+            "no verdict: coverage incomplete",
+            "No verdict: coverage incomplete",
+        ),
+        (BASE, "reviewed", 1, "could not finish", "No verdict: invalid result"),
+    ],
+)
+def test_cli_file_is_local_even_on_live_allowlist(
+    setup, fake, tmp_path, publish_test, state, status, code, comment, title
+):
+    cfg, _, _ = setup
+    data = tmp_path / "input.json"
+    data.write_text(json.dumps(result(head_sha=state, status=status)))
+    assert publish_test(data) == code
+    assert not publication_requests(fake)
+    directory = cfg.state_dir / "dry-run" / "site" / "1" / SHA
+    assert comment in (directory / "started.md").read_text()
+    check = json.loads((directory / "check.jsonl").read_text().splitlines()[-1])
+    assert check["output"]["title"] == title
+    assert (directory / "review.json").is_file() == (code == 0)
+
+
+@pytest.mark.parametrize(
+    ("pr", "roster", "reason"),
+    [
+        (pr_data(draft=True), [{"login": "person"}], "draft"),
+        (pr_data(state="closed"), [{"login": "person"}], "PR is closed"),
+        (pr_data(), [], "Roster is empty"),
+        (pr_data(), 404, "Cannot read the roster"),
+        (pr_data(), [{"login": "another"}], "not in the roster"),
+    ],
+)
+def test_cli_refuses_before_writing(
+    setup, fake, publish_test, capsys, pr, roster, reason
+):
+    cfg, _, _ = setup
+    fake.on("GET", PR, pr)
+    fake.on("GET", "/orgs/acme/teams/staff/members", roster)
+    assert publish_test("sample") == 2
+    assert reason in capsys.readouterr().out
+    assert not cfg.state_dir.exists()
+    assert not publication_requests(fake)
+
+
+@pytest.mark.parametrize(
+    ("changed", "check_title", "comment"),
+    [
+        ({"state": "closed"}, "No verdict: PR closed", "Columba is reviewing"),
+        ({"sha": "c" * 40}, "No verdict: superseded", "A newer commit"),
+        ({"base": "c" * 40}, "No verdict: superseded", "The base branch moved"),
+    ],
+)
+def test_cli_finishes_when_the_pr_changes(
+    setup, fake, publish_test, changed, check_title, comment
+):
+    _, _, remote = setup
+    initial = iter([pr_data(), pr_data(**changed)])
+    fake.on("GET", PR, lambda request: next(initial))
+    assert publish_test("sample") == 0
+    assert not fake.calls("POST", REVIEWS)
+    assert remote.checks[0]["output"]["title"] == check_title
+    assert remote.checks[0]["conclusion"] == "neutral"
+    assert comment in remote.comments[1][0]["body"]
+
+
+def test_cli_does_not_echo_github_error_or_finalize_pending_review(
+    setup, fake, publish_test, caplog, capsys
+):
+    _, _, remote = setup
+    fake.on(
+        "POST",
+        REVIEWS,
+        lambda request: httpx.Response(
+            500, json={"message": "REMOTE-PRIVATE-SENTINEL"}
+        ),
+    )
+    assert publish_test("sample") == 1
+    assert "REMOTE-PRIVATE-SENTINEL" not in caplog.text
+    assert "REMOTE-PRIVATE-SENTINEL" not in capsys.readouterr().out
+    before = publication_bodies(fake)
+    assert publish_test("sample") == 3
+    assert publication_bodies(fake) == before
+    assert remote.checks[0]["status"] == "queued"
+    assert remote.comments[1][0]["body"].startswith("Columba is reviewing")

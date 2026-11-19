@@ -33,6 +33,7 @@ class Verdict(StrEnum):
 class Reason(StrEnum):
     RESULT_HELD = "result held"
     PR_CLOSED = "PR closed"
+    SUPERSEDED = "superseded"
     INVALID_RESULT = "invalid result"
     COVERAGE_INCOMPLETE = "coverage incomplete"
     REQUIRED_CHECKS_INCOMPLETE = "required checks incomplete"
@@ -204,7 +205,13 @@ def _location(item: dict[str, Any], limit: int | None) -> str:
     suffix = f":{line}" if line else ""
     if start and line and start != line:
         suffix = f":{start}-{line}"
-    return _fit(path + suffix, limit, code_span)
+
+    def with_line(value: str) -> str:
+        return code_span(value + suffix)
+
+    if limit is not None and _wire_size(with_line("…")) - 2 > limit:
+        return _fit(path + suffix, limit, code_span)
+    return _fit(path, limit, with_line)
 
 
 def _details(item: dict[str, Any], limit: int | None, indent: str) -> list[str]:

@@ -70,12 +70,14 @@ class _TargetChanged(Exception):
 
 
 def step_label(
-    raw: str,
+    raw: object,
     *,
     secrets: Iterable[str] = (),
     diff_text: str = "",
     allowed_email_domains: Iterable[str] = GuardConfig().allowed_email_domains,
 ) -> str | None:
+    if not isinstance(raw, str):
+        return None
     label = raw.strip()
     if not 1 <= len(label) <= 80 or any(
         not (char.isalpha() or char.isdigit() or char in " -:,.()/") for char in label
@@ -447,8 +449,9 @@ class Publisher:
             return
         with self._locked():
             slot = self._progress.setdefault(key, _Progress())
-            slot.latest = label
-            self._flush_progress(head, slot)
+            if not slot.finished:
+                slot.latest = label
+                self._flush_progress(head, slot)
 
     def _finish(
         self, head: PullHead, verdict: Verdict | None, reason: Reason | None
@@ -460,10 +463,7 @@ class Publisher:
             Verdict.CHANGES_REQUESTED: "failure",
             None: "neutral",
         }[verdict]
-        if slot.cancel is not None:
-            slot.cancel()
-            slot.cancel = None
-        slot.latest = None
+        self._clear_progress(slot)
         self._update_check(
             head, {**_check_update("completed", title, title), "conclusion": conclusion}
         )
@@ -474,6 +474,18 @@ class Publisher:
     ) -> None:
         with self._locked():
             self._finish(head, verdict, reason)
+
+    @staticmethod
+    def _clear_progress(slot: _Progress) -> None:
+        if slot.cancel is not None:
+            slot.cancel()
+            slot.cancel = None
+        slot.latest = None
+
+    def cancel_progress(self, head: PullHead) -> None:
+        with self._locked():
+            if slot := self._progress.get(_key(head)):
+                self._clear_progress(slot)
 
     def _assert_target(self, head: PullHead) -> None:
         pr = self._reader.get(f"{self._repo(head)}/pulls/{head.number}")
