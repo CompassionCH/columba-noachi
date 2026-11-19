@@ -384,3 +384,8 @@ def test_month_totals_split_settled_and_incomplete(state):
     assert set(by_review) == {"r1", "r2"}
     assert by_review["r1"].calls == 2
     assert by_review["r1"].incomplete_usd == pytest.approx(0.40)
+
+
+def test_iteration_with_a_non_string_model_uses_the_response_model(prices):
+    usage = {"iterations": [{"model": 7, "input_tokens": 1000}]}
+    assert cost_usd("claude-opus-5-5", usage, prices) == pytest.approx(1000 * 4 / M)
