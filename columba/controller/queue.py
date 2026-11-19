@@ -36,6 +36,9 @@ _WAIT_STATES = {
     "WAIT_OK": JobState.WAITING_OK,
 }
 _DISPATCHABLE = frozenset({JobState.QUEUED, *_WAIT_STATES.values()})
+_UNRESOLVED = frozenset(
+    {"container_not_removed", "container_state_unknown", "proxy_token_not_revoked"}
+)
 
 
 def _stamp(now: datetime | None = None) -> str:
@@ -167,6 +170,20 @@ class Queue:
             "SELECT 1 FROM calls WHERE review_id = ? LIMIT 1", (job.review_id,)
         ).fetchone()
         return call is not None or TokenStore(self.state).exhausted(job.review_id)
+
+    def _finish_stop(self, job: Job, warning: str | None = None) -> bool:
+        if job.stop_reason is None:
+            return False
+        kind, detail = job.stop_reason.split(":", 1)
+        state = JobState(kind)
+        reason = "newer head" if state == JobState.SUPERSEDED else detail
+        self._set_state(
+            job,
+            state,
+            _with_warning(reason, warning),
+            superseded_by=detail if state == JobState.SUPERSEDED else None,
+        )
+        return True
 
     def _requeue(self, job: Job) -> None:
         self._set_state(
@@ -363,10 +380,22 @@ class Scheduler:
                 or job.review_id != claim.review_id
             ):
                 return
-            if thread_failed:
-                queue._requeue(job)
-            elif result is None or result.cleanup:
+            warning = None
+            if result is not None and "github_token_not_revoked" in result.cleanup:
+                warning = "github token expires on its own"
+                log.warning("job %d: %s", job.id, warning)
+            if not thread_failed and (
+                result is None or _UNRESOLVED.intersection(result.cleanup)
+            ):
                 queue._set_state(job, JobState.RUNNING, "cleanup unresolved")
-            else:
+            elif queue._finish_stop(job, warning):
+                return
+            elif thread_failed:
+                queue._requeue(job)
+            elif result is not None:
                 state = JobState.DONE if result.outcome == "ok" else JobState.FAILED
-                queue._set_state(job, state, result.error)
+                queue._set_state(job, state, _with_warning(result.error, warning))
+
+
+def _with_warning(reason: str | None, warning: str | None) -> str | None:
+    return "; ".join(part for part in (reason, warning) if part) or None

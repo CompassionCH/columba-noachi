@@ -308,3 +308,84 @@ def test_superseded_during_approval_is_skipped(state, cfg, tmp_path, schedulers)
     )
     assert not scheduler.tick().claimed
     assert load_job(state, original.id).state == JobState.SUPERSEDED
+
+
+@pytest.mark.parametrize(
+    ("cleanup", "expected"),
+    [
+        ((), JobState.SUPERSEDED),
+        (("github_token_not_revoked",), JobState.SUPERSEDED),
+        (("container_not_removed",), JobState.RUNNING),
+        (("container_state_unknown",), JobState.RUNNING),
+        (("proxy_token_not_revoked", "github_token_not_revoked"), JobState.RUNNING),
+    ],
+)
+def test_worker_completion_obeys_the_current_stop_and_cleanup_state(
+    state, cfg, tmp_path, schedulers, cleanup, expected, caplog
+):
+    queue = Queue(state)
+    result = triage([], cfg)
+    old = queue.enqueue(HEAD, result)
+    latest = replace(HEAD, head_sha="f" * 40)
+    release = Event()
+    observed = []
+
+    def start(job, should_stop):
+        assert release.wait(5)
+        observed.append(should_stop())
+        return settled(job, tmp_path, cleanup=cleanup)
+
+    scheduler = schedulers(start)
+    try:
+        scheduler.tick()
+        queue.enqueue(latest, result)
+    finally:
+        release.set()
+        scheduler.close()
+
+    finished = load_job(state, old.id)
+    assert observed == [f"superseded:{latest.head_sha}"]
+    assert finished.state == expected
+    if expected == JobState.SUPERSEDED:
+        assert finished.superseded_by == latest.head_sha
+    else:
+        assert finished.reason == "cleanup unresolved"
+    if cleanup == ("github_token_not_revoked",):
+        assert "github token expires on its own" in finished.reason
+        assert "github token expires on its own" in caplog.text
+
+
+def test_github_only_cleanup_finishes_a_successful_job(
+    state, cfg, tmp_path, schedulers
+):
+    old = Queue(state).enqueue(HEAD, triage([], cfg))
+    scheduler = schedulers(
+        lambda job, should_stop: settled(
+            job, tmp_path, cleanup=("github_token_not_revoked",)
+        )
+    )
+    scheduler.tick()
+    scheduler.close()
+    finished = load_job(state, old.id)
+    assert (finished.state, finished.reason) == (
+        JobState.DONE,
+        "github token expires on its own",
+    )
+
+
+def test_stop_wins_when_thread_start_fails(state, cfg, schedulers, monkeypatch):
+    queue = Queue(state)
+    original = queue.enqueue(HEAD, triage([], cfg))
+
+    class BrokenThread:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            queue.cancel_closed(set(), HEAD.repo)
+            raise RuntimeError("threads unavailable")
+
+    monkeypatch.setattr(queue_module, "Thread", BrokenThread)
+    schedulers(lambda *_: pytest.fail("worker did not start")).tick()
+    stopped = load_job(state, original.id)
+    assert (stopped.state, stopped.reason) == (JobState.CANCELLED, "PR closed")
