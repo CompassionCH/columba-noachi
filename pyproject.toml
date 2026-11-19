@@ -37,6 +37,17 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["columba"]
 
+[tool.uv]
+# uv rebuilds a non-editable install of this project only when a cache key
+# changes; by default only pyproject.toml. Any source change must rebuild.
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "uv.lock" },
+    { file = "README.md" },
+    { file = "columba/**/*" },
+    { git = { commit = true } },
+]
+
 [tool.ruff]
 line-length = 88
 target-version = "py312"

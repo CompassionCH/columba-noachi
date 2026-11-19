@@ -425,9 +425,7 @@ class RunRecord:
     mcp_servers: list[dict[str, Any]] = field(default_factory=list)
     plugins: list[dict[str, Any]] = field(default_factory=list)
     cli_stderr_lines: int = 0  # counted only: stderr may quote anything
-    _sessions: dict[str, tuple[dict, float, int]] = field(
-        default_factory=dict, repr=False
-    )
+    _sessions: dict[str, tuple[dict, float]] = field(default_factory=dict, repr=False)
 
     def write(self, out: Path) -> None:
         """Atomic: a new, exclusively created temporary file renamed over
@@ -436,8 +434,8 @@ class RunRecord:
         fd, tmp = tempfile.mkstemp(prefix=".run.", suffix=".tmp", dir=out)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
+                os.fchmod(f.fileno(), 0o644)  # the open file, never the name
                 f.write(json.dumps(data, indent=2) + "\n")
-            os.chmod(tmp, 0o644)
             os.replace(tmp, out / "run.json")
         except BaseException:
             with contextlib.suppress(OSError):
@@ -465,8 +463,10 @@ class RunRecord:
 
     def on_result(self, message: ResultMessage) -> None:
         """A result reports its session's cumulative usage and cost, resumed
-        attempts included: keep the latest report per session, add sessions."""
+        attempts included: keep the latest report per session, add sessions.
+        Turns are per attempt: add them all."""
         self.session_id = message.session_id or self.session_id
+        self.num_turns += int(message.num_turns or 0)
         self.api_error_status = message.api_error_status
         usage: dict[str, dict[str, Any]] = {}
         for model, values in (message.model_usage or {}).items():
@@ -478,12 +478,10 @@ class RunRecord:
         self._sessions[message.session_id or ""] = (
             usage,
             float(message.total_cost_usd or 0),
-            int(message.num_turns or 0),
         )
-        self.model_usage, self.total_cost_usd, self.num_turns = {}, 0.0, 0
-        for session_usage, cost, turns in self._sessions.values():
+        self.model_usage, self.total_cost_usd = {}, 0.0
+        for session_usage, cost in self._sessions.values():
             self.total_cost_usd += cost
-            self.num_turns += turns
             for model, values in session_usage.items():
                 into = self.model_usage.setdefault(model, {})
                 for key, value in values.items():
@@ -619,10 +617,20 @@ async def run_review(
     return _finish(record, paths.out, "invalid_findings", "findings_invalid")
 
 
+# Any of these would send model calls elsewhere than the metering proxy.
+OTHER_PROVIDERS = (
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+)
+
+
 def _refusal(environ: Mapping[str, str]) -> str | None:
     # The container must never hold the Anthropic key (ADR 0001).
     if "ANTHROPIC_API_KEY" in environ:
         return "anthropic_api_key_set"
+    if any(environ.get(name) for name in OTHER_PROVIDERS):
+        return "provider_selected"
     if not environ.get("ANTHROPIC_BASE_URL") or not environ.get("ANTHROPIC_AUTH_TOKEN"):
         return "no_proxy"
     return None
