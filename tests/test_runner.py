@@ -1,19 +1,24 @@
 """The runner inside the review container (story 1.4b, AC2-AC5).
 
-The Agent SDK is never started: `query` is replaced by a fake that yields the
-messages the real CLI sends and plays the agent's part by writing files.
+The Agent SDK is never started: ClaudeSDKClient is replaced by a fake that
+yields the messages the real CLI sends and plays the agent's part by writing
+files. One test, skipped unless COLUMBA_CLI_SMOKE=1, drives the real bundled
+CLI against fake Anthropic and MCP servers on 127.0.0.1.
 """
 
 import asyncio
 import copy
+import dataclasses
 import json
 import os
+import threading
 from pathlib import Path
 
 import pytest
 from claude_agent_sdk import ResultError, ResultMessage, SystemMessage
 
 from columba import runner
+from columba.controller.launcher import AGENTS_DIR
 from columba.runner import Job, Paths
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +55,7 @@ def paths(tmp_path):
     for sub in ("out", "session", "base", "head"):
         (review / sub).mkdir(parents=True)
     (review / "job.json").write_text(json.dumps(JOB))
-    return Paths(review=review, agents=REPO_ROOT / "agents")
+    return Paths(review=review, agents=AGENTS_DIR)
 
 
 @pytest.fixture
@@ -85,9 +90,16 @@ def init_message(session_id=SESSION):
     )
 
 
-def result_message(session_id=SESSION, cost=0.5, model="claude-sonnet-5-5"):
+def result_message(
+    session_id=SESSION,
+    cost=0.5,
+    model="claude-sonnet-5-5",
+    input_tokens=100,
+    is_error=False,
+    api_error_status=None,
+):
     usage = {
-        "inputTokens": 100,
+        "inputTokens": input_tokens,
         "outputTokens": 20,
         "cacheReadInputTokens": 1000,
         "cacheCreationInputTokens": 50,
@@ -100,35 +112,88 @@ def result_message(session_id=SESSION, cost=0.5, model="claude-sonnet-5-5"):
         subtype="success",
         duration_ms=1000,
         duration_api_ms=900,
-        is_error=False,
+        is_error=is_error,
         num_turns=3,
         session_id=session_id,
         total_cost_usd=cost,
-        usage={"input_tokens": 100},
+        usage={"input_tokens": input_tokens},
         result="done",
         model_usage={model: usage},
+        api_error_status=api_error_status,
     )
 
 
-class FakeQuery:
-    """Stands in for claude_agent_sdk.query; each call plays one attempt."""
+MCP_STATUS = {
+    "mcpServers": [
+        {
+            "name": "columba",
+            "status": "connected",
+            "serverInfo": {"name": "columba", "version": "0.1.0"},
+        },
+        {
+            "name": "context7",
+            "status": "connected",
+            "serverInfo": {"name": "Context7", "version": "1.2.3"},
+        },
+    ]
+}
 
-    def __init__(self, paths, attempts):
+
+class FakeSession:
+    """Stands in for ClaudeSDKClient: each client plays one attempt.
+
+    Like the real CLI, a resumed session's result reports the session's
+    cumulative usage and cost: `cumulative[i]` is the input tokens reported
+    after attempt i (cost 0.005 USD per 1000 tokens here).
+    """
+
+    def __init__(self, paths, attempts, cumulative=None, during=None):
         self.paths = paths
-        self.attempts = list(attempts)  # each: dict written, or callable
+        self.attempts = list(attempts)  # each: findings to write, or an error
+        self.cumulative = cumulative or [100 * (i + 1) for i in range(5)]
+        self.during = during  # called with the options inside each attempt
         self.calls = []
+        self.run_json_after_init = None
 
-    async def __call__(self, *, prompt, options):
-        self.calls.append({"prompt": prompt, "options": options})
-        attempt = self.attempts.pop(0)
+    def __call__(self, options):
+        return FakeClient(self, options)
+
+
+class FakeClient:
+    def __init__(self, session, options):
+        self.session, self.options = session, options
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def query(self, prompt):
+        self.session.calls.append({"prompt": prompt, "options": self.options})
+        self.attempt = self.session.attempts.pop(0)
+
+    async def receive_response(self):
+        session = self.session
         yield init_message()
-        self.run_json_after_init = _read_json(self.paths.out / "run.json")
-        if isinstance(attempt, Exception):
-            raise attempt
-        if attempt is not None:
-            text = attempt if isinstance(attempt, str) else json.dumps(attempt)
-            (self.paths.out / "findings.json").write_text(text)
-        yield result_message()
+        session.run_json_after_init = _read_json(session.paths.out / "run.json")
+        if session.during:
+            session.during(self.options)
+        if isinstance(self.attempt, BaseException):
+            raise self.attempt
+        if isinstance(self.attempt, ResultMessage):
+            yield self.attempt
+            return
+        if self.attempt is not None:
+            text = self.attempt
+            if not isinstance(text, str):
+                text = json.dumps(text)
+            (session.paths.out / "findings.json").write_text(text)
+        tokens = session.cumulative[len(session.calls) - 1]
+        yield result_message(cost=tokens / 200, input_tokens=tokens)
+
+    async def get_mcp_status(self):
+        return MCP_STATUS
 
 
 def _read_json(path):
@@ -140,14 +205,16 @@ def _read_json(path):
 
 def run(paths, fake, environ=PROXY_ENV):
     job = runner.load_job(paths.job)
-    return asyncio.run(runner.run_review(job, paths, query_fn=fake, environ=environ))
+    return asyncio.run(
+        runner.run_review(job, paths, client_factory=fake, environ=environ)
+    )
 
 
 # AC2: the session's options
 
 
 def test_options_isolate_the_session_from_the_checkout(job, paths):
-    o = runner.build_options(job, paths, context7_key="c7-key")
+    o = runner.build_options(job, paths, context7=True)
     assert o.permission_mode == "bypassPermissions"
     assert o.setting_sources == []
     assert o.skills == []
@@ -158,7 +225,7 @@ def test_options_isolate_the_session_from_the_checkout(job, paths):
 
 
 def test_options_name_an_explicit_tool_list_without_scheduling(job, paths):
-    o = runner.build_options(job, paths, context7_key="c7-key")
+    o = runner.build_options(job, paths, context7=True)
     assert o.tools == [
         "Bash",
         "Read",
@@ -182,7 +249,7 @@ def test_options_name_an_explicit_tool_list_without_scheduling(job, paths):
 
 
 def test_system_prompt_appends_the_orchestrator_and_holds_no_pr_text(job, paths):
-    o = runner.build_options(job, paths, context7_key="c7-key")
+    o = runner.build_options(job, paths, context7=True)
     orchestrator = runner.load_agent(paths.agents / "orchestrator.md")[1]
     assert o.system_prompt == {
         "type": "preset",
@@ -210,7 +277,7 @@ def test_first_message_cannot_close_its_data_block(job):
 
 
 def test_agents_come_from_the_agent_files_with_their_models(job, paths):
-    o = runner.build_options(job, paths, context7_key="c7-key")
+    o = runner.build_options(job, paths, context7=True)
     assert set(o.agents) == {"code-reviewer", "second-opinion"}
     reviewer, second = o.agents["code-reviewer"], o.agents["second-opinion"]
     assert reviewer.model == "sonnet"
@@ -223,9 +290,9 @@ def test_agents_come_from_the_agent_files_with_their_models(job, paths):
 
 
 def test_model_is_the_jobs_alias(job, paths):
-    assert runner.build_options(job, paths, context7_key=None).model == "sonnet"
+    assert runner.build_options(job, paths, context7=False).model == "sonnet"
     opus = Job(**{**job.__dict__, "model": "opus"})
-    assert runner.build_options(opus, paths, context7_key=None).model == "opus"
+    assert runner.build_options(opus, paths, context7=False).model == "opus"
 
 
 def test_job_model_defaults_to_sonnet(paths):
@@ -235,23 +302,50 @@ def test_job_model_defaults_to_sonnet(paths):
 
 
 def test_mcp_servers_are_columba_and_context7(job, paths):
-    o = runner.build_options(job, paths, context7_key="c7-key")
+    o = runner.build_options(job, paths, context7=True)
     assert set(o.mcp_servers) == {"columba", "context7"}
     assert o.mcp_servers["columba"]["type"] == "sdk"
     c7 = o.mcp_servers["context7"]
     assert c7["type"] == "http"
     assert c7["url"] == "https://mcp.context7.com/mcp"
-    assert c7["headers"] == {"Authorization": "Bearer c7-key"}
+    # Claude Code expands the reference from its own environment.
+    assert c7["headers"] == {"Authorization": "Bearer ${CONTEXT7_API_KEY}"}
 
 
-def test_context7_is_left_out_without_a_key(job, paths):
-    for key in (None, ""):
-        o = runner.build_options(job, paths, context7_key=key)
-        assert set(o.mcp_servers) == {"columba"}
+def test_context7_is_left_out_without_a_key(paths):
+    for environ in (
+        {**PROXY_ENV, "CONTEXT7_API_KEY": ""},
+        _without("CONTEXT7_API_KEY"),
+    ):
+        fake = FakeSession(paths, [findings()])
+        run(paths, fake, environ=environ)
+        assert set(fake.calls[0]["options"].mcp_servers) == {"columba"}
+
+
+def _without(name):
+    return {k: v for k, v in PROXY_ENV.items() if k != name}
+
+
+def test_the_context7_key_never_reaches_the_cli_command_line(paths):
+    from claude_agent_sdk._internal.transport.subprocess_cli import (
+        SubprocessCLITransport,
+    )
+
+    secret = "c7-private-" + "9" * 12
+    fake = FakeSession(paths, [findings()])
+    run(paths, fake, environ={**PROXY_ENV, "CONTEXT7_API_KEY": secret})
+    options = fake.calls[0]["options"]
+    assert "context7" in options.mcp_servers
+    transport = SubprocessCLITransport(
+        prompt="x", options=dataclasses.replace(options, cli_path="/bin/true")
+    )
+    command = transport._build_command()
+    assert secret not in "\0".join(command)
+    assert "${CONTEXT7_API_KEY}" in "\0".join(command)
 
 
 def test_environment_sends_every_model_call_through_the_proxy(job, paths):
-    o = runner.build_options(job, paths, context7_key=None)
+    o = runner.build_options(job, paths, context7=False)
     assert o.env == {
         "CLAUDE_CONFIG_DIR": str(paths.session / "claude"),
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -270,7 +364,7 @@ def test_environment_sends_every_model_call_through_the_proxy(job, paths):
 
 
 def test_settings_are_inline_flag_settings(job, paths):
-    o = runner.build_options(job, paths, context7_key=None)
+    o = runner.build_options(job, paths, context7=False)
     assert json.loads(o.settings) == {
         "cleanupPeriodDays": 365,
         "skipWebFetchPreflight": True,
@@ -278,9 +372,9 @@ def test_settings_are_inline_flag_settings(job, paths):
 
 
 def test_plugins_are_passed_only_when_set(job, paths):
-    assert runner.build_options(job, paths, context7_key=None).plugins == []
+    assert runner.build_options(job, paths, context7=False).plugins == []
     with_plugins = Job(**{**job.__dict__, "plugin_dirs": ("/columba/plugins/0",)})
-    o = runner.build_options(with_plugins, paths, context7_key=None)
+    o = runner.build_options(with_plugins, paths, context7=False)
     assert o.plugins == [{"type": "local", "path": "/columba/plugins/0"}]
 
 
@@ -311,7 +405,7 @@ def test_report_progress_never_follows_a_symlink(paths, tmp_path):
 
 
 def test_a_valid_review_is_ok(paths):
-    fake = FakeQuery(paths, [findings()])
+    fake = FakeSession(paths, [findings()])
     assert run(paths, fake) == 0
     record = json.loads((paths.out / "run.json").read_text())
     assert record["outcome"] == "ok"
@@ -324,8 +418,9 @@ def test_a_valid_review_is_ok(paths):
     assert record["total_cost_usd"] == 0.5
     assert record["attempts"] == 1
     assert record["started_at"] <= record["finished_at"]
-    assert {"name": "columba", "status": "connected", "version": "0.1.0"} in record[
-        "mcp_servers"
+    assert record["mcp_servers"] == [
+        {"name": "columba", "status": "connected", "version": "0.1.0"},
+        {"name": "context7", "status": "connected", "version": "1.2.3"},
     ]
     assert {"name": "team-rules", "version": "1.2"} in record["plugins"]
     assert {"name": "cc-plugin-privacy", "version": None} in record["plugins"]
@@ -335,14 +430,14 @@ def test_a_valid_review_is_ok(paths):
 
 
 def test_the_session_id_is_recorded_as_soon_as_known(paths):
-    fake = FakeQuery(paths, [findings()])
+    fake = FakeSession(paths, [findings()])
     run(paths, fake)
     assert fake.run_json_after_init["session_id"] == SESSION
     assert fake.run_json_after_init["outcome"] == "error"  # until it finishes
 
 
 def test_run_record_holds_no_prompt_or_file_content(paths):
-    fake = FakeQuery(paths, [findings()])
+    fake = FakeSession(paths, [findings()])
     run(paths, fake)
     text = (paths.out / "run.json").read_text()
     assert JOB["title"] not in text
@@ -356,7 +451,7 @@ def test_run_record_holds_no_prompt_or_file_content(paths):
 def test_invalid_findings_resume_the_session_with_paths_and_constraints(paths):
     bad = findings(head_sha="c" * 40)
     bad["findings"][0]["level"] = "SECRET-LEVEL"
-    fake = FakeQuery(paths, [bad, findings()])
+    fake = FakeSession(paths, [bad, findings()])
     assert run(paths, fake) == 0
     first, second = fake.calls
     assert second["options"].resume == SESSION
@@ -373,13 +468,13 @@ def test_invalid_findings_resume_the_session_with_paths_and_constraints(paths):
 
 
 def test_missing_findings_are_asked_for_again(paths):
-    fake = FakeQuery(paths, [None, findings()])
+    fake = FakeSession(paths, [None, findings()])
     assert run(paths, fake) == 0
     assert "missing" in fake.calls[1]["prompt"]
 
 
 def test_at_most_two_retries_then_invalid_findings(paths):
-    fake = FakeQuery(paths, ["not json", "not json", "{}", findings()])
+    fake = FakeSession(paths, ["not json", "not json", "{}", findings()])
     assert run(paths, fake) == 3
     assert len(fake.calls) == 3
     record = json.loads((paths.out / "run.json").read_text())
@@ -403,13 +498,101 @@ def test_oversized_findings_are_invalid(paths):
 # AC4: errors and exit codes
 
 
+def test_mcp_versions_come_from_the_connected_servers(paths):
+    # The init message names servers without versions; the status call has
+    # each connected server's serverInfo.
+    fake = FakeSession(paths, [findings()])
+    run(paths, fake)
+    record = json.loads((paths.out / "run.json").read_text())
+    versions = {s["name"]: s["version"] for s in record["mcp_servers"]}
+    assert versions == {"columba": "0.1.0", "context7": "1.2.3"}
+
+
+def test_a_resumed_session_reports_cumulative_usage_once(paths):
+    # On the wire: attempt 1 made 2 calls (200 input tokens), the correction
+    # 3 more. The resumed session's result says 500 in all, not 300 more.
+    fake = FakeSession(paths, [None, findings()], cumulative=[200, 500])
+    assert run(paths, fake) == 0
+    record = json.loads((paths.out / "run.json").read_text())
+    usage = record["model_usage"]["claude-sonnet-5-5"]
+    assert usage["inputTokens"] == 500
+    assert usage["costUSD"] == 2.5
+    assert record["total_cost_usd"] == 2.5
+
+
+def test_an_error_result_is_an_error_with_a_short_code(paths):
+    failed = result_message(is_error=True, api_error_status=529)
+    fake = FakeSession(paths, [failed])
+    assert run(paths, fake) == 4
+    assert json.loads((paths.out / "run.json").read_text())["error"] == (
+        "api_status_529"
+    )
+
+
+def test_cli_stderr_is_counted_never_stored(paths):
+    private = "PRIVATE-" + "7" * 16
+
+    def during(options):
+        options.stderr(f"warning: something about {private}")
+        options.stderr("another line")
+
+    fake = FakeSession(paths, [findings()], during=during)
+    assert run(paths, fake) == 0
+    for path in paths.review.rglob("*"):
+        if path.is_file():
+            assert private.encode() not in path.read_bytes(), path
+    record = json.loads((paths.out / "run.json").read_text())
+    assert record["cli_stderr_lines"] == 2
+
+
+def test_deeply_nested_findings_are_invalid_not_a_crash(paths):
+    (paths.out / "findings.json").write_text("[" * 100_000 + "]" * 100_000)
+    assert runner.check_findings(paths.out, HEAD) == ["(file): not valid JSON"]
+    nested = '{"schema_version": 1, "summary": ' + "[" * 900 + "]" * 900 + "}"
+    (paths.out / "findings.json").write_text(nested)
+    assert runner.check_findings(paths.out, HEAD)  # invalid, never raises
+    fake = FakeSession(paths, ["[" * 100_000 + "]" * 100_000, findings()])
+    assert run(paths, fake) == 0
+    assert "not valid JSON" in fake.calls[1]["prompt"]
+
+
+def test_the_run_record_never_writes_through_a_planted_link(paths, tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("untouched")
+    os.symlink(outside, paths.out / ".run.json.tmp")
+    fake = FakeSession(paths, [findings()])
+    assert run(paths, fake) == 0
+    assert outside.read_text() == "untouched"
+    assert json.loads((paths.out / "run.json").read_text())["outcome"] == "ok"
+    assert not (paths.out / "run.json").is_symlink()
+
+
+def test_report_progress_never_waits_on_a_fifo(paths):
+    os.mkfifo(paths.out / "progress.jsonl")
+    tool = runner.report_progress_tool(paths.out)
+    results = []
+    worker = threading.Thread(
+        target=lambda: results.append(asyncio.run(tool.handler({"step": "s"}))),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(3)
+    blocked = worker.is_alive()
+    if blocked:  # release the writer so the thread can end
+        fd = os.open(paths.out / "progress.jsonl", os.O_RDONLY | os.O_NONBLOCK)
+        worker.join(3)
+        os.close(fd)
+    assert not blocked
+    assert results[0].get("is_error")
+
+
 def test_a_failed_session_is_an_error_with_a_short_code(paths):
     failure = ResultError(
         "Claude Code returned an error result: API Error: 401 secret text",
         data={"subtype": "success", "api_error_status": 401, "is_error": True},
         exit_code=1,
     )
-    fake = FakeQuery(paths, [failure])
+    fake = FakeSession(paths, [failure])
     assert run(paths, fake) == 4
     record = json.loads((paths.out / "run.json").read_text())
     assert record["outcome"] == "error"
@@ -419,14 +602,14 @@ def test_a_failed_session_is_an_error_with_a_short_code(paths):
 
 
 def test_an_unexpected_exception_is_an_error(paths):
-    fake = FakeQuery(paths, [RuntimeError("boom with /review/head/secret")])
+    fake = FakeSession(paths, [RuntimeError("boom with /review/head/secret")])
     assert run(paths, fake) == 4
     record = json.loads((paths.out / "run.json").read_text())
     assert record["error"] == "runner_runtimeerror"
 
 
 def test_an_anthropic_key_in_the_environment_refuses_to_run(paths):
-    fake = FakeQuery(paths, [findings()])
+    fake = FakeSession(paths, [findings()])
     assert run(paths, fake, environ={**PROXY_ENV, "ANTHROPIC_API_KEY": "k"}) == 4
     assert fake.calls == []
     record = json.loads((paths.out / "run.json").read_text())
@@ -434,7 +617,7 @@ def test_an_anthropic_key_in_the_environment_refuses_to_run(paths):
 
 
 def test_no_proxy_in_the_environment_refuses_to_run(paths):
-    fake = FakeQuery(paths, [findings()])
+    fake = FakeSession(paths, [findings()])
     environ = {k: v for k, v in PROXY_ENV.items() if k != "ANTHROPIC_AUTH_TOKEN"}
     assert run(paths, fake, environ=environ) == 4
     assert fake.calls == []
@@ -453,3 +636,173 @@ def test_version_names_the_sdk_and_claude_code(capsys):
     out = capsys.readouterr().out
     assert runner.sdk_version() in out
     assert runner.claude_code_version() in out
+
+
+# The real CLI against fake servers on 127.0.0.1 (no spending, no network)
+
+
+class FakeServers:
+    """A fake Anthropic API that streams answers and records usage per call,
+    and a fake Context7 MCP server that reports a version and records auth.
+
+    The agent's part: the first turn answers without writing findings; the
+    correction turn writes them with the Write tool."""
+
+    def __init__(self, findings_path, findings_text, usage=(100, 10)):
+        self.calls = []
+        self.mcp = []
+        self.findings_path = str(findings_path)
+        self.findings_text = findings_text
+        self.usage = usage
+
+    def _answer(self, body):
+        content = (body.get("messages") or [{}])[-1].get("content")
+        blocks = content if isinstance(content, list) else [{"text": content or ""}]
+        text = " ".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict))
+        has_result = any(
+            isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks
+        )
+        if "does not pass the check" in text and not has_result:
+            return "tool", {
+                "file_path": self.findings_path,
+                "content": self.findings_text,
+            }
+        return "text", "Done."
+
+    def _stream(self, model, kind, payload):
+        def event(name, data):
+            return f"event: {name}\ndata: {json.dumps({'type': name, **data})}\n\n"
+
+        usage = {
+            "input_tokens": self.usage[0],
+            "output_tokens": 1,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        }
+        message = {
+            "id": "msg_fake",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [],
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": usage,
+        }
+        if kind == "tool":
+            block = {"type": "tool_use", "id": "toolu_1", "name": "Write", "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(payload)}
+            stop = "tool_use"
+        else:
+            block = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": payload}
+            stop = "end_turn"
+        return "".join(
+            [
+                event("message_start", {"message": message}),
+                event("content_block_start", {"index": 0, "content_block": block}),
+                event("content_block_delta", {"index": 0, "delta": delta}),
+                event("content_block_stop", {"index": 0}),
+                event(
+                    "message_delta",
+                    {
+                        "delta": {"stop_reason": stop, "stop_sequence": None},
+                        "usage": {"output_tokens": self.usage[1]},
+                    },
+                ),
+                event("message_stop", {}),
+            ]
+        )
+
+    async def messages(self, request):
+        from aiohttp import web
+
+        body = json.loads(await request.read())
+        self.calls.append(
+            {
+                "model": body.get("model"),
+                "input": self.usage[0],
+                "authorization": request.headers.get("Authorization", ""),
+            }
+        )
+        kind, payload = self._answer(body)
+        if not body.get("stream"):
+            return web.json_response({"error": "stream expected"}, status=400)
+        return web.Response(
+            text=self._stream(body.get("model"), kind, payload),
+            content_type="text/event-stream",
+        )
+
+    async def mcp_endpoint(self, request):
+        from aiohttp import web
+
+        message = json.loads(await request.read())
+        self.mcp.append(request.headers.get("Authorization", ""))
+        if "id" not in message:
+            return web.Response(status=202)
+        result = {}
+        if message.get("method") == "initialize":
+            result = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fake-context7", "version": "1.2.3"},
+            }
+        elif message.get("method") == "tools/list":
+            result = {"tools": []}
+        return web.json_response(
+            {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        )
+
+    def __enter__(self):
+        from aiohttp import web
+
+        self.loop = asyncio.new_event_loop()
+        app = web.Application()
+        app.router.add_post("/v1/messages", self.messages)
+        app.router.add_post("/mcp", self.mcp_endpoint)
+        self.runner = web.AppRunner(app)
+        self.loop.run_until_complete(self.runner.setup())
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        self.loop.run_until_complete(site.start())
+        self.port = site._server.sockets[0].getsockname()[1]
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(5)
+
+
+@pytest.mark.skipif(
+    os.environ.get("COLUMBA_CLI_SMOKE") != "1"
+    and os.environ.get("COLUMBA_DOCKER_SMOKE") != "1",
+    reason="set COLUMBA_CLI_SMOKE=1 to drive the real bundled CLI",
+)
+def test_real_cli_correction_run_matches_the_wire(paths, monkeypatch):
+    token = "proxy-wire-" + "1" * 12
+    c7_key = "c7-wire-" + "2" * 12
+    with FakeServers(paths.out / "findings.json", json.dumps(findings())) as fakes:
+        base = f"http://127.0.0.1:{fakes.port}"
+        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", base)
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", token)
+        monkeypatch.setenv("CONTEXT7_API_KEY", c7_key)
+        monkeypatch.setattr(runner, "CONTEXT7_URL", f"{base}/mcp")
+        job = runner.load_job(paths.job)
+        code = asyncio.run(runner.run_review(job, paths, environ=os.environ))
+    record = json.loads((paths.out / "run.json").read_text())
+    assert (code, record["outcome"], record["attempts"]) == (0, "ok", 2)
+    assert all(c["authorization"] == f"Bearer {token}" for c in fakes.calls)
+    wire = {}
+    for call in fakes.calls:
+        wire[call["model"]] = wire.get(call["model"], 0) + call["input"]
+    recorded = {m: u["inputTokens"] for m, u in record["model_usage"].items()}
+    assert recorded == wire
+    assert fakes.mcp and set(fakes.mcp) == {f"Bearer {c7_key}"}
+    versions = {s["name"]: s["version"] for s in record["mcp_servers"]}
+    assert versions["context7"] == "1.2.3"
+    for path in paths.review.rglob("*"):
+        if path.is_file():
+            data = path.read_bytes()
+            assert token.encode() not in data and c7_key.encode() not in data, path

@@ -85,9 +85,11 @@ sponsorship).
 
 - Plain text only in every field: no emojis, no `@` mentions, no links, no
   images, no HTML.
-- Report progress with the `report_progress` tool at each major step, using
-  short step names such as "reading the diff" or "reviewing checkout area".
-  Never put file contents or quotes in a step.
+- Report progress with the `report_progress` tool at each major step. Use
+  exactly one of these step names: "reading the rules", "reading the diff",
+  "running linters", "reviewing <area>" (for example "reviewing checkout
+  area"), "asking a second opinion", "writing findings". Never put file
+  contents or quotes in a step: other step names are not shown.
 - Never wait for a human. Anything you cannot do goes in `coverage` with
   status `partial` or `not_reviewed` and a note saying why.
 - Write `/review/out/findings.json`, matching the JSON schema at

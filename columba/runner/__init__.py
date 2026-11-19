@@ -14,12 +14,14 @@ SDK, the `runner` extra.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
 import re
 import stat
-from collections.abc import AsyncIterator, Callable, Mapping
+import tempfile
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +31,7 @@ import yaml
 from claude_agent_sdk import (
     AgentDefinition,
     ClaudeAgentOptions,
+    ClaudeSDKClient,
     CLINotFoundError,
     ProcessError,
     ResultError,
@@ -36,7 +39,6 @@ from claude_agent_sdk import (
     SdkMcpTool,
     SystemMessage,
     create_sdk_mcp_server,
-    query,
     tool,
 )
 from claude_agent_sdk import __version__ as _sdk_version
@@ -224,7 +226,7 @@ def report_progress_tool(out: Path) -> SdkMcpTool[Any]:
             return _tool_text("Progress limit reached; carry on without it.", True)
         step = str(args.get("step", ""))[:STEP_MAX_CHARS]
         line = json.dumps({"ts": _now(), "step": step}, ensure_ascii=False) + "\n"
-        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
             fd = os.open(out / "progress.jsonl", flags, 0o644)
         except OSError:
@@ -252,7 +254,7 @@ def build_options(
     job: Job,
     paths: Paths,
     *,
-    context7_key: str | None,
+    context7: bool,
     resume: str | None = None,
     stderr: Callable[[str], None] | None = None,
 ) -> ClaudeAgentOptions:
@@ -271,11 +273,13 @@ def build_options(
             "columba", RUNNER_VERSION, [report_progress_tool(paths.out)]
         )
     }
-    if context7_key:
+    if context7:
         servers["context7"] = {
             "type": "http",
             "url": CONTEXT7_URL,
-            "headers": {"Authorization": f"Bearer {context7_key}"},
+            # A reference, expanded by Claude Code from its environment: the
+            # key never appears in the --mcp-config argument.
+            "headers": {"Authorization": "Bearer ${CONTEXT7_API_KEY}"},
         }
     return ClaudeAgentOptions(
         tools=list(TOOLS),
@@ -367,11 +371,14 @@ def check_findings(out: Path, head_sha: str) -> list[str]:
         return [f"(file): larger than {FINDINGS_MAX_BYTES} bytes"]
     try:
         data = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # RecursionError: nesting too deep
         return ["(file): not valid JSON"]
     validator: Draft202012Validator = _validator("findings")
-    errors = sorted(validator.iter_errors(data), key=lambda e: list(e.path))
-    problems = [_describe(e) for e in errors[:20]]
+    try:
+        errors = sorted(validator.iter_errors(data), key=lambda e: list(e.path))
+        problems = [_describe(e) for e in errors[:20]]
+    except RecursionError:
+        return ["(file): nested too deeply"]
     if isinstance(data, dict) and data.get("head_sha") != head_sha:
         problems.append("head_sha: must equal the job's head_sha")
     return problems
@@ -417,22 +424,35 @@ class RunRecord:
     api_error_status: int | None = None
     mcp_servers: list[dict[str, Any]] = field(default_factory=list)
     plugins: list[dict[str, Any]] = field(default_factory=list)
+    cli_stderr_lines: int = 0  # counted only: stderr may quote anything
+    _sessions: dict[str, tuple[dict, float, int]] = field(
+        default_factory=dict, repr=False
+    )
 
     def write(self, out: Path) -> None:
-        tmp = out / ".run.json.tmp"
-        tmp.write_text(json.dumps(self.__dict__, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, out / "run.json")
+        """Atomic: a new, exclusively created temporary file renamed over
+        run.json. out/ is writable by the agents: never reuse a fixed name."""
+        data = {k: v for k, v in self.__dict__.items() if not k.startswith("_")}
+        fd, tmp = tempfile.mkstemp(prefix=".run.", suffix=".tmp", dir=out)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(json.dumps(data, indent=2) + "\n")
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, out / "run.json")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
     def on_init(self, data: Mapping[str, Any]) -> None:
         self.session_id = _short(data.get("session_id")) or self.session_id
         self.claude_code_version = _short(data.get("claude_code_version"))
         self.model = _short(data.get("model"))
-        versions = {"columba": RUNNER_VERSION}
         self.mcp_servers = [
             {
                 "name": _short(s.get("name")),
                 "status": _short(s.get("status")),
-                "version": versions.get(s.get("name")),
+                "version": None,  # from the MCP status, once connected
             }
             for s in data.get("mcp_servers") or ()
             if isinstance(s, dict)
@@ -444,19 +464,45 @@ class RunRecord:
         ]
 
     def on_result(self, message: ResultMessage) -> None:
+        """A result reports its session's cumulative usage and cost, resumed
+        attempts included: keep the latest report per session, add sessions."""
         self.session_id = message.session_id or self.session_id
-        self.total_cost_usd += float(message.total_cost_usd or 0)
-        self.num_turns += int(message.num_turns or 0)
         self.api_error_status = message.api_error_status
-        for model, usage in (message.model_usage or {}).items():
-            into = self.model_usage.setdefault(_short(model) or "unknown", {})
-            for key, value in usage.items():
-                if not isinstance(value, int | float) or isinstance(value, bool):
-                    continue
-                if key in _ADDITIVE:
-                    into[key] = into.get(key, 0) + value
-                else:  # limits such as contextWindow
-                    into[key] = max(into.get(key, 0), value)
+        usage: dict[str, dict[str, Any]] = {}
+        for model, values in (message.model_usage or {}).items():
+            usage[_short(model) or "unknown"] = {
+                key: value
+                for key, value in values.items()
+                if isinstance(value, int | float) and not isinstance(value, bool)
+            }
+        self._sessions[message.session_id or ""] = (
+            usage,
+            float(message.total_cost_usd or 0),
+            int(message.num_turns or 0),
+        )
+        self.model_usage, self.total_cost_usd, self.num_turns = {}, 0.0, 0
+        for session_usage, cost, turns in self._sessions.values():
+            self.total_cost_usd += cost
+            self.num_turns += turns
+            for model, values in session_usage.items():
+                into = self.model_usage.setdefault(model, {})
+                for key, value in values.items():
+                    if key in _ADDITIVE:
+                        into[key] = into.get(key, 0) + value
+                    else:  # limits such as contextWindow
+                        into[key] = max(into.get(key, 0), value)
+
+    def on_mcp_status(self, status: Mapping[str, Any]) -> None:
+        """Versions as each connected server reported them (serverInfo)."""
+        versions = {}
+        for server in status.get("mcpServers") or ():
+            if isinstance(server, dict) and isinstance(server.get("serverInfo"), dict):
+                versions[server.get("name")] = _short(
+                    server["serverInfo"].get("version")
+                )
+        for entry in self.mcp_servers:
+            if entry["name"] in versions:
+                entry["version"] = versions[entry["name"]]
 
 
 _ADDITIVE = frozenset(
@@ -477,7 +523,7 @@ def _short(value: Any) -> str | None:
     return value[:100]
 
 
-QueryFn = Callable[..., AsyncIterator[Any]]
+ClientFactory = Callable[[ClaudeAgentOptions], Any]
 
 
 async def _attempt(
@@ -485,25 +531,27 @@ async def _attempt(
     out: Path,
     prompt: str,
     options: ClaudeAgentOptions,
-    query_fn: QueryFn,
+    client_factory: ClientFactory,
 ) -> None:
     record.attempts += 1
     failed: str | None = None
-    # Read the stream to its end so the SDK closes the CLI itself; it raises
-    # ResultError there after an error result.
-    async for message in query_fn(prompt=prompt, options=options):
-        if isinstance(message, SystemMessage) and message.subtype == "init":
-            known = record.session_id
-            record.on_init(message.data)
-            if record.session_id != known:
-                record.write(out)  # the session id, as soon as it is known
-        elif isinstance(message, ResultMessage):
-            record.on_result(message)
-            failed = None
-            if message.is_error:
-                failed = _api_code(message.api_error_status) or (
-                    f"session_{_code(message.subtype)}"
-                )
+    async with client_factory(options) as client:
+        await client.query(prompt)
+        async for message in client.receive_response():
+            if isinstance(message, SystemMessage) and message.subtype == "init":
+                known = record.session_id
+                record.on_init(message.data)
+                if record.session_id != known:
+                    record.write(out)  # the session id, as soon as it is known
+            elif isinstance(message, ResultMessage):
+                record.on_result(message)
+                failed = None
+                if message.is_error:
+                    failed = _api_code(message.api_error_status) or (
+                        f"session_{_code(message.subtype)}"
+                    )
+        with contextlib.suppress(Exception):  # versions are best effort
+            record.on_mcp_status(await client.get_mcp_status())
     if failed:
         raise _SessionError(failed)
 
@@ -538,7 +586,7 @@ async def run_review(
     job: Job,
     paths: Paths,
     *,
-    query_fn: QueryFn = query,
+    client_factory: ClientFactory = ClaudeSDKClient,
     environ: Mapping[str, str] = os.environ,
 ) -> int:
     """Run the review session; write out/run.json; return the exit code."""
@@ -547,18 +595,19 @@ async def run_review(
     code = _refusal(environ)
     if code:
         return _finish(record, paths.out, "error", code)
-    context7_key = environ.get("CONTEXT7_API_KEY") or None
+    context7 = bool(environ.get("CONTEXT7_API_KEY"))
+    stderr_sink = _StderrCounter(record)
     prompt = first_message(job)
     try:
         for retry in range(MAX_RETRIES + 1):
             options = build_options(
                 job,
                 paths,
-                context7_key=context7_key,
+                context7=context7,
                 resume=record.session_id if retry else None,
-                stderr=_stderr_sink(paths.session),
+                stderr=stderr_sink,
             )
-            await _attempt(record, paths.out, prompt, options, query_fn)
+            await _attempt(record, paths.out, prompt, options, client_factory)
             problems = check_findings(paths.out, job.head_sha)
             if not problems:
                 return _finish(record, paths.out, "ok", None)
@@ -587,23 +636,15 @@ def _finish(record: RunRecord, out: Path, outcome: str, error: str | None) -> in
     return {"ok": EXIT_OK, "invalid_findings": EXIT_INVALID}.get(outcome, EXIT_ERROR)
 
 
-def _stderr_sink(session: Path) -> Callable[[str], None]:
-    """Claude Code's stderr goes to the session directory, capped, never out/."""
-    path = session / "claude-stderr.log"
-    budget = [1024 * 1024]
+class _StderrCounter:
+    """Claude Code's stderr may quote prompts or files: count its lines for
+    the run record, keep none of it."""
 
-    def sink(line: str) -> None:
-        if budget[0] <= 0:
-            return
-        data = (line.rstrip("\n") + "\n").encode(errors="replace")[: budget[0]]
-        budget[0] -= len(data)
-        try:
-            with open(path, "ab") as f:
-                f.write(data)
-        except OSError:
-            budget[0] = 0
+    def __init__(self, record: RunRecord):
+        self.record = record
 
-    return sink
+    def __call__(self, line: str) -> None:
+        self.record.cli_stderr_lines += 1
 
 
 def main(argv: list[str] | None = None) -> int:
