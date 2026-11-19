@@ -7,6 +7,7 @@ import gzip
 import json
 import logging
 import socket
+import sqlite3
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1400,28 +1401,290 @@ def test_cli_proxy_refuses_to_start_while_another_holds_the_database(tmp_path):
     assert book.row(live)["state"] == "pending"
 
 
-@pytest.mark.parametrize("size", [1, 2, 3, 7, 64, 10**9])
-def test_top_level_members_survive_any_chunking(size):
-    doc = {
-        "id": 'm\\"1',
-        "type": "message",
-        "content": [{"text": 'a "quoted" \\ {not: a, key} ]', "usage": "decoy"}],
-        "us\\u0061ge": "escaped name",
-        "model": "claude-x",
-        "usage": {"input_tokens": 3, "nested": {"a": [1, {"b": "}"}]}},
-        "z": [1, 2],
-    }
-    raw = b" \n" + json.dumps(doc, indent=1).encode()
-    scan = proxy._TopLevelMembers(frozenset({"type", "model", "usage"}))
+# --- gate review round 2 -------------------------------------------------------
+
+
+def json_outcome(raw: bytes, size: int | None = None) -> proxy.Outcome:
+    reader = proxy.JsonUsage()
+    size = size or len(raw) or 1
     for i in range(0, len(raw), size):
-        scan.feed(raw[i : i + size])
-    assert scan.closed and not scan.failed
-    got = {k: json.loads(v) for k, v in scan.members.items()}
-    assert got == {"type": "message", "model": "claude-x", "usage": doc["usage"]}
+        reader.feed(raw[i : i + size])
+    return reader.outcome()
 
 
-@pytest.mark.parametrize("raw", [b"[1]", b'{"usage": {"a": 1}', b'"x"'])
-def test_top_level_members_of_a_non_object_or_cut_answer(raw):
-    scan = proxy._TopLevelMembers(frozenset({"usage"}))
-    scan.feed(raw)
-    assert scan.failed or not scan.closed
+GOOD_USAGE = {"input_tokens": 3, "output_tokens": 4}
+
+
+@pytest.mark.parametrize("size", [1, 7, None])
+def test_a_json_answer_is_read_whole_whatever_its_chunks(size):
+    message = {**json_message(), "usage": GOOD_USAGE}
+    raw = json.dumps(message).encode()
+    got = json_outcome(raw, size)
+    assert (got.complete, got.model, got.usage) == (
+        True,
+        "claude-sonnet-5-5",
+        GOOD_USAGE,
+    )
+
+
+def test_a_usage_object_padded_with_whitespace_is_read():
+    raw = (
+        b'{"type": "message", "model": "claude-sonnet-5-5", "usage": {'
+        + b" " * (1024 * 1024)
+        + b'"input_tokens": 3, "output_tokens": 4}}'
+    )
+    assert json_outcome(raw, 4096).usage == GOOD_USAGE
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # a mismatched closing delimiter
+        b'{"type": "message", "usage": {"input_tokens": 3, "output_tokens": 4}]',
+        # trailing garbage after the object
+        b'{"type": "message", "usage": {"input_tokens": 3, "output_tokens": 4}} x',
+        # an invalid value skipped by a scanner
+        b'{"type": "message", "content": [tru], '
+        b'"usage": {"input_tokens": 3, "output_tokens": 4}}',
+        # cut right after the usage object
+        b'{"type": "message", "usage": {"input_tokens": 3, "output_tokens": 4},',
+        b"[1]",
+    ],
+)
+def test_a_malformed_or_cut_json_answer_is_incomplete(raw):
+    assert json_outcome(raw).complete is False
+
+
+def test_a_json_answer_over_the_cap_is_incomplete(monkeypatch):
+    monkeypatch.setattr(proxy, "_MAX_JSON", 1024)
+    message = {**json_message(), "usage": GOOD_USAGE, "pad": "x" * 2048}
+    assert json_outcome(json.dumps(message).encode(), 100).complete is False
+
+
+async def test_a_cut_json_answer_keeps_its_reservation(env):
+    raw = json.dumps({**json_message(), "usage": GOOD_USAGE}).encode()
+
+    async def respond(request, body):
+        resp = web.StreamResponse(headers={"Content-Type": "application/json"})
+        await resp.prepare(request)
+        await resp.write(raw[:-10])
+        return resp
+
+    env.upstream.respond = respond
+    resp = await env.post(env.token())
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert row["cost_usd"] == pytest.approx(row["reserved_usd"])
+
+
+def sse_outcome(pieces: list[bytes]) -> proxy.Outcome:
+    reader = proxy.SseUsage()
+    for piece in pieces:
+        reader.feed(piece)
+    return reader.outcome()
+
+
+def test_sse_accounting_does_not_depend_on_chunk_boundaries():
+    broken = b"event: message_delta\ndata: {broken\n\n"
+    parts = stream(
+        start={"input_tokens": 5, "output_tokens": 2},
+        middle=(broken,),
+        deltas=({"input_tokens": 2000, "output_tokens": 50},),
+    )
+    raw = b"".join(parts)
+    whole = sse_outcome([raw])
+    assert whole.complete is False
+    assert whole.usage == {"input_tokens": 2000, "output_tokens": 50}
+    for i in range(1, len(raw)):
+        assert sse_outcome([raw[:i], raw[i:]]) == whole, i
+    assert sse_outcome([raw[i : i + 1] for i in range(len(raw))]) == whole
+
+
+def test_an_overlong_sse_line_is_malformed_whatever_the_chunks(monkeypatch):
+    monkeypatch.setattr(proxy, "_MAX_PENDING", 1000)
+    long_delta = sse(
+        "content_block_delta",
+        {"type": "content_block_delta", "delta": {"text": "y" * 3000}},
+    )
+    raw = b"".join(stream(middle=(long_delta,)))
+    assert max(len(line) for line in raw.split(b"\n") if b"yyy" not in line) < 1000
+    whole = sse_outcome([raw])
+    assert whole.complete is False
+    assert whole.usage is not None and whole.usage["output_tokens"] == 50
+    for size in (1, 5, 999, 1000, 1001, 3000):
+        pieces = [raw[i : i + size] for i in range(0, len(raw), size)]
+        assert sse_outcome(pieces) == whole, size
+
+
+async def test_a_stream_cut_after_a_usage_event_keeps_that_usage(env):
+    parts = stream(start={"input_tokens": 18_000, "output_tokens": 1}, stop=False) + [
+        b"event: message_stop\nda"
+    ]
+    env.upstream.respond = chunks(parts)
+    resp = await env.post(env.token(), msg(stream=True))
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert (row["input_tokens"], row["output_tokens"]) == (18_000, 50)
+    assert row["cost_usd"] == pytest.approx((18_000 * 2 + 50 * 10) / 1e6)
+
+
+async def test_cumulative_iterations_merge_by_position_and_field(env):
+    start = {
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "iterations": [
+            {
+                "type": "message",
+                "model": "claude-sonnet-5-5",
+                "input_tokens": 10_000,
+                "output_tokens": 1,
+            }
+        ],
+    }
+    deltas = ({"output_tokens": 5, "iterations": [{"output_tokens": 5}]},)
+    env.upstream.respond = chunks(stream(start=start, deltas=deltas))
+    resp = await env.post(env.token(), msg(stream=True))
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "settled"
+    assert (row["input_tokens"], row["output_tokens"]) == (10_000, 5)
+    assert row["cost_usd"] == pytest.approx((10_000 * 2 + 5 * 10) / 1e6)
+
+
+async def test_a_multi_member_gzip_answer_is_metered(env):
+    raw = json.dumps(json_message(input_tokens=7, output_tokens=3)).encode()
+    body = gzip.compress(raw[:20]) + gzip.compress(raw[20:])
+
+    async def respond(request, _):
+        return web.Response(
+            body=body,
+            headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+        )
+
+    env.upstream.respond = respond
+    resp = await env.post(env.token())
+    assert await resp.read() == raw
+    (row,) = env.rows()
+    assert row["state"] == "settled"
+    assert (row["input_tokens"], row["output_tokens"]) == (7, 3)
+
+
+def test_bytes_after_a_deflate_stream_fail_the_decoder():
+    raw = json.dumps(json_message()).encode()
+    reader = proxy.UsageReader("application/json", "deflate")
+    reader.feed(zlib.compress(raw) + b"trailing")
+    assert reader.outcome().complete is False
+
+
+class RewritingHooks(proxy.BudgetHooks):
+    """Turns a tool-schema default 1 into true: equal in Python, not in JSON."""
+
+    def __init__(self, ledger, prices, *, flag: bool):
+        super().__init__(ledger, prices)
+        self.flag = flag
+        self.admitted: list[tuple[dict, int]] = []
+
+    def before_forward(self, call_id, review_id, endpoint, body):
+        result = super().before_forward(call_id, review_id, endpoint, body)
+        if isinstance(result, proxy.Refusal):
+            return result
+        prop = body["tools"][0]["input_schema"]["properties"]["x"]
+        prop["default"] = True
+        return proxy.Forward(body, rewritten=self.flag)
+
+    def admit(self, call_id, token, endpoint, body, wire_bytes):
+        self.admitted.append((body, wire_bytes))
+        return super().admit(call_id, token, endpoint, body, wire_bytes)
+
+
+def schema_tool() -> dict:
+    return {
+        "name": "t",
+        "input_schema": {"type": "object", "properties": {"x": {"default": 1}}},
+    }
+
+
+@pytest.mark.parametrize("flag", [True, False])
+async def test_forward_and_admit_see_the_same_bytes(
+    tmp_path, upstream, aiohttp_server, aiohttp_client, flag
+):
+    cfg = make_cfg(tmp_path, upstream.url)
+    state = State(cfg.db_path)
+    hooks = RewritingHooks(Ledger(state), cfg.prices, flag=flag)
+    app = proxy.create_app(cfg, state, hooks=hooks)
+    server = await aiohttp_server(app, **proxy.SERVER_KWARGS)
+    env = Env(await aiohttp_client(server), state, cfg, upstream)
+    resp = await env.post(env.token(), msg(tools=[schema_tool()]))
+    assert resp.status == 200
+    sent = env.upstream.seen[0].body
+    ((admitted, wire_bytes),) = hooks.admitted
+    assert wire_bytes == len(sent)
+    assert admitted == json.loads(sent)
+    sent_default = json.loads(sent)["tools"][0]["input_schema"]["properties"]["x"]
+    admitted_default = admitted["tools"][0]["input_schema"]["properties"]["x"]
+    # with the flag the rewrite goes out; without it the client's bytes do
+    assert sent_default["default"] is (True if flag else 1)
+    assert admitted_default["default"] is sent_default["default"]
+
+
+async def test_an_out_of_range_aggregate_keeps_the_other_counters(env):
+    half = 2**52 + 1
+    usage = {
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "iterations": [
+            {"input_tokens": half, "output_tokens": 2500},
+            {"input_tokens": half, "output_tokens": 2500},
+        ],
+    }
+    env.upstream.respond = answer_with(usage)
+    resp = await env.post(env.token())
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert (row["input_tokens"], row["output_tokens"]) == (0, 5000)
+    assert row["cost_usd"] == pytest.approx(max(5000 * 10 / 1e6, row["reserved_usd"]))
+
+
+async def test_a_failed_startup_releases_the_database_lock(
+    tmp_path, upstream, aiohttp_server, aiohttp_client, monkeypatch
+):
+    def boom(self):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Ledger, "recover_pending", boom)
+        with pytest.raises(sqlite3.OperationalError):
+            await start(tmp_path, upstream, aiohttp_server, aiohttp_client)
+    again = await start(tmp_path, upstream, aiohttp_server, aiohttp_client)
+    assert (await again.post(again.token())).status == 200
+
+
+async def test_count_tokens_cut_mid_body_records_the_relay_failure(
+    tmp_path, upstream, aiohttp_server, aiohttp_client
+):
+    env = await start(
+        tmp_path,
+        upstream,
+        aiohttp_server,
+        aiohttp_client,
+        timeout=aiohttp.ClientTimeout(total=None, connect=1, sock_read=0.2),
+    )
+
+    async def hang(request, body):
+        resp = web.StreamResponse(headers={"Content-Type": "application/json"})
+        await resp.prepare(request)
+        await resp.write(b'{"input_tokens"')
+        await asyncio.sleep(5)
+        return resp
+
+    env.upstream.respond = hang
+    resp = await env.post(env.token(), {"messages": []}, path=proxy.COUNT_TOKENS)
+    assert resp.status == 200
+    with pytest.raises(aiohttp.ClientPayloadError):
+        await resp.read()
+    await until(lambda: env.rows()[0]["state"] != "pending")
+    (row,) = env.rows()
+    assert (row["state"], row["http_status"], row["cost_usd"]) == ("settled", 504, 0)
