@@ -169,7 +169,7 @@ def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
     import httpx
 
     from columba.controller.eligibility import PullHead, refusal
-    from columba.controller.publisher import Outcome, Publisher
+    from columba.controller.publisher import Outcome, Publisher, valid_findings
     from columba.controller.render import Reason, Status, verdict, verdict_reason
 
     if not cfg.repos or args.pr < 1:
@@ -224,31 +224,50 @@ def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
             state = State(cfg.db_path)
             publisher = Publisher(cfg, app, state, allow_inline=not sample)
             try:
+                if not valid_findings(head, data):
+                    if (
+                        not sample
+                        and publisher.review_status(head, resume=False) is None
+                    ):
+                        publisher.start(head, 1)
+                        publisher.finalize(
+                            head, None, Reason.INVALID_RESULT, status=Status.FAILED
+                        )
+                    print("invalid")
+                    return 1
+
                 outcome = publisher.review_status(head) or publisher.start(head, 1)
                 if outcome is None:
-                    publisher.set_status(head, Status.RUNNING)
+                    outcome = publisher.set_status(head, Status.RUNNING)
+                if outcome is None:
                     for step in args.steps.split(","):
                         publisher.progress(head, step, secrets=(), diff_text="")
                     outcome = publisher.publish_review(head, data, secrets=())
-                    match outcome:
-                        case Outcome.PUBLISHED:
-                            result = verdict(data, ())
-                            reason = verdict_reason(()) if result is None else None
-                            publisher.finish(head, result, reason)
-                            publisher.set_status(
+                match outcome:
+                    case Outcome.PUBLISHED:
+                        result = verdict(data, ())
+                        reason = verdict_reason(()) if result is None else None
+                        outcome = (
+                            publisher.finalize(
                                 head,
-                                Status.DONE,
-                                verdict=result,
-                                reason=reason,
+                                result,
+                                reason,
+                                status=Status.DONE,
                                 review_url=publisher.review_url(head),
                             )
-                        case Outcome.SUPERSEDED:
-                            publisher.finish(head, None, Reason.SUPERSEDED)
-                        case Outcome.CLOSED:
-                            publisher.finish(head, None, Reason.PR_CLOSED)
-                        case Outcome.INVALID:
-                            publisher.finish(head, None, Reason.INVALID_RESULT)
-                            publisher.set_status(head, Status.FAILED)
+                            or outcome
+                        )
+                    case Outcome.SUPERSEDED | Outcome.CLOSED:
+                        reason = (
+                            Reason.SUPERSEDED
+                            if outcome == Outcome.SUPERSEDED
+                            else Reason.PR_CLOSED
+                        )
+                        outcome = publisher.finish(head, None, reason) or outcome
+                    case Outcome.INVALID:
+                        publisher.finalize(
+                            head, None, Reason.INVALID_RESULT, status=Status.FAILED
+                        )
             finally:
                 publisher.cancel_progress(head)
                 state.db.close()

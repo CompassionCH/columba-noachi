@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -16,7 +16,7 @@ from functools import cached_property, partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Timer
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 from uuid import uuid4
 
 import httpx
@@ -48,6 +48,9 @@ CHECK_NAME = "Columba review"
 PENDING_WINDOW = timedelta(minutes=10)
 PROGRESS_INTERVAL = 10.0
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+FINAL_STATUSES = frozenset(
+    {Status.DONE, Status.FAILED, Status.HELD, Status.SUPERSEDED, Status.BASE_CHANGED}
+)
 Kind = Literal["started", "check", "review"]
 HeadKey = tuple[str, int, str]
 Payload = dict[str, Any]
@@ -93,6 +96,18 @@ def step_label(
     ):
         return None
     return label
+
+
+def valid_findings(head: PullHead, findings: Any) -> bool:
+    try:
+        validate_findings(findings)
+    except SchemaError:
+        log.warning("Invalid findings schema")
+        return False
+    if findings["head_sha"] != head.head_sha:
+        log.warning("Findings do not match field head_sha")
+        return False
+    return True
 
 
 def _now() -> datetime:
@@ -159,11 +174,19 @@ class _Progress:
     cancel: Callable[[], None] | None = None
 
 
+class _PendingComment(TypedDict):
+    body: str
+    requires_completion: bool
+    target_changed: bool
+
+
 @dataclass
 class _CheckState:
     github_id: int | None = None
     completed: bool = False
+    comment_final: bool = False
     pending_finish: Payload | None = None
+    pending_comment: _PendingComment | None = None
     last_progress: float | None = None
     latest_event: str | None = None
 
@@ -194,12 +217,12 @@ class Publisher:
             write_timing=WriteTiming(self._read_write_time, self._record_write_time),
         )
         self._state = state
+        self._read_post = state.post_reader()
         self._now = now
         self._monotonic = monotonic
         self._call_later = call_later
         self._allow_inline = allow_inline
         self._progress: dict[HeadKey, _Progress] = {}
-        self._own_writes: dict[tuple[HeadKey, Kind], Payload] = {}
         self._review_urls: dict[HeadKey, str] = {}
 
     def may_write(self, repo: str, pr: int) -> bool:
@@ -331,10 +354,25 @@ class Publisher:
             self._state.save_post(*key, kind, existing["id"], self._now())
             return _Reconciliation(item=existing)
         return _Reconciliation(
-            pending=row is not None
-            and self._now() - datetime.fromisoformat(row["updated_at"])
-            <= PENDING_WINDOW
+            pending=row is not None and self._recent_attempt(row["updated_at"])
         )
+
+    def _recent_attempt(self, timestamp: str) -> bool:
+        return self._now() - datetime.fromisoformat(timestamp) <= PENDING_WINDOW
+
+    def _writes_blocked(self, head: PullHead) -> bool:
+        if not self.may_write(head.repo, head.number):
+            return False
+        row = self._read_post(*_key(head), "review")
+        if row is None or row["state"] != "pending":
+            return False
+        if self._recent_attempt(row["updated_at"]):
+            return True
+        # An expired reservation only releases writes after a successful listing.
+        try:
+            return self._remote_object(head, "review") is not None
+        except (GitHubError, httpx.HTTPError):
+            return True
 
     def _ensure(
         self,
@@ -353,8 +391,6 @@ class Publisher:
 
         item = create(mark_attempt)
         self._state.save_post(*key, kind, item["id"], self._now())
-        if kind == "started":
-            self._own_writes[(key, kind)] = item
         return item, True
 
     def _create_object(
@@ -378,6 +414,8 @@ class Publisher:
             **_check_queued(position),
         }
         with self._locked():
+            if self._writes_blocked(head):
+                return self._target_outcome(head) or Outcome.PENDING
             if self.may_write(head.repo, head.number):
                 for kind, data in (("started", {"body": body}), ("check", payload)):
                     path = self._remote_path(head, kind)
@@ -385,7 +423,7 @@ class Publisher:
                         head, kind, partial(self._create_object, path, data)
                     )
                     if item is None:
-                        return Outcome.PENDING
+                        return self._target_outcome(head) or Outcome.PENDING
                     if kind == "check":
                         check = self._read_check_state(head)
                         check.github_id = item["id"]
@@ -403,37 +441,80 @@ class Publisher:
             self._progress.setdefault(key, _Progress())
         return None
 
-    def _write_status(self, head: PullHead, key: HeadKey, body: str) -> None:
+    def _write_status(self, head: PullHead, body: str) -> bool:
         if self.may_write(head.repo, head.number):
-            cached = self._own_writes.get((key, "started"))
-            if cached and started_is_final(cached["body"]):
-                return
-            comment = self._remote_object(head, "started") or cached
-            if (
-                comment is None
-                or started_is_final(comment["body"])
-                or body == comment["body"]
-            ):
-                return
-            path = f"{self._repo(head)}/issues/comments/{comment['id']}"
-            item = self._writer.patch(path, {"body": body})
-            self._own_writes[(key, "started")] = item
-        else:
-            path = self._dry_directory(head) / "started.md"
-            if path.is_file():
-                current = path.read_text(encoding="utf-8")
-                if body != current and not started_is_final(current):
-                    _write_file(path, body)
+            row = self._read_post(*_key(head), "started")
+            github_id = row["github_id"] if row is not None else None
+            if github_id is None:
+                listed = self._remote_object(head, "started")
+                if listed is None:
+                    return False
+                github_id = listed["id"]
+            comment = self._remote_by_id(head, "started", github_id)
+            if comment is None:
+                return False
+            if row is None or row["github_id"] is None:
+                self._state.save_post(*_key(head), "started", github_id, self._now())
+            if body == comment["body"] or started_is_final(comment["body"]):
+                return True
+            path = self._object_path(head, "started", github_id)
+            updated = self._writer.patch(path, {"body": body})
+            return (
+                updated.get("id") == github_id
+                and updated.get("body") == body
+                and self._matches(head, "started", updated)
+            )
+        path = self._dry_directory(head) / "started.md"
+        if not path.is_file():
+            return False
+        current = path.read_text(encoding="utf-8")
+        if body != current and not started_is_final(current):
+            _write_file(path, body)
+        return True
 
-    def _set_status(self, head: PullHead, status: Status, **details: Any) -> None:
-        body = started_body(
+    def _status_body(self, head: PullHead, status: Status, **details: Any) -> str:
+        return started_body(
             head.head_sha, status, gate_ratio=self.cfg.spend.gate_ratio, **details
         )
-        self._write_status(head, _key(head), body)
 
-    def set_status(self, head: PullHead, status: Status, **details: Any) -> None:
+    def _remember_final_comment(
+        self,
+        head: PullHead,
+        state: _CheckState,
+        status: Status,
+        *,
+        target_changed: bool = False,
+        **details: Any,
+    ) -> None:
+        if not state.comment_final and state.pending_comment is None:
+            state.pending_comment = {
+                "body": self._status_body(head, status, **details),
+                "requires_completion": status == Status.DONE,
+                "target_changed": target_changed,
+            }
+
+    def set_status(
+        self, head: PullHead, status: Status, **details: Any
+    ) -> Outcome | None:
+        status = Status(status)
         with self._locked():
-            self._set_status(head, status, **details)
+            state = self._read_check_state(head)
+            if state.comment_final:
+                return None
+            if status in FINAL_STATUSES:
+                self._remember_final_comment(head, state, status, **details)
+                self._save_check_state(head, state)
+                return self._recheck_pending(
+                    head, self._resume_finalization(head, state)
+                )
+            if self._writes_blocked(head):
+                return self._target_outcome(head) or Outcome.PENDING
+            if state.pending_finish or state.pending_comment:
+                return self._recheck_pending(
+                    head, self._resume_finalization(head, state)
+                )
+            self._write_status(head, self._status_body(head, status, **details))
+            return None
 
     @staticmethod
     def _should_update(current: Payload, update: Payload) -> bool:
@@ -483,10 +564,9 @@ class Publisher:
 
     def _update_check(
         self, head: PullHead, state: _CheckState, payload: Payload
-    ) -> None:
+    ) -> bool:
         if state.completed:
-            return
-        payload = state.pending_finish or payload
+            return True
         progress = payload["status"] == "in_progress"
 
         def record_progress() -> None:
@@ -500,33 +580,39 @@ class Publisher:
                 # Use the listing to discover an ID, then read it directly for status.
                 listed = self._remote_object(head, "check")
                 if listed is None:
-                    return
+                    return False
                 state.github_id = listed["id"]
                 self._save_check_state(head, state)
                 current = self._remote_by_id(head, "check", state.github_id)
             if current is None:
-                return
+                return False
             if current["status"] == "completed":
                 self._confirm_completion(head, state)
-            elif self._should_update(current, payload):
-                path = self._object_path(head, "check", current["id"])
-                response = self._writer.patch(
-                    path,
-                    payload,
-                    before_send=record_progress if progress else None,
-                    retry_interval=PROGRESS_INTERVAL if progress else 0,
-                )
-                if (
-                    response.get("status") == "completed"
-                    and response.get("id") == current["id"]
-                    and self._matches(head, "check", response)
-                ):
-                    self._confirm_completion(head, state)
-            return
+                return True
+            if not self._should_update(current, payload):
+                return True
+            path = self._object_path(head, "check", current["id"])
+            response = self._writer.patch(
+                path,
+                payload,
+                before_send=record_progress if progress else None,
+                retry_interval=PROGRESS_INTERVAL if progress else 0,
+            )
+            if response.get("id") != current["id"] or not self._matches(
+                head, "check", response
+            ):
+                return False
+            if response.get("status") == "completed":
+                self._confirm_completion(head, state)
+                return True
+            return response.get("status") == payload["status"] and all(
+                (response.get("output") or {}).get(key) == value
+                for key, value in payload["output"].items()
+            )
 
         path = self._dry_directory(head) / "check.jsonl"
         if not path.is_file():
-            return
+            return False
         history = path.read_text(encoding="utf-8")
         current = json.loads(history.splitlines()[-1])
         if self._should_update(current, payload):
@@ -536,17 +622,25 @@ class Publisher:
             current = payload
         if current["status"] == "completed":
             self._confirm_completion(head, state)
+        return True
 
     def set_queue_position(self, head: PullHead, n: int) -> None:
         _key(head)
         with self._locked():
+            if self._writes_blocked(head):
+                return
             state = self._read_check_state(head, recover_id=True)
-            self._update_check(head, state, _check_queued(n))
+            if state.pending_finish or state.pending_comment:
+                self._resume_finalization(head, state)
+            else:
+                self._update_check(head, state, _check_queued(n))
 
     def _flush_progress(
         self, head: PullHead, slot: _Progress, state: _CheckState
     ) -> None:
         if state.completed or slot.latest is None or slot.cancel is not None:
+            return
+        if self._writes_blocked(head):
             return
         event, title = slot.latest
         if event != state.latest_event:
@@ -561,12 +655,20 @@ class Publisher:
                 remaining, lambda: self._timed_progress(head, slot)
             )
             return
-        slot.latest = None
-        state.latest_event = None
-        self._save_check_state(head, state)
-        self._update_check(
-            head, state, _check_update("in_progress", title, "Review in progress.")
-        )
+        try:
+            confirmed = self._update_check(
+                head, state, _check_update("in_progress", title, "Review in progress.")
+            )
+        except (GitHubError, httpx.HTTPError):
+            confirmed = False
+        if confirmed:
+            slot.latest = None
+            state.latest_event = None
+            self._save_check_state(head, state)
+        else:
+            slot.cancel = self._call_later(
+                PROGRESS_INTERVAL, lambda: self._timed_progress(head, slot)
+            )
 
     def _timed_progress(self, head: PullHead, slot: _Progress) -> None:
         try:
@@ -596,11 +698,13 @@ class Publisher:
         if label is None:
             return
         with self._locked():
-            state = self._read_check_state(head, recover_id=True)
-            if state.completed:
+            if self._writes_blocked(head):
                 return
-            if state.pending_finish is not None:
-                self._update_check(head, state, state.pending_finish)
+            state = self._read_check_state(head, recover_id=True)
+            if state.pending_finish or state.pending_comment:
+                self._resume_finalization(head, state)
+                return
+            if state.completed:
                 return
             slot = self._progress.setdefault(key, _Progress())
             state.latest_event = uuid4().hex
@@ -608,15 +712,49 @@ class Publisher:
             self._save_check_state(head, state)
             self._flush_progress(head, slot, state)
 
-    def _finish(
-        self, head: PullHead, verdict: Verdict | None, reason: Reason | None
-    ) -> None:
+    def _resume_finalization(
+        self, head: PullHead, state: _CheckState
+    ) -> Outcome | None:
+        if not (state.pending_finish or state.pending_comment):
+            return None
+        blocked = self._writes_blocked(head)
+        if state.pending_finish is not None and not blocked:
+            with suppress(GitHubError, httpx.HTTPError):
+                self._update_check(head, state, state.pending_finish)
+        comment = state.pending_comment
+        if comment is not None and (
+            comment["target_changed"]
+            or (
+                not blocked
+                and state.pending_finish is None
+                and (state.completed or not comment["requires_completion"])
+            )
+        ):
+            try:
+                confirmed = self._write_status(head, comment["body"])
+            except (GitHubError, httpx.HTTPError):
+                confirmed = False
+            if confirmed:
+                state.pending_comment = None
+                state.comment_final = True
+                self._save_check_state(head, state)
+        if state.pending_finish or state.pending_comment:
+            return Outcome.PENDING
+        return None
+
+    def _finalize(
+        self,
+        head: PullHead,
+        verdict: Verdict | None,
+        reason: Reason | None,
+        *,
+        status: Status | None = None,
+        review_url: str | None = None,
+    ) -> Outcome | None:
+        if status is not None and status not in FINAL_STATUSES:
+            raise ValueError("finalization requires a final status")
         state = self._read_check_state(head, recover_id=True)
-        if state.completed:
-            return
-        if slot := self._progress.get(_key(head)):
-            self._clear_progress(slot)
-        if state.pending_finish is None:
+        if not state.completed and state.pending_finish is None:
             title = verdict_title(verdict, reason)
             conclusion = {
                 Verdict.NO_BLOCKING_ISSUES: "success",
@@ -627,15 +765,40 @@ class Publisher:
                 **_check_update("completed", title, title),
                 "conclusion": conclusion,
             }
-            state.latest_event = None
-            self._save_check_state(head, state)
-        self._update_check(head, state, state.pending_finish)
+        if status is not None:
+            self._remember_final_comment(
+                head,
+                state,
+                status,
+                verdict=verdict,
+                reason=reason,
+                review_url=review_url,
+            )
+        if slot := self._progress.get(_key(head)):
+            self._clear_progress(slot)
+        state.latest_event = None
+        self._save_check_state(head, state)
+        return self._resume_finalization(head, state)
 
     def finish(
         self, head: PullHead, verdict: Verdict | None, reason: Reason | None
-    ) -> None:
+    ) -> Outcome | None:
+        return self.finalize(head, verdict, reason)
+
+    def finalize(
+        self,
+        head: PullHead,
+        verdict: Verdict | None,
+        reason: Reason | None,
+        *,
+        status: Status | None = None,
+        review_url: str | None = None,
+    ) -> Outcome | None:
         with self._locked():
-            self._finish(head, verdict, reason)
+            outcome = self._finalize(
+                head, verdict, reason, status=status, review_url=review_url
+            )
+            return self._recheck_pending(head, outcome)
 
     @staticmethod
     def _clear_progress(slot: _Progress) -> None:
@@ -665,10 +828,21 @@ class Publisher:
 
     def _record_change(self, head: PullHead, change: _TargetChanged) -> Outcome:
         if change.outcome == Outcome.SUPERSEDED:
+            state = self._read_check_state(head, recover_id=True)
             if change.new_sha is None:
-                self._set_status(head, Status.BASE_CHANGED)
+                self._remember_final_comment(
+                    head, state, Status.BASE_CHANGED, target_changed=True
+                )
             else:
-                self._set_status(head, Status.SUPERSEDED, new_sha=change.new_sha)
+                self._remember_final_comment(
+                    head,
+                    state,
+                    Status.SUPERSEDED,
+                    target_changed=True,
+                    new_sha=change.new_sha,
+                )
+            self._save_check_state(head, state)
+            self._resume_finalization(head, state)
         return change.outcome
 
     def _target_outcome(self, head: PullHead) -> Outcome | None:
@@ -677,6 +851,13 @@ class Publisher:
         except _TargetChanged as change:
             return self._record_change(head, change)
         return None
+
+    def _recheck_pending(
+        self, head: PullHead, outcome: Outcome | None
+    ) -> Outcome | None:
+        if outcome == Outcome.PENDING:
+            return self._target_outcome(head) or outcome
+        return outcome
 
     def _store_findings(
         self, head: PullHead, findings: Payload, *, live: bool, held: bool = False
@@ -702,9 +883,21 @@ class Publisher:
             return Outcome.PENDING
         return None
 
-    def review_status(self, head: PullHead) -> Outcome | None:
+    def review_status(self, head: PullHead, *, resume: bool = True) -> Outcome | None:
         with self._locked():
-            return self._review_status(head)
+            try:
+                outcome = self._review_status(head)
+            except (GitHubError, httpx.HTTPError):
+                if changed := self._target_outcome(head):
+                    return changed
+                raise
+            if outcome == Outcome.PENDING:
+                return self._target_outcome(head) or outcome
+            if resume:
+                state = self._read_check_state(head, recover_id=True)
+                if self._resume_finalization(head, state) == Outcome.PENDING:
+                    return self._target_outcome(head) or Outcome.PENDING
+            return outcome
 
     def _guard_hits(
         self, findings: Payload, diff: Diff, secrets: Iterable[str]
@@ -769,35 +962,44 @@ class Publisher:
         blockers: Collection[object] = (),
     ) -> Outcome:
         key = _key(head)
-        try:
-            validate_findings(findings)
-        except SchemaError:
-            log.warning("Invalid findings schema")
-            return Outcome.INVALID
-        if findings["head_sha"] != head.head_sha:
-            log.warning("Findings do not match field head_sha")
+        if not valid_findings(head, findings):
             return Outcome.INVALID
 
         with self._locked():
+            if changed := self._target_outcome(head):
+                return changed
             prior = self._review_status(head)
-            try:
-                self._assert_target(head)
-            except _TargetChanged as change:
-                return prior or self._record_change(head, change)
+            if prior == Outcome.PENDING and (changed := self._target_outcome(head)):
+                return changed
+            state = self._read_check_state(head, recover_id=True)
+            pending_finalization = (
+                self._resume_finalization(head, state)
+                if prior != Outcome.PENDING
+                else None
+            )
+            previous = pending_finalization or prior
             live = self.may_write(head.repo, head.number)
             directory = self._dry_directory(head)
             diff = Diff.from_files(
                 self._reader.paginate(f"{self._repo(head)}/pulls/{head.number}/files")
             )
-            if self._guard_hits(findings, diff, secrets):
+            held = self._guard_hits(findings, diff, secrets)
+            if held:
                 self._store_findings(head, findings, live=live, held=True)
-                if prior is not None:
-                    return prior
-                self._set_status(head, Status.HELD)
-                self._finish(head, None, Reason.RESULT_HELD)
-                return Outcome.HELD
-            if prior is not None:
-                return prior
+            if previous == Outcome.PENDING:
+                return self._target_outcome(head) or previous
+            if previous is not None:
+                return previous
+            if held:
+                return (
+                    self._recheck_pending(
+                        head,
+                        self._finalize(
+                            head, None, Reason.RESULT_HELD, status=Status.HELD
+                        ),
+                    )
+                    or Outcome.HELD
+                )
 
             payload = render_review(
                 findings, diff, blockers=blockers, inline=self._allow_inline
@@ -825,10 +1027,9 @@ class Publisher:
             try:
                 review, created = self._ensure(head, "review", create)
             except _TargetChanged as change:
-                self._state.discard_pending_post(*key, "review")
                 return self._record_change(head, change)
             if review is None:
-                return Outcome.PENDING
+                return self._target_outcome(head) or Outcome.PENDING
             if not created:
                 return Outcome.ALREADY_PUBLISHED
             if url := review.get("html_url"):
