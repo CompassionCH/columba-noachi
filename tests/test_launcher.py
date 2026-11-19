@@ -1995,3 +1995,53 @@ def test_stop_is_polled_every_second_during_silence_and_freezes_output(remote, c
         "rm",
     ]
     assert not docker.live
+
+
+def test_launch_uses_the_claims_id_triage_and_budget_with_unique_attempt_dirs(
+    remote, config, app
+):
+    from decimal import Decimal
+
+    tokens = FakeTokens()
+    review_id = "committed-claim"
+    triage = {"areas": [{"name": "module", "files": ["module/a.py"]}]}
+    kwargs = {"review_id": review_id, "triage": triage, "budget_usd": Decimal("1.23")}
+    attempts = [
+        do_launch(remote, config, app, tokens, LaunchDocker(remote), **kwargs)
+        for _ in range(2)
+    ]
+    assert {attempt.review_id for attempt in attempts} == {review_id}
+    assert len({attempt.session_dir for attempt in attempts}) == 2
+    for attempt in attempts:
+        job = json.loads((attempt.session_dir.parent / "job.json").read_text())
+        assert job["triage"] == triage
+        assert job["review_id"] == review_id
+    assert tokens.issued == [(review_id, 1.23, (50 + 15) * 60)] * 2
+    assert all(isinstance(budget, float) for _, budget, _ in tokens.issued)
+
+
+def test_scheduled_launch_preserves_the_outcome_if_only_github_revoke_failed(
+    remote, config, app, fake
+):
+    failing_revocation(fake, [403])
+    result = do_launch(
+        remote, config, app, FakeTokens(), LaunchDocker(remote), review_id="claim"
+    )
+    assert (result.outcome, result.error) == ("ok", None)
+    assert result.cleanup == ("github_token_not_revoked",)
+
+
+def test_launch_passes_stop_requests_to_the_container_supervisor(remote, config, app):
+    tokens = FakeTokens()
+    clock = Clock()
+    docker = FakeDocker(steps=[None] * 5)
+
+    def should_stop():
+        return "cancelled:PR closed" if clock.now >= 1 else None
+
+    result = do_launch(
+        remote, config, app, tokens, docker, clock, should_stop=should_stop
+    )
+    assert (result.outcome, result.error) == ("stopped", "cancelled:PR closed")
+    assert result.cleanup == ()
+    assert not docker.live and not tokens.live
