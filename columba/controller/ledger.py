@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 from columba.config import LongContextPrice, ModelPrice, PricesConfig
@@ -56,6 +57,49 @@ def _iso_precise(ts: float) -> str:
 
 def _hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def usd(value: Decimal | float | int) -> Decimal:
+    """A money value as Decimal: a float from SQLite or the config through its
+    shortest repr. Money is summed and compared this way, never as floats
+    (story 1.5)."""
+    return value if isinstance(value, Decimal) else Decimal(str(value))
+
+
+def held_usd(db: Any, review_id: str, *, exclude_call_id: int | None = None):
+    """What a review's calls hold, exactly: settled and incomplete cost plus
+    the reservations of calls in flight, summed one by one as Decimal."""
+    rows = db.execute(
+        "SELECT state, cost_usd, reserved_usd FROM calls"
+        " WHERE review_id = ? AND id IS NOT ?",
+        (review_id, exclude_call_id),
+    )
+    return sum(
+        (
+            usd(reserved if state == "pending" else cost)
+            for state, cost, reserved in rows
+        ),
+        Decimal(0),
+    )
+
+
+def _latch_if_over(db: Any, review_id: str, when: str) -> bool:
+    """Stamp the review's runaway latch if its calls hold more than its
+    token's budget. Runs inside the caller's transaction."""
+    row = db.execute(
+        "SELECT budget_usd FROM proxy_tokens"
+        " WHERE review_id = ? AND exhausted_at IS NULL",
+        (review_id,),
+    ).fetchone()
+    if row is None or held_usd(db, review_id) <= usd(row[0]):
+        return False
+    db.execute(
+        "UPDATE proxy_tokens SET exhausted_at = ?"
+        " WHERE review_id = ? AND exhausted_at IS NULL",
+        (when, review_id),
+    )
+    log.warning("review=%s went past its budget: latched", review_id)
+    return True
 
 
 # --- tokens ------------------------------------------------------------------
@@ -534,14 +578,12 @@ class Ledger:
                 (usd, call_id),
             )
 
-    def committed_usd(self, review_id: str, *, exclude_call_id: int | None = None):
-        """Settled + incomplete cost + reservations of in-flight calls."""
-        row = self._db.execute(
-            "SELECT COALESCE(SUM(CASE state WHEN 'pending' THEN reserved_usd"
-            " ELSE cost_usd END), 0) FROM calls WHERE review_id = ? AND id IS NOT ?",
-            (review_id, exclude_call_id),
-        ).fetchone()
-        return float(row[0])
+    def committed_usd(
+        self, review_id: str, *, exclude_call_id: int | None = None
+    ) -> Decimal:
+        """Settled + incomplete cost + reservations of in-flight calls,
+        exactly (Decimal)."""
+        return held_usd(self._db, review_id, exclude_call_id=exclude_call_id)
 
     def reserved_in_flight(
         self, review_id: str, *, exclude_call_id: int | None = None
@@ -567,8 +609,10 @@ class Ledger:
         cost_usd: float,
     ) -> bool:
         """Settle a pending row once. An incomplete call costs at least its
-        reservation. False if the row was already settled. Raises ValueError,
-        touching nothing, on a value the row cannot hold."""
+        reservation. A settlement that leaves the review above its token's
+        budget stamps its runaway latch in the same transaction (story 1.5).
+        False if the row was already settled. Raises ValueError, touching
+        nothing, on a value the row cannot hold."""
         if state not in ("settled", "incomplete"):
             raise ValueError(state)
         counts = [getattr(usage, f.name) for f in fields(usage)]
@@ -600,6 +644,11 @@ class Ledger:
                     call_id,
                 ),
             )
+            if cursor.rowcount == 1:
+                (review_id,) = self._db.execute(
+                    "SELECT review_id FROM calls WHERE id = ?", (call_id,)
+                ).fetchone()
+                _latch_if_over(self._db, review_id, _iso_precise(self._clock()))
         return cursor.rowcount == 1
 
     def discard(self, call_id: int) -> bool:
@@ -624,6 +673,25 @@ class Ledger:
                 (_iso(self._clock()),),
             )
         return cursor.rowcount
+
+    def latch_overruns(self) -> int:
+        """At startup: latch every review whose calls hold more than its
+        token's budget and that is not latched yet. Returns how many."""
+        when = _iso_precise(self._clock())
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            reviews = [
+                row[0]
+                for row in self._db.execute(
+                    "SELECT review_id FROM proxy_tokens WHERE exhausted_at IS NULL"
+                )
+            ]
+            latched = sum(_latch_if_over(self._db, r, when) for r in reviews)
+        except BaseException:
+            self._db.rollback()
+            raise
+        self._db.commit()
+        return latched
 
     def month_totals(self) -> MonthTotals:
         """Spend of the current UTC calendar month, per review."""
