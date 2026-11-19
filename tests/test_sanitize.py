@@ -53,3 +53,14 @@ def test_sanitize_disarms_html_markers_and_unicode_emoji():
 )
 def test_code_spans_preserve_literal_path_with_safe_fence(raw, expected):
     assert code_span(raw) == expected
+
+
+def test_shortcut_reference_links_leave_just_the_label():
+    text = "See [Short title] and [unrelated].\n[short title]: https://ref.test"
+
+    assert sanitize(text) == r"See Short title and \[unrelated\]."
+
+
+def test_markdown_like_code_and_paths_keep_their_literal_square_brackets():
+    assert sanitize("Use `items[0](value)`") == "Use `items[0](value)`"
+    assert code_span("src/[x](1).py") == "`src/[x](1).py`"

@@ -9,14 +9,16 @@ from dataclasses import dataclass
 from columba.config import GuardConfig
 
 EMAIL = re.compile(
-    r"(?<![\w.+-])[\w.!#$%&'*+/=?^`{|}~-]+@"
-    r"((?:[^\W_](?:[^\W_]|-(?=[^\W_]))*\.)+[^\W\d_]{2,})"
-    r"(?![\w-])"
+    r'(?<![\w.+-])(?:"(?:[^"\\\r\n]|\\[^\r\n])+"|'
+    r"[\w.!#$%&'*+/=?^`{|}~-]+)@"
+    r"((?:[^\W_](?:[^\W_]|-(?=[^\W_]))*\.)+"
+    r"(?:xn--[a-z0-9]+(?:-[a-z0-9]+)*|[^\W\d_]{2,}))(?![\w-])",
+    re.IGNORECASE,
 )
 IBAN_PREFIX = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{2} *[0-9] *[0-9]")
 IBAN_TAIL = re.compile(r"(?: *[A-Za-z0-9]){11,30}")
 INTERNATIONAL_PHONE = re.compile(
-    r"\+[ (]*[0-9](?:[ .()-]*[0-9]){7,14}\)?(?![ .()-]*[0-9])"
+    r"\+[ (\[]*[0-9](?:[ .()\[\]-]*[0-9]){7,14}[)\]]?(?![ .()\[\]-]*[0-9])"
 )
 SWISS_PHONE = re.compile(
     r"(?<![\w+])(?:0[0-9]{2}|\(0[0-9]{2}\))[ .-]?"
@@ -69,11 +71,12 @@ def _phones(value: str) -> Iterator[str]:
     international = list(INTERNATIONAL_PHONE.finditer(value))
     for match in international:
         number = match[0]
-        yield (
-            number.removesuffix(")")
-            if number.count(")") > number.count("(")
-            else number
-        )
+        for opening, closing in ("()", "[]"):
+            if number.endswith(closing) and number.count(closing) > number.count(
+                opening
+            ):
+                number = number[:-1]
+        yield number
     for match in SWISS_PHONE.finditer(value):
         if not any(m.start() <= match.start() < m.end() for m in international):
             yield match[0]
