@@ -132,6 +132,24 @@ class TokenStore:
         ).fetchone()
         return None if row is None else row[0]
 
+    def exhausted(self, review_id: str) -> bool:
+        """Whether the review's runaway latch is set (story 1.5, FR35): it
+        outlives revocation, expiry and a proxy restart."""
+        row = self._db.execute(
+            "SELECT exhausted_at FROM proxy_tokens WHERE review_id = ?", (review_id,)
+        ).fetchone()
+        return row is not None and row[0] is not None
+
+    def mark_exhausted(self, review_id: str) -> bool:
+        """Set the review's runaway latch, once. True if this call set it."""
+        with self._db:
+            cursor = self._db.execute(
+                "UPDATE proxy_tokens SET exhausted_at = ?"
+                " WHERE review_id = ? AND exhausted_at IS NULL",
+                (_iso_precise(self._clock()), review_id),
+            )
+        return cursor.rowcount == 1
+
 
 # --- usage and prices --------------------------------------------------------
 
