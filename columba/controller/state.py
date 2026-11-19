@@ -7,6 +7,8 @@ a new entry to MIGRATIONS, never edit an applied one.
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -139,3 +141,65 @@ class State:
             "SELECT max(finished_at) FROM polls WHERE ok = 1"
         ).fetchone()
         return row[0]
+
+    def get_post(
+        self, repo: str, pr: int, head_sha: str, kind: str
+    ) -> sqlite3.Row | None:
+        return self._get_post(self.db, repo, pr, head_sha, kind)
+
+    @staticmethod
+    def _get_post(
+        db: sqlite3.Connection, repo: str, pr: int, head_sha: str, kind: str
+    ) -> sqlite3.Row | None:
+        return db.execute(
+            "SELECT state, github_id, updated_at FROM posts"
+            " WHERE repo = ? AND pr = ? AND head_sha = ? AND kind = ?",
+            (repo, pr, head_sha, kind),
+        ).fetchone()
+
+    def post_reader(self) -> Callable[[str, int, str, str], sqlite3.Row | None]:
+        """Read committed posts from timer threads without sharing a connection."""
+        filename = self.db.execute("PRAGMA database_list").fetchone()["file"]
+        if not filename:
+            return self.get_post
+        uri = Path(filename).as_uri() + "?mode=ro"
+
+        def read(repo: str, pr: int, head_sha: str, kind: str) -> sqlite3.Row | None:
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                return self._get_post(db, repo, pr, head_sha, kind)
+
+        return read
+
+    def save_post(
+        self,
+        repo: str,
+        pr: int,
+        head_sha: str,
+        kind: str,
+        github_id: int | None,
+        when: datetime,
+    ) -> None:
+        status = "pending" if github_id is None else "done"
+        timestamp = when.isoformat()
+        with self.db:
+            self.db.execute(
+                "INSERT INTO posts"
+                " (repo, pr, head_sha, kind, state, github_id, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(repo, pr, head_sha, kind) DO UPDATE SET"
+                " state = excluded.state, github_id = excluded.github_id,"
+                " updated_at = excluded.updated_at",
+                (repo, pr, head_sha, kind, status, github_id, timestamp, timestamp),
+            )
+
+    def discard_pending_post(
+        self, repo: str, pr: int, head_sha: str, kind: str
+    ) -> None:
+        """Release a reservation created under the lock before any create attempt."""
+        with self.db:
+            self.db.execute(
+                "DELETE FROM posts WHERE repo = ? AND pr = ? AND head_sha = ?"
+                " AND kind = ? AND state = 'pending'",
+                (repo, pr, head_sha, kind),
+            )

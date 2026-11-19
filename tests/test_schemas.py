@@ -1,11 +1,11 @@
 import json
-from pathlib import Path
+from importlib.resources import files
 
 import pytest
 
 from columba.schemas import SchemaError, validate_findings
 
-SAMPLE = Path(__file__).parent / "fixtures" / "findings-sample.json"
+SAMPLE = files("columba.schemas").joinpath("findings-sample.json")
 
 
 def sample():
