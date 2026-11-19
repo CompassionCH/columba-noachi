@@ -1961,9 +1961,10 @@ class RewritingHooks(proxy.BudgetHooks):
         prop["default"] = True
         return proxy.Forward(body, rewritten=self.flag)
 
-    def admit(self, call_id, token, endpoint, body, wire_bytes, **kwargs):
+    def admit(self, call_id, token, endpoint, body, wire_bytes):
+        # the documented five-argument hook (gate r2: it got HTTP 500)
         self.admitted.append((body, wire_bytes))
-        return super().admit(call_id, token, endpoint, body, wire_bytes, **kwargs)
+        return super().admit(call_id, token, endpoint, body, wire_bytes)
 
 
 def schema_tool() -> dict:
