@@ -14,7 +14,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread
 from typing import Protocol, Self, TextIO
 
 from columba.config import Config
@@ -40,10 +40,14 @@ _DISPATCHABLE = frozenset({JobState.QUEUED, *_WAIT_STATES.values()})
 _UNRESOLVED = frozenset(
     {"container_not_removed", "container_state_unknown", "proxy_token_not_revoked"}
 )
-UNRESOLVED_CLEANUP = _UNRESOLVED
 _INCOMPLETE_REASON = "incomplete_reason"
-# `columba review-local`'s rows (story 1.5): claimed and ended by the local run
-LOCAL_REVIEW = "review-local"
+NO_TRIAGE = "no verified triage"
+
+
+def _verified(job: Job) -> bool:
+    """Whether the row holds a complete triage of its revision: neither empty
+    (a placeholder) nor marked incomplete."""
+    return bool(job.triage) and _INCOMPLETE_REASON not in job.triage
 
 
 def _stamp(now: datetime | None = None) -> str:
@@ -114,7 +118,7 @@ class Queue:
         incomplete = isinstance(triage, TriageIncomplete)
         ended = job.state in {JobState.SUPERSEDED, JobState.CANCELLED}
         new_base = head.base_sha != job.base_sha
-        verified = bool(job.triage) and _INCOMPLETE_REASON not in job.triage
+        verified = _verified(job)
         # A failed repeat read leaves verified triage usable for this base.
         # The current head still needs its lifecycle transition.
         fields = {}
@@ -151,6 +155,10 @@ class Queue:
                     stop_reason=job.stop_reason or f"superseded:{job.head_sha}",
                     **fields,
                 )
+            elif fields and not incomplete:
+                # Same revision, verified now: keep it, so a recovery requeues
+                # this triage and never the claim's placeholder (story 1.5).
+                self._set_state(job, JobState.RUNNING, job.reason, **fields)
         elif incomplete and fields:
             self._set_state(job, JobState.FAILED, triage.reason, **fields)
         elif ended or fields:
@@ -171,96 +179,17 @@ class Queue:
         reason: str | None = None,
         *,
         expect: JobState | None = None,
-        review_id: str | None = None,
     ) -> bool:
-        """The only public writer of states. A running claim is ended only by
-        its owner, naming its review id: a claim recovery took over (requeued,
-        or claimed again under a new id) is never ended by the old owner, and
-        a stop requested meanwhile wins, as at the scheduler's finish."""
         with _write(self.state):
             job = load_job(self.state, job_id)
             if job is None or job.state not in UNFINISHED_STATES:
                 return False
-            if expect is not None and job.state != expect:
+            if job.state == JobState.RUNNING and job.review_id is not None:
                 return False
-            if review_id is not None:
-                if job.state != JobState.RUNNING or job.review_id != review_id:
-                    return False
-                if state != JobState.RUNNING and self._finish_stop(job):
-                    return True
-            elif job.state == JobState.RUNNING and job.review_id is not None:
+            if expect is not None and job.state != expect:
                 return False
             self._set_state(job, state, reason)
             return True
-
-    def claim_local(
-        self,
-        head: PullHead,
-        *,
-        budget_usd: Decimal,
-        check: Callable[[sqlite3.Connection], str | None],
-    ) -> Job | str:
-        """`columba review-local`'s claim (story 1.5): in one BEGIN IMMEDIATE
-        transaction, `check` (the money rules' room check) and a running row
-        the scheduler sees, with a fresh review id and the persisted grant.
-        The head's own finished review-local row is reused, its base taken
-        from the verified head; any other row of the head stays the queue's.
-        Returns the claim, or why not."""
-        now = datetime.now(UTC)
-        grant = float(round(budget_usd, 6))
-        with _write(self.state):
-            refusal = check(self.state.db)
-            if refusal is not None:
-                return refusal
-            row = self.state.db.execute(
-                "SELECT * FROM jobs WHERE repo = ? AND pr = ? AND head_sha = ?",
-                (head.repo, head.number, head.head_sha),
-            ).fetchone()
-            fields = {
-                "base_sha": head.base_sha,
-                "author": head.author,
-                "estimate_usd": grant,
-                "changed_lines": 0,
-                "triage_json": "{}",
-                "review_id": launcher.new_review_id(head, now, secrets.token_hex(4)),
-                "budget_usd": grant,
-                "started_at": _stamp(now),
-            }
-            if row is None:
-                job_id = self.state.db.execute(
-                    "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
-                    " reason, estimate_usd, changed_lines, triage_json, review_id,"
-                    " enqueued_at, budget_usd, started_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        head.repo,
-                        head.number,
-                        head.head_sha,
-                        fields["base_sha"],
-                        fields["author"],
-                        JobState.RUNNING,
-                        LOCAL_REVIEW,
-                        grant,
-                        0,
-                        "{}",
-                        fields["review_id"],
-                        _stamp(now),
-                        grant,
-                        fields["started_at"],
-                    ),
-                ).lastrowid
-            else:
-                job = Job.from_row(row)
-                finished = job.state in {JobState.DONE, JobState.FAILED}
-                if not finished or not (job.reason or "").startswith(LOCAL_REVIEW):
-                    return f"the queue already has a job for this head ({job.state})"
-                self._set_state(
-                    job, JobState.RUNNING, LOCAL_REVIEW, stop_reason=None, **fields
-                )
-                job_id = job.id
-            claim = load_job(self.state, job_id)
-            assert claim is not None
-            return claim
 
     def cancel_closed(self, open_prs: set[int], repo: str) -> None:
         """Apply the result of a complete, successful poll of this repo."""
@@ -415,13 +344,26 @@ class ClaimTokens:
         self._tokens = tokens
 
     def issue(self, review_id: str, *, budget_usd: float, ttl_seconds: int) -> str:
+        """The claim's token, at exactly its current row's budget (the
+        caller's amount is not trusted), refused once a stop is requested or
+        the claim is no longer current."""
         if review_id != self._claim.review_id:
             raise ClaimLost("a token for another review id")
         with _write(self._queue.state):
-            if self._queue._current_claim(self._claim) is None:
+            job = self._queue._current_claim(self._claim)
+            if job is None:
                 raise ClaimLost("the claim was taken over")
+            if job.stop_reason is not None:
+                raise ClaimLost("a stop was requested for this claim")
+            if job.budget_usd is None:
+                raise ClaimLost("the claim has no budget")
+            if job.budget_usd != budget_usd:
+                log.info(
+                    "job %d: token issued at the claim's budget, not the caller's",
+                    job.id,
+                )
             return self._tokens.issue(
-                review_id, budget_usd=budget_usd, ttl_seconds=ttl_seconds
+                review_id, budget_usd=job.budget_usd, ttl_seconds=ttl_seconds
             )
 
     def revoke(self, review_id: str) -> None:
@@ -448,6 +390,20 @@ class Decide(Protocol):
 class TickResult:
     claimed: list[Job]
     waits: list[tuple[Job, JobState, str | None]]
+
+
+NO_SLOT = "no free review slot"
+
+
+@dataclass(frozen=True)
+class RunNow:
+    """What Scheduler.run_one did: the claim it ran and its result, or the
+    job's state and why it was not claimed."""
+
+    claim: Job | None
+    result: launcher.RunResult | None
+    state: JobState | None = None
+    reason: str | None = None
 
 
 class Scheduler:
@@ -582,6 +538,12 @@ class Scheduler:
                 job = load_job(state, snapshot.id)
                 if job is None or job != snapshot:
                     continue
+                if not _verified(job):
+                    # never dispatched at a placeholder's guessed estimate;
+                    # the head's next enqueue brings its triage (story 1.5)
+                    if job.reason != NO_TRIAGE:
+                        queue._set_state(job, JobState.QUEUED, NO_TRIAGE)
+                    continue
                 decision = self.decide(job, position, self.cfg, approved=approved)
                 kind = decision.kind
                 if isinstance(kind, Enum):
@@ -611,7 +573,42 @@ class Scheduler:
                     queue._set_state(job, JobState.QUEUED)
         return result
 
-    def _work(self, job: Job) -> None:
+    def run_one(self, job_id: int) -> RunNow:
+        """`columba review-local`: claim this one job now, by the normal rules
+        (gate, approval, room, slot, stop) in the scheduler's own transaction
+        and under its lease, then run its worker in the foreground through the
+        normal finish. Claims nothing else."""
+        with self._guard:
+            self._lock_scheduler()
+            state = State(self.state_path)
+        with closing(state.db):
+            job = load_job(state, job_id)
+            if job is None or job.state not in _DISPATCHABLE:
+                current = None if job is None else job.state
+                return RunNow(None, None, current, "not waiting for a review")
+            try:
+                approved = self.approval(job)
+            except Exception:
+                approved = False
+            with self._guard:
+                self._lock_scheduler()
+                result = self._claim(Queue(state), [(job, approved)])
+                if result.claimed:
+                    (claim,) = result.claimed
+                    assert claim.review_id is not None
+                    self._workers[claim.review_id] = current_thread()
+            if not result.claimed:
+                if result.waits:
+                    _, wait, reason = result.waits[0]
+                    return RunNow(None, None, wait, reason)
+                now = load_job(state, job_id)
+                if now is not None and now.state == JobState.QUEUED:
+                    return RunNow(None, None, now.state, now.reason or NO_SLOT)
+                current = None if now is None else now.state
+                return RunNow(None, None, current, "its job changed meanwhile")
+        return RunNow(claim, self._work(claim, foreground=True))
+
+    def _work(self, job: Job, *, foreground: bool = False) -> launcher.RunResult | None:
         assert job.review_id is not None
         try:
             state = State(self.state_path)
@@ -620,9 +617,17 @@ class Scheduler:
                 try:
                     result = self.start(job, lambda: self._read_stop(job.id))
                 except Exception:
+                    if foreground:
+                        # cleanup unconfirmed: the claim stays for recovery
+                        self._finish(queue, job, None)
+                        raise
                     log.error("review worker failed for job %d", job.id)
                     result = None
+                except BaseException:  # Ctrl-C in the foreground: same rule
+                    self._finish(queue, job, None)
+                    raise
                 self._finish(queue, job, result)
+                return result
         finally:
             with self._guard:
                 self._workers.pop(job.review_id, None)

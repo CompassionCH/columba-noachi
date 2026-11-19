@@ -254,39 +254,6 @@ def pause_reason(job: Job, cfg: Config) -> PauseReason:
     return PauseReason.FUNDS if usd(job.budget_usd) < full else PauseReason.RUNAWAY
 
 
-def local_review_grant(cfg: Config) -> Decimal:
-    """`columba review-local`'s grant: its configured budget as SQLite will
-    persist it, so the claim's row and the token carry the same amount."""
-    return usd(cfg.review.budget_usd).quantize(MICRO)
-
-
-def local_review_refusal(
-    conn: sqlite3.Connection,
-    cfg: Config,
-    now: datetime,
-    *,
-    budget: Decimal | None = None,
-) -> str | None:
-    """Why `columba review-local` may not claim its paid run now, if so: the
-    check its queue claim runs in its BEGIN IMMEDIATE transaction. It must
-    not share a running review's room, and its whole grant must fit under
-    the admission ratio.
-    """
-    running = conn.execute(
-        "SELECT COUNT(*) FROM jobs WHERE state = ?", (str(JobState.RUNNING),)
-    ).fetchone()[0]
-    if running:
-        return f"{running} scheduled review(s) running; try again when they finish"
-    position = month_position(conn, cfg, now)
-    budget = local_review_grant(cfg) if budget is None else budget
-    if budget >= position.room - CENT:
-        return (
-            f"its {_show(budget)} USD budget does not fit the {_show(position.room)}"
-            f" USD left under {_percent(cfg.spend.admit_ratio)}% of this month's cap"
-        )
-    return None
-
-
 # --- the gate approval -------------------------------------------------------
 
 

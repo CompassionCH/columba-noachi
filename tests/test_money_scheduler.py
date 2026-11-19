@@ -236,3 +236,39 @@ def test_a_large_job_waits_for_its_approval_without_taking_a_slot(
     (claimed,) = scheduler.tick().claimed
     assert claimed.id == large.id
     assert claimed.budget_usd == 121.5  # 3 x 40.50, room allowing
+
+
+class NoContainers:
+    def find(self, review_id):
+        return []
+
+    def state(self, cid):
+        return launcher.GONE
+
+
+def test_recovery_never_redispatches_a_placeholder_without_approval(
+    cfg, state, comments, make_scheduler, monkeypatch
+):
+    """Gate r3 (1): a running $2 placeholder with empty triage got the PR's
+    40.50 triage during its run; recovery requeued the placeholder and the
+    scheduler granted $6 without approval at a $40 gate."""
+    queue = Queue(state)
+    job = queue.enqueue(HEAD, triage(changed(0), cfg))
+    with state.db:  # the placeholder claim
+        state.db.execute(
+            "UPDATE jobs SET state = 'running', review_id = 'local-1',"
+            " budget_usd = 2, estimate_usd = 2, triage_json = '{}',"
+            " started_at = 'then' WHERE id = ?",
+            (job.id,),
+        )
+    queue.enqueue(HEAD, triage(changed(20_000), cfg))  # 40.50, during the run
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    scheduler = make_scheduler()
+    scheduler.recover()
+    requeued = load_job(state, job.id)
+    assert (requeued.state, requeued.estimate_usd) == (JobState.QUEUED, 40.5)
+    result = scheduler.tick()
+    assert result.claimed == []
+    assert [(waiting.id, wait) for waiting, wait, _ in result.waits] == [
+        (job.id, JobState.WAITING_OK)
+    ]
