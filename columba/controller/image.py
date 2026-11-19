@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import secrets
 import subprocess
@@ -99,8 +100,11 @@ def build_image(cfg: Config) -> None:
             manifest = Path(file.name)
             json.dump({"built_at": built_at, "versions": versions}, file, indent=2)
             file.write("\n")
-        _docker("image", "tag", staged, cfg.review.image)
-        manifest.replace(cfg.state_dir / "image.json")
+        # Publish the tag and its manifest together across concurrent builders.
+        with (cfg.state_dir / "image.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _docker("image", "tag", staged, cfg.review.image)
+            manifest.replace(cfg.state_dir / "image.json")
     except OSError as error:
         raise ImageBuildError("could not write image.json") from error
     finally:

@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from threading import Lock, Thread
 from typing import Protocol, Self, TextIO
@@ -229,7 +230,7 @@ class Position(Protocol):
 
 
 class Decision(Protocol):
-    kind: str
+    kind: str | Enum
     reason: str | None
     budget_usd: Decimal | None
 
@@ -266,7 +267,7 @@ class Scheduler:
         self._guard = Lock()
         self._lock_file: TextIO | None = None
         self._closed = False
-        self._workers: dict[int, Thread] = {}
+        self._workers: dict[str, Thread] = {}
 
     def _lock_scheduler(self) -> None:
         """Caller holds the guard. Keep the process lease until close()."""
@@ -303,7 +304,7 @@ class Scheduler:
                 docker = launcher.Docker()
                 tokens = TokenStore(state)
                 for claim in load_jobs(state, frozenset({JobState.RUNNING})):
-                    if claim.review_id is None or claim.id in self._workers:
+                    if claim.review_id is None or claim.review_id in self._workers:
                         continue
                     problem = launcher.remove_review_containers(docker, claim.review_id)
                     try:
@@ -350,12 +351,13 @@ class Scheduler:
                 self._lock_scheduler()
                 result = self._claim(Queue(state), approvals)
                 for job in result.claimed:
+                    assert job.review_id is not None
                     try:
                         worker = Thread(target=self._work, args=(job,))
-                        self._workers[job.id] = worker
+                        self._workers[job.review_id] = worker
                         worker.start()
                     except Exception:
-                        self._workers.pop(job.id, None)
+                        self._workers.pop(job.review_id, None)
                         log.warning("could not start review worker for job %d", job.id)
                         self._finish(Queue(state), job, thread_failed=True)
             return result
@@ -374,12 +376,15 @@ class Scheduler:
                 if job is None or job != snapshot:
                     continue
                 decision = self.decide(job, position, self.cfg, approved=approved)
-                if decision.kind in _WAIT_STATES:
-                    wait = _WAIT_STATES[decision.kind]
+                kind = decision.kind
+                if isinstance(kind, Enum):
+                    kind = kind.name
+                if kind in _WAIT_STATES:
+                    wait = _WAIT_STATES[kind]
                     if (job.state, job.reason) != (wait, decision.reason):
                         queue._set_state(job, wait, decision.reason)
                     result.waits.append((job, wait, decision.reason))
-                elif decision.kind != "ADMIT" or decision.budget_usd is None:
+                elif kind != "ADMIT" or decision.budget_usd is None:
                     raise ValueError("invalid admission decision")
                 elif running < self.cfg.concurrency:
                     review_id = launcher.new_review_id(job, now, secrets.token_hex(4))
@@ -400,6 +405,7 @@ class Scheduler:
         return result
 
     def _work(self, job: Job) -> None:
+        assert job.review_id is not None
         try:
             state = State(self.state_path)
             with closing(state.db):
@@ -412,7 +418,7 @@ class Scheduler:
                 self._finish(queue, job, result)
         finally:
             with self._guard:
-                self._workers.pop(job.id, None)
+                self._workers.pop(job.review_id, None)
 
     def _finish(
         self,

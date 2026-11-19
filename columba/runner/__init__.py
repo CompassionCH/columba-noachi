@@ -24,6 +24,7 @@ import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -197,6 +198,14 @@ def load_agent(path: Path) -> tuple[dict[str, Any], str]:
 
 def sdk_version() -> str:
     return _sdk_version
+
+
+def _linter_versions() -> dict[str, str]:
+    versions = {}
+    for package in ("pre-commit", "ruff"):
+        with contextlib.suppress(metadata.PackageNotFoundError):
+            versions[package] = metadata.version(package)
+    return versions
 
 
 def claude_code_version() -> str:
@@ -424,6 +433,7 @@ class RunRecord:
     claude_code_version: str | None = None
     agent_sdk_version: str = field(default_factory=sdk_version)
     runner_version: str = RUNNER_VERSION
+    tool_versions: dict[str, str] = field(default_factory=_linter_versions)
     model: str | None = None
     model_usage: dict[str, dict[str, Any]] = field(default_factory=dict)
     total_cost_usd: float = 0.0

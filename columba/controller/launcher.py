@@ -824,6 +824,8 @@ def _supervise(
         containers.ids.append(docker.create(container_args(dirs), env))
     except DockerError:
         return _Ended("create_failed")
+    if should_stop is not None and (reason := should_stop()) is not None:
+        return _Ended("stopped", reason=reason)
     container_id = containers.ids[0]
     try:
         docker.start(container_id)

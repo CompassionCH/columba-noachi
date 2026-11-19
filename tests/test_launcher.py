@@ -2149,3 +2149,74 @@ def test_dockerfile_refreshes_tools_after_frozen_install():
     assert all(
         package in install for package in ("claude-agent-sdk", "pre-commit", "ruff")
     )
+
+
+def test_stop_requested_during_create_keeps_the_container_from_starting(remote, config):
+    dirs = prepare(remote, config)
+    reason = None
+
+    class StopDuringCreate(FakeDocker):
+        def create(self, args, env):
+            nonlocal reason
+            cid = super().create(args, env)
+            reason = "cancelled:PR closed"
+            return cid
+
+    docker = StopDuringCreate()
+    result = do_run(dirs, docker, should_stop=lambda: reason)
+    assert (result.outcome, result.error) == ("stopped", reason)
+    assert not any(call[0] == "start" for call in docker.calls)
+    assert not docker.live
+
+
+def test_concurrent_image_builds_keep_metadata_with_the_tagged_image(
+    cfg, tmp_path, monkeypatch
+):
+    from columba.controller import image
+
+    cfg = dataclasses.replace(cfg, state_dir=tmp_path)
+    first_tagged = threading.Event()
+    second_probed = threading.Event()
+    second_done = threading.Event()
+    by_stage = {}
+    current = None
+
+    def docker(args, **kwargs):
+        nonlocal current
+        output = ""
+        name = threading.current_thread().name
+        if args[1] == "build":
+            stage = args[args.index("-t") + 1]
+            by_stage[stage] = name
+        if args[1] == "run":
+            if name == "second":
+                second_probed.set()
+                assert first_tagged.wait(5)
+            output = json.dumps(
+                dict.fromkeys(
+                    ("claude-agent-sdk", "claude-code", "pre-commit", "ruff"), name
+                )
+            )
+        if args[1:3] == ["image", "tag"]:
+            current = args[3]
+            if name == "first":
+                first_tagged.set()
+                assert second_probed.wait(5)
+                second_done.wait(0.5)
+        if args[1:3] == ["image", "rm"] and name == "second":
+            second_done.set()
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+
+    def build(name):
+        threading.current_thread().name = name
+        image.build_image(cfg)
+
+    with ThreadPoolExecutor(2) as pool:
+        one = pool.submit(build, "first")
+        two = pool.submit(build, "second")
+        one.result(6)
+        two.result(6)
+    metadata = json.loads((tmp_path / "image.json").read_text())
+    assert metadata["versions"]["ruff"] == by_stage[current]

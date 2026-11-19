@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from enum import Enum
 from threading import Barrier, Event
 
 import pytest
@@ -137,7 +138,7 @@ class MonthPosition:
 
 @dataclass(frozen=True)
 class Decision:
-    kind: str
+    kind: str | Enum
     reason: str | None
     budget_usd: Decimal | None
 
@@ -540,3 +541,34 @@ def test_image_build_cli_reports_success_or_build_failure(
         assert "docker build failed" in caplog.text
     else:
         assert cfg.review.image in capsys.readouterr().out
+
+
+def test_dispatch_accepts_the_named_admission_decisions(state, cfg, tmp_path):
+    class DecisionKind(Enum):
+        ADMIT = "admit"
+        WAIT_OK = "wait_ok"
+
+    store = Queue(state)
+    size = triage([], cfg)
+    allowed = store.enqueue(HEAD, size)
+    gated = store.enqueue(replace(HEAD, number=13), size)
+
+    def decide(job, position, cfg, *, approved):
+        if approved:
+            return Decision(DecisionKind.ADMIT, None, Decimal("1"))
+        return Decision(DecisionKind.WAIT_OK, "needs approval", None)
+
+    scheduler = Scheduler(
+        tmp_path / "state.sqlite3",
+        replace(cfg, state_dir=tmp_path),
+        approval=lambda job: job.id == allowed.id,
+        month_position=month_position,
+        decide=decide,
+        start=lambda job, should_stop: settled(job, tmp_path),
+    )
+    try:
+        result = scheduler.tick()
+        assert [job.id for job in result.claimed] == [allowed.id]
+        assert result.waits == [(gated, JobState.WAITING_OK, "needs approval")]
+    finally:
+        scheduler.close()
