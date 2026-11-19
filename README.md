@@ -6,9 +6,24 @@ An always-on AI reviewer for pull requests in the
 [CompassionCH](https://github.com/CompassionCH) GitHub organization, private
 and public repositories, in the spirit of CodeRabbit or Greptile.
 
-> **Status: idea / planning (Discover phase).** Nothing is built yet. This
-> repository holds the brief, the evidence, and the question rounds that
-> decide what gets built.
+> **Status: building the first slice (E1).** The controller polls the pilot
+> repo in dry-run mode and posts nothing yet. What gets built and why:
+> [`docs/prd.md`](docs/prd.md), [`docs/design.md`](docs/design.md),
+> [`docs/adr/`](docs/adr/).
+
+## Run it locally
+
+Needs [uv](https://docs.astral.sh/uv/). The secrets are files in
+`~/.config/columba/` (or `$COLUMBA_SECRETS_DIR`), each readable by their owner
+only: `github-app.pem` (the GitHub App's private key), `anthropic.key`,
+`context7.key`. Settings are in [`config/columba.yaml`](config/columba.yaml).
+
+```sh
+uv sync
+uv run columba check-setup   # App, installed repos, scoped tokens, roster
+uv run columba poll --once   # the PRs Columba would review (dry run)
+uv run pytest && uv run ruff check .
+```
 
 ## Why
 

@@ -357,6 +357,9 @@ from the code) (spec r3 Q1).
 
 ## Decisions Log
 
+- 2026-11-19 — (Build) The FR2 roster is the visible team **Compassion Odoo
+  Contributors** (`compassion-odoo-contributors`), not the secret `employees`
+  team (Noé). The App reads it with its Members permission.
 - 2026-11-18 — (Design) FR6 levels aligned with the team's `code-rules`
   (Must fix / Should fix / Suggestion); FR19 names the `code-rules` /
   `odoo-rules` plugins and `rules-reviewer` Columba will run (docs/design.md,

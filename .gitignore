@@ -3,3 +3,12 @@
 # Working notes from the Claude <-> Codex design debate: local only, never pushed.
 # Decisions that serve agents land in docs/ (brief, ADRs) without confidential details.
 docs/_collab/
+
+# Python
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Controller state (SQLite, archives): local to each machine.
+var/
