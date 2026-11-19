@@ -46,8 +46,8 @@ from columba.controller.ledger import (
     TokenStore,
     Usage,
     clean_usage,
-    cost_usd,
     has_totals,
+    measure,
     merge_usage,
     worst_case_usd,
 )
@@ -166,22 +166,33 @@ class Refusal:
     message: str
 
 
+@dataclass(frozen=True)
+class Forward:
+    """What before_forward lets through. rewritten=False sends the client's
+    bytes as they came (any change to `body` is then ignored); True sends
+    `body` serialized."""
+
+    body: dict[str, Any]
+    rewritten: bool = False
+
+
 STALE_TOKEN = Refusal(401, "authentication_error", "Columba: invalid token")
 
 
 class Hooks(Protocol):
     """Called under the review's lock, in this order, for each call:
 
-    before_forward refuses or rewrites the parsed body; the proxy then picks
-    the exact bytes it will send (the client's bytes when the body is
-    unchanged) and revalidates the client's token; admit reserves against the
-    token's budget, sized by those bytes. A refused call's row is rolled back
-    and after_call is not called; otherwise after_call gets the settled row.
+    before_forward refuses, or lets the body through and says whether it
+    rewrote it; the proxy then fixes the exact bytes it will send (the
+    client's bytes unless rewritten) and revalidates the client's token;
+    admit gets those bytes parsed and their length, and reserves against the
+    token's budget. A refused call's row is rolled back and after_call is
+    not called; otherwise after_call gets the settled row.
     """
 
     def before_forward(
         self, call_id: int, review_id: str, endpoint: str, body: dict[str, Any]
-    ) -> dict[str, Any] | Refusal | Awaitable[dict[str, Any] | Refusal]: ...
+    ) -> Forward | Refusal | Awaitable[Forward | Refusal]: ...
 
     def admit(
         self,
@@ -268,12 +279,15 @@ def _web_searches(body: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-def cap_web_search(body: dict[str, Any]) -> None:
-    """Cap every web search tool's max_uses in place."""
+def cap_web_search(body: dict[str, Any]) -> bool:
+    """Cap every web search tool's max_uses in place; True if any changed."""
+    changed = False
     for tool in _web_searches(body):
-        tool["max_uses"] = min(
-            tool.get("max_uses", WEB_SEARCH_MAX_USES), WEB_SEARCH_MAX_USES
-        )
+        uses = min(tool.get("max_uses", WEB_SEARCH_MAX_USES), WEB_SEARCH_MAX_USES)
+        if "max_uses" not in tool or tool["max_uses"] != uses:
+            tool["max_uses"] = uses
+            changed = True
+    return changed
 
 
 class BudgetHooks:
@@ -286,14 +300,13 @@ class BudgetHooks:
 
     def before_forward(
         self, call_id: int, review_id: str, endpoint: str, body: dict[str, Any]
-    ) -> dict[str, Any] | Refusal:
+    ) -> Forward | Refusal:
         if endpoint != MESSAGES:
-            return body  # count_tokens is free
+            return Forward(body)  # count_tokens is free
         reason = unbounded(body)
         if reason:
             return Refusal(400, "invalid_request_error", f"Columba: {reason}")
-        cap_web_search(body)
-        return body
+        return Forward(body, rewritten=cap_web_search(body))
 
     def admit(
         self,
@@ -340,7 +353,10 @@ class Outcome:
 
 
 _NOTHING = Outcome(False, None, None)
+# The longest SSE line or event data the parser reads; longer is malformed.
 _MAX_PENDING = 16 * 1024 * 1024
+# The largest JSON answer the parser buffers; larger is unreadable.
+_MAX_JSON = 64 * 1024 * 1024
 _PIECE = 1024 * 1024
 
 
@@ -348,44 +364,63 @@ class SseUsage:
     """Reads model and usage from an SSE stream fed in arbitrary chunks.
 
     Usage is cumulative: each update's valid counters win, nested objects
-    merge by field, and a malformed counter never erases a known one. A
-    stream is complete only with message_stop, no error event, nothing
-    malformed, and input and output counts.
+    merge by field, iterations by position, and a malformed counter never
+    erases a known one. A usage object counts as soon as its event is
+    complete. A malformed event (bad JSON, bad counters, a line or data over
+    the limit) marks the call incomplete and parsing resumes at the next
+    event, so the outcome never depends on where chunks are cut. Complete
+    only with message_stop, no error event, nothing malformed, and input and
+    output counts.
     """
 
     _WANTED = frozenset({"message_start", "message_delta", "message_stop", "error"})
 
     def __init__(self) -> None:
         self._buf = bytearray()
+        self._discarding = False  # dropping the rest of an over-long line
+        self._skip_event = False  # the current event had an over-long part
         self._event: str | None = None
         self._data: list[bytes] = []
+        self._data_size = 0
         self._model: str | None = None
         self._usage: dict[str, Any] = {}
         self._started = False
         self._stopped = False
         self._errored = False
         self._malformed = False
-        self._broken = False
 
     def feed(self, chunk: bytes) -> None:
-        if self._broken:
-            return
+        if self._discarding:
+            newline = chunk.find(b"\n")
+            if newline < 0:
+                return
+            chunk = chunk[newline + 1 :]
+            self._discarding = False
         self._buf += chunk
         begin = 0
         while (end := self._buf.find(b"\n", begin)) >= 0:
             line = bytes(self._buf[begin:end])
             begin = end + 1
-            self._line(line[:-1] if line.endswith(b"\r") else line)
+            if len(line) > _MAX_PENDING:
+                self._overlong()
+            else:
+                self._line(line[:-1] if line.endswith(b"\r") else line)
         del self._buf[:begin]
         if len(self._buf) > _MAX_PENDING:
-            self._broken = True
             self._buf.clear()
+            self._discarding = True
+            self._overlong()
+
+    def _overlong(self) -> None:
+        self._malformed = True
+        self._skip_event = True
+        self._data, self._data_size = [], 0
 
     def _line(self, line: bytes) -> None:
         if not line:
             self._dispatch()
             return
-        if line.startswith(b":"):
+        if self._skip_event or line.startswith(b":"):
             return
         name, _, value = line.partition(b":")
         if value.startswith(b" "):
@@ -394,31 +429,34 @@ class SseUsage:
             self._event = value.decode("utf-8", "replace")
         elif name == b"data" and (self._event is None or self._event in self._WANTED):
             self._data.append(value)
+            self._data_size += len(value)
+            if self._data_size > _MAX_PENDING:
+                self._overlong()
 
     def _merge(self, usage: Any) -> None:
         clean, malformed = clean_usage(usage)
         self._usage = merge_usage(self._usage, clean)
-        # parsing goes on: a later valid counter still counts
         self._malformed |= malformed
 
     def _dispatch(self) -> None:
-        event, data = self._event, self._data
-        self._event, self._data = None, []
-        if not data:
+        event, data, skip = self._event, self._data, self._skip_event
+        self._event, self._data, self._data_size = None, [], 0
+        self._skip_event = False
+        if skip or not data:
             return
         try:
             payload = json.loads(b"\n".join(data))
-        except ValueError:
+        except (ValueError, RecursionError):
             payload = None
         if not isinstance(payload, dict):
             if event in self._WANTED:
-                self._broken = True
+                self._malformed = True
             return
         kind = event or payload.get("type")
         if kind == "message_start":
             message = payload.get("message")
             if not isinstance(message, dict):
-                self._broken = True
+                self._malformed = True
                 return
             self._started = True
             model = message.get("model")
@@ -437,165 +475,50 @@ class SseUsage:
             self._started
             and self._stopped
             and not self._errored
-            and not self._broken
             and not self._malformed
             and has_totals(self._usage)
         )
         return Outcome(complete, self._model, self._usage or None)
 
 
-_STRUCTURAL = re.compile(rb'["{}\[\],:]')
-_STRING_STOP = re.compile(rb'["\\]')
-_WHITESPACE = b" \t\r\n"
-
-
-class _TopLevelMembers:
-    """Pulls the chosen members of a top-level JSON object out of a stream of
-    chunks. Only those members' bytes are kept; everything else is scanned
-    and dropped, so an answer of any size reads in constant memory."""
-
-    MAX_MEMBER = 1024 * 1024
-    MAX_KEY = 256
-
-    def __init__(self, wanted: frozenset[str]) -> None:
-        self._wanted = wanted
-        self.members: dict[str, bytes] = {}
-        self.closed = False
-        self.failed = False
-        self._depth = 0
-        self._in_string = False
-        self._escaped = False
-        self._expect_key = False
-        self._key: bytearray | None = None  # the member name being read
-        self._name: str | None = None  # the current member's name
-        self._value: bytearray | None = None  # a wanted value being read
-
-    def feed(self, data: bytes) -> None:
-        if self.closed or self.failed:
-            return
-        i, n = 0, len(data)
-        key_from = 0 if self._key is not None else -1
-        value_from = 0 if self._value is not None else -1
-        while i < n:
-            if self._in_string:
-                if self._escaped:
-                    self._escaped = False
-                    i += 1
-                    continue
-                found = _STRING_STOP.search(data, i)
-                if found is None:
-                    break
-                j = found.start()
-                i = j + 1
-                if data[j] == 0x5C:  # a backslash escapes the next byte
-                    self._escaped = True
-                    continue
-                self._in_string = False
-                if self._key is not None:
-                    self._key += data[key_from:j]
-                    self._name = self._decode_key(bytes(self._key))
-                    self._key, key_from = None, -1
-                    self._expect_key = False
-                continue
-            if self._depth == 0:
-                while i < n and data[i] in _WHITESPACE:
-                    i += 1
-                if i == n:
-                    break
-                if data[i] != 0x7B:  # the answer must be one object
-                    self.failed = True
-                    return
-                self._depth, self._expect_key = 1, True
-                i += 1
-                continue
-            found = _STRUCTURAL.search(data, i)
-            if found is None:
-                break
-            j = found.start()
-            c = data[j]
-            i = j + 1
-            if c == 0x22:  # "
-                self._in_string = True
-                if self._depth == 1 and self._expect_key:
-                    self._key, key_from = bytearray(), i
-            elif c in (0x7B, 0x5B):  # { [
-                self._depth += 1
-            elif c in (0x7D, 0x5D):  # } ]
-                self._depth -= 1
-                if self._depth == 0:
-                    if self._value is not None:
-                        self._end_value(data[value_from:j])
-                    self.closed = True
-                    return
-            elif c == 0x3A and self._depth == 1:  # :
-                if self._name in self._wanted and self._value is None:
-                    self._value, value_from = bytearray(), i
-            elif c == 0x2C and self._depth == 1:  # ,
-                if self._value is not None:
-                    self._end_value(data[value_from:j])
-                    value_from = -1
-                self._expect_key, self._name = True, None
-        if self._key is not None:
-            self._key += data[key_from:n]
-            del self._key[self.MAX_KEY :]
-        if self._value is not None:
-            self._value += data[value_from:n]
-            if len(self._value) > self.MAX_MEMBER:
-                self.failed = True
-
-    def _decode_key(self, raw: bytes) -> str | None:
-        try:
-            name = json.loads(b'"' + raw + b'"')
-        except ValueError:
-            return None
-        return name if isinstance(name, str) else None
-
-    def _end_value(self, tail: bytes) -> None:
-        assert self._value is not None and self._name is not None
-        raw = bytes(self._value) + tail
-        self._value = None
-        if len(raw) > self.MAX_MEMBER:
-            self.failed = True
-            return
-        self.members[self._name] = raw.strip()
-
-
-def _json_value(raw: bytes | None) -> Any:
-    if raw is None:
-        return None
-    try:
-        return json.loads(raw)
-    except ValueError:
-        return None
-
-
 class JsonUsage:
-    """Reads model and usage from a JSON answer without keeping it whole."""
+    """Reads model and usage from a JSON answer: its copy is buffered up to
+    _MAX_JSON (the client still gets the bytes as they arrive) and parsed
+    whole at the end. Malformed, cut or over the cap: nothing is read."""
 
     def __init__(self) -> None:
-        self._scan = _TopLevelMembers(frozenset({"type", "model", "usage"}))
+        self._buf = bytearray()
+        self._over = False
 
     def feed(self, chunk: bytes) -> None:
-        self._scan.feed(chunk)
+        if self._over:
+            return
+        if len(self._buf) + len(chunk) > _MAX_JSON:
+            self._over = True
+            self._buf = bytearray()
+            return
+        self._buf += chunk
 
     def outcome(self) -> Outcome:
-        members = self._scan.members
-        model = _json_value(members.get("model"))
+        if self._over:
+            return _NOTHING
+        try:
+            data = json.loads(self._buf)
+        except (ValueError, RecursionError):
+            return _NOTHING
+        if not isinstance(data, dict):
+            return _NOTHING
+        model = data.get("model")
         model = model if isinstance(model, str) else None
-        usage, malformed = clean_usage(_json_value(members.get("usage")))
-        complete = (
-            self._scan.closed
-            and not self._scan.failed
-            and _json_value(members.get("type")) == "message"
-            and not malformed
-            and has_totals(usage)
-        )
+        usage, malformed = clean_usage(data.get("usage"))
+        complete = data.get("type") == "message" and not malformed and has_totals(usage)
         return Outcome(complete, model, usage or None)
 
 
 class _Decoder:
     """Decodes the parser's copy of an answer the upstream compressed anyway;
-    the client still gets the bytes as sent. Unknown codings fail."""
+    the client still gets the bytes as sent. gzip may have several members;
+    bytes after a deflate stream, a cut stream or an unknown coding fail."""
 
     _WBITS = {
         "gzip": 16 + zlib.MAX_WBITS,
@@ -610,11 +533,12 @@ class _Decoder:
             if c.strip() and c.strip().lower() != "identity"
         ]
         self.failed = len(codings) > 1 or any(c not in self._WBITS for c in codings)
-        self._z = (
-            zlib.decompressobj(self._WBITS[codings[0]])
-            if codings and not self.failed
-            else None
-        )
+        self._coding = codings[0] if codings and not self.failed else None
+        self._z = self._member() if self._coding else None
+
+    def _member(self) -> Any:
+        assert self._coding is not None
+        return zlib.decompressobj(self._WBITS[self._coding])
 
     def decode(self, data: bytes) -> Iterator[bytes]:
         if self.failed:
@@ -623,13 +547,20 @@ class _Decoder:
             yield data
             return
         try:
-            piece = self._z.decompress(data, _PIECE)
-            while True:
-                if piece:
-                    yield piece
-                if not self._z.unconsumed_tail:
-                    break
-                piece = self._z.decompress(self._z.unconsumed_tail, _PIECE)
+            while data:
+                if self._z.eof:
+                    if self._coding == "deflate":
+                        self.failed = True  # bytes after the stream
+                        return
+                    self._z = self._member()  # the next gzip member
+                piece = self._z.decompress(data, _PIECE)
+                while True:
+                    if piece:
+                        yield piece
+                    if not self._z.unconsumed_tail:
+                        break
+                    piece = self._z.decompress(self._z.unconsumed_tail, _PIECE)
+                data = self._z.unused_data if self._z.eof else b""
         except zlib.error:
             self.failed = True
 
@@ -864,16 +795,22 @@ class Proxy:
     async def on_startup(self, app: web.Application) -> None:
         if self._db_lock is not None:
             self._db_lock.acquire()
-        recovered = self.ledger.recover_pending()
-        if recovered:
-            log.warning(
-                "%d call(s) left pending by a crash are now incomplete", recovered
+        try:
+            recovered = self.ledger.recover_pending()
+            if recovered:
+                log.warning(
+                    "%d call(s) left pending by a crash are now incomplete",
+                    recovered,
+                )
+            self._session = aiohttp.ClientSession(
+                auto_decompress=False,
+                timeout=self._timeout,
+                cookie_jar=aiohttp.DummyCookieJar(),
             )
-        self._session = aiohttp.ClientSession(
-            auto_decompress=False,
-            timeout=self._timeout,
-            cookie_jar=aiohttp.DummyCookieJar(),
-        )
+        except BaseException:
+            if self._db_lock is not None:
+                self._db_lock.release()
+            raise
 
     async def on_cleanup(self, app: web.Application) -> None:
         if self._session is not None:
@@ -962,18 +899,21 @@ class Proxy:
             )
             if isinstance(result, Refusal):
                 return result, b""
-            if result == pristine:
-                data = raw
-            else:
+            if not isinstance(result, Forward):
+                raise TypeError("before_forward must return Forward or Refusal")
+            if result.rewritten:
                 log.info("call %d: request body rewritten by the proxy", call.id)
-                data = json.dumps(result, separators=(",", ":")).encode()
+                data = json.dumps(
+                    result.body, separators=(",", ":"), allow_nan=False
+                ).encode()
+                sent = json.loads(data)  # what the API will read
+            else:
+                data, sent = raw, pristine
             # the token may have expired, been revoked or replaced meanwhile
             current = self.tokens.lookup(token)
             if current is None or current.review_id != call.review_id:
                 return STALE_TOKEN, b""
-            verdict = self.hooks.admit(
-                call.id, current, call.endpoint, result, len(data)
-            )
+            verdict = self.hooks.admit(call.id, current, call.endpoint, sent, len(data))
             if inspect.isawaitable(verdict):
                 verdict = await verdict
                 if self.tokens.lookup(token) is None:
@@ -1045,12 +985,12 @@ class Proxy:
             if upstream is not None:
                 upstream.close()
             log.warning("call %d: relay broke (%s)", call.id, type(e).__name__)
+            timeout = isinstance(e, asyncio.TimeoutError)
+            failure = 504 if timeout else 502
+            self._finish(
+                call, status, request_id, reader, relayed=False, failure=failure
+            )
             if response is None or not response.prepared:
-                timeout = isinstance(e, asyncio.TimeoutError)
-                failure = 504 if timeout else 502
-                self._finish(
-                    call, status, request_id, reader, relayed=False, failure=failure
-                )
                 return api_error(
                     failure,
                     "api_error",
@@ -1058,7 +998,6 @@ class Proxy:
                     if timeout
                     else "Columba: relay failed",
                 )
-            self._finish(call, status, request_id, reader, relayed=False)
             # end the client's response unfinished, so it sees a broken stream
             if request.transport is not None:
                 request.transport.close()
@@ -1079,8 +1018,8 @@ class Proxy:
         failure: int | None = None,
     ) -> None:
         """Settle a forwarded call. `status` is the upstream's (None when no
-        answer came); `failure` the status the client got instead."""
-        recorded = status if status is not None else failure
+        answer came); `failure` the relay's own failure, recorded instead."""
+        recorded = failure if failure is not None else status
         if call.endpoint == COUNT_TOKENS:
             # free, answered or not
             self._settle(call, "settled", recorded, request_id, Usage(), 0.0)
@@ -1094,10 +1033,10 @@ class Proxy:
         usage, cost, readable = Usage(), 0.0, True
         if evidence:
             try:
-                usage = Usage.from_api(evidence)
                 # price by the response's model; without one, as an unknown
                 # model (the request's model is the client's word)
-                cost = cost_usd(outcome.model, evidence, self._prices)
+                usage, cost, dropped = measure(outcome.model, evidence, self._prices)
+                readable = not dropped
             except ValueError:
                 usage, cost, readable = Usage(), 0.0, False
         ok = relayed and readable and outcome.complete and status is not None
