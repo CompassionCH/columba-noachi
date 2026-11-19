@@ -572,3 +572,226 @@ def test_dispatch_accepts_the_named_admission_decisions(state, cfg, tmp_path):
         assert result.waits == [(gated, JobState.WAITING_OK, "needs approval")]
     finally:
         scheduler.close()
+
+
+def test_unresolved_claim_cannot_lose_its_only_slot_through_set_state(
+    state, cfg, tmp_path
+):
+    store = Queue(state)
+    size = triage([], cfg)
+    held = store.enqueue(HEAD, size)
+    waiting = store.enqueue(replace(HEAD, number=13), size)
+    scheduler = Scheduler(
+        tmp_path / "state.sqlite3",
+        replace(cfg, state_dir=tmp_path, concurrency=1),
+        approval=lambda job: True,
+        month_position=month_position,
+        decide=decide,
+        start=lambda job, should_stop: settled(
+            job, tmp_path, cleanup=("proxy_token_not_revoked",)
+        ),
+    )
+    try:
+        assert [job.id for job in scheduler.tick().claimed] == [held.id]
+        eventually(
+            lambda: load_job(state, held.id),
+            lambda job: job.reason == "cleanup unresolved",
+        )
+        assert not store.set_state(held.id, JobState.PAUSED, expect=JobState.RUNNING)
+        assert not scheduler.tick().claimed
+        assert store.positions() == {waiting.id: 1}
+        assert load_job(state, held.id).budget_usd == 2
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("replacement_verified", [True, False])
+def test_same_head_new_base_uses_only_the_new_revision_at_dispatch(
+    state, cfg, tmp_path, schedulers, replacement_verified
+):
+    store = Queue(state)
+
+    def size(lines):
+        return triage(
+            [
+                {
+                    "filename": "site/a.py",
+                    "status": "modified",
+                    "additions": lines,
+                    "deletions": 0,
+                }
+            ],
+            cfg,
+        )
+
+    old = store.enqueue(HEAD, size(1))
+    updated = replace(HEAD, base_sha="c" * 40)
+    failure = TriageIncomplete("incomplete new base")
+    new_triage = size(1000) if replacement_verified else failure
+    store.enqueue(updated, new_triage)
+    observed = []
+
+    def start(job, should_stop):
+        observed.append(job)
+        return settled(job, tmp_path)
+
+    scheduler = schedulers(start)
+    scheduler.tick()
+    scheduler.close()
+    current = load_job(state, old.id)
+    assert current.base_sha == updated.base_sha
+    if replacement_verified:
+        assert len(observed) == 1
+        assert (observed[0].base_sha, observed[0].changed_lines) == (
+            updated.base_sha,
+            1000,
+        )
+        assert observed[0].estimate_usd == 2.50
+    else:
+        assert observed == []
+        assert (
+            current.state,
+            current.reason,
+            current.estimate_usd,
+            current.triage,
+        ) == (
+            JobState.FAILED,
+            failure.reason,
+            0,
+            {},
+        )
+
+
+@pytest.mark.parametrize("spent", [False, True])
+@pytest.mark.parametrize("recover", [False, True])
+def test_force_push_back_reactivates_a_running_head_after_cleanup(
+    state, cfg, tmp_path, schedulers, monkeypatch, token_latch, spent, recover
+):
+    store = Queue(state)
+    size = triage([], cfg)
+    first = store.enqueue(HEAD, size)
+    second_head = replace(HEAD, head_sha="c" * 40)
+    superseded = Event()
+    acknowledged = Event()
+    cleanup_finished = Event()
+
+    def start(job, should_stop):
+        assert superseded.wait(5)
+        assert should_stop() == f"superseded:{second_head.head_sha}"
+        acknowledged.set()
+        assert cleanup_finished.wait(5)
+        return settled(
+            job,
+            tmp_path,
+            outcome="stopped",
+            cleanup=("container_state_unknown",) if recover else (),
+        )
+
+    scheduler = schedulers(start)
+    try:
+        claim = scheduler.tick().claimed[0]
+        if spent:
+            Ledger(state).start_call(claim.review_id, "messages")
+        second = store.enqueue(second_head, size)
+        superseded.set()
+        assert acknowledged.wait(5)
+        store.enqueue(HEAD, size)
+        assert load_job(state, first.id).state == JobState.RUNNING
+    finally:
+        superseded.set()
+        cleanup_finished.set()
+        scheduler.close()
+
+    if recover:
+        monkeypatch.setattr(launcher, "Docker", RecoveryDocker)
+        schedulers(lambda *_: pytest.fail("no worker during recovery")).recover()
+    result = load_job(state, first.id)
+    assert load_job(state, second.id).state == JobState.SUPERSEDED
+    if spent:
+        assert (result.state, result.review_id, result.budget_usd) == (
+            JobState.PAUSED,
+            claim.review_id,
+            claim.budget_usd,
+        )
+    else:
+        assert (result.state, result.review_id, result.budget_usd) == (
+            JobState.QUEUED,
+            None,
+            None,
+        )
+
+
+def test_reactivation_during_approval_requires_a_new_approval_read(
+    state, cfg, tmp_path, schedulers
+):
+    store = Queue(state)
+    size = triage([], cfg)
+    original = store.enqueue(HEAD, size)
+    other = replace(HEAD, head_sha="c" * 40)
+    approvals = []
+
+    def approval(job):
+        approvals.append(job.enqueued_at)
+        if len(approvals) == 1:
+            store.enqueue(other, size)
+            store.enqueue(HEAD, size)
+        return True
+
+    scheduler = schedulers(
+        lambda job, should_stop: settled(job, tmp_path), approval=approval
+    )
+    assert not scheduler.tick().claimed
+    assert [job.id for job in scheduler.tick().claimed] == [original.id]
+    assert len(approvals) == 2 and approvals[0] != approvals[1]
+
+
+def test_closure_poll_filters_out_historical_triage_in_sql(state, cfg):
+    store = Queue(state)
+    size = triage([], cfg)
+    for number in range(40):
+        old = store.enqueue(replace(HEAD, number=number), size)
+        store.set_state(old.id, JobState.DONE)
+    open_job = store.enqueue(replace(HEAD, number=50), size)
+    closed_job = store.enqueue(replace(HEAD, number=51), size)
+
+    # Observe the rows returned by SQLite before application-level filtering.
+    results = []
+    row_factory = state.db.row_factory
+
+    def count_rows(cursor, row):
+        results.append(row)
+        return row_factory(cursor, row)
+
+    state.db.row_factory = count_rows
+    try:
+        store.cancel_closed({open_job.pr}, HEAD.repo)
+    finally:
+        state.db.row_factory = row_factory
+    assert len(results) == 2
+    assert load_job(state, open_job.id).state == JobState.QUEUED
+    assert load_job(state, closed_job.id).state == JobState.CANCELLED
+
+
+def test_worker_stop_callback_can_read_from_a_separate_thread(
+    state, cfg, tmp_path, schedulers
+):
+    store = Queue(state)
+    initial = store.enqueue(HEAD, triage([], cfg))
+    allow_read = Event()
+    observed = []
+
+    def start(job, should_stop):
+        assert allow_read.wait(5)
+        with ThreadPoolExecutor(1) as reader:
+            observed.append(reader.submit(should_stop).result(5))
+        return settled(job, tmp_path)
+
+    scheduler = schedulers(start)
+    try:
+        scheduler.tick()
+        store.cancel_closed(set(), HEAD.repo)
+    finally:
+        allow_read.set()
+        scheduler.close()
+    assert observed == ["cancelled:PR closed"]
+    assert load_job(state, initial.id).state == JobState.CANCELLED

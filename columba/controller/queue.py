@@ -10,7 +10,7 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -40,6 +40,7 @@ _DISPATCHABLE = frozenset({JobState.QUEUED, *_WAIT_STATES.values()})
 _UNRESOLVED = frozenset(
     {"container_not_removed", "container_state_unknown", "proxy_token_not_revoked"}
 )
+_INCOMPLETE_REASON = "incomplete_reason"
 
 
 def _stamp(now: datetime | None = None) -> str:
@@ -88,16 +89,7 @@ class Queue:
             else:
                 job = Job.from_row(row)
                 job_id = job.id
-                if not incomplete and job.state in {
-                    JobState.SUPERSEDED,
-                    JobState.CANCELLED,
-                }:
-                    if self._has_spent(job):
-                        self._set_state(
-                            job, JobState.PAUSED, "interrupted after spending"
-                        )
-                    else:
-                        self._requeue(job)
+                self._enqueue_existing(job, head, triage)
             for other in self._unfinished(head.repo, head.number):
                 if other.id != job_id:
                     self._stop(other, JobState.SUPERSEDED, head.head_sha)
@@ -105,6 +97,52 @@ class Queue:
             job = load_job(self.state, job_id)
             assert job is not None
             return job
+
+    def _enqueue_existing(
+        self, job: Job, head: PullHead, triage: Triage | TriageIncomplete
+    ) -> None:
+        if job.state in {JobState.DONE, JobState.FAILED}:
+            return
+        incomplete = isinstance(triage, TriageIncomplete)
+        ended = job.state in {JobState.SUPERSEDED, JobState.CANCELLED}
+        if ended and incomplete:
+            return
+        new_base = head.base_sha != job.base_sha
+        fields = {}
+        if new_base or incomplete or not job.triage or _INCOMPLETE_REASON in job.triage:
+            if incomplete:
+                data = (
+                    {_INCOMPLETE_REASON: triage.reason}
+                    if job.state == JobState.RUNNING
+                    else {}
+                )
+                fields.update(
+                    estimate_usd=0, changed_lines=0, triage_json=json.dumps(data)
+                )
+            else:
+                fields.update(
+                    estimate_usd=float(round(triage.estimate_usd, 6)),
+                    changed_lines=triage.changed_lines,
+                    triage_json=json.dumps(triage.to_json()),
+                )
+            fields["base_sha"] = head.base_sha
+
+        if job.state == JobState.RUNNING:
+            if new_base or job.stop_reason is not None:
+                # A self-reference marks the desired head while the old claim
+                # still owns its slot. Keep its original stop request latched.
+                self._set_state(
+                    job,
+                    JobState.RUNNING,
+                    job.reason,
+                    superseded_by=job.head_sha,
+                    stop_reason=job.stop_reason or f"superseded:{job.head_sha}",
+                    **fields,
+                )
+        elif incomplete:
+            self._set_state(job, JobState.FAILED, triage.reason, **fields)
+        elif ended or fields:
+            self._reactivate(job, **fields)
 
     def positions(self) -> dict[int, int]:
         return {
@@ -126,6 +164,8 @@ class Queue:
             job = load_job(self.state, job_id)
             if job is None or job.state not in UNFINISHED_STATES:
                 return False
+            if job.state == JobState.RUNNING and job.review_id is not None:
+                return False
             if expect is not None and job.state != expect:
                 return False
             self._set_state(job, state, reason)
@@ -145,18 +185,21 @@ class Queue:
         return row[0] if row is not None else None
 
     def _unfinished(self, repo: str, pr: int | None = None) -> Iterator[Job]:
-        rows = self.state.db.execute(
-            "SELECT * FROM jobs WHERE repo = ? AND (? IS NULL OR pr = ?)",
-            (repo, pr, pr),
-        ).fetchall()
+        states = tuple(UNFINISHED_STATES)
+        marks = ",".join("?" * len(states))
+        query = f"SELECT * FROM jobs WHERE repo = ? AND state IN ({marks})"
+        params = (repo, *states)
+        if pr is not None:
+            query += " AND pr = ?"
+            params += (pr,)
+        rows = self.state.db.execute(query, params).fetchall()
         for row in rows:
-            if row["state"] in UNFINISHED_STATES:
-                yield Job.from_row(row)
+            yield Job.from_row(row)
 
     def _stop(self, job: Job, state: JobState, detail: str) -> None:
         if job.state == JobState.RUNNING:
             self.state.db.execute(
-                "UPDATE jobs SET stop_reason = ? WHERE id = ?",
+                "UPDATE jobs SET stop_reason = ?, superseded_by = NULL WHERE id = ?",
                 (f"{state}:{detail}", job.id),
             )
         elif state == JobState.SUPERSEDED:
@@ -175,20 +218,52 @@ class Queue:
     def _finish_stop(self, job: Job, warning: str | None = None) -> bool:
         if job.stop_reason is None:
             return False
+        incomplete = job.triage.get(_INCOMPLETE_REASON)
+        if job.superseded_by == job.head_sha:
+            if incomplete is not None:
+                self._set_state(
+                    job,
+                    JobState.FAILED,
+                    _with_warning(incomplete, warning),
+                    triage_json="{}",
+                )
+            else:
+                self._reactivate(job, warning)
+            return True
         kind, detail = job.stop_reason.split(":", 1)
         state = JobState(kind)
         reason = "newer head" if state == JobState.SUPERSEDED else detail
+        fields = {"triage_json": "{}"} if incomplete is not None else {}
         self._set_state(
             job,
             state,
             _with_warning(reason, warning),
             superseded_by=detail if state == JobState.SUPERSEDED else None,
+            **fields,
         )
         return True
 
-    def _requeue(self, job: Job) -> None:
+    def _reactivate(self, job: Job, warning: str | None = None, **fields) -> None:
+        # Even a push away and back during one approval read invalidates it.
+        previous = datetime.fromisoformat(job.enqueued_at)
+        fields["enqueued_at"] = _stamp(
+            max(datetime.now(UTC), previous + timedelta(microseconds=1))
+        )
+        if self._has_spent(job):
+            reason = _with_warning("interrupted after spending", warning)
+            self._set_state(job, JobState.PAUSED, reason, **fields)
+        else:
+            self._requeue(job, warning, **fields)
+
+    def _requeue(self, job: Job, reason: str | None = None, **fields) -> None:
         self._set_state(
-            job, JobState.QUEUED, review_id=None, budget_usd=None, started_at=None
+            job,
+            JobState.QUEUED,
+            reason,
+            review_id=None,
+            budget_usd=None,
+            started_at=None,
+            **fields,
         )
 
     def _current_claim(self, claim: Job) -> Job | None:
@@ -211,6 +286,8 @@ class Queue:
         **fields: str | float | None,
     ) -> None:
         """The transition writer. Its caller holds the write transaction."""
+        if state == JobState.RUNNING and superseded_by is None:
+            superseded_by = job.superseded_by
         if state != JobState.RUNNING:
             fields["stop_reason"] = None
         fields.update(
@@ -411,7 +488,7 @@ class Scheduler:
             with closing(state.db):
                 queue = Queue(state)
                 try:
-                    result = self.start(job, lambda: queue.stop_requested(job.id))
+                    result = self.start(job, lambda: self._read_stop(job.id))
                 except Exception:
                     log.error("review worker failed for job %d", job.id)
                     result = None
@@ -419,6 +496,11 @@ class Scheduler:
         finally:
             with self._guard:
                 self._workers.pop(job.review_id, None)
+
+    def _read_stop(self, job_id: int) -> str | None:
+        state = State(self.state_path)
+        with closing(state.db):
+            return Queue(state).stop_requested(job_id)
 
     def _finish(
         self,
