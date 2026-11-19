@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-reduced-motion: no-preference)" srcset="docs/brand/readme-banner.svg#return-flight">
+  <img src="docs/brand/readme-banner.svg" alt="A white dove carries a forked sprig over a blue river that splits and rejoins.">
+</picture>
+
 # Columba Noachi
 
 _Noah's dove: sent out over the water, it comes back with something useful._

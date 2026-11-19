@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="294" viewBox="0 0 1200 294" role="img" aria-labelledby="title desc">
+  <title id="title">Columba Noachi — the return</title>
+  <desc id="desc">Noah’s white dove carries a forked sprig over a winding blue river. A fine line forks above the water and rejoins the course.</desc>
+  <style>
+    svg {
+      --sky: #F6F9FF;
+      --horizon: #D9E8FF;
+      --far: #CADDF9;
+      --shoal: #96B9ED;
+      --halo-line: #8DACD8;
+      --reflection: #EBF4FF;
+      --course: #456DA9;
+      --point: #2453BA;
+    }
+    @media (prefers-color-scheme: dark) {
+      svg {
+        --sky: #101D35;
+        --horizon: #213D64;
+        --far: #294C78;
+        --shoal: #3E6798;
+        --halo-line: #6482AB;
+        --reflection: #8CB1DE;
+        --course: #96B7E7;
+        --point: #C4DCFF;
+      }
+    }
+    .traveller { opacity: 0; }
+    @media (prefers-reduced-motion: no-preference) {
+      #return-flight:target .traveller { animation: return 8s linear infinite; }
+      #return-flight:target .flight { transform-box: fill-box; transform-origin: 55% 55%; animation: lift 8s ease-in-out infinite; }
+    }
+    @keyframes return {
+      0%, 10% { opacity: 0; stroke-dashoffset: 0; }
+      17% { opacity: .85; }
+      58% { opacity: .85; }
+      67%, 100% { opacity: 0; stroke-dashoffset: -1; }
+    }
+    @keyframes lift {
+      0%, 38%, 90%, 100% { transform: translate(0, 0) rotate(0deg); }
+      64% { transform: translate(3px, -5px) rotate(-1.4deg); }
+    }
+  </style>
+  <defs>
+    <clipPath id="frame"><rect width="1200" height="294" rx="12"/></clipPath>
+    <linearGradient id="sky" x2=".9" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="var(--sky)"/><stop offset="1" stop-color="var(--horizon)"/>
+    </linearGradient>
+    <path id="journey" pathLength="1" d="M92 81C153 79 186 90 230 108C265 122 291 129 322 129C394 129 410 60 478 60C540 60 548 120 609 120C665 120 691 87 740 84"/>
+  </defs>
+  <g id="return-flight" clip-path="url(#frame)">
+    <rect width="1200" height="294" fill="url(#sky)"/>
+    <circle cx="867" cy="123" r="115" fill="#EBF1FF"/>
+    <path d="M741 147A128 128 0 0 1 851 -4M919 6A128 128 0 0 1 975 53" fill="none" stroke="var(--halo-line)" stroke-width="1.2"/>
+    <!-- The banks go under the disc and the returning dove. -->
+    <path d="M-16 88C94 60 178 116 260 147C347 180 414 173 489 148C578 118 631 122 710 165C777 201 831 222 900 225C1015 231 1104 171 1216 158V305H-16Z" fill="var(--far)"/>
+    <path d="M-16 110C85 78 160 120 251 158C339 195 415 197 509 159C578 131 631 138 706 175C783 213 837 232 923 234C1037 237 1116 191 1216 181V305H-16Z" fill="var(--shoal)"/>
+    <g fill="var(--reflection)">
+      <path d="M332 186C383 191 431 186 475 172C434 189 378 194 332 186ZM375 194C413 193 440 188 461 182C436 191 406 196 375 194Z"/>
+      <path d="M539 152C573 139 599 140 626 146C595 143 569 144 539 152ZM566 153C586 148 609 150 620 153C604 151 585 151 566 153Z"/>
+      <path d="M1006 221C1065 207 1104 187 1163 176C1117 187 1083 204 1048 214Z"/>
+    </g>
+    <path d="M-16 163C58 152 112 118 162 105C192 97 220 100 246 112C226 108 210 110 196 116C241 115 273 132 311 159C359 192 397 205 442 211C541 226 603 177 678 185C766 194 815 240 924 246C1038 253 1140 204 1216 199V305H-16Z" fill="#1B74F7"/>
+    <path d="M-16 185C62 168 111 136 157 122C178 116 198 114 214 116C193 121 179 131 174 141C224 129 274 153 322 189C359 215 390 229 427 236C518 257 580 236 648 215C726 191 775 227 852 252C970 291 1105 247 1216 222V305H-16Z" fill="#142F59"/>
+    <path d="M-16 209C61 189 104 156 151 139C127 155 102 172 80 181C123 167 158 151 191 152C272 152 323 224 392 249C485 286 564 267 645 241C726 215 775 248 850 272C969 310 1095 275 1216 246V305H-16Z" fill="#101F3E"/>
+    <!-- Cut lines follow the two bends of the near bank. -->
+    <g fill="none" stroke-linecap="round">
+      <path d="M-9 194C54 178 105 145 160 126M189 145C230 140 272 166 305 190" stroke="#85B9FF" stroke-width="1.6"/>
+      <path d="M-9 225C70 208 119 166 182 168C244 170 274 194 315 222M-9 234C65 220 115 179 168 177C195 175 215 179 240 187M-8 244C52 232 93 206 131 193" stroke="#466D9F" stroke-width="1.1"/>
+      <path d="M366 234C437 268 514 273 587 251M388 249C447 274 501 279 549 269" stroke="#A2C6FF" stroke-width="1.25"/>
+      <path d="M676 225C735 212 775 241 838 261M701 230C746 226 782 251 811 261" stroke="#74A4EC" stroke-width="1.25"/>
+      <path d="M1037 249C1108 240 1157 221 1212 215M1097 250C1141 240 1177 229 1212 226" stroke="#84AFF1" stroke-width="1.35"/>
+    </g>
+    <!-- The fork and its return form one continuous route. -->
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M322 129C384 129 414 109 459 105C524 99 552 123 609 120" stroke="var(--course)" stroke-width="1.5"/>
+      <use href="#journey" stroke="var(--course)" stroke-width="1.5"/>
+      <use href="#journey" class="traveller" stroke="var(--point)" stroke-width="3.7" stroke-dasharray=".028 1.12"/>
+    </g>
+    <g fill="var(--sky)" stroke="var(--course)" stroke-width="2">
+      <circle cx="322" cy="129" r="4"/>
+      <circle cx="478" cy="60" r="4"/>
+      <circle cx="609" cy="120" r="4"/>
+    </g>
+    <!-- Split fan, River blue wing, white fill, Classic bill, forked sprig. -->
+    <g transform="translate(748 15) scale(.93)">
+      <g class="flight">
+        <g id="dove">
+          <path fill="#101F3E" d="M205 116C195 112 188 104 178 99C166 93 155 96 146 104C138 111 135 116 129 118C124 99 117 81 110 67C102 52 92 40 77 33C83 49 83 61 77 75C64 61 48 51 32 47C41 64 37 77 38 94C38 121 52 145 73 161C88 172 104 179 119 182C115 190 109 196 101 201Q109 206 117 206Q129 201 136 192L129 207Q137 210 145 208Q152 203 157 194L155 205C167 202 176 193 177 181C178 167 171 156 174 142C176 131 185 124 198 121L205 119Q208 118 205 116Z"/>
+          <path fill="#FFFFFF" d="M193 117C181 112 176 106 166 105C154 103 147 115 139 121C132 127 126 129 121 117C110 84 102 64 88 47C92 64 88 80 80 91C67 77 55 66 43 58C49 75 45 92 51 110C59 137 77 154 99 166C112 172 125 175 133 174C129 186 121 194 112 200L116 201Q130 194 141 183L137 202L142 201Q154 191 160 181L160 197C169 188 168 179 165 164C161 144 171 125 193 119Z"/>
+          <path fill="#1B74F7" d="M45 63C49 85 45 103 58 124C71 146 91 158 113 165C126 170 135 173 142 179C135 163 122 152 105 143C85 133 74 120 66 102C59 85 53 72 45 63Z"/>
+          <path fill="#101F3E" d="M145 172C136 154 121 144 106 133C90 121 83 107 80 88C78 109 86 127 103 139C119 151 137 161 145 172Z"/>
+        </g>
+        <g id="olive" transform="translate(3 -11) rotate(0 194 127)">
+          <path fill="#101F3E" d="M181 136C195 126 208 113 216 96L219 95C215 108 210 117 204 124C212 122 218 118 223 115L225 117C218 123 208 127 200 129L184 139Z"/>
+          <path fill="#2453BA" d="M211 110C209 98 214 87 225 80C227 93 222 103 211 110ZM208 125C215 114 227 111 238 113C232 124 221 128 208 125Z"/>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>
