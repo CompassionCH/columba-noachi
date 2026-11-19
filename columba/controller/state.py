@@ -138,6 +138,13 @@ MIGRATIONS = [
     );
     ALTER TABLE proxy_tokens ADD COLUMN exhausted_at TEXT;
     """,
+    # 7: what a claimed job reserved (its whole token budget, story 1.5), a
+    # stop requested while it runs, and the full SHA that replaced it.
+    """
+    ALTER TABLE jobs ADD COLUMN budget_usd REAL;
+    ALTER TABLE jobs ADD COLUMN stop_reason TEXT;
+    ALTER TABLE jobs ADD COLUMN superseded_by TEXT;
+    """,
 ]
 
 
