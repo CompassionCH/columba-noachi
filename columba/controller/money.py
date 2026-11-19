@@ -389,21 +389,26 @@ def approval_is_current(github: GitHub, cfg: Config, job: Job) -> Approval | Non
 
 def record_approval(state: State, approval: Approval) -> bool:
     """Store the audit row of the approval a claim relied on. False if the
-    head already has one (the first is kept)."""
-    with state.db:
-        cursor = state.db.execute(
-            "INSERT OR IGNORE INTO approvals"
-            " (repo, pr, head_sha, approver, comment_id, approved_at)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                approval.repo,
-                approval.pr,
-                approval.head_sha,
-                approval.approver,
-                approval.comment_id,
-                approval.approved_at,
-            ),
-        )
+    head already has one (the first is kept). Inside the caller's transaction
+    (the claim's), the row commits or rolls back with it."""
+    insert = (
+        "INSERT OR IGNORE INTO approvals"
+        " (repo, pr, head_sha, approver, comment_id, approved_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)"
+    )
+    values = (
+        approval.repo,
+        approval.pr,
+        approval.head_sha,
+        approval.approver,
+        approval.comment_id,
+        approval.approved_at,
+    )
+    if state.db.in_transaction:
+        cursor = state.db.execute(insert, values)
+    else:
+        with state.db:
+            cursor = state.db.execute(insert, values)
     return cursor.rowcount == 1
 
 
@@ -726,7 +731,19 @@ class IssueAlertSink:
 
 def describe(conn: sqlite3.Connection, cfg: Config, now: datetime) -> list[str]:
     """`columba money`: the month's position, the alert state, and what each
-    unfinished job would get now. Reads only: approvals are not checked."""
+    unfinished job would get now. Reads only, from one snapshot (its own read
+    transaction unless the caller holds one); approvals are not checked."""
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN")
+    try:
+        return _describe(conn, cfg, now)
+    finally:
+        if own:
+            conn.rollback()
+
+
+def _describe(conn: sqlite3.Connection, cfg: Config, now: datetime) -> list[str]:
     position = month_position(conn, cfg, now)
     admit = _percent(cfg.spend.admit_ratio)
     lines = [

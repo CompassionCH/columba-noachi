@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
@@ -171,12 +172,14 @@ def started_body(
         case Status.PAUSED:
             why = PAUSE_TEXT[PauseReason(pause)]
             if pause == PauseReason.RUNAWAY:
+                # the config's own rule: a finite number, at least 1
                 if (
                     isinstance(runaway_factor, bool)
                     or not isinstance(runaway_factor, int | float)
-                    or not 1 <= runaway_factor < 1000
+                    or not math.isfinite(runaway_factor)
+                    or runaway_factor < 1
                 ):
-                    raise ValueError("the runaway factor must be a number >= 1")
+                    raise ValueError("the runaway factor must be a finite number >= 1")
                 why = why.format(factor=_short_number(runaway_factor))
             body = (
                 f"Columba paused its review of {short}: {why}. The work so far is kept."

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import random
+import sqlite3
 import threading
 import time
 from dataclasses import replace
@@ -665,6 +666,16 @@ def test_an_approval_on_a_later_page_is_found(cfg, fake):
     assert approval is not None and approval.comment_id == 150
 
 
+def test_an_error_body_of_any_shape_is_unreadable_not_a_crash(cfg, fake):
+    """Gate r1: a GraphQL 502 with a JSON array raised AttributeError."""
+    cfg = approver_cfg(cfg, "NoeBerdoz")
+    fake.on("GET", COMMENTS, [gh_comment()])
+    fake.on("POST", "/graphql", lambda r: httpx.Response(502, json=["oops"]))
+    assert approval_is_current(reader(fake), cfg, job_of(50.0)) is None
+    fake.on("GET", COMMENTS, lambda r: httpx.Response(200, json={"not": "a list"}))
+    assert approval_is_current(reader(fake), cfg, job_of(50.0)) is None
+
+
 def test_comment_bodies_never_reach_the_logs(cfg, fake, caplog):
     cfg = approver_cfg(cfg, "NoeBerdoz")
     caplog.set_level(logging.DEBUG)
@@ -675,6 +686,27 @@ def test_comment_bodies_never_reach_the_logs(cfg, fake, caplog):
     approval_is_current(reader(fake), cfg, job_of(50.0))
     assert "SENTINEL" not in caplog.text
     assert "/columba go" not in caplog.text
+
+
+def test_record_approval_keeps_the_callers_transaction(cfg, state):
+    """Gate r1: it committed the claim transaction it was called in."""
+    job = add_job(state)
+    approval = money.Approval("site", 7, SHA, "NoeBerdoz", 3, "2026-11-19T09:00:00Z")
+    state.db.execute("BEGIN IMMEDIATE")
+    state.db.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (job.id,))
+    assert record_approval(state, approval) is True
+    assert state.db.in_transaction
+    state.db.rollback()
+    fresh = State(cfg.db_path)
+    assert load_job(fresh, job.id).state == JobState.QUEUED
+    assert fresh.db.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
+    # committed by the caller, both land
+    state.db.execute("BEGIN IMMEDIATE")
+    state.db.execute("UPDATE jobs SET state = 'running' WHERE id = ?", (job.id,))
+    record_approval(state, approval)
+    state.db.commit()
+    assert load_job(fresh, job.id).state == JobState.RUNNING
+    assert fresh.db.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 1
 
 
 def test_record_approval_stores_one_audit_row(cfg, fake, state):
@@ -956,6 +988,18 @@ def test_an_unreadable_listing_creates_nothing(cfg, state, fake):
     assert alert_rows(state) == []
 
 
+def test_an_issue_listing_that_is_not_a_list_creates_nothing(cfg, state, fake):
+    """Gate r1: an object page was read as no issues, and a create followed."""
+    Issues(fake)
+    fake.on("GET", ISSUES, {"message": "an object, not a list"})
+    spend(state, NOW, 150.0)
+    assert spend_alert(state, cfg, now=NOW, sink=issue_sink(cfg, state, fake)) == [
+        ("2026-11", AlertOutcome.FAILED)
+    ]
+    assert fake.calls("POST", ISSUES) == []
+    assert alert_rows(state) == []
+
+
 def test_two_ambiguous_issues_stay_pending(cfg, state, fake):
     Issues(fake, issue_of(1, f"a\n{MARKER}"), issue_of(2, f"b\n{MARKER}"))
     sink = issue_sink(cfg, state, fake)
@@ -1109,6 +1153,41 @@ def test_cli_money_reports_a_raised_alert_and_writes_nothing(
     own.db.close()
     assert cli.main(["--config", str(path), "money"]) == 0
     assert "raised" in capsys.readouterr().out.replace("not raised", "")
+
+
+def test_the_report_reads_one_snapshot(cfg, state, monkeypatch):
+    """Gate r1: a claim between the report's reads showed 0 in grants, a
+    running 180 budget, and ADMIT for 15 with 10 left."""
+    big = add_job(state, estimate=60.0, pr=1)
+    add_job(state, estimate=15.0, pr=2, sha="2" * 40)
+    original = money._alert_state
+    claims = []
+
+    def claim_meanwhile(conn, cfg, now):
+        other = State(cfg.db_path)
+        other.db.execute("PRAGMA busy_timeout = 100")
+        try:
+            with other.db:
+                other.db.execute(
+                    "UPDATE jobs SET state = 'running', review_id = 'r-big',"
+                    " budget_usd = 180 WHERE id = ?",
+                    (big.id,),
+                )
+            claims.append("committed")
+        except sqlite3.OperationalError:
+            claims.append("blocked")
+        return original(conn, cfg, now)
+
+    monkeypatch.setattr(money, "_alert_state", claim_meanwhile)
+    lines = money.describe(state.db, cfg, NOW)
+    grants = next(line for line in lines if "running grants" in line)
+    small = next(line for line in lines if "#2 " in line)
+    if any("#1 " in line and "running" in line for line in lines):
+        assert "180.00" in grants and "WAIT_FUNDS" in small
+    else:
+        assert "0.00" in grants and "ADMIT" in small
+    assert claims == ["blocked"]
+    assert not state.db.in_transaction
 
 
 def test_cli_money_without_state_creates_nothing(tmp_path, cfg, capsys):
