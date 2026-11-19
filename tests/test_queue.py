@@ -10,7 +10,7 @@ import pytest
 from columba.controller import launcher
 from columba.controller import queue as queue_module
 from columba.controller.jobs import JobState, load_job
-from columba.controller.ledger import TokenStore
+from columba.controller.ledger import Ledger, TokenStore
 from columba.controller.queue import Queue, Scheduler
 from columba.controller.state import State
 from columba.controller.triage import TriageIncomplete, triage
@@ -389,3 +389,105 @@ def test_stop_wins_when_thread_start_fails(state, cfg, schedulers, monkeypatch):
     schedulers(lambda *_: pytest.fail("worker did not start")).tick()
     stopped = load_job(state, original.id)
     assert (stopped.state, stopped.reason) == (JobState.CANCELLED, "PR closed")
+
+
+class RecoveryDocker:
+    def __init__(self, *, unavailable=False):
+        self.unavailable = unavailable
+        self.containers = {"local": "unclaimed-review-local"}
+        self.removed = []
+        self.killed = []
+
+    def find(self, review_id):
+        if self.unavailable:
+            return None
+        return [cid for cid, label in self.containers.items() if label == review_id]
+
+    def state(self, cid):
+        return launcher.RUNNING if cid in self.containers else launcher.GONE
+
+    def kill(self, cid):
+        self.killed.append(cid)
+
+    def rm(self, cid):
+        self.removed.append(cid)
+        del self.containers[cid]
+
+
+@pytest.mark.parametrize(
+    ("interruption", "expected", "reason"),
+    [
+        ("unreachable", JobState.RUNNING, "recovery: container state unknown"),
+        ("calls", JobState.PAUSED, "interrupted after spending"),
+        ("first refusal", JobState.PAUSED, "interrupted after spending"),
+        ("before calls", JobState.QUEUED, None),
+        ("closed", JobState.CANCELLED, "PR closed"),
+        ("superseded", JobState.SUPERSEDED, "newer head"),
+    ],
+)
+def test_recovery_cleans_owned_reviews_and_preserves_lifetime_budgets(
+    state,
+    cfg,
+    tmp_path,
+    schedulers,
+    monkeypatch,
+    token_latch,
+    interruption,
+    expected,
+    reason,
+):
+    queue = Queue(state)
+    job = queue.enqueue(HEAD, triage([], cfg))
+    scheduler = schedulers(
+        lambda job, should_stop: settled(
+            job, tmp_path, cleanup=("container_state_unknown",)
+        )
+    )
+    claim = scheduler.tick().claimed[0]
+    scheduler.close()
+
+    tokens = TokenStore(state)
+    token = tokens.issue(claim.review_id, budget_usd=2, ttl_seconds=100)
+    docker = RecoveryDocker(unavailable=interruption == "unreachable")
+    docker.containers["owned"] = claim.review_id
+    monkeypatch.setattr(launcher, "Docker", lambda: docker)
+    monkeypatch.setattr(launcher, "CLEANUP_PAUSE_SECONDS", 0)
+    if interruption in {"calls", "closed", "superseded"}:
+        Ledger(state).start_call(claim.review_id, "messages")
+    if interruption == "first refusal":
+        with state.db:
+            state.db.execute("UPDATE proxy_tokens SET exhausted_at = 'latched'")
+    if interruption == "closed":
+        queue.cancel_closed(set(), HEAD.repo)
+    if interruption == "superseded":
+        new_head = replace(HEAD, head_sha="f" * 40)
+        queue.enqueue(new_head, triage([], cfg))
+
+    restarted = schedulers(lambda *_: pytest.fail("recovery cannot dispatch"))
+    restarted.recover()
+    recovered = load_job(state, job.id)
+    assert (recovered.state, recovered.reason) == (expected, reason)
+    assert tokens.lookup(token) is None
+    if expected == JobState.QUEUED:
+        assert (recovered.review_id, recovered.budget_usd) == (None, None)
+    else:
+        assert (recovered.review_id, recovered.budget_usd) == (claim.review_id, 2)
+    if expected == JobState.SUPERSEDED:
+        assert recovered.superseded_by == new_head.head_sha
+    if interruption == "unreachable":
+        assert docker.removed == docker.killed == []
+        assert set(docker.containers) == {"owned", "local"}
+    else:
+        assert docker.removed == docker.killed == ["owned"]
+        assert set(docker.containers) == {"local"}
+
+
+def test_scheduler_lock_is_held_after_recovery(schedulers, monkeypatch):
+    monkeypatch.setattr(launcher, "Docker", RecoveryDocker)
+    first = schedulers(lambda *_: pytest.fail("no worker"))
+    second = schedulers(lambda *_: pytest.fail("no worker"))
+    first.recover()
+    with pytest.raises(BlockingIOError):
+        second.recover()
+    first.close()
+    second.recover()

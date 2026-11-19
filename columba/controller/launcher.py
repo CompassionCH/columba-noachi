@@ -907,6 +907,11 @@ def _stop_waiter(process: Any) -> None:
         process.kill()
 
 
+def remove_review_containers(docker: Docker, review_id: str) -> str | None:
+    """Recover containers for a known review and confirm their removal."""
+    return _end(docker, review_id, _Containers(), time.sleep)
+
+
 def _report_unresolved(error: BaseException, review_id: str, problems: tuple) -> None:
     """While an exception (Ctrl-C) propagates, no result can carry them."""
     text = ", ".join(problems)
