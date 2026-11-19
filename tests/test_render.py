@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 
 import pytest
 
@@ -146,3 +148,29 @@ def test_inline_finding_count_is_bounded():
     assert len(review["comments"]) == 50
     assert "Finding 51" in review["body"]
     assert review["body"].count("see the inline comment") == 50
+
+
+@pytest.mark.skipif(
+    shutil.which("pandoc") is None, reason="requires Pandoc's GFM parser"
+)
+def test_coverage_table_keeps_all_cell_text_after_gfm_parsing():
+    data = result(
+        coverage=[
+            {
+                "area": "Area `left|right` name",
+                "status": "reviewed",
+                "files": ["module.py"],
+                "note": "compare `old|new` then run checks",
+            }
+        ],
+    )
+    body = render_review(data, Diff({}, ""))["body"]
+    html = subprocess.run(
+        ["pandoc", "--from=gfm", "--to=html", "--wrap=none"],
+        input=body,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert "<td>Area <code>left|right</code> name</td>" in html
+    assert "compare <code>old|new</code> then run checks</td>" in html
