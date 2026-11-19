@@ -72,6 +72,9 @@ UPSTREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_read=600)
 
 WEB_SEARCH_MAX_USES = 5
 BUDGET_EXHAUSTED = "Columba: this review reached its spending limit"
+# How long a call that does not fit waits for the review's calls in flight to
+# settle before it is refused and the review latched (story 1.5).
+WAIT_FOR_SETTLEMENT = 120.0
 
 _HOP_BY_HOP = frozenset(
     {
@@ -177,6 +180,8 @@ class Forward:
 
 
 STALE_TOKEN = Refusal(401, "authentication_error", "Columba: invalid token")
+# 403, never 429: Claude Code retries a 429
+SPENDING_LIMIT = Refusal(403, "permission_error", BUDGET_EXHAUSTED)
 
 
 class Hooks(Protocol):
@@ -186,8 +191,10 @@ class Hooks(Protocol):
     rewrote it; the proxy then fixes the exact bytes it will send (the
     client's bytes unless rewritten) and revalidates the client's token;
     admit gets those bytes parsed and their length, and reserves against the
-    token's budget. A refused call's row is rolled back and after_call is
-    not called; otherwise after_call gets the settled row.
+    token's budget, and may wait (return an awaitable) for the review's calls
+    in flight. A refused call's row is rolled back and after_call is not
+    called; otherwise after_call gets the settled row. released(review_id) is
+    called after every settle or discard of a call of that review.
     """
 
     def before_forward(
@@ -204,6 +211,8 @@ class Hooks(Protocol):
     ) -> Refusal | None | Awaitable[Refusal | None]: ...
 
     def after_call(self, call_id: int, row: dict[str, Any]) -> Any: ...
+
+    def released(self, review_id: str) -> None: ...
 
 
 def _is_int(value: Any) -> bool:
@@ -294,15 +303,39 @@ class BudgetHooks:
     """Design §5: refuse what cannot be bounded, cap web search, and reserve the
     worst case of the bytes sent against the token's hard budget.
 
-    The runaway guard (story 1.5, FR35): the first paid call whose worst case
-    does not fit the budget left, or a settlement that leaves the review above
-    its budget, latches the review; every later paid call of it is refused,
+    The runaway guard (story 1.5, FR35): a call whose worst case does not fit
+    the budget left while other calls of its review hold reservations waits
+    (under the review's lock) for them to settle, then is checked again; after
+    `wait_seconds` without room it is refused. A call that does not fit with
+    no reservation left to free, or a settlement that leaves the review above
+    its budget, latches the review: every later paid call of it is refused,
     however small, also after a restart (the latch is in SQLite)."""
 
-    def __init__(self, ledger: Ledger, prices: PricesConfig, tokens: TokenStore):
+    def __init__(
+        self,
+        ledger: Ledger,
+        prices: PricesConfig,
+        tokens: TokenStore,
+        *,
+        wait_seconds: float = WAIT_FOR_SETTLEMENT,
+    ):
         self._ledger = ledger
         self._prices = prices
         self._tokens = tokens
+        self.wait_seconds = wait_seconds
+        self.waiting = 0  # calls waiting for room now
+        # per review, woken on every settle or discard of its calls; set and
+        # replaced, so it works from the proxy's synchronous settle path
+        self._wakeups: dict[str, asyncio.Event] = {}
+
+    def released(self, review_id: str) -> None:
+        wakeup = self._wakeups.pop(review_id, None)
+        if wakeup is not None:
+            wakeup.set()
+
+    def _fits(self, call_id: int, token: TokenInfo, worst: float) -> bool:
+        committed = self._ledger.committed_usd(token.review_id, exclude_call_id=call_id)
+        return not worst > token.budget_usd - committed
 
     def _latch(self, review_id: str) -> None:
         if self._tokens.mark_exhausted(review_id):
@@ -325,11 +358,11 @@ class BudgetHooks:
         endpoint: str,
         body: dict[str, Any],
         wire_bytes: int,
-    ) -> Refusal | None:
+    ) -> Refusal | None | Awaitable[Refusal | None]:
         if endpoint != MESSAGES:
             return None
         if self._tokens.exhausted(token.review_id):
-            return Refusal(403, "permission_error", BUDGET_EXHAUSTED)
+            return SPENDING_LIMIT
         searches = _web_searches(body)
         if not _is_int(body.get("max_tokens")) or not all(
             _is_int(t.get("max_uses")) for t in searches
@@ -343,13 +376,48 @@ class BudgetHooks:
             web_search_uses=sum(max(0, t["max_uses"]) for t in searches),
             prices=self._prices,
         )
-        committed = self._ledger.committed_usd(token.review_id, exclude_call_id=call_id)
-        if worst > token.budget_usd - committed:
-            self._latch(token.review_id)
-            # 403, never 429: Claude Code retries a 429
-            return Refusal(403, "permission_error", BUDGET_EXHAUSTED)
-        self._ledger.reserve(call_id, worst)
-        return None
+        if self._fits(call_id, token, worst):
+            self._ledger.reserve(call_id, worst)
+            return None
+        if self._ledger.reserved_in_flight(token.review_id, exclude_call_id=call_id):
+            return self._wait_for_room(call_id, token, worst)
+        self._latch(token.review_id)
+        return SPENDING_LIMIT
+
+    async def _wait_for_room(
+        self, call_id: int, token: TokenInfo, worst: float
+    ) -> Refusal | None:
+        review_id = token.review_id
+        log.info("review=%s call=%d waits for its calls in flight", review_id, call_id)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.wait_seconds
+        wakeup: asyncio.Event | None = None
+        self.waiting += 1
+        try:
+            while True:
+                wakeup = self._wakeups.setdefault(review_id, asyncio.Event())
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait_for(wakeup.wait(), remaining)
+                except TimeoutError:
+                    break
+                if self._tokens.exhausted(review_id):
+                    return SPENDING_LIMIT
+                if self._fits(call_id, token, worst):
+                    self._ledger.reserve(call_id, worst)
+                    return None
+                if not self._ledger.reserved_in_flight(
+                    review_id, exclude_call_id=call_id
+                ):
+                    break
+        finally:
+            self.waiting -= 1
+            if wakeup is not None and self._wakeups.get(review_id) is wakeup:
+                del self._wakeups[review_id]
+        self._latch(review_id)
+        return SPENDING_LIMIT
 
     def after_call(self, call_id: int, row: dict[str, Any]) -> None:
         # a call can cost more than its reservation (an answer priced at a
@@ -897,15 +965,15 @@ class Proxy:
         try:
             refusal, data = await self._admit(call, token, raw, pristine)
         except asyncio.CancelledError:
-            self.ledger.discard(call.id)
+            self._discard(call)
             raise
         except Exception as e:
             log.error("call %d: admission failed: %s", call.id, type(e).__name__)
-            self.ledger.discard(call.id)
+            self._discard(call)
             return api_error(500, "api_error", "Columba: internal error")
         if refusal is not None:
             # nothing forwarded: the provisional row is rolled back
-            self.ledger.discard(call.id)
+            self._discard(call)
             log.info(
                 "review=%s %s refused: %d %s",
                 call.review_id,
@@ -915,6 +983,16 @@ class Proxy:
             )
             return api_error(refusal.status, refusal.kind, refusal.message)
         return await self._relay(request, call, data, beta=query == "beta=true")
+
+    def _released(self, review_id: str) -> None:
+        try:
+            self.hooks.released(review_id)
+        except Exception as e:
+            log.error("review=%s: released failed: %s", review_id, type(e).__name__)
+
+    def _discard(self, call: _Call) -> None:
+        self.ledger.discard(call.id)
+        self._released(call.review_id)
 
     async def _admit(
         self, call: _Call, token: str, raw: bytes, pristine: dict[str, Any]
@@ -1107,6 +1185,8 @@ class Proxy:
             settled = self.ledger.settle(
                 call.id, state=state, usage=usage, cost_usd=0.0, **fields
             )
+        # waiters resume only after this synchronous settle, after_call included
+        self._released(call.review_id)
         if not settled:
             return
         row = self.ledger.row(call.id)

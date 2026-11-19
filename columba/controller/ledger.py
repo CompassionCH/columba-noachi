@@ -543,6 +543,18 @@ class Ledger:
         ).fetchone()
         return float(row[0])
 
+    def reserved_in_flight(
+        self, review_id: str, *, exclude_call_id: int | None = None
+    ) -> int:
+        """How many of the review's calls are pending with a reservation:
+        forwarded calls whose settlement can free budget."""
+        row = self._db.execute(
+            "SELECT COUNT(*) FROM calls WHERE review_id = ? AND state = 'pending'"
+            " AND reserved_usd > 0 AND id IS NOT ?",
+            (review_id, exclude_call_id),
+        ).fetchone()
+        return int(row[0])
+
     def settle(
         self,
         call_id: int,
