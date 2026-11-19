@@ -163,6 +163,7 @@ def cmd_check_setup(cfg: Config) -> int:
 def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
     import json
     from dataclasses import replace
+    from importlib.resources import files
     from pathlib import Path
 
     import httpx
@@ -184,6 +185,9 @@ def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
             head = PullHead.from_api(repo.name, reader.get(path))
             try:
                 roster = read_roster(reader, cfg.github.org, cfg.github.roster_team)
+            except httpx.HTTPError:
+                print("Cannot read the roster (GitHub connection failed).")
+                return 2
             except RosterUnreadable as error:
                 cause = error.__cause__
                 if isinstance(cause, GitHubError):
@@ -201,9 +205,8 @@ def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
                 return 2
 
             if sample:
-                findings_path = (
-                    Path(__file__).resolve().parents[1]
-                    / "tests/fixtures/findings-sample.json"
+                findings_path = files("columba.schemas").joinpath(
+                    "findings-sample.json"
                 )
             else:
                 cfg = replace(cfg, mode="dry-run")
@@ -221,9 +224,8 @@ def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
             state = State(cfg.db_path)
             publisher = Publisher(cfg, app, state, allow_inline=not sample)
             try:
-                if publisher.start(head, 1) == Outcome.PENDING:
-                    outcome = Outcome.PENDING
-                else:
+                outcome = publisher.review_status(head) or publisher.start(head, 1)
+                if outcome is None:
                     publisher.set_status(head, Status.RUNNING)
                     for step in args.steps.split(","):
                         publisher.progress(head, step, secrets=(), diff_text="")

@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from typing import Any
 
 from columba.controller.diff import Diff
@@ -222,6 +223,7 @@ def _details(item: dict[str, Any], limit: int | None, indent: str) -> list[str]:
 
 
 def _coverage_row(area: dict[str, Any]) -> str:
+    table_text = partial(sanitize, table=True)
     files = area.get("files", [])
     listed = [
         _fit(file, 100, lambda value: code_span(value, table=True))
@@ -229,11 +231,11 @@ def _coverage_row(area: dict[str, Any]) -> str:
     ]
     if len(files) > len(listed):
         listed.append(f"{len(files) - len(listed)} more files")
-    note = _fit(area.get("note", ""), 240)
+    note = _fit(area.get("note", ""), 240, table_text)
     contents = ", ".join(listed)
     if note:
         contents += (" — " if contents else "") + note
-    return f"| {_fit(area['area'], 120)} | {area['status']} | {contents} |"
+    return f"| {_fit(area['area'], 120, table_text)} | {area['status']} | {contents} |"
 
 
 def _optional(

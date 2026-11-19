@@ -9,7 +9,7 @@ import re
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import cached_property, partial
@@ -17,13 +17,14 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Timer
 from typing import Any, Literal
+from uuid import uuid4
 
 import httpx
 
 from columba.config import Config, GuardConfig
 from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
-from columba.controller.github import GitHubApp, GitHubError, Role
+from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
 from columba.controller.guard import scan
 from columba.controller.render import (
     SHA,
@@ -51,6 +52,7 @@ Kind = Literal["started", "check", "review"]
 HeadKey = tuple[str, int, str]
 Payload = dict[str, Any]
 CallLater = Callable[[float, Callable[[], None]], Callable[[], None]]
+BeforeSend = Callable[[], None]
 
 
 class Outcome(StrEnum):
@@ -153,10 +155,23 @@ def _model_fields(value: Any, path: str = "") -> Iterator[tuple[str, str]]:
 
 @dataclass
 class _Progress:
-    last_sent: float | None = None
-    latest: str | None = None
+    latest: tuple[str, str] | None = None
     cancel: Callable[[], None] | None = None
-    finished: bool = False
+
+
+@dataclass
+class _CheckState:
+    github_id: int | None = None
+    completed: bool = False
+    pending_finish: Payload | None = None
+    last_progress: float | None = None
+    latest_event: str | None = None
+
+
+@dataclass(frozen=True)
+class _Reconciliation:
+    item: Payload | None = None
+    pending: bool = False
 
 
 class Publisher:
@@ -174,7 +189,10 @@ class Publisher:
         self.cfg = cfg
         self._app = app
         self._reader = app.client(Role.READER)
-        self._writer = app.client(Role.PUBLISHER)
+        self._writer = app.client(
+            Role.PUBLISHER,
+            write_timing=WriteTiming(self._read_write_time, self._record_write_time),
+        )
         self._state = state
         self._now = now
         self._monotonic = monotonic
@@ -202,6 +220,15 @@ class Publisher:
         repo, pr, sha = _key(head)
         return self.cfg.state_dir / "dry-run" / repo / str(pr) / sha
 
+    def _read_write_time(self) -> float | None:
+        try:
+            return float((self.cfg.state_dir / "publication.last").read_text())
+        except FileNotFoundError:
+            return None
+
+    def _record_write_time(self, timestamp: float) -> None:
+        _write_file(self.cfg.state_dir / "publication.last", str(timestamp))
+
     def _repo(self, head: PullHead) -> str:
         return f"/repos/{self.cfg.github.org}/{head.repo}"
 
@@ -224,79 +251,116 @@ class Publisher:
         info = self._app.app_info()
         return info["id"], f"{info['slug']}[bot]"
 
-    def _remote_object(self, head: PullHead, kind: Kind) -> Payload | None:
+    def _matches(self, head: PullHead, kind: Kind, item: Payload) -> bool:
         app_id, login = self._identity
         if kind == "check":
-            checks = self._writer.paginate(
-                f"{self._repo(head)}/commits/{head.head_sha}/check-runs",
-                {"check_name": CHECK_NAME, "app_id": app_id, "filter": "all"},
-                key="check_runs",
+            return (
+                item.get("name") == CHECK_NAME
+                and (item.get("app") or {}).get("id") == app_id
+                and item.get("external_id") == self._external_id(head)
             )
-            return next(
-                (
-                    item
-                    for item in checks
-                    if item.get("name") == CHECK_NAME
-                    and (item.get("app") or {}).get("id") == app_id
-                    and item.get("external_id") == self._external_id(head)
-                ),
-                None,
-            )
-
         marker = (
             started_marker(head.head_sha)
             if kind == "started"
             else review_marker(head.head_sha)
         )
-        for item in self._reader.paginate(self._remote_path(head, kind)):
-            user = item.get("user") or {}
-            if (
-                user.get("type") == "Bot"
-                and user.get("login") == login
-                and (item.get("body") or "").endswith(marker)
-                and (
-                    kind == "started"
-                    or (
-                        item.get("commit_id") == head.head_sha
-                        and item.get("state") == "COMMENTED"
-                    )
+        user = item.get("user") or {}
+        return (
+            user.get("type") == "Bot"
+            and user.get("login") == login
+            and (item.get("body") or "").endswith(marker)
+            and (
+                kind == "started"
+                or (
+                    item.get("commit_id") == head.head_sha
+                    and item.get("state") == "COMMENTED"
                 )
-            ):
-                return item
+            )
+        )
+
+    def _remote_object(self, head: PullHead, kind: Kind) -> Payload | None:
+        if kind == "check":
+            app_id, _ = self._identity
+            items = self._writer.paginate(
+                f"{self._repo(head)}/commits/{head.head_sha}/check-runs",
+                {"check_name": CHECK_NAME, "app_id": app_id, "filter": "all"},
+                key="check_runs",
+            )
+        else:
+            items = self._reader.paginate(self._remote_path(head, kind))
+        return next((item for item in items if self._matches(head, kind, item)), None)
+
+    def _object_path(self, head: PullHead, kind: Kind, github_id: int) -> str:
+        if kind == "started":
+            return f"{self._repo(head)}/issues/comments/{github_id}"
+        return f"{self._remote_path(head, kind)}/{github_id}"
+
+    def _remote_by_id(
+        self, head: PullHead, kind: Kind, github_id: int
+    ) -> Payload | None:
+        client = self._writer if kind == "check" else self._reader
+        try:
+            item = client.get(self._object_path(head, kind, github_id))
+        except (GitHubError, httpx.HTTPError):
+            return None
+        if item.get("id") == github_id and self._matches(head, kind, item):
+            return item
         return None
+
+    def _reconcile(
+        self, head: PullHead, kind: Kind, *, reserve: bool = False
+    ) -> _Reconciliation:
+        key = _key(head)
+        row = self._state.get_post(*key, kind)
+        if row is None and reserve:
+            self._state.save_post(*key, kind, None, self._now())
+
+        try:
+            existing = self._remote_object(head, kind)
+        except (GitHubError, httpx.HTTPError):
+            if row is None:
+                raise
+            existing = None
+            if row["state"] != "done":
+                return _Reconciliation(pending=True)
+        if existing is None and row is not None and row["state"] == "done":
+            existing = self._remote_by_id(head, kind, row["github_id"])
+            if existing is None:
+                return _Reconciliation(pending=True)
+        if existing is not None:
+            self._state.save_post(*key, kind, existing["id"], self._now())
+            return _Reconciliation(item=existing)
+        return _Reconciliation(
+            pending=row is not None
+            and self._now() - datetime.fromisoformat(row["updated_at"])
+            <= PENDING_WINDOW
+        )
 
     def _ensure(
         self,
         head: PullHead,
         kind: Kind,
-        create: Callable[[], Payload],
+        create: Callable[[BeforeSend], Payload],
     ) -> tuple[Payload | None, bool]:
         """Reconcile a possible remote create under the publisher lock."""
         key = _key(head)
-        row = self._state.get_post(*key, kind)
-        if row is None:
+        existing = self._reconcile(head, kind, reserve=True)
+        if existing.item is not None or existing.pending:
+            return existing.item, False
+
+        def mark_attempt() -> None:
             self._state.save_post(*key, kind, None, self._now())
 
-        existing = self._remote_object(head, kind)
-        if existing is not None:
-            self._state.save_post(*key, kind, existing["id"], self._now())
-            return existing, False
-
-        if row is not None:
-            if row["state"] == "done":
-                return {"id": row["github_id"]}, False
-            if (
-                self._now() - datetime.fromisoformat(row["updated_at"])
-                <= PENDING_WINDOW
-            ):
-                return None, False
-            self._state.save_post(*key, kind, None, self._now())
-
-        item = create()
+        item = create(mark_attempt)
         self._state.save_post(*key, kind, item["id"], self._now())
-        if kind != "review":
+        if kind == "started":
             self._own_writes[(key, kind)] = item
         return item, True
+
+    def _create_object(
+        self, path: str, payload: Payload, before_send: BeforeSend
+    ) -> Payload:
+        return self._writer.post(path, payload, before_send=before_send)
 
     def start(self, head: PullHead, position: int) -> Outcome | None:
         key = _key(head)
@@ -318,10 +382,16 @@ class Publisher:
                 for kind, data in (("started", {"body": body}), ("check", payload)):
                     path = self._remote_path(head, kind)
                     item, _ = self._ensure(
-                        head, kind, partial(self._writer.post, path, data)
+                        head, kind, partial(self._create_object, path, data)
                     )
                     if item is None:
                         return Outcome.PENDING
+                    if kind == "check":
+                        check = self._read_check_state(head)
+                        check.github_id = item["id"]
+                        # A listing can be stale. Only the direct read or a
+                        # successful completion PATCH can confirm this state.
+                        self._save_check_state(head, check)
             else:
                 directory = self._dry_directory(head)
                 for path, content in (
@@ -376,55 +446,133 @@ class Publisher:
             output.get(key) != value for key, value in update["output"].items()
         )
 
-    def _update_check(self, head: PullHead, payload: Payload) -> bool:
+    def _check_state_path(self, head: PullHead) -> Path:
         if self.may_write(head.repo, head.number):
-            key = (_key(head), "check")
-            cached = self._own_writes.get(key)
-            if cached and cached["status"] == "completed":
-                return False
-            check = self._remote_object(head, "check") or cached
-            if check is None or not self._should_update(check, payload):
-                return False
-            path = f"{self._remote_path(head, 'check')}/{check['id']}"
-            self._own_writes[key] = self._writer.patch(path, payload)
+            repo, pr, sha = _key(head)
+            directory = self.cfg.state_dir / "publication" / repo / str(pr) / sha
         else:
-            path = self._dry_directory(head) / "check.jsonl"
-            if not path.is_file():
-                return False
-            history = path.read_text(encoding="utf-8")
-            if not self._should_update(json.loads(history.splitlines()[-1]), payload):
-                return False
+            directory = self._dry_directory(head)
+        return directory / ".check-state.json"
+
+    def _read_check_state(
+        self, head: PullHead, *, recover_id: bool = False
+    ) -> _CheckState:
+        path = self._check_state_path(head)
+        try:
+            state = _CheckState(**json.loads(path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            state = _CheckState()
+        if (
+            recover_id
+            and state.github_id is None
+            and self.may_write(head.repo, head.number)
+        ):
+            row = self._state.get_post(*_key(head), "check")
+            if row is not None:
+                state.github_id = row["github_id"]
+        return state
+
+    def _save_check_state(self, head: PullHead, state: _CheckState) -> None:
+        _write_file(self._check_state_path(head), json.dumps(asdict(state)) + "\n")
+
+    def _confirm_completion(self, head: PullHead, state: _CheckState) -> None:
+        state.completed = True
+        state.pending_finish = None
+        state.latest_event = None
+        self._save_check_state(head, state)
+
+    def _update_check(
+        self, head: PullHead, state: _CheckState, payload: Payload
+    ) -> None:
+        if state.completed:
+            return
+        payload = state.pending_finish or payload
+        progress = payload["status"] == "in_progress"
+
+        def record_progress() -> None:
+            state.last_progress = self._monotonic()
+            self._save_check_state(head, state)
+
+        if self.may_write(head.repo, head.number):
+            if state.github_id is not None:
+                current = self._remote_by_id(head, "check", state.github_id)
+            else:
+                # Use the listing to discover an ID, then read it directly for status.
+                listed = self._remote_object(head, "check")
+                if listed is None:
+                    return
+                state.github_id = listed["id"]
+                self._save_check_state(head, state)
+                current = self._remote_by_id(head, "check", state.github_id)
+            if current is None:
+                return
+            if current["status"] == "completed":
+                self._confirm_completion(head, state)
+            elif self._should_update(current, payload):
+                path = self._object_path(head, "check", current["id"])
+                response = self._writer.patch(
+                    path,
+                    payload,
+                    before_send=record_progress if progress else None,
+                    retry_interval=PROGRESS_INTERVAL if progress else 0,
+                )
+                if (
+                    response.get("status") == "completed"
+                    and response.get("id") == current["id"]
+                    and self._matches(head, "check", response)
+                ):
+                    self._confirm_completion(head, state)
+            return
+
+        path = self._dry_directory(head) / "check.jsonl"
+        if not path.is_file():
+            return
+        history = path.read_text(encoding="utf-8")
+        current = json.loads(history.splitlines()[-1])
+        if self._should_update(current, payload):
+            if progress:
+                record_progress()
             _write_file(path, history + json.dumps(payload) + "\n")
-        return True
+            current = payload
+        if current["status"] == "completed":
+            self._confirm_completion(head, state)
 
     def set_queue_position(self, head: PullHead, n: int) -> None:
         _key(head)
         with self._locked():
-            self._update_check(head, _check_queued(n))
+            state = self._read_check_state(head, recover_id=True)
+            self._update_check(head, state, _check_queued(n))
 
-    def _flush_progress(self, head: PullHead, slot: _Progress) -> None:
-        if slot.finished or slot.latest is None or slot.cancel is not None:
+    def _flush_progress(
+        self, head: PullHead, slot: _Progress, state: _CheckState
+    ) -> None:
+        if state.completed or slot.latest is None or slot.cancel is not None:
+            return
+        event, title = slot.latest
+        if event != state.latest_event:
+            slot.latest = None
             return
         remaining = 0.0
-        if slot.last_sent is not None:
-            remaining = PROGRESS_INTERVAL - (self._monotonic() - slot.last_sent)
+        now = self._monotonic()
+        if state.last_progress is not None and state.last_progress <= now:
+            remaining = PROGRESS_INTERVAL - (now - state.last_progress)
         if remaining > 0:
             slot.cancel = self._call_later(
                 remaining, lambda: self._timed_progress(head, slot)
             )
             return
-        title = slot.latest
         slot.latest = None
-        if self._update_check(
-            head, _check_update("in_progress", title, "Review in progress.")
-        ):
-            slot.last_sent = self._monotonic()
+        state.latest_event = None
+        self._save_check_state(head, state)
+        self._update_check(
+            head, state, _check_update("in_progress", title, "Review in progress.")
+        )
 
     def _timed_progress(self, head: PullHead, slot: _Progress) -> None:
         try:
             with self._locked():
                 slot.cancel = None
-                self._flush_progress(head, slot)
+                self._flush_progress(head, slot, self._read_check_state(head))
         except GitHubError as error:
             log.warning("Check progress update failed (HTTP %d)", error.status)
         except (OSError, httpx.HTTPError):
@@ -448,26 +596,40 @@ class Publisher:
         if label is None:
             return
         with self._locked():
+            state = self._read_check_state(head, recover_id=True)
+            if state.completed:
+                return
+            if state.pending_finish is not None:
+                self._update_check(head, state, state.pending_finish)
+                return
             slot = self._progress.setdefault(key, _Progress())
-            if not slot.finished:
-                slot.latest = label
-                self._flush_progress(head, slot)
+            state.latest_event = uuid4().hex
+            slot.latest = (state.latest_event, label)
+            self._save_check_state(head, state)
+            self._flush_progress(head, slot, state)
 
     def _finish(
         self, head: PullHead, verdict: Verdict | None, reason: Reason | None
     ) -> None:
-        slot = self._progress.setdefault(_key(head), _Progress())
-        title = verdict_title(verdict, reason)
-        conclusion = {
-            Verdict.NO_BLOCKING_ISSUES: "success",
-            Verdict.CHANGES_REQUESTED: "failure",
-            None: "neutral",
-        }[verdict]
-        self._clear_progress(slot)
-        self._update_check(
-            head, {**_check_update("completed", title, title), "conclusion": conclusion}
-        )
-        slot.finished = True
+        state = self._read_check_state(head, recover_id=True)
+        if state.completed:
+            return
+        if slot := self._progress.get(_key(head)):
+            self._clear_progress(slot)
+        if state.pending_finish is None:
+            title = verdict_title(verdict, reason)
+            conclusion = {
+                Verdict.NO_BLOCKING_ISSUES: "success",
+                Verdict.CHANGES_REQUESTED: "failure",
+                None: "neutral",
+            }[verdict]
+            state.pending_finish = {
+                **_check_update("completed", title, title),
+                "conclusion": conclusion,
+            }
+            state.latest_event = None
+            self._save_check_state(head, state)
+        self._update_check(head, state, state.pending_finish)
 
     def finish(
         self, head: PullHead, verdict: Verdict | None, reason: Reason | None
@@ -484,7 +646,11 @@ class Publisher:
 
     def cancel_progress(self, head: PullHead) -> None:
         with self._locked():
-            if slot := self._progress.get(_key(head)):
+            if slot := self._progress.pop(_key(head), None):
+                state = self._read_check_state(head)
+                if slot.latest is not None and slot.latest[0] == state.latest_event:
+                    state.latest_event = None
+                    self._save_check_state(head, state)
                 self._clear_progress(slot)
 
     def _assert_target(self, head: PullHead) -> None:
@@ -512,13 +678,33 @@ class Publisher:
             return self._record_change(head, change)
         return None
 
-    def _store_findings(self, head: PullHead, findings: Payload, *, live: bool) -> None:
+    def _store_findings(
+        self, head: PullHead, findings: Payload, *, live: bool, held: bool = False
+    ) -> None:
         if live:
             repo, pr, sha = _key(head)
             directory = self.cfg.state_dir / "findings" / repo / str(pr) / sha
         else:
             directory = self._dry_directory(head)
+        if held:
+            directory /= "held"
         _write_file(directory / "findings.json", json.dumps(findings, indent=2) + "\n")
+
+    def _review_status(self, head: PullHead) -> Outcome | None:
+        if not self.may_write(head.repo, head.number):
+            if (self._dry_directory(head) / "review.json").is_file():
+                return Outcome.ALREADY_PUBLISHED
+            return None
+        existing = self._reconcile(head, "review")
+        if existing.item is not None:
+            return Outcome.ALREADY_PUBLISHED
+        if existing.pending:
+            return Outcome.PENDING
+        return None
+
+    def review_status(self, head: PullHead) -> Outcome | None:
+        with self._locked():
+            return self._review_status(head)
 
     def _guard_hits(
         self, findings: Payload, diff: Diff, secrets: Iterable[str]
@@ -549,11 +735,22 @@ class Publisher:
         diff: Diff,
         blockers: Collection[object],
         payload: Payload,
+        mark_attempt: BeforeSend,
     ) -> Payload:
+        archived = False
+
+        def before_send() -> None:
+            nonlocal archived
+            self._assert_target(head)
+            if not archived:
+                self._store_findings(head, findings, live=True)
+                archived = True
+            mark_attempt()
+
         post = partial(
             self._writer.post,
             self._remote_path(head, "review"),
-            before_send=partial(self._assert_target, head),
+            before_send=before_send,
         )
 
         try:
@@ -582,20 +779,25 @@ class Publisher:
             return Outcome.INVALID
 
         with self._locked():
-            if outcome := self._target_outcome(head):
-                return outcome
+            prior = self._review_status(head)
+            try:
+                self._assert_target(head)
+            except _TargetChanged as change:
+                return prior or self._record_change(head, change)
             live = self.may_write(head.repo, head.number)
             directory = self._dry_directory(head)
-            if not live and (directory / "review.json").is_file():
-                return Outcome.ALREADY_PUBLISHED
             diff = Diff.from_files(
                 self._reader.paginate(f"{self._repo(head)}/pulls/{head.number}/files")
             )
             if self._guard_hits(findings, diff, secrets):
-                self._store_findings(head, findings, live=live)
+                self._store_findings(head, findings, live=live, held=True)
+                if prior is not None:
+                    return prior
                 self._set_status(head, Status.HELD)
                 self._finish(head, None, Reason.RESULT_HELD)
                 return Outcome.HELD
+            if prior is not None:
+                return prior
 
             payload = render_review(
                 findings, diff, blockers=blockers, inline=self._allow_inline
@@ -610,14 +812,14 @@ class Publisher:
                 )
                 return Outcome.PUBLISHED
 
-            def create() -> Payload:
-                self._store_findings(head, findings, live=True)
+            def create(mark_attempt: BeforeSend) -> Payload:
                 return self._create_review(
                     head,
                     findings=findings,
                     diff=diff,
                     blockers=blockers,
                     payload=payload,
+                    mark_attempt=mark_attempt,
                 )
 
             try:

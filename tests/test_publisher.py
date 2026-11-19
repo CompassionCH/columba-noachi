@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -161,6 +165,7 @@ class Remote:
             return item
 
         self.fake.on("PATCH", f"{patch_base}/{self.created}", update)
+        self.fake.on("GET", f"{patch_base}/{self.created}", item)
         return item
 
 
@@ -178,27 +183,36 @@ def setup(cfg, tmp_path, fake, rsa_key):
         "/app/installations/7/access_tokens",
         {"token": "fake", "expires_at": "2099-01-01T00:00:00Z"},
     )
-    app = GitHubApp(
+    return cfg, make_app(cfg, fake, rsa_key), Remote(fake)
+
+
+def make_app(cfg, fake, rsa_key, clock=None):
+    def sleep(seconds):
+        if clock is not None:
+            clock.now += seconds
+
+    return GitHubApp(
         app_id=42,
         org=cfg.github.org,
         private_key=rsa_key[1],
         scopes=role_scopes(cfg),
         http=fake.http(),
-        sleep=lambda _: None,
+        sleep=sleep,
+        **({"monotonic": clock} if clock is not None else {}),
     )
-    return cfg, app, Remote(fake)
 
 
 def publisher(setup, mode="live", *, clock=None, state=None):
     cfg, app, _ = setup
     cfg = replace(cfg, mode=mode)
+    clock = clock or Clock()
     return Publisher(
         cfg,
         app,
         state or State(cfg.db_path),
-        monotonic=clock or Clock(),
-        call_later=(clock or Clock()).later,
-        now=lambda: datetime.fromtimestamp(clock.now if clock else 0, UTC),
+        monotonic=clock,
+        call_later=clock.later,
+        now=lambda: datetime.fromtimestamp(clock.now, UTC),
     )
 
 
@@ -448,6 +462,19 @@ def test_guard_runs_on_raw_results_before_publication(
 
 def publication_bodies(fake):
     return [json.loads(request.content) for request in publication_requests(fake)]
+
+
+@pytest.mark.parametrize("identifier", ["reader@xn--bcher-kva.test", "0800 123 456"])
+def test_review_holds_additional_identifier_forms_with_no_diff(setup, fake, identifier):
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+
+    assert (
+        pub.publish_review(head, result(finding(why=identifier)), secrets=())
+        == Outcome.HELD
+    )
+    assert not fake.calls("POST", REVIEWS)
 
 
 def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
@@ -772,6 +799,76 @@ def test_cli_sample_live_run_is_idempotent(setup, fake, publish_test):
     assert publication_bodies(fake) == before
 
 
+def test_installed_wheel_publish_test_can_load_the_sample(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    wheels = tmp_path / "wheels"
+    target = tmp_path / "installed"
+    subprocess.run(
+        ["uv", "build", "--offline", "--wheel", "--out-dir", str(wheels)],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (wheel,) = wheels.glob("columba-*.whl")
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--offline",
+            "--no-deps",
+            "--target",
+            str(target),
+            str(wheel),
+        ],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    script = """
+import runpy
+import sys
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+from columba import cli, config
+from columba.controller.github import GitHub
+from tests.conftest import BASE_CONFIG, FakeGitHub
+from tests.test_publisher import Remote, publication_requests
+
+target = Path(sys.argv[1])
+assert Path(cli.__file__).is_relative_to(target)
+fake = FakeGitHub()
+Remote(fake)
+fake.on("GET", "/orgs/acme/teams/staff/members", [{"login": "person"}])
+cfg = config.parse(BASE_CONFIG, secrets_dir=str(Path.cwd() / "synthetic-secrets"))
+cli.config_mod.load = lambda path: replace(cfg, state_dir=Path.cwd() / "state")
+cli.new_http_client = fake.http
+cli.GitHubApp.from_config = lambda cfg, http: SimpleNamespace(
+    client=lambda role, **kwargs: GitHub(http, lambda: "synthetic")
+)
+entrypoint = target / "bin" / "columba"
+sys.argv = [str(entrypoint), "publish-test", "--pr", "1", "--findings", "sample"]
+try:
+    runpy.run_path(str(entrypoint), run_name="__main__")
+except SystemExit as exit:
+    assert exit.code == 0, exit.code
+assert len(list((Path.cwd() / "state").rglob("review.json"))) == 1
+assert not publication_requests(fake)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(target)],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (target, repo)))},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize(
     ("state", "status", "code", "comment", "title"),
     [
@@ -823,6 +920,19 @@ def test_cli_refuses_before_writing(
     assert not publication_requests(fake)
 
 
+def test_cli_refuses_if_roster_read_disconnects(setup, fake, publish_test, capsys):
+    cfg, _, _ = setup
+
+    def disconnect(request):
+        raise httpx.ReadError("transport sentinel", request=request)
+
+    fake.on("GET", "/orgs/acme/teams/staff/members", disconnect)
+    assert publish_test("sample") == 2
+    assert "Cannot read the roster" in capsys.readouterr().out
+    assert not cfg.state_dir.exists()
+    assert not publication_requests(fake)
+
+
 @pytest.mark.parametrize(
     ("changed", "check_title", "comment"),
     [
@@ -859,7 +969,219 @@ def test_cli_does_not_echo_github_error_or_finalize_pending_review(
     assert "REMOTE-PRIVATE-SENTINEL" not in caplog.text
     assert "REMOTE-PRIVATE-SENTINEL" not in capsys.readouterr().out
     before = publication_bodies(fake)
-    assert publish_test("sample") == 3
+    assert publish_test("sample", steps="Retry step") == 3
     assert publication_bodies(fake) == before
     assert remote.checks[0]["status"] == "queued"
     assert remote.comments[1][0]["body"].startswith("Columba is reviewing")
+
+
+def test_pending_window_starts_again_at_a_lost_rate_limit_retry(setup, fake, rsa_key):
+    cfg, _, remote = setup
+    clock = Clock()
+    setup = (cfg, make_app(cfg, fake, rsa_key, clock), remote)
+    head = PullHead.from_api("site", pr_data())
+    attempts = []
+
+    def create(request):
+        attempts.append(clock.now)
+        if len(attempts) == 1:
+            return httpx.Response(429, headers={"retry-after": "660"})
+        item = remote.create(
+            request,
+            remote.reviews[1],
+            REVIEWS,
+            {"user": BOT, "state": "COMMENTED", "html_url": URL},
+        )
+        if len(attempts) == 2:
+            fake.on("GET", REVIEWS, [])
+            raise httpx.ReadError("lost after commit", request=request)
+        return item
+
+    fake.on("POST", REVIEWS, create)
+    with pytest.raises(httpx.ReadError):
+        publisher(setup, clock=clock).publish_review(
+            head, result(finding()), secrets=()
+        )
+    assert attempts == [0, 660]
+
+    restarted = publisher(setup, clock=clock)
+    assert (
+        restarted.publish_review(head, result(finding()), secrets=()) == Outcome.PENDING
+    )
+    assert len(fake.calls("POST", REVIEWS)) == 2
+    assert len(remote.reviews[1]) == 1
+
+
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_guard_hit_cannot_replace_published_or_unresolved_evidence(
+    setup, fake, lost_response
+):
+    cfg, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    original = result(finding(why="Original archive"))
+
+    if lost_response:
+        create = fake.routes["POST", REVIEWS]
+
+        def disconnect_before_listing(request):
+            create(request)
+            fake.on("GET", REVIEWS, [])
+            raise httpx.ReadError("lost after commit", request=request)
+
+        fake.on("POST", REVIEWS, disconnect_before_listing)
+        with pytest.raises(httpx.ReadError):
+            pub.publish_review(head, original, secrets=())
+    else:
+        assert pub.publish_review(head, original, secrets=()) == Outcome.PUBLISHED
+
+    before = publication_bodies(fake)
+    new = result(finding(why="second@private.test"))
+    expected = Outcome.PENDING if lost_response else Outcome.ALREADY_PUBLISHED
+    assert publisher(setup).publish_review(head, new, secrets=()) == expected
+    assert publication_bodies(fake) == before
+    assert remote.checks[0]["status"] == "queued"
+    archive = cfg.state_dir / "findings" / "site" / "1" / SHA
+    assert json.loads((archive / "findings.json").read_text()) == original
+    assert json.loads((archive / "held" / "findings.json").read_text()) == new
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"user": {"login": "columba[bot]", "type": "User"}},
+        {"user": {"login": "another[bot]", "type": "Bot"}},
+        {"body": "different marker"},
+        {"state": "APPROVED"},
+        {"commit_id": BASE},
+        None,
+    ],
+)
+def test_cached_review_is_verified_by_id_when_listing_does_not_match(
+    setup, fake, changed
+):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    data = result(finding())
+    assert publisher(setup).publish_review(head, data, secrets=()) == Outcome.PUBLISHED
+    review = remote.reviews[1][0]
+    direct = f"{REVIEWS}/{review['id']}"
+    if changed is None:
+        fake.on("GET", REVIEWS, [])
+        expected = Outcome.ALREADY_PUBLISHED
+    else:
+        review.update(changed)
+        expected = Outcome.PENDING
+
+    assert publisher(setup).publish_review(head, data, secrets=()) == expected
+    assert len(fake.calls("POST", REVIEWS)) == 1
+    assert len(fake.calls("GET", direct)) == 1
+
+
+def test_restarted_publisher_updates_known_check_missing_from_listing(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    publisher(setup).start(head, 1)
+    check = remote.checks[0]
+    path = f"{CHECKS}/{check['id']}"
+    fake.on("GET", CHECK_LIST, {"check_runs": []})
+
+    publisher(setup).progress(head, "Resumed", secrets=(), diff_text="")
+
+    assert fake.calls("GET", path)
+    assert check["status"] == "in_progress"
+    assert check["output"]["title"] == "Resumed"
+    assert len(fake.calls("POST", CHECKS)) == 1
+
+
+def test_confirmed_check_completion_survives_stale_github_reads(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    original = publisher(setup)
+    original.start(head, 1)
+    check = remote.checks[0]
+    path = f"{CHECKS}/{check['id']}"
+    stale = check.copy()
+    original.finish(head, Verdict.NO_BLOCKING_ISSUES, None)
+    fake.on("GET", CHECK_LIST, {"check_runs": [stale]})
+    fake.on("GET", path, stale)
+    before = publication_bodies(fake)
+
+    restarted = publisher(setup)
+    restarted.progress(head, "Late step", secrets=(), diff_text="")
+    restarted.set_queue_position(head, 2)
+    restarted.finish(head, None, Reason.PR_CLOSED)
+
+    assert publication_bodies(fake) == before
+    assert check["status"] == "completed"
+    assert check["conclusion"] == "success"
+
+
+def test_unconfirmed_check_finish_retries_its_original_payload(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    original = publisher(setup)
+    original.start(head, 1)
+    check = remote.checks[0]
+    path = f"{CHECKS}/{check['id']}"
+    update = fake.routes["PATCH", path]
+    fake.on("PATCH", path, check.copy())
+
+    original.finish(head, Verdict.CHANGES_REQUESTED, None)
+    assert check["status"] == "queued"
+    fake.on("PATCH", path, update)
+
+    restarted = publisher(setup)
+    restarted.progress(head, "Late step", secrets=(), diff_text="")
+    assert check["status"] == "completed"
+    assert check["conclusion"] == "failure"
+    assert [
+        json.loads(request.content)["status"] for request in fake.calls("PATCH", path)
+    ] == ["completed", "completed"]
+
+
+def test_publishers_share_progress_deadline_and_keep_only_latest_step(setup, fake):
+    _, _, remote = setup
+    clock = Clock()
+    first = publisher(setup, clock=clock)
+    second = publisher(setup, clock=clock)
+    head = PullHead.from_api("site", pr_data())
+    first.start(head, 1)
+    path = f"{CHECKS}/{remote.checks[0]['id']}"
+    first.progress(head, "First", secrets=(), diff_text="")
+    clock.advance(2)
+    second.progress(head, "Intermediate", secrets=(), diff_text="")
+    clock.advance(1)
+    first.progress(head, "Latest", secrets=(), diff_text="")
+
+    assert len(fake.calls("PATCH", path)) == 1
+    clock.advance(7)
+    assert [
+        json.loads(req.content)["output"]["title"] for req in fake.calls("PATCH", path)
+    ] == ["First", "Latest"]
+
+
+def test_independent_apps_share_one_second_publication_deadline(setup, fake, rsa_key):
+    cfg, _, remote = setup
+    clock = Clock()
+    first_app = make_app(cfg, fake, rsa_key, clock)
+    second_app = make_app(cfg, fake, rsa_key, clock)
+    head = PullHead.from_api("site", pr_data())
+    first = publisher((cfg, first_app, remote), clock=clock)
+    second = publisher((cfg, second_app, remote), clock=clock)
+    first.start(head, 1)
+    path = f"/repos/acme/site/issues/comments/{remote.comments[1][0]['id']}"
+    update = fake.routes["PATCH", path]
+    seen = []
+
+    def record(request):
+        seen.append(clock.now)
+        return update(request)
+
+    fake.on("PATCH", path, record)
+    first.set_status(head, Status.RUNNING)
+    second.set_status(head, Status.WAITING_FUNDS)
+
+    assert len(seen) == 2
+    assert seen[1] - seen[0] >= 1
