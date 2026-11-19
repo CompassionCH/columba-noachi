@@ -360,6 +360,15 @@ _MAX_JSON = 64 * 1024 * 1024
 _PIECE = 1024 * 1024
 
 
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-finite number {name}")
+
+
+def _strict_loads(raw: bytes | bytearray) -> Any:
+    """JSON as the standard defines it: NaN and Infinity are not numbers."""
+    return json.loads(raw, parse_constant=_reject_constant)
+
+
 class SseUsage:
     """Reads model and usage from an SSE stream fed in arbitrary chunks.
 
@@ -445,7 +454,7 @@ class SseUsage:
         if skip or not data:
             return
         try:
-            payload = json.loads(b"\n".join(data))
+            payload = _strict_loads(b"\n".join(data))
         except (ValueError, RecursionError):
             payload = None
         if not isinstance(payload, dict):
@@ -503,7 +512,7 @@ class JsonUsage:
         if self._over:
             return _NOTHING
         try:
-            data = json.loads(self._buf)
+            data = _strict_loads(self._buf)
         except (ValueError, RecursionError):
             return _NOTHING
         if not isinstance(data, dict):
@@ -557,9 +566,12 @@ class _Decoder:
                 while True:
                     if piece:
                         yield piece
-                    if not self._z.unconsumed_tail:
+                    # at a member's end, what follows is in unused_data (and
+                    # may linger in unconsumed_tail): never feed it back
+                    if self._z.eof or not self._z.unconsumed_tail:
                         break
                     piece = self._z.decompress(self._z.unconsumed_tail, _PIECE)
+                # handed to the next member exactly once
                 data = self._z.unused_data if self._z.eof else b""
         except zlib.error:
             self.failed = True
