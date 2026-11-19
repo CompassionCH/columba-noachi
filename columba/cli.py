@@ -428,60 +428,97 @@ def cmd_review_local(
         if label:
             print(f"  ... {label}")
 
-    # Every paid entry point is bounded (story 1.5): one atomic claim, seen by
-    # the scheduler as a running job, before any token is issued.
-    import secrets
+    # Every paid entry point is bounded (story 1.5): one atomic claim through
+    # the queue, a running job the scheduler sees, before any token is issued.
     from datetime import UTC, datetime
+    from decimal import Decimal
 
-    from columba.controller.jobs import JobState
-    from columba.controller.money import LocalReviewJobs, claim_local_review
+    from columba.controller.money import local_review_grant, local_review_refusal
+    from columba.controller.queue import ClaimTokens, Queue
 
-    review_id = launcher.new_review_id(head, datetime.now(UTC), secrets.token_hex(4))
-    job_id, reason = claim_local_review(
-        state, cfg, head, review_id, now=datetime.now(UTC)
+    queue = Queue(state)
+    grant = local_review_grant(cfg)
+    claim = queue.claim_local(
+        head,
+        budget_usd=grant,
+        check=lambda conn: local_review_refusal(
+            conn, cfg, datetime.now(UTC), budget=grant
+        ),
     )
-    if job_id is None:
-        return not_reviewed(reason or "not claimed")
-
-    print(f"Reviewing {repo.name}#{number} at {head.head_sha[:7]} (dry run).")
-    ended = JobState.FAILED
+    if isinstance(claim, str):
+        return not_reviewed(claim)
+    assert claim.review_id is not None and claim.budget_usd is not None
+    claimed = ClaimTokens(state, claim, tokens)
+    result: launcher.RunResult | None = None
+    code = 4
     try:
-        result = (launch_fn or launcher.launch)(
-            head,
-            cfg,
-            app=app,
-            tokens=tokens,
-            reader_token=app.token(Role.READER),
-            context7_key=context7_key,
-            on_progress=show,
-            model=model,
-            review_id=review_id,
-        )
-        if result.outcome == "ok":
-            ended = JobState.DONE
-    except launcher.PRMoved as e:
-        return not_reviewed(str(e))
-    except launcher.LaunchError as e:
-        print(f"Cannot launch: {e}")
-        return 1
-    finally:
-        # the grant is released only once the proxy token can no longer spend
+        print(f"Reviewing {repo.name}#{number} at {head.head_sha[:7]} (dry run).")
         try:
-            tokens.revoke(review_id)
-        except Exception as e:
-            print(
-                f"Cleanup unresolved: proxy token not revoked ({type(e).__name__});"
-                " its budget stays reserved."
+            result = (launch_fn or launcher.launch)(
+                head,
+                cfg,
+                app=app,
+                tokens=claimed,
+                reader_token=app.token(Role.READER),
+                context7_key=context7_key,
+                on_progress=show,
+                model=model,
+                review_id=claim.review_id,
+                budget_usd=Decimal(str(claim.budget_usd)),  # the persisted grant
             )
+        except launcher.PRMoved as e:
+            code = not_reviewed(str(e))
+        except launcher.LaunchError as e:
+            print(f"Cannot launch: {e}")
+            code = 1
         else:
-            LocalReviewJobs.finish(state, job_id, ended, datetime.now(UTC))
-    print(f"Outcome: {result.outcome}" + (f" ({result.error})" if result.error else ""))
-    if result.cleanup:
-        print(f"Cleanup unresolved: {', '.join(result.cleanup)}")
-    if result.frozen is not None:
-        print(f"Frozen files: {result.frozen.dir}")
-    print(f"Session: {result.session_dir}")
-    return {"ok": 0, "invalid_findings": 3}.get(result.outcome, 4)
+            print(
+                f"Outcome: {result.outcome}"
+                + (f" ({result.error})" if result.error else "")
+            )
+            if result.cleanup:
+                print(f"Cleanup unresolved: {', '.join(result.cleanup)}")
+            if result.frozen is not None:
+                print(f"Frozen files: {result.frozen.dir}")
+            print(f"Session: {result.session_dir}")
+            code = {"ok": 0, "invalid_findings": 3}.get(result.outcome, 4)
+    finally:
+        problem = _end_local_claim(queue, claim, claimed, result)
+    if problem is not None:
+        print(problem)
+        return 4
+    return code
+
+
+def _end_local_claim(queue, claim, tokens, result) -> str | None:
+    """End review-local's claim through the queue, as its owner (its review
+    id): released only once its proxy token is confirmed revoked, by the
+    launcher's result or, when the launch raised, here. Returns what stayed
+    unresolved, if anything."""
+    from columba.controller.jobs import JobState
+    from columba.controller.queue import LOCAL_REVIEW, UNRESOLVED_CLEANUP
+
+    if result is not None:
+        unresolved = [c for c in result.cleanup if c in UNRESOLVED_CLEANUP]
+    else:
+        try:
+            tokens.revoke(claim.review_id)
+            unresolved = []
+        except Exception as e:
+            log.error("review-local: proxy token not revoked (%s)", type(e).__name__)
+            unresolved = ["proxy_token_not_revoked"]
+    owner = {"expect": JobState.RUNNING, "review_id": claim.review_id}
+    if unresolved:
+        queue.set_state(claim.id, JobState.RUNNING, "cleanup unresolved", **owner)
+        return (
+            f"Cleanup unresolved ({', '.join(unresolved)}): this run's budget"
+            " stays reserved until recovery confirms it."
+        )
+    ok = result is not None and result.outcome == "ok"
+    ended = JobState.DONE if ok else JobState.FAILED
+    if not queue.set_state(claim.id, ended, LOCAL_REVIEW, **owner):
+        return "The claim was taken over meanwhile (recovery); the queue keeps it."
+    return None
 
 
 def cmd_queue(cfg: Config) -> int:

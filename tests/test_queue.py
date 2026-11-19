@@ -977,3 +977,100 @@ def test_positions_and_dispatch_use_recorded_enqueue_order_after_reactivation(
         )
     finally:
         scheduler.close()
+
+
+# --- story 1.5: review-local's claim through the queue -------------------------
+
+
+def local_claim(state, budget="2"):
+    return Queue(state).claim_local(
+        HEAD, budget_usd=Decimal(budget), check=lambda conn: None
+    )
+
+
+def test_a_local_claim_is_a_running_job_with_its_own_review_id(state):
+    claim = local_claim(state)
+    assert claim.state == JobState.RUNNING and claim.reason == "review-local"
+    assert claim.review_id and claim.budget_usd == claim.estimate_usd == 2.0
+    assert claim.triage == {} and claim.started_at
+
+
+def test_a_local_claim_runs_its_check_in_the_same_transaction(state):
+    seen = []
+
+    def check(conn):
+        seen.append(conn.in_transaction)
+        return "no room"
+
+    assert Queue(state).claim_local(HEAD, budget_usd=Decimal(2), check=check) == (
+        "no room"
+    )
+    assert seen == [True]
+    assert state.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+
+
+def test_only_the_claims_owner_ends_it(state, cfg):
+    queue = Queue(state)
+    claim = local_claim(state)
+    assert not queue.set_state(claim.id, JobState.DONE, expect=JobState.RUNNING)
+    assert not queue.set_state(
+        claim.id, JobState.DONE, expect=JobState.RUNNING, review_id="another"
+    )
+    assert queue.set_state(
+        claim.id,
+        JobState.DONE,
+        "review-local",
+        expect=JobState.RUNNING,
+        review_id=claim.review_id,
+    )
+    assert load_job(state, claim.id).state == JobState.DONE
+    # a finished claim is not ended twice
+    assert not queue.set_state(
+        claim.id, JobState.FAILED, expect=JobState.RUNNING, review_id=claim.review_id
+    )
+
+
+def test_a_stop_requested_during_a_local_claim_wins_at_its_end(state, cfg):
+    queue = Queue(state)
+    claim = local_claim(state)
+    newer = queue.enqueue(replace(HEAD, head_sha="f" * 40), triage([], cfg))
+    assert queue.set_state(
+        claim.id, JobState.DONE, expect=JobState.RUNNING, review_id=claim.review_id
+    )
+    ended = load_job(state, claim.id)
+    assert (ended.state, ended.superseded_by) == (JobState.SUPERSEDED, newer.head_sha)
+
+
+def test_recovery_revokes_a_token_issued_after_its_first_revocation(
+    state, schedulers, monkeypatch
+):
+    """Gate r2: issuance and recovery are serialized on the claim."""
+    from columba.controller.queue import ClaimLost, ClaimTokens
+
+    claim = local_claim(state)
+    issuer = ClaimTokens(state, claim, TokenStore(state))
+    real_revoke = TokenStore.revoke
+    issued = []
+
+    def revoke_then_issue(self, review_id):
+        real_revoke(self, review_id)
+        if not issued:  # between recovery's first revocation and its takeover
+            issued.append(issuer.issue(claim.review_id, budget_usd=2, ttl_seconds=60))
+
+    monkeypatch.setattr(TokenStore, "revoke", revoke_then_issue)
+    monkeypatch.setattr(launcher, "Docker", RecoveryDocker)
+    schedulers(lambda *_: pytest.fail("no dispatch")).recover()
+    assert issued and TokenStore(state).lookup(issued[0]) is None
+    assert load_job(state, claim.id).state == JobState.QUEUED
+    with pytest.raises(ClaimLost):
+        issuer.issue(claim.review_id, budget_usd=2, ttl_seconds=60)
+
+
+def test_a_claim_issues_only_its_own_review_id(state):
+    from columba.controller.queue import ClaimLost, ClaimTokens
+
+    claim = local_claim(state)
+    issuer = ClaimTokens(state, claim, TokenStore(state))
+    with pytest.raises(ClaimLost):
+        issuer.issue("another-review", budget_usd=2, ttl_seconds=60)
+    assert issuer.issue(claim.review_id, budget_usd=2, ttl_seconds=60)

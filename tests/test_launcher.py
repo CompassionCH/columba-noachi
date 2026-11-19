@@ -1578,6 +1578,7 @@ class Launches:
     def __init__(self, outcome="ok"):
         self.calls = []
         self.outcome = outcome
+        self.cleanup: tuple[str, ...] = ()
 
     def __call__(self, head, cfg, **kwargs):
         self.calls.append((head, cfg, kwargs))
@@ -1594,6 +1595,7 @@ class Launches:
             exit_code=0,
             frozen=frozen,
             session_dir=cfg.state_dir / "reviews/x/session",
+            cleanup=self.cleanup,
             secrets=("sekret-proxy-token",),
         )
 
@@ -1888,8 +1890,10 @@ class Watching(Launches):
 
 
 def test_review_local_claims_a_running_job_the_queue_can_see(config, app, github):
-    """Gate r1 (conductor decision): one atomic claim, then the launch with
-    its review id; the row ends done once the proxy token is revoked."""
+    """Story 1.5: one atomic claim through the queue, then the launch with its
+    review id and persisted grant; the row ends done through the queue."""
+    from columba.controller.queue import ClaimTokens
+
     tokens = FakeTokens()
     launches = Watching()
     code = cli.cmd_review_local(
@@ -1901,11 +1905,26 @@ def test_review_local_claims_a_running_job_the_queue_can_see(config, app, github
     assert row["state"] == "running" and row["reason"] == "review-local"
     assert row["review_id"] == kwargs["review_id"]
     assert row["budget_usd"] == row["estimate_usd"] == 2.0
+    assert kwargs["budget_usd"] == Decimal("2")
+    assert isinstance(kwargs["tokens"], ClaimTokens)
     assert row["triage_json"] == "{}" and row["started_at"]
     assert launches.position.grants == 2
     (after,) = local_jobs(config)
     assert after["state"] == "done" and after["finished_at"]
-    assert kwargs["review_id"] in tokens.revoked
+    # the launcher confirmed its revocation: no second one
+    assert tokens.revoked == []
+
+
+def test_review_local_passes_the_persisted_grant(config, app, github):
+    """Gate r2: 2.0000004 configured gave a 2 grant and a 2.0000004 token."""
+    config = dataclasses.replace(
+        config, review=dataclasses.replace(config.review, budget_usd=2.0000004)
+    )
+    launches = Watching()
+    assert review_local(config, app, launches) == 0
+    ((_, _, kwargs),) = launches.calls
+    assert launches.rows[0]["budget_usd"] == 2.0
+    assert kwargs["budget_usd"] == Decimal("2")
 
 
 def test_two_overlapping_review_local_runs_never_share_the_room(
@@ -1936,41 +1955,203 @@ def test_a_review_local_run_that_did_not_succeed_ends_failed(
     assert [row["state"] for row in local_jobs(config)] == ["failed"]
 
 
-@pytest.mark.parametrize("error", [LaunchError("no"), KeyboardInterrupt()])
+@pytest.mark.parametrize(
+    "error", [LaunchError("no"), KeyboardInterrupt(), BrokenPipeError()]
+)
 def test_a_review_local_launch_that_raises_ends_failed(config, app, github, error):
+    tokens = FakeTokens()
+
     def explode(head, cfg, **kwargs):
         raise error
 
-    if isinstance(error, KeyboardInterrupt):
-        with pytest.raises(KeyboardInterrupt):
-            review_local(config, app, explode)
+    run = lambda: cli.cmd_review_local(  # noqa: E731
+        config, 7, None, app=app, tokens=tokens, launch_fn=explode, context7_key=""
+    )
+    if isinstance(error, LaunchError):
+        assert run() == 1
     else:
-        assert review_local(config, app, explode) == 1
+        with pytest.raises(type(error)):
+            run()
+    (row,) = local_jobs(config)
+    assert row["state"] == "failed"
+    # no result from the launcher: the revocation is confirmed here
+    assert tokens.revoked == [row["review_id"]]
+
+
+def test_a_broken_output_pipe_after_the_claim_still_ends_it(
+    config, app, github, monkeypatch
+):
+    """Gate r2: it left a running job with no token."""
+    import builtins
+
+    real_print = builtins.print
+
+    def broken(*args, **kwargs):
+        if args and str(args[0]).startswith("Reviewing"):
+            raise BrokenPipeError
+        real_print(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, "print", broken)
+    launches = Launches()
+    with pytest.raises(BrokenPipeError):
+        review_local(config, app, launches)
+    assert launches.calls == []
     assert [row["state"] for row in local_jobs(config)] == ["failed"]
 
 
-def test_review_local_keeps_its_grant_while_the_token_is_not_revoked(
+def test_review_local_keeps_its_grant_while_the_launcher_could_not_revoke(
+    config, app, github, capsys
+):
+    launches = Launches()
+    launches.cleanup = ("proxy_token_not_revoked",)
+    assert review_local(config, app, launches) == 4
+    (row,) = local_jobs(config)
+    assert (row["state"], row["reason"]) == ("running", "cleanup unresolved")
+    assert "budget stays reserved" in capsys.readouterr().out
+
+
+def test_review_local_keeps_its_grant_when_its_own_revocation_fails(
     config, app, github, capsys
 ):
     class Stuck(FakeTokens):
         def revoke(self, review_id):
             raise RuntimeError("database is locked")
 
-    cli.cmd_review_local(
-        config, 7, None, app=app, tokens=Stuck(), launch_fn=Launches(), context7_key=""
+    def explode(head, cfg, **kwargs):
+        raise LaunchError("no")
+
+    code = cli.cmd_review_local(
+        config, 7, None, app=app, tokens=Stuck(), launch_fn=explode, context7_key=""
     )
+    assert code == 4
     assert [row["state"] for row in local_jobs(config)] == ["running"]
     assert "budget stays reserved" in capsys.readouterr().out
 
 
+def test_review_local_trusts_the_launchers_confirmed_revocation(config, app, github):
+    """Gate r2: a failing second revocation, after the launcher's own
+    succeeded, left the job running and exited 0."""
+
+    class Stuck(FakeTokens):
+        def revoke(self, review_id):
+            raise RuntimeError("database is locked")
+
+    code = cli.cmd_review_local(
+        config, 7, None, app=app, tokens=Stuck(), launch_fn=Launches(), context7_key=""
+    )
+    assert code == 0
+    assert [row["state"] for row in local_jobs(config)] == ["done"]
+
+
 def test_review_local_reuses_its_own_finished_row_for_the_same_head(
-    config, app, github
+    remote, config, app, github
 ):
     assert review_local(config, app, Launches()) == 0
-    first = local_jobs(config)[0]["review_id"]
+    first = local_jobs(config)[0]
+    moved = api_pr(remote, base={"ref": "18.0", "sha": "e" * 40})
+    github.on("GET", PR_PATH, moved)
     assert review_local(config, app, Launches()) == 0
     (row,) = local_jobs(config)
-    assert row["state"] == "done" and row["review_id"] != first
+    assert row["state"] == "done" and row["review_id"] != first["review_id"]
+    # gate r2: the verified head's base, not the old row's
+    assert row["base_sha"] == "e" * 40 != first["base_sha"]
+
+
+def scheduler_on(config, start):
+    from columba.controller import money
+    from columba.controller.queue import Scheduler
+
+    return Scheduler(
+        config.db_path,
+        config,
+        approval=lambda job: True,
+        month_position=money.month_position,
+        decide=money.decide,
+        start=start,
+    )
+
+
+@pytest.fixture
+def no_containers(monkeypatch):
+    monkeypatch.setattr(launcher, "Docker", lambda: object())
+    monkeypatch.setattr(launcher, "remove_review_containers", lambda docker, rid: None)
+
+
+def test_a_claim_recovery_took_over_can_neither_issue_nor_finish(
+    config, app, github, no_containers, capsys
+):
+    """Gate r2: recovery and a redispatch ran before the local token was
+    issued; both tokens became valid and the old launcher marked the
+    replacement done."""
+    from columba.controller.queue import ClaimLost
+    from columba.controller.state import State
+
+    release = threading.Event()
+
+    def start(job, should_stop):
+        release.wait(5)
+        return launcher.RunResult(job.review_id, "ok", None, 0, None, Path("."))
+
+    scheduler = scheduler_on(config, start)
+    seen = {}
+
+    def launch(head, cfg, **kwargs):
+        scheduler.recover()  # the controller restarts meanwhile...
+        (seen["replacement"],) = scheduler.tick().claimed  # ...and redispatches
+        with pytest.raises(ClaimLost):
+            kwargs["tokens"].issue(kwargs["review_id"], budget_usd=2.0, ttl_seconds=60)
+        seen["old"] = kwargs["review_id"]
+        raise ClaimLost("claim taken over")
+
+    try:
+        code = cli.cmd_review_local(  # the CLI's own token store
+            config, 7, None, app=app, launch_fn=launch, context7_key=""
+        )
+        assert code == 4
+        assert "taken over" in capsys.readouterr().out
+        rows = (
+            State(config.db_path)
+            .db.execute("SELECT review_id FROM proxy_tokens")
+            .fetchall()
+        )
+        assert seen["old"] not in [row[0] for row in rows]
+        (row,) = local_jobs(config)
+        assert (row["state"], row["review_id"]) == (
+            "running",
+            seen["replacement"].review_id,
+        )
+    finally:
+        release.set()
+        scheduler.close()
+
+
+def test_a_token_issued_before_recovery_dies_with_the_takeover(
+    config, app, github, no_containers, capsys
+):
+    from columba.controller.ledger import TokenStore
+    from columba.controller.state import State
+
+    scheduler = scheduler_on(config, lambda job, stop: pytest.fail("no dispatch"))
+    seen = {}
+
+    def launch(head, cfg, **kwargs):
+        seen["token"] = kwargs["tokens"].issue(
+            kwargs["review_id"], budget_usd=2.0, ttl_seconds=60
+        )
+        scheduler.recover()
+        return Launches()(head, cfg, **kwargs)
+
+    try:
+        code = cli.cmd_review_local(  # the CLI's own token store
+            config, 7, None, app=app, launch_fn=launch, context7_key=""
+        )
+        assert code == 4
+        assert "taken over" in capsys.readouterr().out
+        assert TokenStore(State(config.db_path)).lookup(seen["token"]) is None
+        (row,) = local_jobs(config)
+        assert (row["state"], row["review_id"]) == ("queued", None)
+    finally:
+        scheduler.close()
 
 
 def test_review_local_leaves_a_queued_head_to_the_queue(
