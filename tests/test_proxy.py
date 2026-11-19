@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gzip
 import json
 import logging
+import os
+import signal
 import socket
 import sqlite3
 import zlib
@@ -1688,3 +1691,55 @@ async def test_count_tokens_cut_mid_body_records_the_relay_failure(
     await until(lambda: env.rows()[0]["state"] != "pending")
     (row,) = env.rows()
     assert (row["state"], row["http_status"], row["cost_usd"]) == ("settled", 504, 0)
+
+
+# --- gate review round 3 -------------------------------------------------------
+
+
+@contextlib.contextmanager
+def deadline(seconds: int):
+    """Raise TimeoutError in a Python loop that runs past `seconds`."""
+
+    def expire(signum, frame):
+        raise TimeoutError("still running")
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_a_gzip_member_ending_past_1_mib_hands_on_to_the_next():
+    message = {**json_message(), "usage": GOOD_USAGE}
+    message["content"] = [{"type": "text", "text": os.urandom(8).hex() * 200_000}]
+    raw = json.dumps(message).encode()
+    cut = 2 * 1024 * 1024  # the first member decompresses past the 1 MiB pieces
+    body = gzip.compress(raw[:cut]) + gzip.compress(raw[cut:])
+    for size in (len(body), 4096):
+        reader = proxy.UsageReader("application/json", "gzip")
+        with deadline(5):
+            for i in range(0, len(body), size):
+                reader.feed(body[i : i + size])
+            got = reader.outcome()
+        assert (got.complete, got.usage) == (True, GOOD_USAGE), size
+
+
+@pytest.mark.parametrize("constant", [b"NaN", b"Infinity", b"-Infinity"])
+def test_non_finite_numbers_make_an_answer_incomplete(constant):
+    raw = (
+        b'{"type": "message", "model": "claude-sonnet-5-5", "stop_sequence": '
+        + constant
+        + b', "usage": {"input_tokens": 3, "output_tokens": 4}}'
+    )
+    assert json_outcome(raw).complete is False
+    event = (
+        b'event: message_delta\ndata: {"type": "message_delta", "x": '
+        + constant
+        + b', "usage": {"output_tokens": 50}}\n\n'
+    )
+    parts = stream()
+    assert sse_outcome(parts).complete is True
+    assert sse_outcome([*parts[:-1], event, parts[-1]]).complete is False
