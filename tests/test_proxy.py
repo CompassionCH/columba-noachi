@@ -11,6 +11,7 @@ import os
 import signal
 import socket
 import sqlite3
+import time
 import zlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -436,28 +437,27 @@ async def test_an_unchanged_body_is_forwarded_byte_for_byte(env):
 
 
 async def test_budget_fits_one_call_but_not_two_concurrent_ones(env):
+    """The second call waits for the first to settle, then fits (story 1.5:
+    a concurrent call never latches the review)."""
     gate = asyncio.Event()
     env.upstream.respond = chunks(stream(), gate=gate)
     body = msg(max_tokens=100_000, stream=True)  # worst case ~1.0 USD
     token = env.token(budget=1.5)
     first = asyncio.create_task(env.post(token, body))
     await until(lambda: len(env.upstream.seen) == 1)
-    second = await env.post(token, body)
-    assert second.status == 403
-    assert await error_of(second) == "permission_error"
-    assert (await second.json())["error"]["message"] == SPENDING_LIMIT
-    gate.set()
-    resp = await first
-    assert resp.status == 200
-    await resp.read()
-    # story 1.5: that refusal latched the review; the freed reservation does
-    # not reopen it (FR35)
-    assert env.tokens.exhausted("r1")
-    third = await env.post(token, body)
-    assert third.status == 403
-    assert len(env.upstream.seen) == 1
+    second = asyncio.create_task(env.post(token, body))
+    await until(lambda: env.proxy.hooks.waiting == 1)
+    assert len(env.upstream.seen) == 1 and not second.done()
+    gate.set()  # the first settles at its real, small cost
+    for task in (first, second):
+        resp = await task
+        assert resp.status == 200
+        await resp.read()
+    assert len(env.upstream.seen) == 2
     states = [(r["state"], r["http_status"]) for r in env.rows()]
-    assert states == [("settled", 200)]
+    assert states == [("settled", 200), ("settled", 200)]
+    assert not env.tokens.exhausted("r1")
+    assert env.proxy.hooks.waiting == 0
 
 
 async def test_the_reservation_is_the_worst_case(env):
@@ -510,6 +510,104 @@ async def test_a_refused_first_call_latches_the_review(env):
     other = await env.post(env.token("r2", budget=0.5), msg(max_tokens=10))
     assert other.status == 200
     await other.read()
+
+
+async def test_a_waiting_call_that_still_does_not_fit_latches(env):
+    gate = asyncio.Event()
+    # the first call's stream is cut: incomplete, it keeps its ~1.0 reservation
+    env.upstream.respond = chunks(stream(stop=False), gate=gate)
+    body = msg(max_tokens=100_000, stream=True)
+    token = env.token(budget=1.5)
+    first = asyncio.create_task(env.post(token, body))
+    await until(lambda: len(env.upstream.seen) == 1)
+    second = asyncio.create_task(env.post(token, body))
+    await until(lambda: env.proxy.hooks.waiting == 1)
+    assert not env.tokens.exhausted("r1")
+    gate.set()
+    await (await first).read()
+    # woken by the settlement, not by the 120-second limit
+    refused = await asyncio.wait_for(second, 5)
+    assert refused.status == 403
+    assert (await refused.json())["error"]["message"] == SPENDING_LIMIT
+    assert env.tokens.exhausted("r1")
+    assert len(env.upstream.seen) == 1
+    assert [r["state"] for r in env.rows()] == ["incomplete"]
+
+
+async def test_a_call_waits_at_most_the_limit_then_latches(
+    tmp_path, upstream, aiohttp_server, aiohttp_client
+):
+    cfg = make_cfg(tmp_path, upstream.url)
+    state = State(cfg.db_path)
+    hooks = proxy.BudgetHooks(
+        Ledger(state), cfg.prices, TokenStore(state), wait_seconds=0.3
+    )
+    assert (
+        proxy.BudgetHooks(Ledger(state), cfg.prices, TokenStore(state)).wait_seconds
+        == 120
+    )
+    app = proxy.create_app(cfg, state, hooks=hooks)
+    server = await aiohttp_server(app, **proxy.SERVER_KWARGS)
+    env = Env(await aiohttp_client(server), state, cfg, upstream)
+    gate = asyncio.Event()
+    env.upstream.respond = chunks(stream(), gate=gate)
+    body = msg(max_tokens=100_000, stream=True)
+    token = env.token(budget=1.5)
+    first = asyncio.create_task(env.post(token, body))
+    await until(lambda: len(env.upstream.seen) == 1)
+    started = time.monotonic()
+    second = await env.post(token, body)  # nothing settles meanwhile
+    assert time.monotonic() - started >= 0.3
+    assert second.status == 403
+    assert (await second.json())["error"]["message"] == SPENDING_LIMIT
+    assert env.tokens.exhausted("r1")
+    assert hooks.waiting == 0
+    gate.set()
+    resp = await first
+    assert resp.status == 200
+    await resp.read()
+    assert len(env.upstream.seen) == 1
+
+
+async def test_a_waiting_call_wakes_when_another_settlement_overruns(env):
+    # the first answer is priced above its reservation: the review latches
+    # while the second waits, and the second is refused at once
+    gate = asyncio.Event()
+
+    async def dearer(request, body):
+        await gate.wait()
+        message = json_message(
+            model="claude-fable-5-2", input_tokens=10_000, output_tokens=2_000
+        )
+        return web.json_response(message)
+
+    env.upstream.respond = dearer
+    token = env.token(budget=0.1)
+    cheap = msg(model="claude-haiku-5-5", max_tokens=1000)
+    first = asyncio.create_task(env.post(token, cheap))
+    await until(lambda: len(env.upstream.seen) == 1)
+    # ~0.0999: fits alone, not beside the first call's ~0.0005 reservation
+    second = asyncio.create_task(env.post(token, msg(max_tokens=9_950)))
+    await until(lambda: env.proxy.hooks.waiting == 1)
+    gate.set()
+    await (await first).read()
+    assert (await asyncio.wait_for(second, 5)).status == 403
+    assert env.tokens.exhausted("r1")
+    assert len(env.upstream.seen) == 1
+
+
+async def test_queued_calls_without_a_reservation_are_not_waited_for(env):
+    """A call that does not fit waits only for calls that hold a reservation:
+    one queued behind the review's lock is not one of them."""
+    token = env.token(budget=0.5)
+    ledger = env.ledger
+    queued = ledger.start_call("r1", proxy.MESSAGES)  # row, no reservation
+    started = time.monotonic()
+    resp = await env.post(token, msg(max_tokens=100_000))
+    assert resp.status == 403
+    assert time.monotonic() - started < 5
+    assert env.tokens.exhausted("r1")
+    ledger.discard(queued)
 
 
 async def test_the_latch_survives_a_proxy_restart(env):
