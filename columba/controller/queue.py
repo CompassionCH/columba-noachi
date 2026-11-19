@@ -190,6 +190,16 @@ class Queue:
             job, JobState.QUEUED, review_id=None, budget_usd=None, started_at=None
         )
 
+    def _current_claim(self, claim: Job) -> Job | None:
+        job = load_job(self.state, claim.id)
+        if (
+            job is not None
+            and job.state == JobState.RUNNING
+            and job.review_id == claim.review_id
+        ):
+            return job
+        return None
+
     def _set_state(
         self,
         job: Job,
@@ -283,6 +293,46 @@ class Scheduler:
                 self._lock_file.close()
                 self._lock_file = None
 
+    def recover(self) -> None:
+        """Resolve abandoned claims while holding the scheduler's process lease."""
+        with self._guard:
+            self._lock_scheduler()
+            state = State(self.state_path)
+            with closing(state.db):
+                queue = Queue(state)
+                docker = launcher.Docker()
+                tokens = TokenStore(state)
+                for claim in load_jobs(state, frozenset({JobState.RUNNING})):
+                    if claim.review_id is None or claim.id in self._workers:
+                        continue
+                    problem = launcher.remove_review_containers(docker, claim.review_id)
+                    try:
+                        tokens.revoke(claim.review_id)
+                    except sqlite3.Error:
+                        log.error(
+                            "could not revoke the proxy token for job %d", claim.id
+                        )
+                        problem = problem or "proxy_token_not_revoked"
+                    with _write(state):
+                        job = queue._current_claim(claim)
+                        if job is None:
+                            continue
+                        if problem is not None:
+                            reason = (
+                                "recovery: container state unknown"
+                                if problem == "container_state_unknown"
+                                else "cleanup unresolved"
+                            )
+                            queue._set_state(job, JobState.RUNNING, reason)
+                        elif queue._finish_stop(job):
+                            continue
+                        elif queue._has_spent(job):
+                            queue._set_state(
+                                job, JobState.PAUSED, "interrupted after spending"
+                            )
+                        else:
+                            queue._requeue(job)
+
     def tick(self) -> TickResult:
         with self._guard:
             self._lock_scheduler()
@@ -373,12 +423,8 @@ class Scheduler:
         thread_failed: bool = False,
     ) -> None:
         with _write(queue.state):
-            job = load_job(queue.state, claim.id)
-            if (
-                job is None
-                or job.state != JobState.RUNNING
-                or job.review_id != claim.review_id
-            ):
+            job = queue._current_claim(claim)
+            if job is None:
                 return
             warning = None
             if result is not None and "github_token_not_revoked" in result.cleanup:
