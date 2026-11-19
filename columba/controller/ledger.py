@@ -21,7 +21,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -210,6 +210,8 @@ def clean_usage(raw: Any) -> tuple[dict[str, Any], bool]:
         kept = []
         for iteration in iterations:
             if not isinstance(iteration, dict):
+                # keep its place: cumulative updates merge by position
+                kept.append({})
                 bad = True
                 continue
             counters, wrong = _clean_counters(iteration)
@@ -223,12 +225,21 @@ def clean_usage(raw: Any) -> tuple[dict[str, Any], bool]:
 
 
 def merge_usage(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
-    """Cumulative usage: the update's fields win; nested objects merge by field,
-    so a partial update keeps the counters it does not mention."""
+    """Cumulative usage: the update's fields win; nested objects merge by field
+    and iterations by position and field, so a partial update keeps every
+    counter (and model) it does not mention."""
     merged = dict(base)
     for key, value in update.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key] = {**merged[key], **value}
+        old = merged.get(key)
+        if key == "iterations" and isinstance(value, list) and isinstance(old, list):
+            merged[key] = [
+                merge_usage(old[i], value[i])
+                if i < len(old) and i < len(value)
+                else (value[i] if i < len(value) else old[i])
+                for i in range(max(len(old), len(value)))
+            ]
+        elif isinstance(value, dict) and isinstance(old, dict):
+            merged[key] = {**old, **value}
         else:
             merged[key] = value
     return merged
@@ -374,16 +385,35 @@ def cost_usd(model: str | None, usage: dict[str, Any], prices: PricesConfig) -> 
     Iterations are priced each at its own model (the response's when it has
     none) and summed; web searches are counted from the top level.
     """
+    return measure(model, usage, prices)[1]
+
+
+_TOKEN_FIELDS = tuple(f.name for f in fields(Usage) if f.name != "web_search_requests")
+
+
+def measure(
+    model: str | None, usage: dict[str, Any], prices: PricesConfig
+) -> tuple[Usage, float, bool]:
+    """Counts to store, cost, and whether a summed count was out of range.
+
+    Each count is summed over the iterations on its own: one out of range is
+    dropped (stored and priced as 0) and the others are kept. Raises
+    ValueError on a malformed object.
+    """
     usage = _mapping(usage)
-    searches = Usage.from_api(usage).web_search_requests
+    searches = _count(_mapping(usage.get("server_tool_use")).get("web_search_requests"))
     iterations = _iterations(usage)
-    if iterations:
-        tokens = sum(
-            _priced(_model_of(it) or model, Usage._one(it), prices) for it in iterations
-        )
-    else:
-        tokens = _priced(model, Usage._one(usage), prices)
-    return tokens + searches * prices.web_search_per_1k / 1000
+    parts = [(_model_of(it) or model, Usage._one(it)) for it in iterations] or [
+        (model, Usage._one(usage))
+    ]
+    totals = {n: sum(getattr(p, n) for _, p in parts) for n in _TOKEN_FIELDS}
+    dropped = {n for n, total in totals.items() if total > MAX_COUNT}
+    if dropped:
+        parts = [(m, replace(p, **dict.fromkeys(dropped, 0))) for m, p in parts]
+        totals.update(dict.fromkeys(dropped, 0))
+    cost = sum(_priced(m, p, prices) for m, p in parts)
+    cost += searches * prices.web_search_per_1k / 1000
+    return Usage(**totals, web_search_requests=searches), cost, bool(dropped)
 
 
 def worst_case_usd(
