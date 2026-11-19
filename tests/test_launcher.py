@@ -2029,6 +2029,25 @@ def test_prepare_refuses_an_unsafe_review_id(remote, config, bad):
         prepare(remote, config, review_id=bad)
 
 
+@pytest.mark.parametrize("name", [".github", "r" * 100, "a.b_c-d"])
+def test_every_generated_review_id_is_one_prepare_accepts(remote, config, name):
+    """Gate r2: generated and supplied ids follow one rule."""
+    review_id = launcher.new_review_id(pull_head(remote, repo=name), NOW, "0badcafe")
+    assert len(review_id) <= 100
+    assert launcher._REVIEW_ID.fullmatch(review_id)
+
+
+def test_prepare_refuses_to_generate_an_id_it_would_not_accept(remote, config):
+    from columba.config import RepoConfig
+
+    odd = dataclasses.replace(config, repos=(RepoConfig("a b", ("18.0",)),))
+    with pytest.raises(LaunchError, match="review id"):
+        launcher.prepare(
+            pull_head(remote, repo="a b"), odd, "tok", remote_url=remote.url
+        )
+    assert not list((odd.state_dir / "reviews").glob("a b*"))
+
+
 @pytest.mark.parametrize("dotted", [".", "..", ".hidden"])
 def test_a_dotted_review_id_stays_inside_the_reviews_directory(remote, config, dotted):
     dirs = prepare(remote, config, review_id=dotted)

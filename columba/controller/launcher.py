@@ -217,15 +217,18 @@ def prepare(
     state = cfg.state_dir.resolve()
     reviews = state / "reviews"
     reviews.mkdir(parents=True, exist_ok=True)
+    generated = review_id is None
     if review_id is None:
         review_id = new_review_id(
             head, now or datetime.now(UTC), nonce or secrets.token_hex(4)
         )
+    # one rule for generated and supplied ids (a claim's)
+    if _REVIEW_ID.fullmatch(review_id) is None:
+        raise LaunchError("invalid review id")
+    if generated:
         root = reviews / review_id
         root.mkdir(mode=0o700)  # fails if it exists: one directory per launch
     else:
-        if _REVIEW_ID.fullmatch(review_id) is None:
-            raise LaunchError("invalid review id")
         root = Path(tempfile.mkdtemp(prefix=f"{review_id}-", dir=reviews))
     dirs = ReviewDirs(review_id, root, head, cfg)
 

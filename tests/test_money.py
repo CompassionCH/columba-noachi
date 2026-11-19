@@ -1033,6 +1033,19 @@ def test_an_issue_listing_that_is_not_a_list_creates_nothing(cfg, state, fake):
     assert alert_rows(state) == []
 
 
+def test_our_marked_issue_without_a_number_is_ambiguous(cfg, state, fake):
+    """Gate r2: it was ignored, and a duplicate create followed."""
+    numberless = issue_of(1, f"text\n{MARKER}")
+    del numberless["number"]
+    Issues(fake, numberless)
+    spend(state, NOW, 150.0)
+    assert spend_alert(state, cfg, now=NOW, sink=issue_sink(cfg, state, fake)) == [
+        ("2026-11", AlertOutcome.PENDING)
+    ]
+    assert fake.calls("POST", ISSUES) == []
+    assert alert_rows(state) == [("spend", "2026-11", "pending", None)]
+
+
 def test_two_ambiguous_issues_stay_pending(cfg, state, fake):
     Issues(fake, issue_of(1, f"a\n{MARKER}"), issue_of(2, f"b\n{MARKER}"))
     sink = issue_sink(cfg, state, fake)

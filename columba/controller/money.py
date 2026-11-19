@@ -749,14 +749,14 @@ class IssueAlertSink:
             and user.get("login") == self._login
             and bool(lines)
             and lines[-1].strip() == marker
-            and _is_int(item.get("number"))
         )
 
-    def _existing(self, alert: Alert) -> list[int]:
+    def _existing(self, alert: Alert) -> list[Any]:
         """Numbers of the App's issues (open and closed, every page) that
-        carry this alert's exact marker line."""
+        carry this alert's exact marker line, as listed (a missing or odd
+        number makes the match ambiguous, never absent)."""
         return [
-            item["number"]
+            item.get("number")
             for item in self._client.paginate(self._path, {"state": "all"})
             if self._ours(item, alert.marker)
         ]
@@ -791,7 +791,7 @@ class IssueAlertSink:
             except (GitHubError, httpx.HTTPError, ValueError, TypeError) as error:
                 log.warning("alert issues unreadable (%s)", type(error).__name__)
                 return AlertOutcome.FAILED if row is None else AlertOutcome.PENDING
-            if len(found) == 1:
+            if len(found) == 1 and _is_int(found[0]):
                 self._save(alert, "done", found[0])
                 return AlertOutcome.ALREADY
             if found or row is not None:
