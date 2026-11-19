@@ -176,6 +176,9 @@ class TokenMinter(Protocol):
 # --- prepare ---------------------------------------------------------------
 
 
+_REVIEW_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
 def new_review_id(head: PullHead, now: datetime, nonce: str) -> str:
     stamp = now.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
     return f"{head.repo}-{head.number}-{head.head_sha[:7]}-{stamp}-{nonce}"
@@ -190,17 +193,22 @@ def prepare(
     remote_url: str | None = None,
     now: datetime | None = None,
     nonce: str | None = None,
+    review_id: str | None = None,
 ) -> ReviewDirs:
-    """Lay out <state_dir>/reviews/<review_id>/ for one launch attempt."""
+    """Lay out <state_dir>/reviews/<review_id>/ for one launch attempt. A
+    given review id (a claim's) is used instead of minting one."""
     try:
         repo = cfg.repo(head.repo)
     except KeyError:
         raise LaunchError(f"{head.repo} is not a watched repo") from None
     if head.base not in repo.base_branches:
         raise LaunchError(f"base {head.base} is not an approved branch")
-    review_id = new_review_id(
-        head, now or datetime.now(UTC), nonce or secrets.token_hex(4)
-    )
+    if review_id is None:
+        review_id = new_review_id(
+            head, now or datetime.now(UTC), nonce or secrets.token_hex(4)
+        )
+    elif not _REVIEW_ID.fullmatch(review_id):
+        raise LaunchError("the review id is not a safe directory name")
     state = cfg.state_dir.resolve()
     root = state / "reviews" / review_id
     root.parent.mkdir(parents=True, exist_ok=True)
@@ -903,6 +911,7 @@ def launch(
     docker: Any = None,
     model: str | None = None,
     remote_url: str | None = None,
+    review_id: str | None = None,
     **run_kwargs: Any,
 ) -> RunResult:
     """Prepare, issue this review's credentials, run, and end them all: the
@@ -910,7 +919,14 @@ def launch(
     a revocation that cannot be confirmed makes the result an error."""
     check_timeout(cfg)
     check_agents()
-    dirs = prepare(head, cfg, reader_token, model=model, remote_url=remote_url)
+    dirs = prepare(
+        head,
+        cfg,
+        reader_token,
+        model=model,
+        remote_url=remote_url,
+        review_id=review_id,
+    )
     sleep = run_kwargs.get("sleep", time.sleep)
     github_token: str | None = None
     try:

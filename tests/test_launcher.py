@@ -14,6 +14,7 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from decimal import Decimal
 from importlib.resources import files
 from pathlib import Path
 
@@ -1856,6 +1857,173 @@ def test_review_local_needs_its_budget_under_the_admission_ratio(
         assert launches.calls == [] and review_mints(app) == []
     else:
         assert code == 0 and len(launches.calls) == 1
+
+
+def local_jobs(config) -> list[dict]:
+    from columba.controller.state import State
+
+    rows = State(config.db_path).db.execute("SELECT * FROM jobs ORDER BY id")
+    return [dict(row) for row in rows]
+
+
+class Watching(Launches):
+    """Records the jobs table and the month's position while the run runs."""
+
+    def __init__(self, outcome="ok", during=None):
+        super().__init__(outcome)
+        self.rows = None
+        self.position = None
+        self.during = during
+
+    def __call__(self, head, cfg, **kwargs):
+        from columba.controller.money import month_position
+        from columba.controller.state import State
+
+        self.rows = local_jobs(cfg)
+        self.position = month_position(State(cfg.db_path).db, cfg, datetime.now(UTC))
+        if self.during is not None:
+            self.during()
+        return super().__call__(head, cfg, **kwargs)
+
+
+def test_review_local_claims_a_running_job_the_queue_can_see(config, app, github):
+    """Gate r1 (conductor decision): one atomic claim, then the launch with
+    its review id; the row ends done once the proxy token is revoked."""
+    tokens = FakeTokens()
+    launches = Watching()
+    code = cli.cmd_review_local(
+        config, 7, None, app=app, tokens=tokens, launch_fn=launches, context7_key=""
+    )
+    assert code == 0
+    ((_, _, kwargs),) = launches.calls
+    (row,) = launches.rows
+    assert row["state"] == "running" and row["reason"] == "review-local"
+    assert row["review_id"] == kwargs["review_id"]
+    assert row["budget_usd"] == row["estimate_usd"] == 2.0
+    assert row["triage_json"] == "{}" and row["started_at"]
+    assert launches.position.grants == 2
+    (after,) = local_jobs(config)
+    assert after["state"] == "done" and after["finished_at"]
+    assert kwargs["review_id"] in tokens.revoked
+
+
+def test_two_overlapping_review_local_runs_never_share_the_room(
+    config, app, github, capsys
+):
+    """Gate r1: both exited 0 with 4 USD of budgets under a 3 USD cap."""
+    config = dataclasses.replace(
+        config, spend=dataclasses.replace(config.spend, monthly_cap_usd=3.0)
+    )
+    second = []
+
+    def run_another():
+        second.append(review_local(config, app, Launches()))
+
+    first = Watching(during=run_another)
+    assert review_local(config, app, first) == 0
+    assert second == [2]
+    assert "scheduled review(s) running" in capsys.readouterr().out
+    assert first.position.room == Decimal("0.85")  # 2.85 - the 2.00 grant
+    assert [row["state"] for row in local_jobs(config)] == ["done"]
+
+
+@pytest.mark.parametrize("outcome", ["error", "invalid_findings"])
+def test_a_review_local_run_that_did_not_succeed_ends_failed(
+    config, app, github, outcome
+):
+    review_local(config, app, Launches(outcome))
+    assert [row["state"] for row in local_jobs(config)] == ["failed"]
+
+
+@pytest.mark.parametrize("error", [LaunchError("no"), KeyboardInterrupt()])
+def test_a_review_local_launch_that_raises_ends_failed(config, app, github, error):
+    def explode(head, cfg, **kwargs):
+        raise error
+
+    if isinstance(error, KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt):
+            review_local(config, app, explode)
+    else:
+        assert review_local(config, app, explode) == 1
+    assert [row["state"] for row in local_jobs(config)] == ["failed"]
+
+
+def test_review_local_keeps_its_grant_while_the_token_is_not_revoked(
+    config, app, github, capsys
+):
+    class Stuck(FakeTokens):
+        def revoke(self, review_id):
+            raise RuntimeError("database is locked")
+
+    cli.cmd_review_local(
+        config, 7, None, app=app, tokens=Stuck(), launch_fn=Launches(), context7_key=""
+    )
+    assert [row["state"] for row in local_jobs(config)] == ["running"]
+    assert "budget stays reserved" in capsys.readouterr().out
+
+
+def test_review_local_reuses_its_own_finished_row_for_the_same_head(
+    config, app, github
+):
+    assert review_local(config, app, Launches()) == 0
+    first = local_jobs(config)[0]["review_id"]
+    assert review_local(config, app, Launches()) == 0
+    (row,) = local_jobs(config)
+    assert row["state"] == "done" and row["review_id"] != first
+
+
+def test_review_local_leaves_a_queued_head_to_the_queue(
+    remote, config, app, github, capsys
+):
+    from columba.controller.state import State
+
+    state = State(config.db_path)
+    with state.db:
+        state.db.execute(
+            "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
+            " estimate_usd, changed_lines, triage_json, enqueued_at)"
+            " VALUES ('site', 7, ?, ?, 'alice', 'queued', 0.5, 1, '{}', 'x')",
+            (remote.head_sha, remote.base_sha),
+        )
+    launches = Launches()
+    assert review_local(config, app, launches) == 2
+    assert "the queue already has a job for this head" in capsys.readouterr().out
+    assert launches.calls == []
+
+
+def test_launch_passes_a_claimed_review_id_to_prepare(config, monkeypatch):
+    seen = {}
+
+    def prepare(head, cfg, reader_token, **kwargs):
+        seen.update(kwargs)
+        raise LaunchError("stop here")
+
+    monkeypatch.setattr(launcher, "prepare", prepare)
+    monkeypatch.setattr(launcher, "check_agents", lambda: None)
+    with pytest.raises(LaunchError):
+        launcher.launch(
+            None,
+            config,
+            app=None,
+            tokens=FakeTokens(),
+            reader_token="r",
+            context7_key=None,
+            on_progress=print,
+            review_id="site-7-claimed",
+        )
+    assert seen["review_id"] == "site-7-claimed"
+
+
+def test_prepare_uses_a_given_review_id(remote, config):
+    dirs = prepare(remote, config, review_id="site-7-abc1234-claimed")
+    assert dirs.review_id == "site-7-abc1234-claimed"
+    assert dirs.root.name == "site-7-abc1234-claimed"
+
+
+@pytest.mark.parametrize("bad", ["", ".", "..", "a/b", ".hidden", "x" * 200])
+def test_prepare_refuses_an_unsafe_review_id(remote, config, bad):
+    with pytest.raises(LaunchError):
+        prepare(remote, config, review_id=bad)
 
 
 def test_review_local_exit_code_follows_the_outcome(config, app, github):

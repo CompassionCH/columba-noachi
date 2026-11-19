@@ -407,17 +407,7 @@ def cmd_review_local(
     if not proof.ok:
         return not_reviewed(f"no push proof: {proof.reason}")
 
-    # Every paid entry point is bounded (story 1.5): no scheduled review
-    # running, and the whole budget under the admission ratio.
-    from datetime import UTC, datetime
-
-    from columba.controller.money import local_review_refusal
-
     state = State(cfg.db_path)
-    reason = local_review_refusal(state.db, cfg, datetime.now(UTC))
-    if reason:
-        return not_reviewed(reason)
-
     if tokens is None:
         try:
             from columba.controller.ledger import TokenStore
@@ -438,7 +428,23 @@ def cmd_review_local(
         if label:
             print(f"  ... {label}")
 
+    # Every paid entry point is bounded (story 1.5): one atomic claim, seen by
+    # the scheduler as a running job, before any token is issued.
+    import secrets
+    from datetime import UTC, datetime
+
+    from columba.controller.jobs import JobState
+    from columba.controller.money import LocalReviewJobs, claim_local_review
+
+    review_id = launcher.new_review_id(head, datetime.now(UTC), secrets.token_hex(4))
+    job_id, reason = claim_local_review(
+        state, cfg, head, review_id, now=datetime.now(UTC)
+    )
+    if job_id is None:
+        return not_reviewed(reason or "not claimed")
+
     print(f"Reviewing {repo.name}#{number} at {head.head_sha[:7]} (dry run).")
+    ended = JobState.FAILED
     try:
         result = (launch_fn or launcher.launch)(
             head,
@@ -449,12 +455,26 @@ def cmd_review_local(
             context7_key=context7_key,
             on_progress=show,
             model=model,
+            review_id=review_id,
         )
+        if result.outcome == "ok":
+            ended = JobState.DONE
     except launcher.PRMoved as e:
         return not_reviewed(str(e))
     except launcher.LaunchError as e:
         print(f"Cannot launch: {e}")
         return 1
+    finally:
+        # the grant is released only once the proxy token can no longer spend
+        try:
+            tokens.revoke(review_id)
+        except Exception as e:
+            print(
+                f"Cleanup unresolved: proxy token not revoked ({type(e).__name__});"
+                " its budget stays reserved."
+            )
+        else:
+            LocalReviewJobs.finish(state, job_id, ended, datetime.now(UTC))
     print(f"Outcome: {result.outcome}" + (f" ({result.error})" if result.error else ""))
     if result.cleanup:
         print(f"Cleanup unresolved: {', '.join(result.cleanup)}")
