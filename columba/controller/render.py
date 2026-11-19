@@ -57,11 +57,6 @@ class Status(StrEnum):
     FAILED = "failed"
 
 
-FINAL_STATUSES = frozenset(
-    {Status.SUPERSEDED, Status.BASE_CHANGED, Status.HELD, Status.DONE, Status.FAILED}
-)
-
-
 def verdict(findings: dict[str, Any], blockers: Collection[object]) -> Verdict | None:
     if any(item["level"] == "must_fix" for item in findings["findings"]):
         return Verdict.CHANGES_REQUESTED
@@ -92,6 +87,18 @@ def started_marker(sha: str) -> str:
 
 def review_marker(sha: str) -> str:
     return f"<!-- columba:head={sha} -->"
+
+
+def started_is_final(body: str) -> bool:
+    return body.startswith(
+        (
+            "A newer commit ",
+            "The base branch moved ",
+            "Columba did not publish ",
+            "Columba finished reviewing ",
+            "Columba could not finish ",
+        )
+    )
 
 
 def started_body(

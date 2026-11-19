@@ -123,7 +123,11 @@ class _WritePacer:
         self.lock = Lock()
         self.last_write: float | None = None
 
-    def send(self, send: Callable[[], httpx.Response]) -> httpx.Response:
+    def send(
+        self,
+        send: Callable[[], httpx.Response],
+        before_send: Callable[[], None] | None,
+    ) -> httpx.Response:
         with self.lock:
             delay = 0
             for attempt in range(2):
@@ -131,6 +135,8 @@ class _WritePacer:
                     wait = max(delay, 1 - (self.clock() - self.last_write))
                     if wait > 0:
                         self.sleep(wait)
+                if before_send is not None:
+                    before_send()
                 try:
                     response = send()
                 finally:
@@ -240,15 +246,28 @@ class GitHub:
     def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         return self._request("GET", path, params=params).json()
 
-    def _write(self, method: str, path: str, json: dict[str, Any]) -> Any:
+    def _write(
+        self,
+        method: str,
+        path: str,
+        json: dict[str, Any],
+        before_send: Callable[[], None] | None = None,
+    ) -> Any:
         headers = {"Authorization": f"Bearer {self._token()}"}
         response = self._writes.send(
-            lambda: self._http.request(method, path, headers=headers, json=json)
+            lambda: self._http.request(method, path, headers=headers, json=json),
+            before_send,
         )
         return _check(response).json()
 
-    def post(self, path: str, json: dict[str, Any]) -> Any:
-        return self._write("POST", path, json)
+    def post(
+        self,
+        path: str,
+        json: dict[str, Any],
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> Any:
+        return self._write("POST", path, json, before_send)
 
     def patch(self, path: str, json: dict[str, Any]) -> Any:
         return self._write("PATCH", path, json)
