@@ -40,7 +40,10 @@ _DISPATCHABLE = frozenset({JobState.QUEUED, *_WAIT_STATES.values()})
 _UNRESOLVED = frozenset(
     {"container_not_removed", "container_state_unknown", "proxy_token_not_revoked"}
 )
+UNRESOLVED_CLEANUP = _UNRESOLVED
 _INCOMPLETE_REASON = "incomplete_reason"
+# `columba review-local`'s rows (story 1.5): claimed and ended by the local run
+LOCAL_REVIEW = "review-local"
 
 
 def _stamp(now: datetime | None = None) -> str:
@@ -168,17 +171,96 @@ class Queue:
         reason: str | None = None,
         *,
         expect: JobState | None = None,
+        review_id: str | None = None,
     ) -> bool:
+        """The only public writer of states. A running claim is ended only by
+        its owner, naming its review id: a claim recovery took over (requeued,
+        or claimed again under a new id) is never ended by the old owner, and
+        a stop requested meanwhile wins, as at the scheduler's finish."""
         with _write(self.state):
             job = load_job(self.state, job_id)
             if job is None or job.state not in UNFINISHED_STATES:
                 return False
-            if job.state == JobState.RUNNING and job.review_id is not None:
-                return False
             if expect is not None and job.state != expect:
+                return False
+            if review_id is not None:
+                if job.state != JobState.RUNNING or job.review_id != review_id:
+                    return False
+                if state != JobState.RUNNING and self._finish_stop(job):
+                    return True
+            elif job.state == JobState.RUNNING and job.review_id is not None:
                 return False
             self._set_state(job, state, reason)
             return True
+
+    def claim_local(
+        self,
+        head: PullHead,
+        *,
+        budget_usd: Decimal,
+        check: Callable[[sqlite3.Connection], str | None],
+    ) -> Job | str:
+        """`columba review-local`'s claim (story 1.5): in one BEGIN IMMEDIATE
+        transaction, `check` (the money rules' room check) and a running row
+        the scheduler sees, with a fresh review id and the persisted grant.
+        The head's own finished review-local row is reused, its base taken
+        from the verified head; any other row of the head stays the queue's.
+        Returns the claim, or why not."""
+        now = datetime.now(UTC)
+        grant = float(round(budget_usd, 6))
+        with _write(self.state):
+            refusal = check(self.state.db)
+            if refusal is not None:
+                return refusal
+            row = self.state.db.execute(
+                "SELECT * FROM jobs WHERE repo = ? AND pr = ? AND head_sha = ?",
+                (head.repo, head.number, head.head_sha),
+            ).fetchone()
+            fields = {
+                "base_sha": head.base_sha,
+                "author": head.author,
+                "estimate_usd": grant,
+                "changed_lines": 0,
+                "triage_json": "{}",
+                "review_id": launcher.new_review_id(head, now, secrets.token_hex(4)),
+                "budget_usd": grant,
+                "started_at": _stamp(now),
+            }
+            if row is None:
+                job_id = self.state.db.execute(
+                    "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
+                    " reason, estimate_usd, changed_lines, triage_json, review_id,"
+                    " enqueued_at, budget_usd, started_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        head.repo,
+                        head.number,
+                        head.head_sha,
+                        fields["base_sha"],
+                        fields["author"],
+                        JobState.RUNNING,
+                        LOCAL_REVIEW,
+                        grant,
+                        0,
+                        "{}",
+                        fields["review_id"],
+                        _stamp(now),
+                        grant,
+                        fields["started_at"],
+                    ),
+                ).lastrowid
+            else:
+                job = Job.from_row(row)
+                finished = job.state in {JobState.DONE, JobState.FAILED}
+                if not finished or not (job.reason or "").startswith(LOCAL_REVIEW):
+                    return f"the queue already has a job for this head ({job.state})"
+                self._set_state(
+                    job, JobState.RUNNING, LOCAL_REVIEW, stop_reason=None, **fields
+                )
+                job_id = job.id
+            claim = load_job(self.state, job_id)
+            assert claim is not None
+            return claim
 
     def cancel_closed(self, open_prs: set[int], repo: str) -> None:
         """Apply the result of a complete, successful poll of this repo."""
@@ -314,6 +396,38 @@ class Queue:
         )
 
 
+class ClaimLost(launcher.LaunchError):
+    """The claim is no longer current: recovery took it over."""
+
+
+class ClaimTokens:
+    """A proxy-token issuer bound to one claim (story 1.5): it issues the
+    claim's token only for the claim's review id and only while the claim is
+    current, in one transaction, so recovery (which revokes and takes the
+    claim over in one transaction too) and issuance are serialized."""
+
+    def __init__(self, state: State, claim: Job, tokens: launcher.TokenIssuer):
+        if isinstance(tokens, TokenStore) and tokens._db is not state.db:
+            # its write must join the claim's transaction, not wait on it
+            raise ValueError("the token store must share the claim's connection")
+        self._queue = Queue(state)
+        self._claim = claim
+        self._tokens = tokens
+
+    def issue(self, review_id: str, *, budget_usd: float, ttl_seconds: int) -> str:
+        if review_id != self._claim.review_id:
+            raise ClaimLost("a token for another review id")
+        with _write(self._queue.state):
+            if self._queue._current_claim(self._claim) is None:
+                raise ClaimLost("the claim was taken over")
+            return self._tokens.issue(
+                review_id, budget_usd=budget_usd, ttl_seconds=ttl_seconds
+            )
+
+    def revoke(self, review_id: str) -> None:
+        self._tokens.revoke(review_id)
+
+
 class Position(Protocol):
     def reserve(self, amount: Decimal) -> Self: ...
 
@@ -407,6 +521,10 @@ class Scheduler:
                         job = queue._current_claim(claim)
                         if job is None:
                             continue
+                        # In the takeover's own transaction, which a claim's
+                        # issuance (ClaimTokens) also writes in: no token of
+                        # this claim outlives the takeover (story 1.5).
+                        tokens.revoke(claim.review_id)
                         if problem is not None:
                             reason = (
                                 "recovery: container state unknown"

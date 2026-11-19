@@ -33,7 +33,6 @@ from typing import Any, Protocol
 import httpx
 
 from columba.config import Config
-from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHub, GitHubApp, GitHubError, Role
 from columba.controller.jobs import UNFINISHED_STATES, Job, JobState
 from columba.controller.render import PauseReason
@@ -255,14 +254,23 @@ def pause_reason(job: Job, cfg: Config) -> PauseReason:
     return PauseReason.FUNDS if usd(job.budget_usd) < full else PauseReason.RUNAWAY
 
 
-def local_review_refusal(
-    conn: sqlite3.Connection, cfg: Config, now: datetime
-) -> str | None:
-    """Why `columba review-local` may not issue its paid token now, if so.
+def local_review_grant(cfg: Config) -> Decimal:
+    """`columba review-local`'s grant: its configured budget as SQLite will
+    persist it, so the claim's row and the token carry the same amount."""
+    return usd(cfg.review.budget_usd).quantize(MICRO)
 
-    A local run is outside the queue: it must not share a running review's
-    room (story 1.6 routes it through the queue's claim), and its whole
-    budget must fit under the admission ratio.
+
+def local_review_refusal(
+    conn: sqlite3.Connection,
+    cfg: Config,
+    now: datetime,
+    *,
+    budget: Decimal | None = None,
+) -> str | None:
+    """Why `columba review-local` may not claim its paid run now, if so: the
+    check its queue claim runs in its BEGIN IMMEDIATE transaction. It must
+    not share a running review's room, and its whole grant must fit under
+    the admission ratio.
     """
     running = conn.execute(
         "SELECT COUNT(*) FROM jobs WHERE state = ?", (str(JobState.RUNNING),)
@@ -270,107 +278,13 @@ def local_review_refusal(
     if running:
         return f"{running} scheduled review(s) running; try again when they finish"
     position = month_position(conn, cfg, now)
-    budget = usd(cfg.review.budget_usd)
+    budget = local_review_grant(cfg) if budget is None else budget
     if budget >= position.room - CENT:
         return (
             f"its {_show(budget)} USD budget does not fit the {_show(position.room)}"
             f" USD left under {_percent(cfg.spend.admit_ratio)}% of this month's cap"
         )
     return None
-
-
-LOCAL_REASON = "review-local"
-
-
-class LocalReviewJobs:
-    """The job row of a `columba review-local` run: written here until story
-    1.6 routes review-local through the queue; the conductor swaps this helper
-    for the queue's API at merge. The row makes the run's grant visible to
-    the scheduler (a running job) for as long as its proxy token may spend."""
-
-    @staticmethod
-    def claim(
-        conn: sqlite3.Connection,
-        head: PullHead,
-        review_id: str,
-        budget: Decimal,
-        now: datetime,
-    ) -> int | str:
-        """Inside the caller's transaction: the running row's id, or why not.
-        A head can hold one job row: review-local reuses its own finished one
-        and leaves any other to the queue."""
-        stamp = _utc(now).isoformat(timespec="seconds")
-        amount = float(round(budget, 6))
-        row = conn.execute(
-            "SELECT id, state, reason FROM jobs"
-            " WHERE repo = ? AND pr = ? AND head_sha = ?",
-            (head.repo, head.number, head.head_sha),
-        ).fetchone()
-        if row is None:
-            cursor = conn.execute(
-                "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
-                " reason, estimate_usd, changed_lines, triage_json, review_id,"
-                " enqueued_at, started_at, budget_usd)"
-                " VALUES (?, ?, ?, ?, ?, 'running', ?, ?, 0, '{}', ?, ?, ?, ?)",
-                (
-                    head.repo,
-                    head.number,
-                    head.head_sha,
-                    head.base_sha,
-                    head.author,
-                    LOCAL_REASON,
-                    amount,
-                    review_id,
-                    stamp,
-                    stamp,
-                    amount,
-                ),
-            )
-            return int(cursor.lastrowid)
-        finished = (str(JobState.DONE), str(JobState.FAILED))
-        if row[2] != LOCAL_REASON or row[1] not in finished:
-            return f"the queue already has a job for this head ({row[1]})"
-        conn.execute(
-            "UPDATE jobs SET state = 'running', estimate_usd = ?, review_id = ?,"
-            " budget_usd = ?, started_at = ?, finished_at = NULL WHERE id = ?",
-            (amount, review_id, amount, stamp, row[0]),
-        )
-        return int(row[0])
-
-    @staticmethod
-    def finish(state: State, job_id: int, job_state: JobState, now: datetime) -> None:
-        """End the run's row, releasing its grant: only once its proxy token
-        is revoked."""
-        with state.db:
-            state.db.execute(
-                "UPDATE jobs SET state = ?, finished_at = ?"
-                " WHERE id = ? AND state = 'running'",
-                (str(job_state), _utc(now).isoformat(timespec="seconds"), job_id),
-            )
-
-
-def claim_local_review(
-    state: State, cfg: Config, head: PullHead, review_id: str, *, now: datetime
-) -> tuple[int | None, str | None]:
-    """One atomic claim for `columba review-local` (its token is paid): in one
-    BEGIN IMMEDIATE transaction, refuse while any job runs or when its budget
-    does not fit the room minus a cent; otherwise write its running row.
-    Returns (job id, None) or (None, the reason)."""
-    db = state.db
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        reason = local_review_refusal(db, cfg, now)
-        claimed: int | str = reason or LocalReviewJobs.claim(
-            db, head, review_id, usd(cfg.review.budget_usd), now
-        )
-    except BaseException:
-        db.rollback()
-        raise
-    if isinstance(claimed, str):
-        db.rollback()
-        return None, claimed
-    db.commit()
-    return claimed, None
 
 
 # --- the gate approval -------------------------------------------------------

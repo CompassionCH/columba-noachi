@@ -20,7 +20,8 @@ import math
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
@@ -116,6 +117,17 @@ def _latch_if_over(db: Any, review_id: str, when: str) -> bool:
 # --- tokens ------------------------------------------------------------------
 
 
+@contextmanager
+def _writing(db: Any) -> Iterator[None]:
+    """Write inside the caller's transaction when one is open (the caller
+    commits: a claim's issuance or a recovery's takeover), else in our own."""
+    if db.in_transaction:
+        yield
+    else:
+        with db:
+            yield
+
+
 @dataclass(frozen=True)
 class TokenInfo:
     review_id: str
@@ -142,7 +154,7 @@ class TokenStore:
             raise ValueError("ttl_seconds must be positive")
         token = secrets.token_urlsafe(32)
         now = self._clock()
-        with self._db:
+        with _writing(self._db):
             self._db.execute(
                 "INSERT OR REPLACE INTO proxy_tokens"
                 " (review_id, token_hash, issued_at, expires_at, revoked_at,"
@@ -158,7 +170,7 @@ class TokenStore:
         return token
 
     def revoke(self, review_id: str) -> None:
-        with self._db:
+        with _writing(self._db):
             self._db.execute(
                 "UPDATE proxy_tokens SET revoked_at = ?"
                 " WHERE review_id = ? AND revoked_at IS NULL",
@@ -197,7 +209,7 @@ class TokenStore:
 
     def mark_exhausted(self, review_id: str) -> bool:
         """Set the review's runaway latch, once. True if this call set it."""
-        with self._db:
+        with _writing(self._db):
             cursor = self._db.execute(
                 "UPDATE proxy_tokens SET exhausted_at = ?"
                 " WHERE review_id = ? AND exhausted_at IS NULL",
