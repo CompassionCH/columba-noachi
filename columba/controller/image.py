@@ -45,7 +45,7 @@ def _docker(*args: str) -> str:
     return completed.stdout.strip()
 
 
-def _previous_image(tag: str) -> str | None:
+def _image_id(tag: str) -> str | None:
     try:
         image_id = _docker("image", "inspect", "--format", "{{.Id}}", tag)
     except ImageBuildError as error:
@@ -60,22 +60,36 @@ def _previous_image(tag: str) -> str | None:
     return image_id
 
 
+def _restore_tag(tag: str, previous: str | None) -> None:
+    if _image_id(tag) == previous:
+        return
+    failure = None
+    try:
+        if previous is None:
+            _docker("image", "rm", tag)
+        else:
+            _docker("image", "tag", previous, tag)
+    except ImageBuildError as error:
+        failure = error
+    if _image_id(tag) != previous:
+        raise ImageBuildError(
+            "previous review image tag could not be confirmed"
+        ) from failure
+
+
 def _publish(staged: str, tag: str, manifest: Path, state_dir: Path) -> None:
     with (state_dir / "image.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        previous = _previous_image(tag)
-        _docker("image", "tag", staged, tag)
+        previous = _image_id(tag)
         try:
+            _docker("image", "tag", staged, tag)
             manifest.replace(state_dir / "image.json")
-        except OSError:
+        except (ImageBuildError, OSError):
             try:
-                if previous is None:
-                    _docker("image", "rm", tag)
-                else:
-                    _docker("image", "tag", previous, tag)
+                _restore_tag(tag, previous)
             except ImageBuildError as error:
                 raise ImageBuildError(
-                    "could not restore the review image tag after image.json failed"
+                    "could not restore the review image tag after publication failed"
                 ) from error
             raise
 

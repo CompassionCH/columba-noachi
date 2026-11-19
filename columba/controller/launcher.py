@@ -747,6 +747,7 @@ class _StopMonitor:
         self._container_id: str | None = None
         self._lock = threading.Lock()
         self._done = threading.Event()
+        self._watcher: threading.Thread | None = None
         self._stopped: _Ended | None = None
         self._error: BaseException | None = None
 
@@ -757,11 +758,17 @@ class _StopMonitor:
             return
         watcher = threading.Thread(target=self._watch)
         watcher.start()
+        self._watcher = watcher
         try:
             yield
         finally:
+            self.finish()
+
+    def finish(self) -> None:
+        if self._watcher is not None:
             self._done.set()
-            watcher.join()
+            self._watcher.join()
+            self._watcher = None
 
     def track(self, container_id: str) -> None:
         with self._lock:
@@ -818,11 +825,39 @@ def run(
 ) -> RunResult:
     """Run the review container, remove it, and only then collect what it
     wrote. A container not confirmed gone is a cleanup error: nothing is
-    collected while it may still write."""
+    collected while it may still write. The stop callback can run on the
+    supervisor thread or the monitor thread."""
+    stop = _StopMonitor(should_stop, docker or Docker())
+    with stop.active():
+        return _run(
+            dirs,
+            proxy_token=proxy_token,
+            github_token=github_token,
+            context7_key=context7_key,
+            on_progress=on_progress,
+            clock=clock,
+            sleep=sleep,
+            poll_seconds=poll_seconds,
+            stop=stop,
+        )
+
+
+def _run(
+    dirs: ReviewDirs,
+    *,
+    proxy_token: str,
+    github_token: str,
+    context7_key: str | None,
+    on_progress: Callable[[str], None],
+    stop: _StopMonitor,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    poll_seconds: float = 1.0,
+) -> RunResult:
     cfg = dirs.cfg
     check_timeout(cfg)
     check_agents()
-    docker = docker or Docker()
+    docker = stop.docker
     issued = tuple(s for s in (proxy_token, github_token, context7_key) if s)
     env = {
         **os.environ,
@@ -838,9 +873,8 @@ def run(
         )
 
     containers = _Containers()
-    stop = _StopMonitor(should_stop, docker)
     try:
-        with stop.active():
+        try:
             ended = _supervise(
                 dirs,
                 docker,
@@ -852,6 +886,10 @@ def run(
                 poll_seconds,
                 stop,
             )
+        finally:
+            stop.finish()
+        # A Docker wait can return the exit code caused by the monitor's kill.
+        ended = stop.check(refresh=False) or ended
     except BaseException as e:
         problem = _end(docker, dirs.review_id, containers, sleep)
         if problem:
@@ -1038,40 +1076,86 @@ def launch(
     A claim uses the scheduler's review id, triage, and grant."""
     check_timeout(cfg)
     check_agents()
-    dirs = prepare(
-        head,
-        cfg,
-        reader_token,
-        model=model,
-        remote_url=remote_url,
-        review_id=review_id,
-        triage=triage,
-    )
-    sleep = run_kwargs.get("sleep", time.sleep)
-    github_token: str | None = None
-    try:
-        github_token = app.mint(review_scope(cfg))
-        ttl = (cfg.review.timeout_minutes + PROXY_TTL_MARGIN_MINUTES) * 60
-        proxy_token = tokens.issue(
-            dirs.review_id,
-            budget_usd=float(
-                cfg.review.budget_usd if budget_usd is None else budget_usd
-            ),
-            ttl_seconds=ttl,
+    stop = _StopMonitor(should_stop, docker or Docker())
+    with stop.active():
+        stop.check()
+        dirs = prepare(
+            head,
+            cfg,
+            reader_token,
+            model=model,
+            remote_url=remote_url,
+            review_id=review_id,
+            triage=triage,
         )
-        result = run(
+        return _launch_prepared(
             dirs,
-            proxy_token=proxy_token,
-            github_token=github_token,
+            app=app,
+            tokens=tokens,
             context7_key=context7_key,
             on_progress=on_progress,
-            docker=docker,
-            should_stop=should_stop,
-            **run_kwargs,
+            budget_usd=budget_usd,
+            scheduled=review_id is not None,
+            stop=stop,
+            run_kwargs=run_kwargs,
         )
+
+
+def _launch_prepared(
+    dirs: ReviewDirs,
+    *,
+    app: TokenMinter,
+    tokens: TokenIssuer,
+    context7_key: str | None,
+    on_progress: Callable[[str], None],
+    budget_usd: Decimal | float | None,
+    scheduled: bool,
+    stop: _StopMonitor,
+    run_kwargs: dict[str, Any],
+) -> RunResult:
+    cfg = dirs.cfg
+    sleep = run_kwargs.get("sleep", time.sleep)
+    github_token: str | None = None
+    proxy_attempted = False
+    try:
+        if stop.check() is None:
+            github_token = app.mint(review_scope(cfg))
+        stopped = stop.check()
+        if stopped is not None:
+            result = RunResult(
+                dirs.review_id,
+                "stopped",
+                stopped.reason,
+                None,
+                None,
+                dirs.session,
+                secrets=(github_token,) if github_token else (),
+            )
+        else:
+            assert github_token is not None
+            ttl = (cfg.review.timeout_minutes + PROXY_TTL_MARGIN_MINUTES) * 60
+            grant = cfg.review.budget_usd if budget_usd is None else budget_usd
+            proxy_attempted = True
+            proxy_token = tokens.issue(
+                dirs.review_id, budget_usd=float(grant), ttl_seconds=ttl
+            )
+            result = _run(
+                dirs,
+                proxy_token=proxy_token,
+                github_token=github_token,
+                context7_key=context7_key,
+                on_progress=on_progress,
+                stop=stop,
+                **run_kwargs,
+            )
     except BaseException as e:
         problems, interrupt = _revoke_all(
-            app, tokens, dirs.review_id, github_token, sleep
+            app,
+            tokens,
+            dirs.review_id,
+            github_token,
+            sleep,
+            revoke_proxy=proxy_attempted,
         )
         # A Ctrl-C during revocation wins over another error: stop.
         raised = (
@@ -1082,7 +1166,9 @@ def launch(
         if raised is e:
             raise
         raise raised from e
-    problems, interrupt = _revoke_all(app, tokens, dirs.review_id, github_token, sleep)
+    problems, interrupt = _revoke_all(
+        app, tokens, dirs.review_id, github_token, sleep, revoke_proxy=proxy_attempted
+    )
     cleanup = result.cleanup + problems
     if interrupt is not None:
         if cleanup:
@@ -1090,7 +1176,7 @@ def launch(
         raise interrupt
     if not problems:
         return result
-    if review_id is not None and cleanup == ("github_token_not_revoked",):
+    if scheduled and cleanup == ("github_token_not_revoked",):
         return dataclasses.replace(result, cleanup=cleanup)
     return dataclasses.replace(
         result, outcome="error", error=cleanup[0], cleanup=cleanup
@@ -1103,6 +1189,8 @@ def _revoke_all(
     review_id: str,
     github_token: str | None,
     sleep: Callable[[float], None],
+    *,
+    revoke_proxy: bool,
 ) -> tuple[tuple[str, ...], KeyboardInterrupt | None]:
     """Revoke both credentials, each with all its attempts even if Ctrl-C
     comes meanwhile: returns what stayed unrevoked and the deferred Ctrl-C."""
@@ -1113,7 +1201,7 @@ def _revoke_all(
         tokens.revoke(review_id)
         return "done"
 
-    if not _until_done(proxy, sleep, deferred):
+    if revoke_proxy and not _until_done(proxy, sleep, deferred):
         problems.append("proxy_token_not_revoked")
     if github_token is not None and not _until_done(
         lambda: _github_revocation(app, github_token), sleep, deferred

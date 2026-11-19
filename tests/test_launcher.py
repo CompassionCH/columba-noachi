@@ -2308,6 +2308,7 @@ def test_image_build_restores_the_previous_id_if_manifest_replacement_fails(
     manifest = tmp_path / "image.json"
     manifest.write_text("old manifest")
     old_id = "sha256:" + "a" * 64 if had_image else None
+    new_id = "sha256:" + "b" * 64
     staged = None
     active = old_id
 
@@ -2328,14 +2329,14 @@ def test_image_build_restores_the_previous_id_if_manifest_replacement_fails(
                 raise subprocess.CalledProcessError(1, args, stderr="No such image")
             output = active
         elif args[1:3] == ["image", "tag"]:
-            active = args[3]
+            active = new_id if args[3] == staged else args[3]
             assert args[-1] == cfg.review.image
         elif args[1:3] == ["image", "rm"] and args[-1] == cfg.review.image:
             active = None
         return subprocess.CompletedProcess(args, 0, stdout=output)
 
     def replace_manifest(self, destination):
-        assert destination == manifest and active == staged
+        assert destination == manifest and active == new_id
         raise OSError("rename failed")
 
     monkeypatch.setattr(image.subprocess, "run", docker)
@@ -2344,3 +2345,133 @@ def test_image_build_restores_the_previous_id_if_manifest_replacement_fails(
         image.build_image(cfg)
     assert manifest.read_text() == "old manifest"
     assert active == old_id
+
+
+def test_latched_stop_wins_when_docker_wait_reports_killed_exit(remote, config):
+    dirs = prepare(remote, config)
+    polling = threading.Event()
+    removed = threading.Event()
+    reason = "cancelled:PR closed"
+
+    class KilledWaiter(FakeProc):
+        def poll(self):
+            polling.set()
+            assert removed.wait(1.35)
+            return 137
+
+    class CancelledDocker(FakeDocker):
+        def wait(self, cid):
+            return KilledWaiter([], code=137)
+
+        def rm(self, cid):
+            super().rm(cid)
+            removed.set()
+
+    docker = CancelledDocker()
+    result = launcher.run(
+        dirs,
+        proxy_token="pt",
+        github_token="gh",
+        context7_key=None,
+        on_progress=lambda _: None,
+        docker=docker,
+        should_stop=lambda: reason if polling.is_set() else None,
+    )
+    assert removed.is_set() and not docker.live
+    assert (result.outcome, result.error, result.cleanup) == ("stopped", reason, ())
+
+
+@pytest.mark.parametrize("phase", ["preparation", "github mint"])
+def test_launch_monitors_preparation_and_checks_before_each_credential(
+    remote, config, app, monkeypatch, phase
+):
+    requested = threading.Event()
+    observed = threading.Event()
+    phase_polled = []
+    reason = "cancelled:PR closed"
+
+    def hold():
+        requested.set()
+        phase_polled.append(observed.wait(1.35))
+
+    if phase == "preparation":
+        original_prepare = launcher.prepare
+
+        def slow_prepare(*args, **kwargs):
+            hold()
+            return original_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(launcher, "prepare", slow_prepare)
+    else:
+        original_mint = app.mint
+
+        def slow_mint(scope):
+            token = original_mint(scope)
+            hold()
+            return token
+
+        monkeypatch.setattr(app, "mint", slow_mint)
+
+    def should_stop():
+        if requested.is_set():
+            observed.set()
+            return reason
+        return None
+
+    tokens = FakeTokens()
+    docker = FakeDocker()
+    result = do_launch(remote, config, app, tokens, docker, should_stop=should_stop)
+    assert (result.outcome, result.error, result.cleanup) == ("stopped", reason, ())
+    assert phase_polled == [True]
+    expected_mints = 0 if phase == "preparation" else 1
+    assert len(app.bodies) == len(app.revoked) == expected_mints
+    assert tokens.issued == []
+    assert not any(call[0] == "create" for call in docker.calls)
+
+
+@pytest.mark.parametrize("had_image", [True, False])
+def test_image_build_reconciles_the_tag_when_docker_loses_its_acknowledgement(
+    cfg, tmp_path, monkeypatch, had_image
+):
+    from columba.controller import image
+
+    cfg = dataclasses.replace(cfg, state_dir=tmp_path)
+    manifest = tmp_path / "image.json"
+    manifest.write_text("old manifest")
+    old_id = "sha256:" + "a" * 64 if had_image else None
+    new_id = "sha256:" + "b" * 64
+    active = old_id
+    observed = []
+
+    def docker(args, **kwargs):
+        nonlocal active
+        output = ""
+        if args[1] == "run":
+            output = json.dumps(
+                dict.fromkeys(
+                    ("claude-agent-sdk", "claude-code", "pre-commit", "ruff"), "1"
+                )
+            )
+        elif args[1:3] == ["image", "inspect"]:
+            assert args[-1] == cfg.review.image
+            observed.append(active)
+            if active is None:
+                raise subprocess.CalledProcessError(1, args, stderr="No such image")
+            output = active
+        elif args[1:3] == ["image", "tag"]:
+            if args[3].startswith("columba-image-build:"):
+                active = new_id
+                raise subprocess.CalledProcessError(
+                    1, args, stderr="acknowledgement lost"
+                )
+            active = args[3]
+        elif args[1:3] == ["image", "rm"] and args[-1] == cfg.review.image:
+            active = None
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+    with pytest.raises(image.ImageBuildError):
+        image.build_image(cfg)
+    assert manifest.read_text() == "old manifest"
+    assert active == old_id
+    assert observed == [old_id, new_id, old_id]
