@@ -1,9 +1,7 @@
 # Columba review image (story 1.4b): Claude Code through the Python Agent SDK,
 # run full-auto as the non-root user `reviewer` (uid 1000, no sudo).
 #
-# Build from the repo root:
-#   docker build --platform linux/amd64 -t columba-review:dev \
-#     -f images/review/Dockerfile .
+# Build from the repo root with columba image-build.
 #
 # Updates come from rebuilding this image, never from Claude Code's updater.
 # The image holds no secret: the launcher passes the proxy token, the
@@ -24,6 +22,11 @@ COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-dev --extra runner --no-install-project
 COPY columba ./columba
 RUN uv sync --frozen --no-dev --extra runner --no-editable
+
+ARG TOOLS_REFRESH
+RUN uv pip install --python /opt/columba/bin/python \
+      --upgrade-package claude-agent-sdk --upgrade-package pre-commit \
+      --upgrade-package ruff claude-agent-sdk pre-commit ruff
 
 # --- the review image --------------------------------------------------------
 FROM python:3.12-slim-bookworm
