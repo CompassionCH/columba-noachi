@@ -139,3 +139,44 @@ class State:
             "SELECT max(finished_at) FROM polls WHERE ok = 1"
         ).fetchone()
         return row[0]
+
+    def get_post(
+        self, repo: str, pr: int, head_sha: str, kind: str
+    ) -> sqlite3.Row | None:
+        return self.db.execute(
+            "SELECT state, github_id, updated_at FROM posts"
+            " WHERE repo = ? AND pr = ? AND head_sha = ? AND kind = ?",
+            (repo, pr, head_sha, kind),
+        ).fetchone()
+
+    def discard_pending_post(
+        self, repo: str, pr: int, head_sha: str, kind: str
+    ) -> None:
+        with self.db:
+            self.db.execute(
+                "DELETE FROM posts WHERE repo = ? AND pr = ? AND head_sha = ?"
+                " AND kind = ? AND state = 'pending'",
+                (repo, pr, head_sha, kind),
+            )
+
+    def save_post(
+        self,
+        repo: str,
+        pr: int,
+        head_sha: str,
+        kind: str,
+        github_id: int | None,
+        when: datetime,
+    ) -> None:
+        status = "pending" if github_id is None else "done"
+        timestamp = when.isoformat()
+        with self.db:
+            self.db.execute(
+                "INSERT INTO posts"
+                " (repo, pr, head_sha, kind, state, github_id, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(repo, pr, head_sha, kind) DO UPDATE SET"
+                " state = excluded.state, github_id = excluded.github_id,"
+                " updated_at = excluded.updated_at",
+                (repo, pr, head_sha, kind, status, github_id, timestamp, timestamp),
+            )
