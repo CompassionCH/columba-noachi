@@ -195,6 +195,31 @@ def cmd_spend(cfg: Config) -> int:
     return 0
 
 
+def cmd_money(cfg: Config) -> int:
+    """The month's money position, the 75% alert and what each unfinished job
+    would get now (story 1.5). Reads only: no state change, no GitHub read."""
+    import sqlite3
+    from contextlib import closing
+    from datetime import UTC, datetime
+
+    from columba.controller.money import describe
+    from columba.controller.state import MIGRATIONS
+
+    if cfg.db_path.is_file():
+        uri = cfg.db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+    else:
+        conn = State(":memory:").db  # nothing recorded yet
+    with closing(conn):
+        conn.row_factory = sqlite3.Row
+        if conn.execute("PRAGMA user_version").fetchone()[0] < len(MIGRATIONS):
+            print("The state database is older than this Columba: run it once first.")
+            return 1
+        for line in describe(conn, cfg, datetime.now(UTC)):
+            print(line)
+    return 0
+
+
 def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
     import json
     from dataclasses import replace
@@ -382,13 +407,24 @@ def cmd_review_local(
     if not proof.ok:
         return not_reviewed(f"no push proof: {proof.reason}")
 
+    # Every paid entry point is bounded (story 1.5): no scheduled review
+    # running, and the whole budget under the admission ratio.
+    from datetime import UTC, datetime
+
+    from columba.controller.money import local_review_refusal
+
+    state = State(cfg.db_path)
+    reason = local_review_refusal(state.db, cfg, datetime.now(UTC))
+    if reason:
+        return not_reviewed(reason)
+
     if tokens is None:
         try:
             from columba.controller.ledger import TokenStore
         except ImportError:
             print("The metering proxy (story 1.4a) is not installed: nothing run.")
             return 1
-        tokens = TokenStore(State(cfg.db_path))
+        tokens = TokenStore(state)
     if context7_key is None:
         try:
             context7_key = read_secret(cfg.secrets_dir / "context7.key").strip()
@@ -437,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check-setup", help="check the App, secrets and roster")
     sub.add_parser("proxy", help="serve the metering proxy to the review agents")
     sub.add_parser("spend", help="model spend of the current UTC month")
+    sub.add_parser("money", help="the month's room, the alert and each job's decision")
     publish = sub.add_parser(
         "publish-test", help="exercise publication on a watched PR"
     )
@@ -460,6 +497,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_proxy(cfg)
     if args.command == "spend":
         return cmd_spend(cfg)
+    if args.command == "money":
+        return cmd_money(cfg)
     if args.command == "publish-test":
         return cmd_publish_test(cfg, args)
     if args.command == "review-local":

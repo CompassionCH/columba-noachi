@@ -1802,6 +1802,62 @@ def test_review_local_prints_unresolved_cleanup(config, app, github, capsys):
     assert "Frozen files" not in out
 
 
+def test_review_local_refuses_while_a_scheduled_review_runs(
+    config, app, github, capsys
+):
+    """Story 1.5 AC6: a local run and a scheduled one never share the room."""
+    from columba.controller.state import State
+
+    state = State(config.db_path)
+    with state.db:
+        state.db.execute(
+            "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
+            " estimate_usd, changed_lines, triage_json, review_id, enqueued_at,"
+            " budget_usd) VALUES ('site', 9, ?, ?, 'alice', 'running', 0.5, 1,"
+            " '{}', 'r-sched', '2026-11-19T10:00:00+00:00', 1.5)",
+            ("d" * 40, "e" * 40),
+        )
+    tokens = FakeTokens()
+    launches = Launches()
+    code = cli.cmd_review_local(
+        config, 7, None, app=app, tokens=tokens, launch_fn=launches, context7_key=""
+    )
+    assert code == 2
+    assert "scheduled review(s) running" in capsys.readouterr().out
+    assert launches.calls == [] and tokens.issued == []
+    assert review_mints(app) == []
+
+
+@pytest.mark.parametrize(("spent", "refused"), [(187.99, True), (187.98, False)])
+def test_review_local_needs_its_budget_under_the_admission_ratio(
+    config, app, github, capsys, spent, refused
+):
+    """Story 1.5 AC6: budget 2 must be below the room (190 - spent) minus 0.01."""
+    from columba.controller.ledger import Ledger, Usage
+    from columba.controller.state import State
+
+    book = Ledger(State(config.db_path))
+    call = book.start_call("earlier", "/v1/messages")
+    book.settle(
+        call,
+        state="settled",
+        http_status=200,
+        model=None,
+        request_id=None,
+        usage=Usage(),
+        cost_usd=spent,
+    )
+    launches = Launches()
+    code = review_local(config, app, launches)
+    out = capsys.readouterr().out
+    if refused:
+        assert code == 2
+        assert "2.00 USD budget does not fit the 2.01 USD left" in out
+        assert launches.calls == [] and review_mints(app) == []
+    else:
+        assert code == 0 and len(launches.calls) == 1
+
+
 def test_review_local_exit_code_follows_the_outcome(config, app, github):
     assert review_local(config, app, Launches("invalid_findings")) == 3
     assert review_local(config, app, Launches("error")) == 4
