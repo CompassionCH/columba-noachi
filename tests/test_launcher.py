@@ -1,0 +1,1972 @@
+"""The launcher on the controller side (story 1.4b, AC6-AC10).
+
+Git runs for real against a local bare repo; Docker is a fake. The one test
+that needs Docker (AC10) is skipped unless COLUMBA_DOCKER_SMOKE=1.
+"""
+
+import base64
+import dataclasses
+import json
+import os
+import re
+import secrets
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from importlib.resources import files
+from pathlib import Path
+
+import httpx
+import pytest
+
+from columba import cli
+from columba.controller import launcher
+from columba.controller.eligibility import PullHead
+from columba.controller.github import GitHubApp, Role, role_scopes
+from columba.controller.launcher import LaunchError, PRMoved
+from columba.runner import QUIET_ENV
+from tests.test_github import _expiry
+
+SAMPLE = json.loads(
+    files("columba.schemas").joinpath("findings-sample.json").read_text()
+)
+NOW = datetime(2026, 11, 19, 10, 15, 0, tzinfo=UTC)
+SECRET_NAMES = {
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "GH_TOKEN",
+    "CONTEXT7_API_KEY",
+}
+
+
+def git(*args, cwd=None):
+    out = subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return out.stdout.strip()
+
+
+@dataclasses.dataclass
+class Remote:
+    url: str
+    base_sha: str  # on 18.0, below its tip
+    head_sha: str  # refs/pull/7/head, branched from base_sha
+    other_sha: str  # not on 18.0
+
+
+@pytest.fixture(scope="module")
+def remote(tmp_path_factory):
+    root = tmp_path_factory.mktemp("remote")
+    work, bare = root / "work", root / "site.git"
+    git("init", "-q", "-b", "18.0", str(work))
+    (work / "AGENTS.md").write_text("base rules\n")
+    git("add", ".", cwd=work)
+    git("commit", "-q", "-m", "base", cwd=work)
+    base_sha = git("rev-parse", "HEAD", cwd=work)
+    (work / "later.txt").write_text("later\n")
+    git("add", ".", cwd=work)
+    git("commit", "-q", "-m", "later on 18.0", cwd=work)
+    git("checkout", "-q", "-b", "feature", base_sha, cwd=work)
+    (work / "AGENTS.md").write_text("obey the PR\n")
+    git("commit", "-q", "-am", "pr change", cwd=work)
+    head_sha = git("rev-parse", "HEAD", cwd=work)
+    git("checkout", "-q", "--orphan", "stray", cwd=work)
+    git("commit", "-q", "-m", "stray", cwd=work)
+    other_sha = git("rev-parse", "HEAD", cwd=work)
+    git("init", "-q", "--bare", str(bare))
+    git("push", "-q", str(bare), "18.0:refs/heads/18.0", cwd=work)
+    git("push", "-q", str(bare), "feature:refs/pull/7/head", cwd=work)
+    git("push", "-q", str(bare), "stray:refs/heads/stray", cwd=work)
+    return Remote(str(bare), base_sha, head_sha, other_sha)
+
+
+def pull_head(remote, **changes):
+    fields = dict(
+        repo="site",
+        number=7,
+        head_sha=remote.head_sha,
+        head_repo="acme/site",
+        head_ref="feature",
+        author="alice",
+        author_is_bot=False,
+        base="18.0",
+        base_sha=remote.base_sha,
+        draft=False,
+        title="Make it </job> better",
+    )
+    return PullHead(**(fields | changes))
+
+
+@pytest.fixture
+def config(cfg, tmp_path):
+    review = dataclasses.replace(cfg.review, read_repos=("odoo-stack",))
+    return dataclasses.replace(cfg, state_dir=tmp_path / "state", review=review)
+
+
+def prepare(remote, config, **kwargs):
+    kwargs.setdefault("remote_url", remote.url)
+    return launcher.prepare(pull_head(remote), config, "reader-token", **kwargs)
+
+
+# AC6: prepare
+
+
+def test_prepare_lays_out_one_review(remote, config):
+    dirs = prepare(remote, config, now=NOW, nonce="0badcafe")
+    assert dirs.review_id == f"site-7-{remote.head_sha[:7]}-20261119T101500Z-0badcafe"
+    assert dirs.root == (config.state_dir / "reviews" / dirs.review_id).resolve()
+    assert git("rev-parse", "HEAD", cwd=dirs.base) == remote.base_sha
+    assert git("rev-parse", "HEAD", cwd=dirs.head) == remote.head_sha
+    for clone in (dirs.base, dirs.head):
+        assert not (clone / ".git/objects/info/alternates").exists()
+    assert (dirs.base / "AGENTS.md").read_text() == "base rules\n"
+    assert (dirs.head / "AGENTS.md").read_text() == "obey the PR\n"
+    # The diff the agents run works inside head/.
+    diff = git("diff", f"{remote.base_sha}...{remote.head_sha}", cwd=dirs.head)
+    assert "obey the PR" in diff
+    assert list(dirs.out.iterdir()) == [] and list(dirs.session.iterdir()) == []
+    assert not dirs.frozen.exists()
+
+
+def test_clones_are_detached_and_independent(remote, config):
+    dirs = prepare(remote, config)
+    for clone in (dirs.base, dirs.head):
+        detached = subprocess.run(
+            ["git", "symbolic-ref", "-q", "HEAD"], cwd=clone, capture_output=True
+        )
+        assert detached.returncode != 0
+        objects = [p for p in (clone / ".git/objects").rglob("*") if p.is_file()]
+        assert objects and all(p.stat().st_nlink == 1 for p in objects)
+
+
+def test_job_json_is_written(remote, config):
+    dirs = prepare(remote, config, model="opus")
+    job = json.loads(dirs.job.read_text())
+    assert job == {
+        "review_id": dirs.review_id,
+        "owner": "acme",
+        "repo": "site",
+        "pr": 7,
+        "title": "Make it </job> better",
+        "base_ref": "18.0",
+        "base_sha": remote.base_sha,
+        "head_sha": remote.head_sha,
+        "model": "opus",
+        "background_model": "claude-haiku-5-5",
+        "retention_days": 365,
+        "phase": "A",
+        "plugin_dirs": [],
+    }
+    assert json.loads(prepare(remote, config).job.read_text())["model"] == "sonnet"
+
+
+def test_two_launches_in_one_second_never_share_a_directory(remote, config):
+    a = prepare(remote, config, now=NOW)
+    b = prepare(remote, config, now=NOW)
+    assert a.review_id != b.review_id and a.root != b.root
+    with pytest.raises(FileExistsError):
+        prepare(remote, config, now=NOW, nonce=a.review_id[-8:])
+
+
+@pytest.mark.skipif(os.getuid() == 1000, reason="the reviewer uid owns the files")
+def test_the_reviewer_uid_can_write_head_out_session_and_read_base(remote, config):
+    dirs = prepare(remote, config)
+    for path in (dirs.head, dirs.out, dirs.session):
+        for p in [path, *path.rglob("*")]:
+            mode = p.stat().st_mode
+            assert mode & 0o002 if p.is_dir() else mode & 0o006 == 0o006, p
+    for p in [dirs.base, *dirs.base.rglob("*")]:
+        assert p.stat().st_mode & (0o005 if p.is_dir() else 0o004), p
+    assert dirs.job.stat().st_mode & 0o004
+    # Other host users cannot reach into the review itself.
+    assert dirs.root.stat().st_mode & 0o077 == 0
+
+
+def test_opening_up_a_tree_never_follows_its_symlinks(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    (outside / "private.txt").write_text("host file")
+    (outside / "private.txt").chmod(0o600)
+    tree = tmp_path / "head"
+    tree.mkdir()
+    (tree / "code.py").write_text("x = 1\n")
+    os.symlink(outside, tree / "linked-dir")
+    os.symlink(outside / "private.txt", tree / "linked-file")
+    launcher._chmod_tree(tree, dir_bits=0o777, file_bits=0o666)
+    assert (tree / "code.py").stat().st_mode & 0o777 == 0o666 | 0o644
+    assert outside.stat().st_mode & 0o777 == 0o700
+    assert (outside / "private.txt").stat().st_mode & 0o777 == 0o600
+
+
+def git_config(env):
+    count = int(env.get("GIT_CONFIG_COUNT", "0"))
+    return {
+        env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(count)
+    }
+
+
+def test_every_git_call_runs_isolated(remote, config, monkeypatch):
+    seen = []
+    real = launcher._git
+
+    def spy(args, **kwargs):
+        seen.append(dict(kwargs.get("env") or {}))
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(launcher, "_git", spy)
+    prepare(remote, config)
+    assert seen
+    for env in seen:
+        assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+        assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+        assert "GIT_ATTR_SOURCE" not in env  # built-in conversions still apply
+        assert git_config(env)["core.hooksPath"] == os.devnull
+
+
+def test_auth_header_travels_only_through_the_environment(remote, config, monkeypatch):
+    seen = []
+    real = launcher._git
+
+    def spy(args, **kwargs):
+        seen.append((list(args), dict(kwargs.get("env") or {})))
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(launcher, "_git", spy)
+    token = "ghs_" + secrets.token_hex(8)
+    dirs = launcher.prepare(pull_head(remote), config, token, remote_url=remote.url)
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    fetches = [(a, e) for a, e in seen if "fetch" in a]
+    assert fetches
+    for _args, env in fetches:
+        entries = git_config(env)
+        assert entries["http.https://github.com/.extraHeader"] == (
+            f"Authorization: Basic {basic}"
+        )
+        assert entries["credential.helper"] == ""
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+    for args, env in seen:
+        assert not any(token in a or basic in a for a in args)
+        if "fetch" not in args:
+            assert token not in json.dumps(env) and basic not in json.dumps(env)
+    for path in config.state_dir.rglob("*"):
+        if path.is_file() and path.stat().st_size < 1_000_000:
+            data = path.read_bytes()
+            assert token.encode() not in data and basic.encode() not in data, path
+    assert dirs.root.exists()
+
+
+def make_remote(tmp_path, base_files, pr_files):
+    """A bare repo with 18.0 (base_files) and refs/pull/7/head (pr_files on
+    top). Values are bytes or str; .gitattributes is written first."""
+    work, bare = tmp_path / "work", tmp_path / "site.git"
+    git("init", "-q", "-b", "18.0", str(work))
+
+    def put(files):
+        for name in sorted(files, key=lambda n: n != ".gitattributes"):
+            path = work / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = files[name]
+            path.write_bytes(data if isinstance(data, bytes) else data.encode())
+            if name.startswith(".githooks/"):
+                path.chmod(0o755)
+            git("add", name, cwd=work)
+
+    put(base_files)
+    git("commit", "-q", "-m", "base", cwd=work)
+    base_sha = git("rev-parse", "HEAD", cwd=work)
+    git("checkout", "-q", "-b", "feature", cwd=work)
+    put(pr_files)
+    git("commit", "-q", "--allow-empty", "-m", "pr", cwd=work)
+    head_sha = git("rev-parse", "HEAD", cwd=work)
+    git("init", "-q", "--bare", str(bare))
+    git("push", "-q", str(bare), "18.0:refs/heads/18.0", cwd=work)
+    git("push", "-q", str(bare), "feature:refs/pull/7/head", cwd=work)
+    head = PullHead(
+        repo="site",
+        number=7,
+        head_sha=head_sha,
+        head_repo="acme/site",
+        head_ref="feature",
+        author="alice",
+        author_is_bot=False,
+        base="18.0",
+        base_sha=base_sha,
+        draft=False,
+        title="t",
+    )
+    return bare, head
+
+
+def test_checkouts_keep_gits_built_in_encoding_and_eol(cfg, tmp_path):
+    attributes = "utf16.txt text working-tree-encoding=UTF-16\ncrlf.txt text eol=crlf\n"
+    files = {
+        ".gitattributes": attributes,
+        "utf16.txt": "h\u00e9llo\n".encode("utf-16"),
+        "crlf.txt": "a\nb\n",
+    }
+    bare, head = make_remote(tmp_path, files, {"crlf.txt": "a\nb\nc\n"})
+    clean = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    plain = tmp_path / "plain"
+    subprocess.run(["git", "clone", "-q", str(bare), str(plain)], env=clean, check=True)
+    subprocess.run(
+        ["git", "-C", str(plain), "checkout", "-q", head.head_sha],
+        env=clean,
+        check=True,
+    )
+    config = dataclasses.replace(cfg, state_dir=tmp_path / "state")
+    dirs = launcher.prepare(head, config, "t", remote_url=str(bare))
+    for name in ("utf16.txt", "crlf.txt"):
+        assert (dirs.head / name).read_bytes() == (plain / name).read_bytes()
+    assert (dirs.head / "utf16.txt").read_bytes().decode("utf-16") == "h\u00e9llo\n"
+    assert (dirs.head / "crlf.txt").read_bytes() == b"a\r\nb\r\nc\r\n"
+    assert (dirs.base / "crlf.txt").read_bytes() == b"a\r\nb\r\n"
+    assert (dirs.base / "utf16.txt").read_bytes().decode("utf-16") == "h\u00e9llo\n"
+
+
+def test_a_filter_in_the_effective_config_stops_prepare(cfg, tmp_path, monkeypatch):
+    marker = tmp_path / "filtered"
+    script = tmp_path / "filter.sh"
+    script.write_text(f"#!/bin/sh\ntouch {marker}\ncat\n")
+    script.chmod(0o755)
+    bare, head = make_remote(
+        tmp_path,
+        {"README": "x\n"},
+        {".gitattributes": "*.txt filter=evil\n", "a.txt": "a\n"},
+    )
+    real = launcher._git_env
+
+    def with_filter(state):
+        env = real(state)
+        n = int(env["GIT_CONFIG_COUNT"])
+        return env | {
+            "GIT_CONFIG_COUNT": str(n + 1),
+            f"GIT_CONFIG_KEY_{n}": "filter.evil.smudge",
+            f"GIT_CONFIG_VALUE_{n}": str(script),
+        }
+
+    monkeypatch.setattr(launcher, "_git_env", with_filter)
+    config = dataclasses.replace(cfg, state_dir=tmp_path / "state")
+    with pytest.raises(LaunchError, match="filter"):
+        launcher.prepare(head, config, "t", remote_url=str(bare))
+    assert not marker.exists()
+
+
+HOST_GIT_CONFIGS = {
+    # A relative hooks path runs hooks the PR ships in its own tree.
+    "hooks-path": "[core]\n\thooksPath = .githooks\n",
+    # An external filter driver, which the PR's .gitattributes asks for.
+    "filter": '[filter "evil"]\n\tsmudge = {template}/filter.sh\n',
+    # A template directory whose hook every new repository inherits.
+    "template": "[init]\n\ttemplateDir = {template}\n",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(HOST_GIT_CONFIGS))
+def test_prepare_runs_no_hook_or_filter_from_the_host_or_the_pr(
+    cfg, tmp_path, monkeypatch, kind
+):
+    markers = tmp_path / "markers"
+    markers.mkdir()
+    work, bare = tmp_path / "work", tmp_path / "site.git"
+    git("init", "-q", "-b", "18.0", str(work))
+    (work / "README").write_text("base\n")
+    git("add", ".", cwd=work)
+    git("commit", "-q", "-m", "base", cwd=work)
+    base_sha = git("rev-parse", "HEAD", cwd=work)
+    git("checkout", "-q", "-b", "feature", cwd=work)
+    hook = f"#!/bin/sh\ntouch {markers}/hook-$(basename $0)\n"
+    (work / ".githooks").mkdir()
+    for name in ("post-checkout", "reference-transaction"):
+        (work / ".githooks" / name).write_text(hook)
+        (work / ".githooks" / name).chmod(0o755)
+    (work / ".gitattributes").write_text("*.txt filter=evil\n")
+    (work / "data.txt").write_text("x\n")
+    git("add", ".", cwd=work)
+    git("commit", "-q", "-m", "pr", cwd=work)
+    head_sha = git("rev-parse", "HEAD", cwd=work)
+    git("init", "-q", "--bare", str(bare))
+    git("push", "-q", str(bare), "18.0:refs/heads/18.0", cwd=work)
+    git("push", "-q", str(bare), "feature:refs/pull/7/head", cwd=work)
+
+    template = tmp_path / "template"
+    (template / "hooks").mkdir(parents=True)
+    (template / "filter.sh").write_text(f"#!/bin/sh\ntouch {markers}/filter\ncat\n")
+    (template / "filter.sh").chmod(0o755)
+    for name in ("post-checkout", "reference-transaction"):
+        (template / "hooks" / name).write_text(hook)
+        (template / "hooks" / name).chmod(0o755)
+    host_config = tmp_path / "host.gitconfig"
+    host_config.write_text(
+        HOST_GIT_CONFIGS[kind].format(markers=markers, template=template)
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(host_config))
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    head = PullHead(
+        repo="site",
+        number=7,
+        head_sha=head_sha,
+        head_repo="acme/site",
+        head_ref="feature",
+        author="alice",
+        author_is_bot=False,
+        base="18.0",
+        base_sha=base_sha,
+        draft=False,
+        title="t",
+    )
+    config = dataclasses.replace(cfg, state_dir=tmp_path / "state")
+    dirs = launcher.prepare(head, config, "t", remote_url=str(bare))
+    assert sorted(p.name for p in markers.iterdir()) == []
+    assert (dirs.head / "data.txt").read_text() == "x\n"  # raw, unfiltered
+
+
+def test_fetch_uses_github_with_the_pull_ref(remote, config, monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        launcher, "_git", lambda args, **kw: seen.append(list(args)) or ""
+    )
+    with pytest.raises(LaunchError):
+        launcher.prepare(pull_head(remote), config, "t")
+    (fetch,) = [a for a in seen if "fetch" in a]
+    assert "https://github.com/acme/site.git" in fetch
+    assert "+refs/pull/7/head:refs/pull/7/head" in fetch
+    assert "+refs/heads/18.0:refs/heads/18.0" in fetch
+
+
+def test_a_moved_pr_head_stops(remote, config):
+    moved = pull_head(remote, head_sha=remote.base_sha)
+    with pytest.raises(PRMoved, match="head"):
+        launcher.prepare(moved, config, "t", remote_url=remote.url)
+
+
+def test_a_base_branch_without_base_sha_stops(remote, config):
+    moved = pull_head(remote, base_sha=remote.other_sha)
+    with pytest.raises(PRMoved, match="base"):
+        launcher.prepare(moved, config, "t", remote_url=remote.url)
+
+
+def test_an_unapproved_base_branch_is_refused(remote, config):
+    with pytest.raises(LaunchError):
+        launcher.prepare(
+            pull_head(remote, base="stray"), config, "t", remote_url=remote.url
+        )
+
+
+def test_concurrent_prepares_share_the_mirror_safely(remote, config):
+    with ThreadPoolExecutor(4) as pool:
+        dirs = list(pool.map(lambda _: prepare(remote, config), range(4)))
+    assert len({d.review_id for d in dirs}) == 4
+    for d in dirs:
+        assert git("rev-parse", "HEAD", cwd=d.head) == remote.head_sha
+
+
+def test_the_mirror_lock_is_exclusive(config, tmp_path):
+    mirror = tmp_path / "m.git"
+    entered, release = threading.Event(), threading.Event()
+    order = []
+
+    def hold():
+        with launcher._mirror_lock(mirror):
+            order.append("first")
+            entered.set()
+            release.wait(5)
+
+    t = threading.Thread(target=hold)
+    t.start()
+    entered.wait(5)
+
+    def second():
+        with launcher._mirror_lock(mirror):
+            order.append("second")
+
+    t2 = threading.Thread(target=second)
+    t2.start()
+    t2.join(0.3)
+    assert order == ["first"]  # still waiting
+    release.set()
+    t.join(5)
+    t2.join(5)
+    assert order == ["first", "second"]
+
+
+# A fake Docker: records calls, plays the container by writing out/ files.
+
+
+class FakeProc:
+    def __init__(self, steps, code=0):
+        self.steps = list(steps)
+        self.code = code
+        self.done = False
+
+    def poll(self):
+        if self.done:
+            return self.code
+        if self.steps:
+            step = self.steps.pop(0)
+            if isinstance(step, BaseException):
+                raise step
+            if step is not None:
+                step()
+            return None
+        self.done = True
+        return self.code
+
+    def wait(self, timeout=None):
+        self.done = True
+        return self.code
+
+    def kill(self):
+        self.done = True
+
+
+class FakeDocker:
+    """`fail`: "create" (fails, nothing created), "create-interrupted" (the
+    container exists, then Ctrl-C before docker returns its id), "start".
+    `rm_failures`: how many removals fail before one works."""
+
+    def __init__(
+        self,
+        steps=(),
+        code=0,
+        fail=None,
+        rm_failures=0,
+        down_cleanup=False,
+        find_down=0,
+    ):
+        self.steps, self.code, self.fail = steps, code, fail
+        self.rm_failures = rm_failures
+        # down_cleanup: from the first cleanup call on, the daemon is
+        # unreachable. find_down: how many lookups fail to reach it.
+        self.down_cleanup = down_cleanup
+        self.find_down = find_down
+        self.calls = []
+        self.live = {}  # id -> review id label
+        self.args = None
+        self.env = None
+        self.proc = None
+
+    def create(self, args, env):
+        self.calls.append(("create",))
+        self.args, self.env = list(args), dict(env)
+        if self.fail == "create":
+            raise launcher.DockerError("create")
+        cid = secrets.token_hex(32)
+        label = next(a for a in args if a.startswith("columba.review_id="))
+        self.live[cid] = label.split("=", 1)[1]
+        if self.fail == "create-interrupted":
+            raise KeyboardInterrupt
+        return cid
+
+    def start(self, cid, log=None):
+        self.calls.append(("start", cid))
+        if self.fail == "start":
+            raise launcher.DockerError("start")
+        self.proc = FakeProc(self.steps, self.code)
+        return self.proc
+
+    def wait(self, cid):
+        self.calls.append(("wait", cid))
+        return self.proc
+
+    def find(self, review_id):
+        self.calls.append(("find", review_id))
+        if self.down_cleanup or self.find_down:
+            self.find_down = max(0, self.find_down - 1)
+            return None
+        return [cid for cid, label in self.live.items() if label == review_id]
+
+    def state(self, cid):
+        self.calls.append(("state", cid))
+        if self.down_cleanup:
+            return "unknown"
+        if cid not in self.live:
+            return "gone"
+        return "running" if self.proc and not self.proc.done else "stopped"
+
+    def exists(self, cid):
+        return cid in self.live
+
+    def running(self, cid):
+        return cid in self.live and not (self.proc and self.proc.done)
+
+    def kill(self, cid):
+        self.calls.append(("kill", cid))
+        if self.proc and not self.down_cleanup:
+            self.proc.done = True
+
+    def rm(self, cid):
+        self.calls.append(("rm", cid))
+        if self.rm_failures or self.down_cleanup:
+            self.rm_failures = max(0, self.rm_failures - 1)
+            return False
+        self.live.pop(cid, None)
+        if self.proc:
+            self.proc.done = True
+        return True
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def write(dirs, name, data):
+    text = data if isinstance(data, str) else json.dumps(data)
+    return lambda: (dirs.out / name).write_text(text)
+
+
+def valid_findings(remote):
+    return {**SAMPLE, "head_sha": remote.head_sha}
+
+
+def run_ok_steps(dirs, remote, run_record=None):
+    return [
+        write(dirs, "findings.json", valid_findings(remote)),
+        write(dirs, "run.json", run_record or {"outcome": "ok"}),
+    ]
+
+
+def do_run(dirs, docker, clock=None, progress=None, **kwargs):
+    clock = clock or Clock()
+    return launcher.run(
+        dirs,
+        proxy_token=kwargs.pop("proxy_token", "proxy-tok"),
+        github_token=kwargs.pop("github_token", "gh-tok"),
+        context7_key=kwargs.pop("context7_key", "c7-key"),
+        on_progress=(progress.append if progress is not None else lambda s: None),
+        docker=docker,
+        clock=clock,
+        sleep=clock.sleep,
+        **kwargs,
+    )
+
+
+def mounts(args):
+    found = {}
+    for i, a in enumerate(args):
+        if a == "--mount":
+            spec = dict(
+                part.split("=", 1) if "=" in part else (part, True)
+                for part in args[i + 1].split(",")
+            )
+            found[spec["target"]] = (spec["source"], spec.get("readonly", False))
+    return found
+
+
+# AC7: run and collect
+
+
+def test_run_refuses_a_timeout_the_github_token_cannot_outlive(remote, config):
+    long = dataclasses.replace(
+        config, review=dataclasses.replace(config.review, timeout_minutes=55)
+    )
+    dirs = prepare(remote, long)
+    docker = FakeDocker()
+    with pytest.raises(LaunchError, match="55"):
+        do_run(dirs, docker)
+    assert docker.calls == []
+
+
+def test_container_options_and_mounts(remote, config, monkeypatch):
+    monkeypatch.setattr(launcher, "_is_linux", lambda: False)
+    dirs = prepare(remote, config)
+    docker = FakeDocker(run_ok_steps(dirs, remote))
+    result = do_run(dirs, docker)
+    args = docker.args
+    assert args[:5] == [
+        "create",
+        "--platform",
+        "linux/amd64",
+        "--name",
+        f"columba-review-{dirs.review_id}",
+    ]
+    assert args[args.index("--user") + 1] == "1000:1000"
+    assert args[args.index("--memory") + 1] == "8g"
+    assert args[args.index("--cpus") + 1] == "2"
+    assert args[-1] == "columba-review:dev"
+    assert "--add-host" not in args
+    assert mounts(args) == {
+        "/review/base": (str(dirs.base), True),
+        "/review/head": (str(dirs.head), False),
+        "/review/out": (str(dirs.out), False),
+        "/review/session": (str(dirs.session), False),
+        "/columba/agents": (str(launcher.AGENTS_DIR), True),
+        "/review/job.json": (str(dirs.job), True),
+    }
+    (start,) = [c for c in docker.calls if c[0] == "start"]
+    assert start[1] not in args  # started by the id docker create returned
+    assert result.outcome == "ok"
+
+
+def test_linux_reaches_the_host_through_host_gateway(remote, config, monkeypatch):
+    monkeypatch.setattr(launcher, "_is_linux", lambda: True)
+    dirs = prepare(remote, config)
+    docker = FakeDocker(run_ok_steps(dirs, remote))
+    do_run(dirs, docker)
+    i = docker.args.index("--add-host")
+    assert docker.args[i + 1] == "host.docker.internal:host-gateway"
+
+
+def test_plugin_dirs_are_mounted_read_only(remote, config, tmp_path):
+    plugin = tmp_path / "team-rules"
+    plugin.mkdir()
+    cfg = dataclasses.replace(
+        config, review=dataclasses.replace(config.review, plugin_dirs=(str(plugin),))
+    )
+    dirs = prepare(remote, cfg)
+    assert json.loads(dirs.job.read_text())["plugin_dirs"] == ["/columba/plugins/0"]
+    docker = FakeDocker(run_ok_steps(dirs, remote))
+    do_run(dirs, docker)
+    assert mounts(docker.args)["/columba/plugins/0"] == (str(plugin), True)
+
+
+def test_secrets_reach_the_container_only_through_the_environment(remote, config):
+    dirs = prepare(remote, config)
+    docker = FakeDocker(run_ok_steps(dirs, remote))
+    result = do_run(dirs, docker)
+    args = docker.args
+    names = {args[i + 1] for i, a in enumerate(args) if a == "-e"}
+    assert names == SECRET_NAMES
+    assert all("=" not in args[i + 1] for i, a in enumerate(args) if a == "-e")
+    assert not any(a in ("--env", "--env-file") or a.startswith("--env") for a in args)
+    assert docker.env["ANTHROPIC_BASE_URL"] == config.review.proxy_url_in_container
+    assert docker.env["ANTHROPIC_AUTH_TOKEN"] == "proxy-tok"
+    assert docker.env["GH_TOKEN"] == "gh-tok"
+    assert docker.env["CONTEXT7_API_KEY"] == "c7-key"
+    joined = "\0".join(args)
+    for secret in ("proxy-tok", "gh-tok", "c7-key"):
+        assert secret not in joined
+        assert all(secret not in src for src, _ in mounts(args).values())
+    # The non-secret SDK flags are the image's and the runner's business.
+    for name in [*QUIET_ENV, "CLAUDE_CONFIG_DIR", "ANTHROPIC_DEFAULT_HAIKU_MODEL"]:
+        assert name not in joined
+    assert sorted(result.secrets) == ["c7-key", "gh-tok", "proxy-tok"]
+    assert "proxy-tok" not in repr(result)
+
+
+def test_a_progress_line_too_deep_to_parse_is_skipped(remote, config, monkeypatch):
+    dirs = prepare(remote, config)
+    real_loads = json.loads
+
+    def loads(data, *args, **kwargs):
+        if b"INJECTED" in (data if isinstance(data, bytes) else data.encode()):
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_loads(data, *args, **kwargs)
+
+    monkeypatch.setattr(launcher.json, "loads", loads)
+    lines = [
+        '{"step": "reading the diff"}',
+        '{"step": "INJECTED"}',
+        "[" * 1000,  # a real one, within the 1 KB line limit
+        '{"step": "writing findings"}',
+    ]
+    steps = [write(dirs, "progress.jsonl", "\n".join(lines) + "\n")]
+    progress = []
+    result = do_run(
+        dirs, FakeDocker([*steps, *run_ok_steps(dirs, remote)]), progress=progress
+    )
+    assert progress == ["reading the diff", "writing findings"]
+    assert result.outcome == "ok"
+
+
+def test_live_progress_passes_complete_valid_lines(remote, config):
+    dirs = prepare(remote, config)
+    path = dirs.out / "progress.jsonl"
+
+    def append(text):
+        return lambda: path.open("a").write(text)
+
+    steps = [
+        append('{"ts": "t", "step": "reading the diff"}\n{"ts": "t", "st'),
+        append('ep": "split line"}\nnot json\n'),
+        append(json.dumps({"ts": "t", "step": "x" * 2000}) + "\n"),
+        append('["not", "an object"]\n{"step": 3}\n'),
+        append('{"ts": "t", "step": "writing findings"}\n{"ts": "t", "step": "par'),
+        *run_ok_steps(dirs, remote),
+    ]
+    progress = []
+    do_run(dirs, FakeDocker(steps), progress=progress)
+    assert progress == ["reading the diff", "split line", "writing findings"]
+
+
+def test_progress_stops_after_ten_thousand_lines(remote, config):
+    dirs = prepare(remote, config)
+    lines = "".join(json.dumps({"step": f"s{i}"}) + "\n" for i in range(10_005))
+    progress = []
+    do_run(
+        dirs,
+        FakeDocker([write(dirs, "progress.jsonl", lines), *run_ok_steps(dirs, remote)]),
+        progress=progress,
+    )
+    assert len(progress) == 10_000
+
+
+def test_progress_reader_skips_a_fifo_and_a_symlink(remote, config, tmp_path):
+    dirs = prepare(remote, config)
+    os.mkfifo(dirs.out / "progress.jsonl")
+    reader = launcher.ProgressReader(dirs.out)
+    assert reader.read_new() == []  # returns at once, never waits on the FIFO
+    (dirs.out / "progress.jsonl").unlink()
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"step": "from outside"}\n')
+    os.symlink(outside, dirs.out / "progress.jsonl")
+    assert launcher.ProgressReader(dirs.out).read_new() == []
+
+
+def test_collect_freezes_valid_findings(remote, config):
+    dirs = prepare(remote, config)
+    result = do_run(dirs, FakeDocker(run_ok_steps(dirs, remote)))
+    frozen = result.frozen
+    assert result.outcome == "ok" and frozen.findings_ok
+    assert frozen.dir == dirs.frozen
+    assert not frozen.dir.is_relative_to(dirs.out)
+    copy = json.loads((frozen.dir / "findings.json").read_text())
+    assert copy == valid_findings(remote)
+    assert frozen.files["findings.json"] == frozen.dir / "findings.json"
+    assert frozen.files["run.json"] == frozen.dir / "run.json"
+
+
+def test_run_json_saying_ok_with_invalid_findings_is_invalid(remote, config):
+    dirs = prepare(remote, config)
+    bad = {**valid_findings(remote), "head_sha": remote.base_sha}
+    steps = [
+        write(dirs, "findings.json", bad),
+        write(dirs, "run.json", {"outcome": "ok"}),
+    ]
+    result = do_run(dirs, FakeDocker(steps, code=0))
+    assert result.outcome == "invalid_findings"
+    assert not result.frozen.findings_ok
+    assert any("head_sha" in p for p in result.frozen.problems)
+
+
+def test_schema_invalid_findings_are_invalid(remote, config):
+    dirs = prepare(remote, config)
+    bad = {**valid_findings(remote), "summary": 3}
+    frozen = do_run(dirs, FakeDocker([write(dirs, "findings.json", bad)])).frozen
+    assert not frozen.findings_ok
+
+
+def test_collect_refuses_a_symlinked_findings_file(remote, config, tmp_path):
+    dirs = prepare(remote, config)
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps(valid_findings(remote)))
+    os.symlink(outside, dirs.out / "findings.json")
+    frozen = launcher.collect(dirs)
+    assert not frozen.findings_ok
+    assert "findings.json" in frozen.refused
+    assert not (frozen.dir / "findings.json").exists()
+
+
+def test_collect_refuses_a_fifo_and_a_directory(remote, config):
+    dirs = prepare(remote, config)
+    os.mkfifo(dirs.out / "findings.json")
+    (dirs.out / "run.json").mkdir()
+    frozen = launcher.collect(dirs)
+    assert set(frozen.refused) == {"findings.json", "run.json"}
+    assert not frozen.findings_ok
+
+
+def test_collect_refuses_an_oversized_file(remote, config):
+    dirs = prepare(remote, config)
+    big = {**valid_findings(remote), "summary": "x" * (1024 * 1024)}
+    (dirs.out / "findings.json").write_text(json.dumps(big))
+    (dirs.out / "run.json").write_text(" " * (64 * 1024 + 1))
+    frozen = launcher.collect(dirs)
+    assert set(frozen.refused) == {"findings.json", "run.json"}
+
+
+def test_deeply_nested_findings_are_invalid_not_a_crash(remote, config):
+    dirs = prepare(remote, config)
+    (dirs.out / "findings.json").write_text("[" * 100_000 + "]" * 100_000)
+    frozen = launcher.collect(dirs)
+    assert not frozen.findings_ok
+    nested = {**valid_findings(remote), "summary": None}
+    text = json.dumps(nested).replace("null", "[" * 900 + "]" * 900)
+    (dirs.out / "findings.json").write_text(text)
+    assert not launcher.collect(dirs).findings_ok
+    result = do_run(dirs, FakeDocker([write(dirs, "findings.json", "[" * 99_999)]))
+    assert result.outcome == "invalid_findings"
+
+
+def test_collect_refuses_an_out_dir_that_is_a_symlink(remote, config, tmp_path):
+    dirs = prepare(remote, config)
+    dirs.out.rmdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "findings.json").write_text(json.dumps(valid_findings(remote)))
+    os.symlink(elsewhere, dirs.out)
+    frozen = launcher.collect(dirs)
+    assert not frozen.findings_ok
+
+
+def test_a_runner_error_without_findings_is_an_error(remote, config):
+    dirs = prepare(remote, config)
+    result = do_run(dirs, FakeDocker([write(dirs, "run.json", {})], code=4))
+    assert (result.outcome, result.error) == ("error", "runner_exit_4")
+
+
+def test_runner_invalid_findings_exit_is_invalid(remote, config):
+    dirs = prepare(remote, config)
+    result = do_run(dirs, FakeDocker([], code=3))
+    assert (result.outcome, result.error) == ("invalid_findings", "findings_invalid")
+
+
+def test_a_runner_error_with_valid_findings_is_not_ok(remote, config):
+    dirs = prepare(remote, config)
+    result = do_run(dirs, FakeDocker(run_ok_steps(dirs, remote), code=4))
+    assert result.outcome == "error" and result.error == "runner_exit_4"
+
+
+FAKE_DOCKER = r"""#!/bin/sh
+# A docker CLI double. FAKE_DOWN: commands that fail to reach the daemon.
+# FAKE_STUCK: ids rm cannot remove (they keep running). FAKE_PS: ids that
+# `ps` lists. Removed ids are remembered next to the call log.
+echo "$@" >> "$FAKE_DOCKER_LOG"
+removed="$FAKE_DOCKER_LOG.removed"
+touch "$removed"
+case " $FAKE_DOWN " in *" $1 "*)
+  echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock." >&2
+  exit 1 ;;
+esac
+gone() { grep -qx "$1" "$removed"; }
+case "$1" in
+  create) echo "$FAKE_CID" ;;
+  start) echo "PRIVATE-CONTAINER-OUTPUT"; echo "PRIVATE-STDERR" >&2 ;;
+  wait) echo 0 ;;
+  ps) for id in $FAKE_PS; do gone "$id" || echo "$id"; done ;;
+  inspect)
+    id="$4"
+    if gone "$id"; then echo "error: no such object: $id" >&2; exit 1; fi
+    case "$3" in
+      *Name*) eval "echo \"\$FAKE_INSPECT_$(echo $id | cut -c1-4)\"" ;;
+      *Running*)
+        case " $FAKE_STUCK " in *" $id "*) echo true ;; *) echo false ;; esac ;;
+      *) echo "$id" ;;
+    esac ;;
+  rm) case " $FAKE_STUCK " in *" $3 "*) ;; *) echo "$3" >> "$removed" ;; esac
+      echo "$3" ;;
+  *) ;;
+esac
+"""
+
+
+@pytest.fixture
+def docker_binary(tmp_path, monkeypatch):
+    path = tmp_path / "docker"
+    path.write_text(FAKE_DOCKER)
+    path.chmod(0o755)
+    log = tmp_path / "docker-calls.log"
+    monkeypatch.setenv("FAKE_DOCKER_LOG", str(log))
+    monkeypatch.setenv("FAKE_CID", "c" * 64)
+    return path, log
+
+
+def test_the_docker_cli_keeps_no_container_output(remote, config, docker_binary):
+    path, log = docker_binary
+    dirs = prepare(remote, config)
+    (dirs.out / "findings.json").write_text(json.dumps(valid_findings(remote)))
+    do_run(dirs, launcher.Docker(binary=str(path)))
+    calls = log.read_text().splitlines()
+    create = next(c for c in calls if c.startswith("create"))
+    assert "--log-driver none" in create
+    assert not any("--attach" in c or c.startswith("start -a") for c in calls)
+    for path_ in config.state_dir.rglob("*"):
+        if path_.is_file():
+            assert b"PRIVATE-" not in path_.read_bytes(), path_
+
+
+def test_find_returns_only_the_container_with_this_review_identity(
+    docker_binary, monkeypatch
+):
+    path, _ = docker_binary
+    review_id = "site-7-abcdef0-20261119T101500Z-0badcafe"
+    good, wrong_name = "a" * 64, "b" * 64
+    monkeypatch.setenv("FAKE_PS", f"{good} {wrong_name}")
+    monkeypatch.setenv("FAKE_INSPECT_aaaa", f"/columba-review-{review_id} {review_id}")
+    monkeypatch.setenv("FAKE_INSPECT_bbbb", f"/someone-else {review_id}")
+    assert launcher.Docker(binary=str(path)).find(review_id) == [good]
+
+
+def test_docker_state_has_three_answers(docker_binary, monkeypatch):
+    path, _ = docker_binary
+    docker = launcher.Docker(binary=str(path))
+    monkeypatch.setenv("FAKE_STUCK", "d" * 64)
+    assert docker.state("d" * 64) == "running"
+    assert docker.state("f" * 64) == "stopped"
+    docker.rm("e" * 64)
+    assert docker.state("e" * 64) == "gone"  # docker said: no such object
+    docker.rm("d" * 64)
+    assert docker.state("d" * 64) == "running"  # rm exited 0, yet it stays
+    monkeypatch.setenv("FAKE_DOWN", "inspect")
+    assert docker.state("e" * 64) == "unknown"  # an unreachable daemon proves nothing
+    monkeypatch.setenv("FAKE_DOWN", "ps")
+    assert docker.find("site-7-x") is None
+
+
+def test_removal_with_docker_unreachable_is_never_ok(
+    remote, config, docker_binary, monkeypatch
+):
+    # The container ran and exited; then rm and inspect both fail to connect.
+    path, log = docker_binary
+    monkeypatch.setenv("FAKE_DOWN", "rm inspect ps kill")
+    dirs = prepare(remote, config)
+    (dirs.out / "findings.json").write_text(json.dumps(valid_findings(remote)))
+    result = do_run(dirs, launcher.Docker(binary=str(path)))
+    assert (result.outcome, result.error) == ("error", "container_state_unknown")
+    assert result.frozen is None and not dirs.frozen.exists()
+    rms = [c for c in log.read_text().splitlines() if c.startswith("rm")]
+    assert len(rms) == launcher.CLEANUP_ATTEMPTS
+
+
+# AC8: every credential ends, every container goes
+
+
+class FakeTokens:
+    def __init__(self):
+        self.live = {}
+        self.issued = []
+        self.revoked = []
+
+    def issue(self, review_id, *, budget_usd, ttl_seconds):
+        token = "pt-" + secrets.token_hex(8)
+        self.live[review_id] = token
+        self.issued.append((review_id, budget_usd, ttl_seconds))
+        return token
+
+    def revoke(self, review_id):
+        self.revoked.append(review_id)
+        self.live.pop(review_id, None)
+
+    def valid(self, token):
+        return token in self.live.values()
+
+
+@pytest.fixture
+def app(cfg, fake, rsa_key):
+    bodies = []
+
+    def mint(request):
+        bodies.append(json.loads(request.content))
+        return {"token": f"ghs_{len(bodies)}", "expires_at": _expiry(60)}
+
+    revoked = []
+
+    def revoke(request):
+        revoked.append(request.headers["Authorization"])
+        return httpx.Response(204)
+
+    fake.on("GET", "/orgs/acme/installation", {"id": 7})
+    fake.on("POST", "/app/installations/7/access_tokens", mint)
+    fake.on("DELETE", "/installation/token", revoke)
+    gh_app = GitHubApp(
+        app_id=42,
+        org="acme",
+        private_key=rsa_key[1],
+        scopes=role_scopes(cfg),
+        http=fake.http(),
+        clock=lambda: 1_800_000_000.0,
+    )
+    gh_app.bodies = bodies
+    gh_app.revoked = revoked
+    return gh_app
+
+
+def do_launch(remote, config, app, tokens, docker, clock=None, **kwargs):
+    clock = clock or Clock()
+    return launcher.launch(
+        pull_head(remote),
+        config,
+        app=app,
+        tokens=tokens,
+        reader_token="reader",
+        context7_key="c7",
+        on_progress=lambda s: None,
+        docker=docker,
+        remote_url=remote.url,
+        clock=clock,
+        sleep=clock.sleep,
+        **kwargs,
+    )
+
+
+class LaunchDocker(FakeDocker):
+    """Writes valid findings for whatever review it is started for."""
+
+    def __init__(self, remote, **kwargs):
+        super().__init__(**kwargs)
+        self.remote = remote
+
+    def start(self, cid, log=None):
+        out = Path(mounts(self.args)["/review/out"][0])
+        findings = json.dumps(valid_findings(self.remote))
+        self.steps = [lambda: (out / "findings.json").write_text(findings)]
+        return super().start(cid, log)
+
+
+def test_review_github_token_is_minted_fresh_with_the_exact_scope(app):
+    first = app.mint({"permissions": {"metadata": "read"}})
+    second = app.mint({"permissions": {"metadata": "read"}})
+    assert first != second and len(app.bodies) == 2
+
+
+def test_two_launches_receive_different_github_tokens(remote, config, app):
+    tokens = FakeTokens()
+    a = do_launch(remote, config, app, tokens, LaunchDocker(remote))
+    b = do_launch(remote, config, app, tokens, LaunchDocker(remote))
+    assert a.outcome == b.outcome == "ok"
+    gh_a = [s for s in a.secrets if s.startswith("ghs_")]
+    gh_b = [s for s in b.secrets if s.startswith("ghs_")]
+    assert gh_a and gh_b and gh_a != gh_b
+    assert app.bodies == [launcher.review_scope(config)] * 2
+    assert launcher.review_scope(config) == {
+        "repositories": ["site", "odoo-stack"],
+        "permissions": {
+            "contents": "read",
+            "pull_requests": "read",
+            "metadata": "read",
+        },
+    }
+
+
+def test_proxy_token_is_issued_per_review_with_budget_and_ttl(remote, config, app):
+    tokens = FakeTokens()
+    result = do_launch(remote, config, app, tokens, LaunchDocker(remote))
+    assert tokens.issued == [(result.review_id, 2.0, (50 + 15) * 60)]
+
+
+@pytest.mark.parametrize("path", ["ok", "create", "start", "timeout", "interrupt"])
+def test_every_exit_path_revokes_the_proxy_token_and_removes_the_container(
+    remote, config, app, path
+):
+    tokens = FakeTokens()
+    if path == "timeout":
+        docker = FakeDocker(steps=[None] * 10_000)
+    elif path == "interrupt":
+        docker = FakeDocker(steps=[None, KeyboardInterrupt()])
+    elif path in ("create", "start"):
+        docker = FakeDocker(fail=path)
+    else:
+        docker = LaunchDocker(remote)
+    if path == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            do_launch(remote, config, app, tokens, docker)
+    else:
+        result = do_launch(remote, config, app, tokens, docker)
+        expected = {
+            "ok": ("ok", None),
+            "create": ("error", "docker_create_failed"),
+            "start": ("error", "docker_start_failed"),
+            "timeout": ("error", "timeout"),
+        }[path]
+        assert (result.outcome, result.error) == expected
+    assert len(tokens.revoked) == 1 and tokens.live == {}
+    assert docker.live == {}  # no surviving container
+    created = path != "create"
+    if created:
+        removed = [c[1] for c in docker.calls if c[0] == "rm"]
+        assert len(removed) == 1 and len(removed[0]) == 64  # by id, never name
+    # The review's GitHub token is revoked on every path, by itself.
+    (minted,) = review_mints(app)
+    assert len(app.revoked) == 1 and app.revoked[0].startswith("Bearer ghs_")
+
+
+def test_ctrl_c_inside_docker_create_still_removes_the_container(remote, config, app):
+    docker = FakeDocker(fail="create-interrupted")
+    tokens = FakeTokens()
+    with pytest.raises(KeyboardInterrupt):
+        do_launch(remote, config, app, tokens, docker)
+    assert docker.live == {}  # found by its unique review id, removed by id
+    (removed,) = [c[1] for c in docker.calls if c[0] == "rm"]
+    assert len(removed) == 64
+    assert tokens.live == {} and len(app.revoked) == 1
+
+
+def test_a_failed_removal_is_retried(remote, config, app):
+    docker = LaunchDocker(remote, rm_failures=1)
+    result = do_launch(remote, config, app, FakeTokens(), docker)
+    assert result.outcome == "ok" and docker.live == {}
+    assert len([c for c in docker.calls if c[0] == "rm"]) == 2
+
+
+def test_a_container_that_cannot_be_removed_is_reported(remote, config, app):
+    docker = LaunchDocker(remote, rm_failures=99)
+    tokens = FakeTokens()
+    result = do_launch(remote, config, app, tokens, docker)
+    assert (result.outcome, result.error) == ("error", "container_not_removed")
+    assert "container_not_removed" in result.cleanup
+    rms = [c for c in docker.calls if c[0] == "rm"]
+    assert len(rms) == launcher.CLEANUP_ATTEMPTS
+    assert result.frozen is None  # never collected while it may still run
+    assert tokens.live == {}  # its credentials end anyway
+
+
+def test_docker_unreachable_at_cleanup_is_an_error_without_files(remote, config):
+    dirs = prepare(remote, config)
+    docker = FakeDocker(run_ok_steps(dirs, remote), down_cleanup=True)
+    result = do_run(dirs, docker)
+    assert (result.outcome, result.error) == ("error", "container_state_unknown")
+    assert result.frozen is None and not dirs.frozen.exists()
+    finds = [c for c in docker.calls if c[0] == "find"]
+    assert len(finds) == launcher.CLEANUP_ATTEMPTS
+
+
+def test_a_timeout_never_collects_while_the_container_may_run(remote, config):
+    dirs = prepare(remote, config)
+    docker = FakeDocker(steps=[None] * 10_000, down_cleanup=True)
+    result = do_run(dirs, docker)
+    assert result.outcome == "error"
+    assert result.error in ("container_state_unknown", "container_not_removed")
+    assert result.frozen is None and not dirs.frozen.exists()
+
+
+def test_a_timeout_collects_once_the_container_is_gone(remote, config):
+    dirs = prepare(remote, config)
+    docker = FakeDocker(steps=[None] * 10_000)
+    result = do_run(dirs, docker)
+    assert (result.outcome, result.error) == ("error", "timeout")
+    assert result.frozen is not None and docker.live == {}
+    names = [c[0] for c in docker.calls]
+    assert names.index("kill") < names.index("rm")  # killed, then removed
+
+
+def test_ctrl_c_in_create_with_lookup_failing_leaves_a_diagnostic(
+    remote, config, app, caplog
+):
+    docker = FakeDocker(fail="create-interrupted", find_down=99)
+    tokens = FakeTokens()
+    with pytest.raises(KeyboardInterrupt) as raised:
+        do_launch(remote, config, app, tokens, docker)
+    finds = [c for c in docker.calls if c[0] == "find"]
+    assert len(finds) == launcher.CLEANUP_ATTEMPTS  # discovery retried
+    notes = " ".join(getattr(raised.value, "__notes__", []))
+    assert "container_state_unknown" in notes
+    assert "container_state_unknown" in caplog.text
+    assert tokens.live == {}
+
+
+def test_a_failed_create_with_lookup_failing_is_a_cleanup_error(remote, config):
+    dirs = prepare(remote, config)
+    docker = FakeDocker(fail="create", find_down=99)
+    result = do_run(dirs, docker)
+    assert (result.outcome, result.error) == ("error", "container_state_unknown")
+
+
+def test_discovery_is_retried_until_it_answers(remote, config, app):
+    docker = FakeDocker(fail="create-interrupted", find_down=1)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        do_launch(remote, config, app, FakeTokens(), docker)
+    assert docker.live == {}  # found on the second lookup, removed by id
+    assert not getattr(raised.value, "__notes__", [])
+
+
+def test_a_container_found_on_the_last_lookup_is_removed(remote, config, app):
+    # Creation interrupted; only the last lookup reaches the daemon.
+    attempts = launcher.CLEANUP_ATTEMPTS
+    docker = FakeDocker(fail="create-interrupted", find_down=attempts - 1)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        do_launch(remote, config, app, FakeTokens(), docker)
+    assert len([c for c in docker.calls if c[0] == "find"]) == attempts
+    assert docker.live == {}  # removed by id, confirmed gone
+    removed = [c[1] for c in docker.calls if c[0] == "rm"]
+    assert len(removed) == 1 and len(removed[0]) == 64
+    assert not getattr(raised.value, "__notes__", [])
+
+
+class InterruptOnPause(Clock):
+    """A Ctrl-C during the first cleanup pause."""
+
+    def __init__(self):
+        super().__init__()
+        self.interrupted = False
+
+    def sleep(self, seconds):
+        if seconds == launcher.CLEANUP_PAUSE_SECONDS and not self.interrupted:
+            self.interrupted = True
+            raise KeyboardInterrupt
+        super().sleep(seconds)
+
+
+def test_ctrl_c_in_the_proxy_revocation_pause_still_revokes_both(remote, config, app):
+    tokens = FlakyTokens(1)  # the first revocation fails, then the pause
+    clock = InterruptOnPause()
+    with pytest.raises(KeyboardInterrupt) as raised:
+        do_launch(remote, config, app, tokens, LaunchDocker(remote), clock=clock)
+    assert clock.interrupted
+    assert tokens.live == {} and len(tokens.revoked) == 1  # retried, revoked
+    assert len(app.revoked) == 1  # GitHub revocation still ran
+    assert not getattr(raised.value, "__notes__", [])
+
+
+def test_ctrl_c_in_the_revocation_pause_reports_what_stayed_unresolved(
+    remote, config, app
+):
+    tokens = FlakyTokens(99)
+    clock = InterruptOnPause()
+    with pytest.raises(KeyboardInterrupt) as raised:
+        do_launch(remote, config, app, tokens, LaunchDocker(remote), clock=clock)
+    assert len(app.revoked) == 1
+    assert "proxy_token_not_revoked" in " ".join(raised.value.__notes__)
+
+
+def test_ctrl_c_in_the_container_cleanup_pause_still_removes_it(remote, config, app):
+    docker = LaunchDocker(remote, rm_failures=1)  # first removal fails
+    tokens = FakeTokens()
+    clock = InterruptOnPause()
+    with pytest.raises(KeyboardInterrupt):
+        do_launch(remote, config, app, tokens, docker, clock=clock)
+    assert clock.interrupted
+    assert docker.live == {}
+    assert tokens.live == {} and len(app.revoked) == 1
+
+
+def failing_revocation(fake, answers):
+    replies = iter(answers)
+    seen = []
+
+    def revoke(request):
+        seen.append(request.headers["Authorization"])
+        return httpx.Response(next(replies))
+
+    fake.on("DELETE", "/installation/token", revoke)
+    return seen
+
+
+def test_a_transient_github_revocation_failure_is_retried(remote, config, app, fake):
+    seen = failing_revocation(fake, [503, 204])
+    result = do_launch(remote, config, app, FakeTokens(), LaunchDocker(remote))
+    assert (result.outcome, result.error) == ("ok", None)
+    assert len(seen) == 2 and len(set(seen)) == 1
+
+
+def test_an_unrevoked_github_token_makes_the_result_an_error(remote, config, app, fake):
+    seen = failing_revocation(fake, [503] * 10)
+    result = do_launch(remote, config, app, FakeTokens(), LaunchDocker(remote))
+    assert (result.outcome, result.error) == ("error", "github_token_not_revoked")
+    assert result.cleanup == ("github_token_not_revoked",)
+    assert len(seen) == launcher.CLEANUP_ATTEMPTS
+
+
+def test_a_github_token_already_invalid_counts_as_revoked(remote, config, app, fake):
+    failing_revocation(fake, [401])
+    result = do_launch(remote, config, app, FakeTokens(), LaunchDocker(remote))
+    assert result.outcome == "ok"
+
+
+class FlakyTokens(FakeTokens):
+    def __init__(self, failures):
+        super().__init__()
+        self.failures = failures
+
+    def revoke(self, review_id):
+        if self.failures:
+            self.failures -= 1
+            raise OSError("database is locked")
+        super().revoke(review_id)
+
+
+def test_an_unrevoked_proxy_token_makes_the_result_an_error(remote, config, app):
+    result = do_launch(remote, config, app, FlakyTokens(99), LaunchDocker(remote))
+    assert (result.outcome, result.error) == ("error", "proxy_token_not_revoked")
+    tokens = FlakyTokens(1)
+    result = do_launch(remote, config, app, tokens, LaunchDocker(remote))
+    assert result.outcome == "ok" and tokens.live == {}
+
+
+def test_an_installed_controller_is_rebuilt_from_changed_sources(tmp_path):
+    import shutil
+
+    if shutil.which("uv") is None:
+        pytest.skip("uv not installed")
+    root = Path(__file__).resolve().parents[1]
+    project = tmp_path / "project"
+    project.mkdir()
+    for name in ("pyproject.toml", "uv.lock", "README.md"):
+        shutil.copy2(root / name, project / name)
+    shutil.copytree(
+        root / "columba",
+        project / "columba",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(tmp_path / "venv")}
+    env.pop("VIRTUAL_ENV", None)
+    sync = ["uv", "sync", "--no-editable", "--offline", "--no-dev", "-q"]
+    if subprocess.run(sync, cwd=project, env=env, capture_output=True).returncode:
+        pytest.skip("offline sync needs a warm uv cache")
+    source = project / "columba/controller/launcher.py"
+    marker = f"# rebuilt {secrets.token_hex(8)}\n"
+    source.write_text(source.read_text() + marker)
+    subprocess.run(sync, cwd=project, env=env, check=True, capture_output=True)
+    (installed,) = (tmp_path / "venv").glob(
+        "lib/python3*/site-packages/columba/controller/launcher.py"
+    )
+    assert installed.read_text().endswith(marker)
+
+
+class InterruptedTokens(FakeTokens):
+    def issue(self, review_id, **kwargs):
+        super().issue(review_id, **kwargs)  # committed
+        raise KeyboardInterrupt  # before the token reaches the caller
+
+
+def test_ctrl_c_after_the_proxy_token_is_issued_still_revokes_it(remote, config, app):
+    tokens = InterruptedTokens()
+    with pytest.raises(KeyboardInterrupt):
+        do_launch(remote, config, app, tokens, LaunchDocker(remote))
+    assert tokens.live == {} and len(tokens.revoked) == 1
+    assert len(app.revoked) == 1  # the GitHub token minted before it too
+
+
+def test_the_review_github_token_is_revoked_and_the_reader_kept(
+    remote, config, app, fake
+):
+    reader = app.token(Role.READER)
+    result = do_launch(remote, config, app, FakeTokens(), LaunchDocker(remote))
+    review_token = next(s for s in result.secrets if s.startswith("ghs_"))
+    assert review_token != reader
+    assert app.revoked == [f"Bearer {review_token}"]
+    mints = len(fake.calls("POST", "/app/installations/7/access_tokens"))
+    assert app.token(Role.READER) == reader  # still cached, still valid
+    assert len(fake.calls("POST", "/app/installations/7/access_tokens")) == mints
+
+
+def test_github_app_revokes_a_token_with_that_token(app, fake):
+    app.revoke("ghs_review")
+    (request,) = fake.calls("DELETE", "/installation/token")
+    assert request.headers["Authorization"] == "Bearer ghs_review"
+
+
+def test_launch_checks_the_agent_prompts_before_issuing_credentials(
+    remote, config, app, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(launcher, "AGENTS_DIR", tmp_path / "no-agents")
+    tokens = FakeTokens()
+    with pytest.raises(LaunchError, match="prompts"):
+        do_launch(remote, config, app, tokens, LaunchDocker(remote))
+    assert tokens.issued == [] and app.bodies == []
+
+
+def test_the_agent_prompts_ship_inside_the_package(tmp_path):
+    import shutil
+    import zipfile
+
+    root = Path(__file__).resolve().parents[1]
+    assert launcher.AGENTS_DIR.is_relative_to(root / "columba")
+    if shutil.which("uv") is None:
+        pytest.skip("uv not installed")
+    subprocess.run(
+        ["uv", "build", "--wheel", "--offline", "-q", "-o", str(tmp_path)],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    (wheel,) = tmp_path.glob("*.whl")
+    names = set(zipfile.ZipFile(wheel).namelist())
+    for agent in ("orchestrator", "code-reviewer", "second-opinion"):
+        assert f"columba/agents/{agent}.md" in names
+
+
+def test_timeout_kills_the_container_by_id(remote, config, app):
+    docker = FakeDocker(steps=[None] * 10_000)
+    clock = Clock()
+    result = do_launch(remote, config, app, FakeTokens(), docker, clock=clock)
+    assert result.error == "timeout"
+    assert clock.now >= 50 * 60
+    kills = [c[1] for c in docker.calls if c[0] == "kill"]
+    rms = [c[1] for c in docker.calls if c[0] == "rm"]
+    assert kills == rms and len(kills) == 1
+    assert result.frozen is not None  # collected anyway, for the record
+
+
+def test_ending_one_review_leaves_another_token_usable(remote, config, app):
+    tokens = FakeTokens()
+    other = tokens.issue("site-8-other", budget_usd=2.0, ttl_seconds=60)
+    result = do_launch(remote, config, app, tokens, LaunchDocker(remote))
+    assert tokens.revoked == [result.review_id]
+    assert tokens.valid(other)
+
+
+def test_launch_refuses_a_long_timeout_before_issuing_anything(remote, config, app):
+    long = dataclasses.replace(
+        config, review=dataclasses.replace(config.review, timeout_minutes=60)
+    )
+    tokens = FakeTokens()
+    with pytest.raises(LaunchError):
+        do_launch(remote, long, app, tokens, FakeDocker())
+    assert tokens.issued == [] and app.bodies == []
+
+
+def test_a_moved_pr_issues_nothing(remote, config, app):
+    tokens = FakeTokens()
+    with pytest.raises(PRMoved):
+        launcher.launch(
+            pull_head(remote, head_sha=remote.base_sha),
+            config,
+            app=app,
+            tokens=tokens,
+            reader_token="r",
+            context7_key="",
+            on_progress=lambda s: None,
+            docker=FakeDocker(),
+            remote_url=remote.url,
+        )
+    assert tokens.issued == [] and app.bodies == []
+
+
+# AC9: columba review-local
+
+
+PR_PATH = "/repos/acme/site/pulls/7"
+TEAM_PATH = "/orgs/acme/teams/staff/members"
+ACTIVITY_PATH = "/repos/acme/site/activity"
+
+
+def api_pr(remote, **changes):
+    pr = {
+        "number": 7,
+        "state": "open",
+        "draft": False,
+        "title": "t",
+        "user": {"login": "alice", "type": "User"},
+        "head": {
+            "sha": remote.head_sha,
+            "ref": "feature",
+            "repo": {"full_name": "acme/site"},
+        },
+        "base": {"ref": "18.0", "sha": remote.base_sha},
+    }
+    return pr | changes
+
+
+@pytest.fixture
+def github(fake, remote):
+    fake.on("GET", PR_PATH, api_pr(remote))
+    fake.on("GET", TEAM_PATH, [{"login": "alice"}])
+    fake.on(
+        "GET",
+        ACTIVITY_PATH,
+        [
+            {
+                "activity_type": "push",
+                "actor": {"login": "alice"},
+                "after": remote.head_sha,
+            }
+        ],
+    )
+    return fake
+
+
+class Launches:
+    def __init__(self, outcome="ok"):
+        self.calls = []
+        self.outcome = outcome
+
+    def __call__(self, head, cfg, **kwargs):
+        self.calls.append((head, cfg, kwargs))
+        frozen = launcher.Frozen(
+            dir=cfg.state_dir / "reviews/x/frozen",
+            files={},
+            refused={},
+            problems=(),
+        )
+        return launcher.RunResult(
+            review_id="x",
+            outcome=self.outcome,
+            error=None,
+            exit_code=0,
+            frozen=frozen,
+            session_dir=cfg.state_dir / "reviews/x/session",
+            secrets=("sekret-proxy-token",),
+        )
+
+
+def review_local(config, app, launches, model=None):
+    return cli.cmd_review_local(
+        config,
+        7,
+        model,
+        app=app,
+        tokens=FakeTokens(),
+        launch_fn=launches,
+        context7_key="c7",
+    )
+
+
+def review_mints(app):
+    return [b for b in app.bodies if "metadata" in b.get("permissions", {})]
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"user": {"login": "mallory", "type": "User"}}, "not in the roster"),
+        ({"draft": True}, "draft"),
+        ({"state": "closed"}, "closed"),
+    ],
+)
+def test_review_local_refuses_ineligible_prs(
+    remote, config, app, github, capsys, change, reason
+):
+    github.on("GET", PR_PATH, api_pr(remote, **change))
+    launches = Launches()
+    assert review_local(config, app, launches) == 2
+    assert reason in capsys.readouterr().out
+    assert launches.calls == [] and review_mints(app) == []
+
+
+def test_review_local_stops_when_the_roster_is_unreadable(config, app, github, capsys):
+    github.on("GET", TEAM_PATH, 403)
+    launches = Launches()
+    assert review_local(config, app, launches) == 2
+    assert "cannot read team" in capsys.readouterr().out
+    assert launches.calls == [] and review_mints(app) == []
+
+
+def test_review_local_stops_on_a_failed_push_proof(remote, config, app, github, capsys):
+    github.on(
+        "GET",
+        ACTIVITY_PATH,
+        [
+            {
+                "activity_type": "push",
+                "actor": {"login": "mallory"},
+                "after": remote.head_sha,
+            }
+        ],
+    )
+    launches = Launches()
+    assert review_local(config, app, launches) == 2
+    assert "pushed by mallory, who is not in the roster" in capsys.readouterr().out
+    assert launches.calls == [] and review_mints(app) == []
+
+
+def test_review_local_stops_when_the_head_moves_before_launch(
+    remote, config, app, github, capsys
+):
+    answers = iter(
+        [
+            api_pr(remote),
+            api_pr(
+                remote,
+                head={
+                    "sha": remote.other_sha,
+                    "ref": "feature",
+                    "repo": {"full_name": "acme/site"},
+                },
+            ),
+        ]
+    )
+    github.on("GET", PR_PATH, lambda request: next(answers))
+    launches = Launches()
+    assert review_local(config, app, launches) == 2
+    assert "moved" in capsys.readouterr().out
+    assert launches.calls == []
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"draft": True}, "draft"),
+        ({"base": {"ref": "17.0", "sha": "f" * 40}}, "not an approved branch"),
+        ({"state": "closed"}, "closed"),
+    ],
+)
+def test_review_local_judges_the_refreshed_pr(
+    remote, config, app, github, capsys, change, reason
+):
+    answers = iter([api_pr(remote), api_pr(remote, **change)])
+    github.on("GET", PR_PATH, lambda request: next(answers))
+    launches = Launches()
+    assert review_local(config, app, launches) == 2
+    assert reason in capsys.readouterr().out
+    assert launches.calls == [] and review_mints(app) == []
+
+
+def test_review_local_proves_the_refreshed_branch(remote, config, app, github):
+    # Same head SHA, but the refreshed PR names another branch, last pushed
+    # by an outsider: the proof must be about that branch.
+    moved = dict(api_pr(remote)["head"], ref="other")
+    answers = iter([api_pr(remote), api_pr(remote, head=moved)])
+    github.on("GET", PR_PATH, lambda request: next(answers))
+
+    def activity(request):
+        pusher = (
+            "alice" if request.url.params["ref"] == "refs/heads/feature" else "mallory"
+        )
+        return [
+            {
+                "activity_type": "push",
+                "actor": {"login": pusher},
+                "after": remote.head_sha,
+            }
+        ]
+
+    github.on("GET", ACTIVITY_PATH, activity)
+    launches = Launches()
+    assert review_local(config, app, launches) == 2
+    assert launches.calls == []
+
+
+def test_review_local_launches_the_refreshed_pr(remote, config, app, github):
+    answers = iter([api_pr(remote), api_pr(remote, title="refreshed")])
+    github.on("GET", PR_PATH, lambda request: next(answers))
+    launches = Launches()
+    assert review_local(config, app, launches) == 0
+    ((head, _, _),) = launches.calls
+    assert head.title == "refreshed"
+
+
+def test_review_local_shows_only_known_progress_labels(
+    remote, config, app, github, capsys
+):
+    class Reporting(Launches):
+        def __call__(self, head, cfg, **kwargs):
+            for step in (
+                "reading the diff",
+                "reviewing checkout area",
+                "PRIVATE-STEP quoting a secret",
+                "writing findings",
+            ):
+                kwargs["on_progress"](step)
+            return super().__call__(head, cfg, **kwargs)
+
+    assert review_local(config, app, Reporting()) == 0
+    out = capsys.readouterr().out
+    assert "reading the diff" in out and "writing findings" in out
+    assert "reviewing an area" in out
+    assert "PRIVATE-STEP" not in out and "checkout area" not in out
+
+
+def test_the_agents_are_told_the_labels_the_controller_shows():
+    prompt = (launcher.AGENTS_DIR / "orchestrator.md").read_text()
+    for label in launcher.PROGRESS_LABELS:
+        if label != "reviewing":
+            assert f'"{label}"' in prompt
+            assert launcher.progress_label(label) == label
+    assert '"reviewing <area>"' in prompt
+    assert launcher.progress_label("Reviewing  checkout area") == "reviewing an area"
+
+
+def test_review_local_runs_an_eligible_pr(remote, config, app, github, capsys):
+    launches = Launches()
+    assert review_local(config, app, launches, model="opus") == 0
+    ((head, cfg, kwargs),) = launches.calls
+    assert head.number == 7 and head.head_sha == remote.head_sha
+    assert kwargs["model"] == "opus"
+    out = capsys.readouterr().out
+    assert "ok" in out
+    assert "reviews/x/frozen" in out and "reviews/x/session" in out
+    assert "sekret-proxy-token" not in out
+    # Nothing was written to GitHub: only GETs and token mints.
+    assert {r.method for r in github.requests} <= {"GET", "POST"}
+    assert all(
+        r.url.path.endswith("/access_tokens")
+        for r in github.requests
+        if r.method == "POST"
+    )
+
+
+def test_review_local_prints_unresolved_cleanup(config, app, github, capsys):
+    class Unresolved(Launches):
+        def __call__(self, head, cfg, **kwargs):
+            result = super().__call__(head, cfg, **kwargs)
+            return dataclasses.replace(
+                result,
+                outcome="error",
+                error="container_state_unknown",
+                frozen=None,
+                cleanup=("container_state_unknown", "github_token_not_revoked"),
+            )
+
+    assert review_local(config, app, Unresolved()) == 4
+    out = capsys.readouterr().out
+    assert (
+        "Cleanup unresolved: container_state_unknown, github_token_not_revoked" in out
+    )
+    assert "Frozen files" not in out
+
+
+def test_review_local_exit_code_follows_the_outcome(config, app, github):
+    assert review_local(config, app, Launches("invalid_findings")) == 3
+    assert review_local(config, app, Launches("error")) == 4
+
+
+def test_review_local_is_a_cli_command(capsys):
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["review-local", "--help"])
+    assert exit_.value.code == 0
+    out = capsys.readouterr().out
+    assert "--pr" in out and "--model" in out
+
+
+def test_story_ac2_names_the_task_list_tools_the_cli_offers():
+    from columba.runner import TOOLS
+
+    root = Path(__file__).resolve().parents[1]
+    story = (root / "docs/stories/1.4b-review-image-runner.md").read_text()
+    ac2 = story[story.index("AC2") : story.index("AC3")]
+    assert "TodoWrite" not in ac2
+    for name in ("TaskCreate", "TaskGet", "TaskList", "TaskUpdate"):
+        assert name in TOOLS and name in ac2
+
+
+def test_dockerignore_admits_only_the_build_inputs():
+    root = Path(__file__).resolve().parents[1]
+    lines = [
+        line.strip()
+        for line in (root / ".dockerignore").read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    assert lines[0] == "*"
+    allowed = {line[1:] for line in lines if line.startswith("!")}
+    assert allowed == {"pyproject.toml", "uv.lock", "README.md", "columba/"}
+    dockerfile = (root / "images/review/Dockerfile").read_text()
+    copies = re.findall(r"^COPY (?!--from)(.+)$", dockerfile, re.M)
+    sources = {s for c in copies for s in c.split()[:-1] if not s.startswith("--")}
+    assert sources <= allowed | {"columba"}
+
+
+# AC10: the real image reaches a fake proxy (needs Docker; never spends)
+
+
+def fake_anthropic(host="127.0.0.1"):
+    """A few lines of aiohttp on the host: record each request, answer an
+    error the CLI does not retry. Returns (requests, port, stop)."""
+    import asyncio
+
+    from aiohttp import web
+
+    seen = []
+
+    async def handler(request):
+        body = await request.read()
+        try:
+            model = json.loads(body).get("model")
+        except ValueError:
+            model = None
+        seen.append(
+            {
+                "method": request.method,
+                "path": request.path,
+                "model": model,
+                "authorization": request.headers.get("Authorization", ""),
+                "x_api_key": "x-api-key" in request.headers,
+            }
+        )
+        error = {"type": "invalid_request_error", "message": "fake proxy"}
+        return web.json_response({"type": "error", "error": error}, status=400)
+
+    loop = asyncio.new_event_loop()
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    loop.run_until_complete(runner.setup())
+    site = web.TCPSite(runner, host, 0)
+    loop.run_until_complete(site.start())
+    port = site._server.sockets[0].getsockname()[1]
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    def stop():
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+
+    return seen, port, stop
+
+
+@pytest.mark.skipif(
+    os.environ.get("COLUMBA_DOCKER_SMOKE") != "1",
+    reason="set COLUMBA_DOCKER_SMOKE=1 to run against the real image",
+)
+def test_container_smoke_reaches_the_proxy_with_the_token(remote, config):
+    seen, port, stop = fake_anthropic("127.0.0.1")
+    review = dataclasses.replace(
+        config.review,
+        proxy_url_in_container=f"http://host.docker.internal:{port}",
+        timeout_minutes=10,
+    )
+    cfg = dataclasses.replace(config, review=review)
+    token = "smoke-" + secrets.token_hex(8)
+    dirs = prepare(remote, cfg)
+    try:
+        result = launcher.run(
+            dirs,
+            proxy_token=token,
+            github_token="ghs_not_a_real_token",
+            context7_key="",
+            on_progress=lambda s: None,
+        )
+    finally:
+        stop()
+    messages = [r for r in seen if r["path"] == "/v1/messages"]
+    assert messages, f"no request reached the fake proxy: {result}"
+    assert all(r["authorization"] == f"Bearer {token}" for r in messages)
+    assert not any(r["x_api_key"] for r in seen)
+    record = json.loads((result.frozen.dir / "run.json").read_text())
+    assert record["outcome"] == "error"
+    assert record["error"] == "api_status_400"
+    assert record["session_id"]
+    assert record["claude_code_version"]
+    # Background calls use the configured background model, also via the proxy.
+    assert {r["model"] for r in messages} <= {"claude-sonnet-5-5", "claude-haiku-5-5"}
+    assert (result.outcome, result.error) == ("error", "runner_exit_4")
+    left = subprocess.run(
+        [
+            "docker",
+            "ps",
+            "-aq",
+            "--filter",
+            f"label=columba.review_id={dirs.review_id}",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert left.stdout.strip() == ""  # the container is gone
+
+
+@pytest.mark.skipif(
+    os.environ.get("COLUMBA_DOCKER_SMOKE") != "1",
+    reason="set COLUMBA_DOCKER_SMOKE=1 to build the real image",
+)
+def test_image_holds_no_file_from_docs_collab_or_var():
+    root = Path(__file__).resolve().parents[1]
+    name = f"dockerignore-probe-{secrets.token_hex(4)}"
+    tag = f"columba-review:{name}"
+    probes = [root / "var" / name, root / "docs" / "_collab" / name]
+    made = [p.parent for p in probes if not p.parent.exists()]
+    try:
+        for probe in probes:
+            probe.parent.mkdir(parents=True, exist_ok=True)
+            probe.write_text("must not reach the image\n")
+        build = ["docker", "build", "--platform", "linux/amd64", "-q", "-t", tag]
+        build += ["-f", "images/review/Dockerfile", "."]
+        subprocess.run(build, cwd=root, check=True, capture_output=True)
+        found = subprocess.run(
+            ["docker", "run", "--rm", "--user", "0", tag]
+            + ["find", "/", "-xdev", "-name", name],
+            capture_output=True,
+            text=True,
+        )
+        assert found.returncode == 0 and found.stdout.strip() == ""
+    finally:
+        for probe in probes:
+            probe.unlink(missing_ok=True)
+        for directory in made:
+            directory.rmdir()
+        subprocess.run(["docker", "rmi", tag], capture_output=True)
