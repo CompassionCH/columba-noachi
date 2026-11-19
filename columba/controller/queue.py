@@ -47,6 +47,11 @@ def _stamp(now: datetime | None = None) -> str:
     return (now or datetime.now(UTC)).isoformat()
 
 
+def _next_enqueue_stamp(job: Job) -> str:
+    previous = datetime.fromisoformat(job.enqueued_at)
+    return _stamp(max(datetime.now(UTC), previous + timedelta(microseconds=1)))
+
+
 @contextmanager
 def _write(state: State) -> Iterator[None]:
     with state.db:
@@ -105,11 +110,12 @@ class Queue:
             return
         incomplete = isinstance(triage, TriageIncomplete)
         ended = job.state in {JobState.SUPERSEDED, JobState.CANCELLED}
-        if ended and incomplete:
-            return
         new_base = head.base_sha != job.base_sha
+        verified = bool(job.triage) and _INCOMPLETE_REASON not in job.triage
+        if incomplete and not new_base and (verified or ended):
+            return
         fields = {}
-        if new_base or incomplete or not job.triage or _INCOMPLETE_REASON in job.triage:
+        if new_base or not verified:
             if incomplete:
                 data = (
                     {_INCOMPLETE_REASON: triage.reason}
@@ -128,7 +134,10 @@ class Queue:
             fields["base_sha"] = head.base_sha
 
         if job.state == JobState.RUNNING:
-            if new_base or job.stop_reason is not None:
+            if new_base or (
+                job.stop_reason is not None
+                and (job.superseded_by != job.head_sha or fields)
+            ):
                 # A self-reference marks the desired head while the old claim
                 # still owns its slot. Keep its original stop request latched.
                 self._set_state(
@@ -244,11 +253,7 @@ class Queue:
         return True
 
     def _reactivate(self, job: Job, warning: str | None = None, **fields) -> None:
-        # Even a push away and back during one approval read invalidates it.
-        previous = datetime.fromisoformat(job.enqueued_at)
-        fields["enqueued_at"] = _stamp(
-            max(datetime.now(UTC), previous + timedelta(microseconds=1))
-        )
+        fields["enqueued_at"] = _next_enqueue_stamp(job)
         if self._has_spent(job):
             reason = _with_warning("interrupted after spending", warning)
             self._set_state(job, JobState.PAUSED, reason, **fields)
@@ -286,6 +291,13 @@ class Queue:
         **fields: str | float | None,
     ) -> None:
         """The transition writer. Its caller holds the write transaction."""
+        if (
+            state in _DISPATCHABLE
+            and state != job.state
+            and "enqueued_at" not in fields
+        ):
+            # A return to the same state must never revive an old approval read.
+            fields["enqueued_at"] = _next_enqueue_stamp(job)
         if state == JobState.RUNNING and superseded_by is None:
             superseded_by = job.superseded_by
         if state != JobState.RUNNING:

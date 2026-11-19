@@ -795,3 +795,151 @@ def test_worker_stop_callback_can_read_from_a_separate_thread(
         scheduler.close()
     assert observed == ["cancelled:PR closed"]
     assert load_job(state, initial.id).state == JobState.CANCELLED
+
+
+@pytest.mark.parametrize(
+    "job_state", [JobState.QUEUED, JobState.WAITING_OK, JobState.PAUSED]
+)
+def test_repeat_incomplete_triage_leaves_the_identical_verified_revision_intact(
+    state, cfg, job_state
+):
+    store = Queue(state)
+    size = triage([], cfg)
+    job = store.enqueue(HEAD, size)
+    if job_state == JobState.PAUSED:
+        with state.db:
+            state.db.execute(
+                "UPDATE jobs SET review_id = 'spent', budget_usd = 2 WHERE id = ?",
+                (job.id,),
+            )
+        Ledger(state).start_call("spent", "messages")
+    if job_state != JobState.QUEUED:
+        store.set_state(job.id, job_state, "previous decision")
+    before = load_job(state, job.id)
+    changes = state.db.total_changes
+    assert store.enqueue(HEAD, TriageIncomplete("transient read failure")) == before
+    assert state.db.total_changes == changes
+    assert store.enqueue(HEAD, size) == before
+    assert state.db.total_changes == changes
+
+
+@pytest.mark.parametrize("ended", [JobState.CANCELLED, JobState.SUPERSEDED])
+def test_ended_job_reappearing_on_an_unverified_base_records_the_failed_revision(
+    state, cfg, ended
+):
+    store = Queue(state)
+    size = triage([], cfg)
+    job = store.enqueue(HEAD, size)
+    with state.db:
+        state.db.execute(
+            "UPDATE jobs SET review_id = 'spent', budget_usd = 2 WHERE id = ?",
+            (job.id,),
+        )
+    Ledger(state).start_call("spent", "messages")
+    if ended == JobState.CANCELLED:
+        store.cancel_closed(set(), HEAD.repo)
+    else:
+        store.enqueue(replace(HEAD, head_sha="e" * 40), size)
+    assert load_job(state, job.id).state == ended
+
+    current = replace(HEAD, base_sha="d" * 40)
+    saved = store.enqueue(current, TriageIncomplete("new base cannot be verified"))
+    assert (saved.state, saved.base_sha, saved.reason) == (
+        JobState.FAILED,
+        current.base_sha,
+        "new base cannot be verified",
+    )
+    assert (saved.estimate_usd, saved.changed_lines, saved.triage) == (0, 0, {})
+    assert (saved.review_id, saved.budget_usd) == ("spent", 2)
+    assert store.positions() == {}
+
+
+def test_overlapping_tick_cannot_reuse_an_approval_after_a_wait_state_round_trip(
+    state, cfg, tmp_path
+):
+    store = Queue(state)
+    size = triage([], cfg)
+    holder = store.enqueue(replace(HEAD, number=13), size)
+    release_holder, stale_read, resume_tick = Event(), Event(), Event()
+    current_approval = True
+
+    def approval(job):
+        nonlocal current_approval
+        if job.id == holder.id:
+            return True
+        snapshot = current_approval
+        if not stale_read.is_set():
+            stale_read.set()
+            assert resume_tick.wait(5)
+        return snapshot
+
+    def start(job, should_stop):
+        if job.id == holder.id:
+            assert release_holder.wait(5)
+        return settled(job, tmp_path)
+
+    scheduler = Scheduler(
+        tmp_path / "state.sqlite3",
+        replace(cfg, state_dir=tmp_path, concurrency=1),
+        approval=approval,
+        month_position=month_position,
+        decide=decide,
+        start=start,
+    )
+    try:
+        assert [job.id for job in scheduler.tick().claimed] == [holder.id]
+        waiting = store.enqueue(HEAD, size)
+        with ThreadPoolExecutor(1) as pool:
+            stale_tick = pool.submit(scheduler.tick)
+            try:
+                assert stale_read.wait(5)
+                current_approval = False
+                assert scheduler.tick().waits[0][1] == JobState.WAITING_OK
+                current_approval = True
+                assert not scheduler.tick().claimed
+                assert load_job(state, waiting.id).state == JobState.QUEUED
+                current_approval = False
+                release_holder.set()
+                eventually(
+                    lambda: load_job(state, holder.id),
+                    lambda job: job.state == JobState.DONE,
+                )
+            finally:
+                resume_tick.set()
+            assert not stale_tick.result(5).claimed
+        assert scheduler.tick().waits[0][1] == JobState.WAITING_OK
+    finally:
+        release_holder.set()
+        scheduler.close()
+
+
+def test_positions_and_dispatch_use_recorded_enqueue_order_after_reactivation(
+    state, cfg, tmp_path
+):
+    store = Queue(state)
+    size = triage([], cfg)
+    original = store.enqueue(HEAD, size)
+    earlier = store.enqueue(replace(HEAD, number=13), size)
+    store.cancel_closed({earlier.pr}, HEAD.repo)
+    reactivated = store.enqueue(HEAD, size)
+    assert (
+        reactivated.id == original.id and reactivated.enqueued_at > earlier.enqueued_at
+    )
+
+    scheduler = Scheduler(
+        tmp_path / "state.sqlite3",
+        replace(cfg, state_dir=tmp_path, concurrency=1),
+        approval=lambda job: True,
+        month_position=month_position,
+        decide=decide,
+        start=lambda job, should_stop: settled(job, tmp_path),
+    )
+    try:
+        positions = store.positions()
+        claimed = scheduler.tick().claimed
+        assert (positions, [job.id for job in claimed]) == (
+            {earlier.id: 1, reactivated.id: 2},
+            [earlier.id],
+        )
+    finally:
+        scheduler.close()
