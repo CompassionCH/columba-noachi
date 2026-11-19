@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import re
 import secrets
 import subprocess
 import tempfile
@@ -42,6 +43,41 @@ def _docker(*args: str) -> str:
     except (OSError, subprocess.CalledProcessError) as error:
         raise ImageBuildError(f"docker {args[0]} failed") from error
     return completed.stdout.strip()
+
+
+def _previous_image(tag: str) -> str | None:
+    try:
+        image_id = _docker("image", "inspect", "--format", "{{.Id}}", tag)
+    except ImageBuildError as error:
+        cause = error.__cause__
+        if isinstance(cause, subprocess.CalledProcessError) and (
+            "no such image" in (cause.stderr or "").lower()
+        ):
+            return None
+        raise
+    if re.fullmatch(r"sha256:[0-9a-f]{64}", image_id) is None:
+        raise ImageBuildError("docker image inspect returned an invalid image ID")
+    return image_id
+
+
+def _publish(staged: str, tag: str, manifest: Path, state_dir: Path) -> None:
+    with (state_dir / "image.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = _previous_image(tag)
+        _docker("image", "tag", staged, tag)
+        try:
+            manifest.replace(state_dir / "image.json")
+        except OSError:
+            try:
+                if previous is None:
+                    _docker("image", "rm", tag)
+                else:
+                    _docker("image", "tag", previous, tag)
+            except ImageBuildError as error:
+                raise ImageBuildError(
+                    "could not restore the review image tag after image.json failed"
+                ) from error
+            raise
 
 
 def build_image(cfg: Config) -> None:
@@ -100,11 +136,7 @@ def build_image(cfg: Config) -> None:
             manifest = Path(file.name)
             json.dump({"built_at": built_at, "versions": versions}, file, indent=2)
             file.write("\n")
-        # Publish the tag and its manifest together across concurrent builders.
-        with (cfg.state_dir / "image.lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            _docker("image", "tag", staged, cfg.review.image)
-            manifest.replace(cfg.state_dir / "image.json")
+        _publish(staged, cfg.review.image, manifest, cfg.state_dir)
     except OSError as error:
         raise ImageBuildError("could not write image.json") from error
     finally:
