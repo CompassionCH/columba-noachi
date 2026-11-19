@@ -1,4 +1,4 @@
-"""Command line: `columba poll` and `columba check-setup`."""
+"""Command line: `columba poll`, `columba check-setup`, `columba review-local`."""
 
 from __future__ import annotations
 
@@ -320,6 +320,114 @@ def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
     return {Outcome.INVALID: 1, Outcome.PENDING: 3}.get(outcome, 0)
 
 
+def cmd_review_local(
+    cfg: Config,
+    number: int,
+    model: str | None,
+    *,
+    app=None,
+    tokens=None,
+    launch_fn=None,
+    context7_key: str | None = None,
+) -> int:
+    """Review one PR of the first watched repo in a local container (story 1.4b).
+
+    Posts nothing on GitHub. Refused, unreadable or unproven: exit 2 and no
+    review credential issued. Otherwise 0 ok, 3 invalid findings, 4 error.
+    """
+    from columba.controller import launcher
+    from columba.controller.eligibility import PullHead, push_proof, refusal
+
+    repo = cfg.repos[0]
+    app = app or GitHubApp.from_config(cfg, new_http_client())
+    reader = app.client(Role.READER)
+    path = f"/repos/{cfg.github.org}/{repo.name}/pulls/{number}"
+
+    def not_reviewed(reason: str) -> int:
+        print(f"Not reviewed: {reason}")
+        return 2
+
+    try:
+        head = PullHead.from_api(repo.name, reader.get(path))
+        roster = read_roster(reader, cfg.github.org, cfg.github.roster_team)
+    except RosterUnreadable as e:
+        return not_reviewed(str(e))
+    except GitHubError as e:
+        print(f"Cannot read the PR: {e}")
+        return 1
+
+    def ineligible(pull: PullHead) -> str | None:
+        if pull.state != "open":
+            return pull.state
+        return refusal(pull, repo, roster, cfg.github.bot_allowlist)
+
+    reason = ineligible(head)
+    if reason:
+        return not_reviewed(reason)
+
+    # Right before launch, read the PR again and judge that copy only: the
+    # same head, still eligible, and its branch's code may run (FR3). E1 has
+    # no review path that cannot execute PR code, so a failed proof stops.
+    try:
+        head_sha, head = head.head_sha, PullHead.from_api(repo.name, reader.get(path))
+    except GitHubError as e:
+        print(f"Cannot read the PR: {e}")
+        return 1
+    if head.head_sha != head_sha:
+        return not_reviewed("the PR head moved; run it again")
+    reason = ineligible(head)
+    if reason:
+        return not_reviewed(reason)
+    proof = push_proof(reader, head, roster)
+    if not proof.ok:
+        return not_reviewed(f"no push proof: {proof.reason}")
+
+    if tokens is None:
+        try:
+            from columba.controller.ledger import TokenStore
+        except ImportError:
+            print("The metering proxy (story 1.4a) is not installed: nothing run.")
+            return 1
+        tokens = TokenStore(State(cfg.db_path))
+    if context7_key is None:
+        try:
+            context7_key = read_secret(cfg.secrets_dir / "context7.key").strip()
+        except SecretFileError as e:
+            print(f"Context7 left out: {e}")
+            context7_key = ""
+
+    def show(step: str) -> None:
+        # Only a fixed label: the agent's words may quote the PR or a secret.
+        label = launcher.progress_label(step)
+        if label:
+            print(f"  ... {label}")
+
+    print(f"Reviewing {repo.name}#{number} at {head.head_sha[:7]} (dry run).")
+    try:
+        result = (launch_fn or launcher.launch)(
+            head,
+            cfg,
+            app=app,
+            tokens=tokens,
+            reader_token=app.token(Role.READER),
+            context7_key=context7_key,
+            on_progress=show,
+            model=model,
+        )
+    except launcher.PRMoved as e:
+        return not_reviewed(str(e))
+    except launcher.LaunchError as e:
+        print(f"Cannot launch: {e}")
+        return 1
+    print(f"Outcome: {result.outcome}" + (f" ({result.error})" if result.error else ""))
+    if result.cleanup:
+        print(f"Cleanup unresolved: {', '.join(result.cleanup)}")
+    if result.frozen is not None:
+        print(f"Frozen files: {result.frozen.dir}")
+    print(f"Session: {result.session_dir}")
+    return {"ok": 0, "invalid_findings": 3}.get(result.outcome, 4)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="columba")
     parser.add_argument("--config", default="config/columba.yaml")
@@ -335,6 +443,11 @@ def main(argv: list[str] | None = None) -> int:
     publish.add_argument("--pr", required=True, type=int)
     publish.add_argument("--findings", required=True, metavar="sample|FILE")
     publish.add_argument("--steps", default="", help="comma-separated progress labels")
+    review = sub.add_parser(
+        "review-local", help="review one PR of the first watched repo locally"
+    )
+    review.add_argument("--pr", type=int, required=True, help="PR number")
+    review.add_argument("--model", help="model alias (default: review.model)")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -349,6 +462,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_spend(cfg)
     if args.command == "publish-test":
         return cmd_publish_test(cfg, args)
+    if args.command == "review-local":
+        return cmd_review_local(cfg, args.pr, args.model)
     return cmd_check_setup(cfg)
 
 
