@@ -34,6 +34,9 @@ class GitHubConfig:
 class RepoConfig:
     name: str
     base_branches: tuple[str, ...]
+    # PR numbers that get real GitHub writes in live mode; every other PR
+    # stays a dry run until E6 (PRD epic list).
+    live_prs: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -46,11 +49,84 @@ class SpendConfig:
 
 
 @dataclass(frozen=True)
+class GuardConfig:
+    """Identifier guard (ADR 0006). Reserved example domains (RFC 2606)
+    cannot hold personal data, so they are allowed by explicit decision."""
+
+    allowed_email_domains: tuple[str, ...] = (
+        "example.com",
+        "example.org",
+        "example.net",
+    )
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    """Metering proxy (ADR 0002). listen_* is where it binds on the controller;
+    containers reach it through review.proxy_url_in_container."""
+
+    listen_host: str = "127.0.0.1"
+    listen_port: int = 8788
+    upstream_url: str = "https://api.anthropic.com"
+
+
+@dataclass(frozen=True)
+class LongContextPrice:
+    above_tokens: int
+    input: float
+    cache_write_5m: float
+    cache_write_1h: float
+    cache_read: float
+    output: float
+
+
+@dataclass(frozen=True)
+class ModelPrice:
+    """USD per million tokens."""
+
+    input: float
+    cache_write_5m: float
+    cache_write_1h: float
+    cache_read: float
+    output: float
+    long_context: LongContextPrice | None = None
+
+
+@dataclass(frozen=True)
+class PricesConfig:
+    models: dict[str, ModelPrice] = field(default_factory=dict)
+    web_search_per_1k: float = 10.0
+
+
+@dataclass(frozen=True)
+class ReviewConfig:
+    """The review container (story 1.4b)."""
+
+    image: str = "columba-review:dev"
+    memory: str = "8g"
+    cpus: float = 2
+    timeout_minutes: int = 50  # below the GitHub token hour until 3.2 renews it
+    model: str = "sonnet"
+    background_model: str = "claude-haiku-5-5"
+    proxy_url_in_container: str = "http://host.docker.internal:8788"
+    # Hard spend limit of one review's proxy token until story 1.5 sizes it.
+    budget_usd: float = 2.0
+    # Repos the agents' read-only GitHub token may read, besides the watched
+    # ones (the Odoo stack). Empty: the watched repos only.
+    read_repos: tuple[str, ...] = ()
+    plugin_dirs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Config:
     mode: str
     github: GitHubConfig
     repos: tuple[RepoConfig, ...]
     spend: SpendConfig
+    guard: GuardConfig = field(default_factory=GuardConfig)
+    proxy: ProxyConfig = field(default_factory=ProxyConfig)
+    prices: PricesConfig = field(default_factory=PricesConfig)
+    review: ReviewConfig = field(default_factory=ReviewConfig)
     poll_interval_seconds: int = 120
     concurrency: int = 1
     retention_days: int = 365
@@ -100,6 +176,10 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
             "concurrency",
             "retention_days",
             "state_dir",
+            "guard",
+            "proxy",
+            "prices",
+            "review",
         },
     )
     _require(top, "config", "mode", "github", "repos", "spend")
@@ -126,12 +206,13 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
         raise ConfigError("repos: at least one repo is required")
     repos = []
     for name, spec in dict(top["repos"]).items():
-        spec = _take(dict(spec or {}), f"repos.{name}", {"base_branches"})
+        spec = _take(dict(spec or {}), f"repos.{name}", {"base_branches", "live_prs"})
         _require(spec, f"repos.{name}", "base_branches")
         branches = tuple(str(b) for b in spec["base_branches"])
         if not branches:
             raise ConfigError(f"repos.{name}: base_branches is empty")
-        repos.append(RepoConfig(name=str(name), base_branches=branches))
+        live = tuple(int(n) for n in spec.get("live_prs") or ())
+        repos.append(RepoConfig(name=str(name), base_branches=branches, live_prs=live))
 
     sp = _take(
         dict(top["spend"]),
@@ -148,6 +229,24 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
     spend = SpendConfig(**{k: float(v) for k, v in sp.items()})
 
     extra: dict[str, Any] = {}
+    if "guard" in top:
+        g = _take(dict(top["guard"] or {}), "guard", {"allowed_email_domains"})
+        if "allowed_email_domains" in g:
+            domains = tuple(str(d).lower() for d in g["allowed_email_domains"] or ())
+            extra["guard"] = GuardConfig(allowed_email_domains=domains)
+    if "proxy" in top:
+        px = _take(
+            dict(top["proxy"] or {}),
+            "proxy",
+            {"listen_host", "listen_port", "upstream_url"},
+        )
+        if "listen_port" in px:
+            px["listen_port"] = int(px["listen_port"])
+        extra["proxy"] = ProxyConfig(**px)
+    if "prices" in top:
+        extra["prices"] = _prices(dict(top["prices"] or {}))
+    if "review" in top:
+        extra["review"] = _review(dict(top["review"] or {}))
     for key in ("poll_interval_seconds", "concurrency", "retention_days"):
         if key in top:
             extra[key] = int(top[key])
@@ -159,6 +258,75 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
         extra["secrets_dir"] = Path(secrets).expanduser()
 
     return Config(mode=mode, github=github, repos=tuple(repos), spend=spend, **extra)
+
+
+_PRICE_KEYS = ("input", "cache_write_5m", "cache_write_1h", "cache_read", "output")
+
+
+def _model_price(name: str, spec: dict[str, Any]) -> ModelPrice:
+    spec = _take(dict(spec), f"prices.models.{name}", {*_PRICE_KEYS, "long_context"})
+    _require(spec, f"prices.models.{name}", *_PRICE_KEYS)
+    long_context = None
+    if spec.get("long_context"):
+        lc = _take(
+            dict(spec["long_context"]),
+            f"prices.models.{name}.long_context",
+            {"above_tokens", *_PRICE_KEYS},
+        )
+        _require(lc, f"prices.models.{name}.long_context", "above_tokens", *_PRICE_KEYS)
+        long_context = LongContextPrice(
+            above_tokens=int(lc["above_tokens"]),
+            **{k: float(lc[k]) for k in _PRICE_KEYS},
+        )
+    return ModelPrice(
+        **{k: float(spec[k]) for k in _PRICE_KEYS}, long_context=long_context
+    )
+
+
+def _prices(data: dict[str, Any]) -> PricesConfig:
+    data = _take(data, "prices", {"models", "web_search_per_1k"})
+    models = {
+        str(name): _model_price(str(name), spec or {})
+        for name, spec in dict(data.get("models") or {}).items()
+    }
+    return PricesConfig(
+        models=models, web_search_per_1k=float(data.get("web_search_per_1k", 10.0))
+    )
+
+
+def _review(data: dict[str, Any]) -> ReviewConfig:
+    data = _take(
+        data,
+        "review",
+        {
+            "image",
+            "memory",
+            "cpus",
+            "timeout_minutes",
+            "model",
+            "background_model",
+            "proxy_url_in_container",
+            "budget_usd",
+            "read_repos",
+            "plugin_dirs",
+        },
+    )
+    kwargs: dict[str, Any] = {}
+    for key in ("image", "memory", "model", "background_model"):
+        if key in data:
+            kwargs[key] = str(data[key])
+    if "proxy_url_in_container" in data:
+        kwargs["proxy_url_in_container"] = str(data["proxy_url_in_container"])
+    if "cpus" in data:
+        kwargs["cpus"] = float(data["cpus"])
+    if "timeout_minutes" in data:
+        kwargs["timeout_minutes"] = int(data["timeout_minutes"])
+    if "budget_usd" in data:
+        kwargs["budget_usd"] = float(data["budget_usd"])
+    for key in ("read_repos", "plugin_dirs"):
+        if key in data:
+            kwargs[key] = tuple(str(x) for x in data[key] or ())
+    return ReviewConfig(**kwargs)
 
 
 def load(path: str | Path = "config/columba.yaml") -> Config:

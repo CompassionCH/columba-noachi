@@ -28,8 +28,10 @@ class PullHead:
     author: str
     author_is_bot: bool
     base: str
+    base_sha: str
     draft: bool
     title: str
+    state: str = "open"
 
     @classmethod
     def from_api(cls, repo: str, pr: dict[str, Any]) -> PullHead:
@@ -43,8 +45,10 @@ class PullHead:
             author=pr["user"]["login"],
             author_is_bot=pr["user"].get("type") == "Bot",
             base=pr["base"]["ref"],
+            base_sha=pr["base"]["sha"],
             draft=bool(pr.get("draft")),
             title=pr.get("title", ""),
+            state=pr.get("state", "open"),
         )
 
 

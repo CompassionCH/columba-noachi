@@ -1,4 +1,4 @@
-"""The controller's SQLite state: heads seen and poll health.
+"""The controller's SQLite state: heads, polls, posts, proxy tokens, calls.
 
 Schema changes are numbered migrations tracked with PRAGMA user_version; add
 a new entry to MIGRATIONS, never edit an applied one.
@@ -29,6 +29,59 @@ MIGRATIONS = [
         ok          INTEGER NOT NULL DEFAULT 0,
         error       TEXT
     );
+    """,
+    # 2: what the publisher posted per head (FR12). GitHub is the source of
+    # truth; a 'pending' row means a create was sent and its outcome must be
+    # reconciled from GitHub before any new create (story 1.3).
+    """
+    CREATE TABLE posts (
+        repo        TEXT    NOT NULL,
+        pr          INTEGER NOT NULL,
+        head_sha    TEXT    NOT NULL,
+        kind        TEXT    NOT NULL CHECK (kind IN ('started', 'check', 'review')),
+        state       TEXT    NOT NULL CHECK (state IN ('pending', 'done')),
+        github_id   INTEGER,
+        created_at  TEXT    NOT NULL,
+        updated_at  TEXT    NOT NULL,
+        PRIMARY KEY (repo, pr, head_sha, kind)
+    );
+    """,
+    # 3: metering proxy (story 1.4a, ADR 0002). Tokens are stored as SHA-256
+    # only, expire, and carry a hard per-review budget. A call row is written
+    # 'pending' before it is forwarded and settled once; 'incomplete' keeps
+    # its cost uncertain (stream cut, crash, missing usage).
+    """
+    CREATE TABLE proxy_tokens (
+        review_id   TEXT    PRIMARY KEY,
+        token_hash  TEXT    NOT NULL UNIQUE,
+        issued_at   TEXT    NOT NULL,
+        expires_at  TEXT    NOT NULL,
+        revoked_at  TEXT,
+        budget_usd  REAL    NOT NULL
+    );
+    CREATE TABLE calls (
+        id                    INTEGER PRIMARY KEY,
+        review_id             TEXT    NOT NULL,
+        endpoint              TEXT    NOT NULL,
+        state                 TEXT    NOT NULL
+                              CHECK (state IN ('pending', 'settled', 'incomplete')),
+        model                 TEXT,
+        request_id            TEXT,
+        session_id            TEXT,
+        agent_id              TEXT,
+        started_at            TEXT    NOT NULL,
+        finished_at           TEXT,
+        http_status           INTEGER,
+        input_tokens          INTEGER NOT NULL DEFAULT 0,
+        cache_write_5m_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens     INTEGER NOT NULL DEFAULT 0,
+        output_tokens         INTEGER NOT NULL DEFAULT 0,
+        web_search_requests   INTEGER NOT NULL DEFAULT 0,
+        cost_usd              REAL    NOT NULL DEFAULT 0
+    );
+    CREATE INDEX calls_review ON calls (review_id);
+    CREATE INDEX calls_started ON calls (started_at);
     """,
 ]
 

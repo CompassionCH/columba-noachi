@@ -33,3 +33,25 @@ def test_secrets_dir_from_environment(monkeypatch, tmp_path):
     monkeypatch.setenv("COLUMBA_SECRETS_DIR", str(tmp_path))
     cfg = config.parse(BASE_CONFIG)
     assert cfg.github_app_key_path == tmp_path / "github-app.pem"
+
+
+def test_new_sections_have_safe_defaults():
+    cfg = config.parse(BASE_CONFIG)
+    assert cfg.repo("site").live_prs == ()
+    assert cfg.proxy.listen_host == "127.0.0.1"
+    assert cfg.review.budget_usd > 0
+    assert "example.com" in cfg.guard.allowed_email_domains
+
+
+def test_repo_config_has_prices_for_the_default_models():
+    cfg = config.load(Path(__file__).parent.parent / "config" / "columba.yaml")
+    for model in ("claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"):
+        assert model in cfg.prices.models
+    assert cfg.prices.models["claude-haiku-5-5"].long_context.above_tokens == 100_000
+
+
+def test_unknown_review_key_is_an_error():
+    data = copy.deepcopy(BASE_CONFIG)
+    data["review"] = {"imgae": "x"}
+    with pytest.raises(config.ConfigError, match="imgae"):
+        config.parse(data)
