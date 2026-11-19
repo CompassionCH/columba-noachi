@@ -16,6 +16,9 @@ github:
   bot_allowlist: []
   # Where alert issues go (FR38).
   alerts_repo: columba-noachi
+  # Whose `/columba go <full sha>` comment releases a review held by the
+  # large-review gate (FR34).
+  gate_approvers: [NoeBerdoz]
 
 # Repos Columba watches (FR1) and the base branches it reviews (FR2).
 repos:
@@ -35,7 +38,10 @@ spend:
   alert_ratio: 0.75 # FR33
   admit_ratio: 0.95 # admission stops here
   gate_ratio: 0.20 # a review estimated above this waits for /columba go (FR34)
-  runaway_factor: 3 # FR35
+  runaway_factor: 3 # FR35: a review's token budget is this times its estimate
+  # Estimate = base + per changed line (FR15); recalibrated after the replay.
+  estimate_base_usd: 0.50
+  estimate_per_line_usd: 0.002
 
 # Identifier guard (ADR 0006): an e-mail, phone or IBAN not in the PR's diff
 # holds the result. Reserved example domains are allowed (explicit decision).
@@ -57,7 +63,9 @@ review:
   model: sonnet
   background_model: claude-haiku-5-5
   proxy_url_in_container: http://host.docker.internal:8788
-  budget_usd: 2 # hard limit per review token until story 1.5 sizes it
+  budget_usd: 2 # per-review token limit for review-local (the loop uses runaway_factor x estimate)
+  image_max_age_hours: 24 # rebuild the review image when older (FR45)
+  large_change_lines: 1500 # triage flags a larger change as large (E3 fan-out)
   read_repos: [] # the Odoo stack the agents may read (E2); empty: watched repos
   plugin_dirs: []
 

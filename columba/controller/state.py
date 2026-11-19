@@ -90,6 +90,54 @@ MIGRATIONS = [
     """
     ALTER TABLE calls ADD COLUMN reserved_usd REAL NOT NULL DEFAULT 0;
     """,
+    # 5: the review queue (story 1.4c, FR44). One row per head to review;
+    # the newest head of a PR supersedes older unfinished rows.
+    """
+    CREATE TABLE jobs (
+        id           INTEGER PRIMARY KEY,
+        repo         TEXT    NOT NULL,
+        pr           INTEGER NOT NULL,
+        head_sha     TEXT    NOT NULL,
+        base_sha     TEXT    NOT NULL,
+        author       TEXT    NOT NULL,
+        state        TEXT    NOT NULL CHECK (state IN ('queued', 'waiting_funds',
+                     'waiting_ok', 'running', 'done', 'superseded', 'cancelled',
+                     'failed', 'paused')),
+        reason       TEXT,
+        estimate_usd REAL    NOT NULL,
+        changed_lines INTEGER NOT NULL,
+        triage_json  TEXT    NOT NULL,
+        review_id    TEXT,
+        enqueued_at  TEXT    NOT NULL,
+        started_at   TEXT,
+        finished_at  TEXT,
+        UNIQUE (repo, pr, head_sha)
+    );
+    CREATE INDEX jobs_state ON jobs (state);
+    """,
+    # 6: money rules (story 1.5): gate approvals (FR34), alert issues sent
+    # once per month (FR33), and when a review's token ran out of budget
+    # (runaway guard, FR35).
+    """
+    CREATE TABLE approvals (
+        repo        TEXT    NOT NULL,
+        pr          INTEGER NOT NULL,
+        head_sha    TEXT    NOT NULL,
+        approver    TEXT    NOT NULL,
+        comment_id  INTEGER NOT NULL,
+        approved_at TEXT    NOT NULL,
+        PRIMARY KEY (repo, pr, head_sha)
+    );
+    CREATE TABLE alerts (
+        kind        TEXT    NOT NULL,
+        period      TEXT    NOT NULL,
+        state       TEXT    NOT NULL CHECK (state IN ('pending', 'done')),
+        issue_number INTEGER,
+        created_at  TEXT    NOT NULL,
+        PRIMARY KEY (kind, period)
+    );
+    ALTER TABLE proxy_tokens ADD COLUMN exhausted_at TEXT;
+    """,
 ]
 
 

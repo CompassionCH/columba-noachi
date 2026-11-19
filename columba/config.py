@@ -28,6 +28,9 @@ class GitHubConfig:
     roster_team: str
     alerts_repo: str
     bot_allowlist: tuple[str, ...] = ()
+    # Accounts whose `/columba go <sha>` comment releases a review held by the
+    # large-review gate (FR34).
+    gate_approvers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -46,6 +49,9 @@ class SpendConfig:
     admit_ratio: float = 0.95
     gate_ratio: float = 0.20
     runaway_factor: float = 3
+    # Estimate = base + per changed line (FR15); recalibrated after the replay.
+    estimate_base_usd: float = 0.50
+    estimate_per_line_usd: float = 0.002
 
 
 @dataclass(frozen=True)
@@ -111,6 +117,10 @@ class ReviewConfig:
     proxy_url_in_container: str = "http://host.docker.internal:8788"
     # Hard spend limit of one review's proxy token until story 1.5 sizes it.
     budget_usd: float = 2.0
+    # The review image is rebuilt when older than this (FR45).
+    image_max_age_hours: int = 24
+    # A change above this many lines is flagged large by triage (FR16, E3).
+    large_change_lines: int = 1500
     # Repos the agents' read-only GitHub token may read, besides the watched
     # ones (the Odoo stack). Empty: the watched repos only.
     read_repos: tuple[str, ...] = ()
@@ -191,7 +201,14 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
     gh = _take(
         dict(top["github"]),
         "github",
-        {"org", "app_id", "roster_team", "alerts_repo", "bot_allowlist"},
+        {
+            "org",
+            "app_id",
+            "roster_team",
+            "alerts_repo",
+            "bot_allowlist",
+            "gate_approvers",
+        },
     )
     _require(gh, "github", "org", "app_id", "roster_team", "alerts_repo")
     github = GitHubConfig(
@@ -200,6 +217,7 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
         roster_team=str(gh["roster_team"]),
         alerts_repo=str(gh["alerts_repo"]),
         bot_allowlist=tuple(str(b) for b in gh.get("bot_allowlist") or ()),
+        gate_approvers=tuple(str(a) for a in gh.get("gate_approvers") or ()),
     )
 
     if not top["repos"]:
@@ -219,6 +237,8 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
         "spend",
         {
             "monthly_cap_usd",
+            "estimate_base_usd",
+            "estimate_per_line_usd",
             "alert_ratio",
             "admit_ratio",
             "gate_ratio",
@@ -309,6 +329,8 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
             "budget_usd",
             "read_repos",
             "plugin_dirs",
+            "image_max_age_hours",
+            "large_change_lines",
         },
     )
     kwargs: dict[str, Any] = {}
@@ -321,6 +343,9 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
         kwargs["cpus"] = float(data["cpus"])
     if "timeout_minutes" in data:
         kwargs["timeout_minutes"] = int(data["timeout_minutes"])
+    for key in ("image_max_age_hours", "large_change_lines"):
+        if key in data:
+            kwargs[key] = int(data[key])
     if "budget_usd" in data:
         kwargs["budget_usd"] = float(data["budget_usd"])
     for key in ("read_repos", "plugin_dirs"):
