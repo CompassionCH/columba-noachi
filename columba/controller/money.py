@@ -40,6 +40,7 @@ from columba.controller.state import State
 log = logging.getLogger("columba.money")
 
 CENT = Decimal("0.01")
+MICRO = Decimal("0.000001")
 ZERO = Decimal(0)
 
 
@@ -53,9 +54,11 @@ def _cents_down(amount: Decimal) -> Decimal:
 
 
 def _counted(estimate: Decimal) -> Decimal:
-    """An estimate as admission counts it: at least a cent, rounded up to the
-    cent, so a budget rounded down to the cent is never below the estimate."""
-    return max(estimate, CENT).quantize(CENT, rounding=ROUND_CEILING)
+    """An estimate as admission counts it: at the six places SQLite keeps
+    (float noise ignored), at least a cent, rounded up to the cent, so a
+    budget rounded down to the cent is never below the estimate."""
+    stored = estimate.quantize(MICRO, rounding=ROUND_HALF_UP)
+    return max(stored, CENT).quantize(CENT, rounding=ROUND_CEILING)
 
 
 def _show(amount: Decimal) -> str:

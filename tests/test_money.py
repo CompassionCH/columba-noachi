@@ -1079,3 +1079,51 @@ def test_month_bounds_roll_over_the_year():
     assert money.month_bounds(
         datetime(2026, 3, 1, 0, 30, tzinfo=UTC) - timedelta(hours=1)
     ) == ("2026-02-01T00:00:00+00:00", "2026-03-01T00:00:00+00:00")
+
+
+def test_the_issue_sink_uses_the_alerts_token_and_the_apps_login(
+    cfg, state, fake, rsa_key
+):
+    from columba.controller.github import GitHubApp, role_scopes
+
+    def mint(request):
+        scope = json.loads(request.content)
+        alerts = scope == role_scopes(cfg)[money.Role.ALERTS]
+        return {
+            "token": "alerts-token" if alerts else "other-token",
+            "expires_at": "2099-01-01T00:00:00Z",
+        }
+
+    fake.on("GET", "/app", {"id": 42, "slug": "columba-test"})
+    fake.on("GET", "/orgs/acme/installation", {"id": 7})
+    fake.on("POST", "/app/installations/7/access_tokens", mint)
+    Issues(fake, issue_of(3, f"x\n{MARKER}", login="columba-other[bot]"))
+    app = GitHubApp(
+        app_id=42,
+        org="acme",
+        private_key=rsa_key[1],
+        scopes=role_scopes(cfg),
+        http=fake.http(),
+        sleep=lambda s: None,
+    )
+    sink = IssueAlertSink.from_app(cfg, state, app)
+    spend(state, NOW, 150.0)
+    assert spend_alert(state, cfg, now=NOW, sink=sink) == [
+        ("2026-11", AlertOutcome.RAISED)
+    ]
+    issue_requests = fake.calls("GET", ISSUES) + fake.calls("POST", ISSUES)
+    assert len(issue_requests) == 2
+    assert {r.headers["authorization"] for r in issue_requests} == {
+        "Bearer alerts-token"
+    }
+    # the same marker by another App's bot did not count; ours does now
+    assert alert_rows(state) == [("spend", "2026-11", "done", 101)]
+    assert spend_alert(state, cfg, now=NOW, sink=sink) == []
+
+
+def test_float_noise_in_an_estimate_does_not_cost_a_cent(cfg):
+    noisy = 0.5 + 0.002 * 5 + 1e-16  # 0.5100000000000001
+    assert noisy != 0.51
+    decision = decide(job_of(noisy), position_at(cfg, "0"), cfg, approved=False)
+    assert decision.budget_usd == D("1.53")
+    assert pause_reason(job_of(noisy, budget_usd=1.53), cfg) == PauseReason.RUNAWAY
