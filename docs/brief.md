@@ -33,9 +33,11 @@ _Columba noachi_ — Noah's dove: sent out, comes back with something.
 
 Internal tool: the "customer" is Compassion Switzerland's IT team.
 
-- [E] Employees = the 9 org members (Danielgergely, danpa32, davidwul,
-  duvenhage, ecino, jordyBSK, lmarklund, NoeBerdoz, valentin-fmr), confirmed by
-  Noé 2026-11-18. 28 outside collaborators are not employees.
+- [E] Employees = the 8 members of the Compassion Odoo Contributors team
+  (Danielgergely, danpa32, davidwul, duvenhage, ecino, jordyBSK, NoeBerdoz,
+  valentin-fmr), the roster since 2026-11-19 (Noé). The ninth org member,
+  lmarklund, is a Compassion Italy developer, not an employee. 28 outside
+  collaborators are not employees.
 - [H] Primary reader: the PR author (often driving an AI agent) who fixes
   what the review flags. Secondary: the human reviewer who decides to merge.
 - [H] Trigger event: a PR moves to ready-for-review, or an eligible employee

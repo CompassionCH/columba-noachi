@@ -7,6 +7,8 @@ import logging
 import sys
 import time
 
+import anthropic
+
 from columba import config as config_mod
 from columba.config import Config
 from columba.controller.eligibility import RosterUnreadable, read_roster
@@ -63,6 +65,27 @@ def cmd_poll(cfg: Config, once: bool) -> int:
         time.sleep(cfg.poll_interval_seconds)
 
 
+def _check_anthropic(cfg: Config) -> tuple[bool, str]:
+    """Call the free models list with the key; report its workspace, not the key."""
+    try:
+        key = read_secret(cfg.secrets_dir / "anthropic.key").strip()
+    except SecretFileError as e:
+        return False, str(e)
+    client = anthropic.Anthropic(api_key=key, max_retries=1)
+    try:
+        raw = client.models.with_raw_response.list(limit=1)
+    except anthropic.AuthenticationError:
+        return False, "key rejected: expired, deleted or not copied whole"
+    except anthropic.PermissionDeniedError:
+        return False, "key valid but not allowed to use the API"
+    except anthropic.APIConnectionError:
+        return False, "cannot reach the Anthropic API"
+    except anthropic.APIStatusError as e:
+        return False, f"Anthropic API answered {e.status_code}"
+    workspace = raw.headers.get("anthropic-workspace-id", "unknown")
+    return True, f"key works, runs in workspace {workspace}"
+
+
 def cmd_check_setup(cfg: Config) -> int:
     """Check the one-time setup without printing any secret."""
     problems = 0
@@ -79,6 +102,9 @@ def cmd_check_setup(cfg: Config) -> int:
             report(True, f"{name} present, readable by you only")
         except SecretFileError as e:
             report(False, str(e))
+
+    print("Anthropic:")
+    report(*_check_anthropic(cfg))
 
     http = new_http_client()
     try:
@@ -140,7 +166,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    logging.getLogger("httpx").setLevel(logging.WARNING)
+    for noisy in ("httpx", "httpx2"):  # httpx2: the Anthropic SDK's client
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     cfg = config_mod.load(args.config)
     if args.command == "poll":
         return cmd_poll(cfg, args.once)
