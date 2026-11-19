@@ -204,9 +204,10 @@ class Hooks(Protocol):
     token's budget. It may answer WAIT: the proxy then releases the lock,
     waits for a settle or discard of the review's calls (at most until the
     deadline set when the call arrived), revalidates the token under the lock
-    and asks again, with expired=True once the deadline has passed. A refused
-    call's row is rolled back and after_call is not called; otherwise
-    after_call gets the settled row.
+    and asks admit again. A hook that answers WAIT also implements
+    wait_expired(call_id, token) -> Refusal, called under the lock when admit
+    still answers WAIT past the deadline. A refused call's row is rolled back
+    and after_call is not called; otherwise after_call gets the settled row.
     """
 
     def before_forward(
@@ -220,8 +221,6 @@ class Hooks(Protocol):
         endpoint: str,
         body: dict[str, Any],
         wire_bytes: int,
-        *,
-        expired: bool = False,
     ) -> Refusal | Wait | None | Awaitable[Refusal | Wait | None]: ...
 
     def after_call(self, call_id: int, row: dict[str, Any]) -> Any: ...
@@ -354,8 +353,6 @@ class BudgetHooks:
         endpoint: str,
         body: dict[str, Any],
         wire_bytes: int,
-        *,
-        expired: bool = False,
     ) -> Refusal | Wait | None:
         if endpoint != MESSAGES:
             return None
@@ -377,10 +374,13 @@ class BudgetHooks:
         if self._fits(call_id, token, worst):
             self._ledger.reserve(call_id, worst)
             return None
-        if not expired and self._ledger.reserved_in_flight(
-            token.review_id, exclude_call_id=call_id
-        ):
+        if self._ledger.reserved_in_flight(token.review_id, exclude_call_id=call_id):
             return WAIT
+        self._latch(token.review_id)
+        return SPENDING_LIMIT
+
+    def wait_expired(self, call_id: int, token: TokenInfo) -> Refusal:
+        """Nothing freed room before the deadline: refuse and latch."""
         self._latch(token.review_id)
         return SPENDING_LIMIT
 
@@ -1006,12 +1006,7 @@ class Proxy:
                 if current is None or current.review_id != call.review_id:
                     return STALE_TOKEN, b""
                 verdict = self.hooks.admit(
-                    call.id,
-                    current,
-                    call.endpoint,
-                    sent,
-                    len(data),
-                    expired=loop.time() >= deadline,
+                    call.id, current, call.endpoint, sent, len(data)
                 )
                 if inspect.isawaitable(verdict):
                     verdict = await verdict
@@ -1023,6 +1018,11 @@ class Proxy:
                     return None, data
                 if not isinstance(verdict, Wait):
                     raise TypeError("admit must return None, Refusal or WAIT")
+                if loop.time() >= deadline:
+                    expire = getattr(self.hooks, "wait_expired", None)
+                    if expire is None:
+                        return SPENDING_LIMIT, b""
+                    return await _resolved(expire(call.id, current)), b""
             log.info(
                 "review=%s call=%d waits for its calls in flight",
                 call.review_id,
