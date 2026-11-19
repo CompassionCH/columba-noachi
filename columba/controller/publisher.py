@@ -485,7 +485,11 @@ class Publisher:
 
     def _status_body(self, head: PullHead, status: Status, **details: Any) -> str:
         return started_body(
-            head.head_sha, status, gate_ratio=self.cfg.spend.gate_ratio, **details
+            head.head_sha,
+            status,
+            gate_ratio=self.cfg.spend.gate_ratio,
+            runaway_factor=self.cfg.spend.runaway_factor,
+            **details,
         )
 
     def _remember_final_comment(

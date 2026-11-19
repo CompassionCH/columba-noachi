@@ -17,7 +17,7 @@ from columba.config import RepoConfig
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHub, GitHubApp, GitHubError, role_scopes
 from columba.controller.publisher import Outcome, Publisher, step_label
-from columba.controller.render import Reason, Status, Verdict
+from columba.controller.render import PauseReason, Reason, Status, Verdict
 from columba.controller.state import State
 from tests.test_render import finding, result
 
@@ -307,6 +307,27 @@ def test_started_comment_is_edited_with_typed_templates(setup, fake):
         with pytest.raises(ValueError):
             pub.set_status(head, status, **details)
     assert len(fake.calls("POST", STARTED)) == 1
+
+
+def test_paused_uses_the_configured_runaway_factor_and_can_resume(setup, fake):
+    """Story 1.5 AC5: the paused status, not final (resume is story 3.2)."""
+    cfg, app, remote = setup
+    cfg = replace(cfg, mode="live", spend=replace(cfg.spend, runaway_factor=2.5))
+    pub = Publisher(cfg, app, State(cfg.db_path))
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+    marker = f"<!-- columba:started head={SHA} -->"
+    pub.set_status(head, Status.PAUSED, pause=PauseReason.RUNAWAY)
+    assert remote.comments[1][0]["body"] == (
+        "Columba paused its review of `aaaaaaa`: its next model call could have "
+        f"taken it past 2.5× its estimate. The work so far is kept.\n\n{marker}"
+    )
+    pub.set_status(head, "paused", pause="funds")
+    assert "the room left in this month's budget" in remote.comments[1][0]["body"]
+    with pytest.raises(ValueError):
+        pub.set_status(head, Status.PAUSED, pause="agent output")
+    pub.set_status(head, Status.RUNNING)
+    assert remote.comments[1][0]["body"].startswith("Columba is reviewing")
 
 
 @pytest.mark.parametrize(
