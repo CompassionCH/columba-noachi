@@ -55,3 +55,20 @@ def test_unknown_review_key_is_an_error():
     data["review"] = {"imgae": "x"}
     with pytest.raises(config.ConfigError, match="imgae"):
         config.parse(data)
+
+
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("admit_ratio", 1.5),
+        ("gate_ratio", 0),
+        ("monthly_cap_usd", float("nan")),
+        ("runaway_factor", 0.5),
+        ("estimate_per_line_usd", -1),
+    ],
+)
+def test_bad_spend_values_are_errors(key, value):
+    data = copy.deepcopy(BASE_CONFIG)
+    data["spend"][key] = value
+    with pytest.raises(config.ConfigError, match=key):
+        config.parse(data)

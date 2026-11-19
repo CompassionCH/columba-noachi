@@ -31,6 +31,9 @@ class JobState(StrEnum):
 OPEN_STATES = frozenset(
     {JobState.QUEUED, JobState.WAITING_FUNDS, JobState.WAITING_OK, JobState.RUNNING}
 )
+# Unfinished work: open jobs plus paused ones. A newer head or a closed PR
+# ends these too; paused jobs never take a slot.
+UNFINISHED_STATES = OPEN_STATES | {JobState.PAUSED}
 
 
 @dataclass(frozen=True)
@@ -50,6 +53,9 @@ class Job:
     enqueued_at: str
     started_at: str | None
     finished_at: str | None
+    budget_usd: float | None = None  # reserved at claim: the token's budget
+    stop_reason: str | None = None  # set while a running job must stop
+    superseded_by: str | None = None  # full SHA of the head that replaced it
 
     @classmethod
     def from_row(cls, row: Any) -> Job:
@@ -69,6 +75,9 @@ class Job:
             enqueued_at=row["enqueued_at"],
             started_at=row["started_at"],
             finished_at=row["finished_at"],
+            budget_usd=row["budget_usd"],
+            stop_reason=row["stop_reason"],
+            superseded_by=row["superseded_by"],
         )
 
 

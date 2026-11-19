@@ -6,6 +6,7 @@ silently falling back to a default.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -247,6 +248,16 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
     )
     _require(sp, "spend", "monthly_cap_usd")
     spend = SpendConfig(**{k: float(v) for k, v in sp.items()})
+    for key, value in vars(spend).items():
+        if not math.isfinite(value) or value < 0:
+            raise ConfigError(f"spend.{key} must be a finite number >= 0")
+    if spend.monthly_cap_usd <= 0:
+        raise ConfigError("spend.monthly_cap_usd must be > 0")
+    for key in ("alert_ratio", "admit_ratio", "gate_ratio"):
+        if not 0 < getattr(spend, key) <= 1:
+            raise ConfigError(f"spend.{key} must be in (0, 1]")
+    if spend.runaway_factor < 1:
+        raise ConfigError("spend.runaway_factor must be >= 1")
 
     extra: dict[str, Any] = {}
     if "guard" in top:
