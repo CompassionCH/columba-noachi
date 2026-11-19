@@ -160,6 +160,41 @@ def cmd_check_setup(cfg: Config) -> int:
     return 0 if not problems else 1
 
 
+def cmd_proxy(cfg: Config) -> int:
+    """Serve the metering proxy (story 1.4a) until interrupted."""
+    from columba.controller import proxy
+
+    try:
+        proxy.serve(cfg)
+    except (SecretFileError, ValueError, proxy.ProxyLockError) as e:
+        log.error("proxy not started: %s", e)
+        return 1
+    return 0
+
+
+def cmd_spend(cfg: Config) -> int:
+    """Model spend of the current UTC month: settled and incomplete apart."""
+    from columba.controller.ledger import Ledger
+
+    totals = Ledger(State(cfg.db_path)).month_totals()
+    print(f"Model spend in {totals.month} (UTC), USD; incomplete = assumed spent")
+    if not totals.reviews:
+        print("  no calls")
+        return 0
+    print(f"  {'review':<40} {'calls':>5} {'settled':>10} {'incomplete':>10}")
+    for r in totals.reviews:
+        print(
+            f"  {r.review_id:<40} {r.calls:>5}"
+            f" {r.settled_usd:>10.4f} {r.incomplete_usd:>10.4f}"
+        )
+    calls = sum(r.calls for r in totals.reviews)
+    print(
+        f"  {'total':<40} {calls:>5}"
+        f" {totals.settled_usd:>10.4f} {totals.incomplete_usd:>10.4f}"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="columba")
     parser.add_argument("--config", default="config/columba.yaml")
@@ -167,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
     poll = sub.add_parser("poll", help="list the heads Columba would review")
     poll.add_argument("--once", action="store_true", help="poll once and exit")
     sub.add_parser("check-setup", help="check the App, secrets and roster")
+    sub.add_parser("proxy", help="serve the metering proxy to the review agents")
+    sub.add_parser("spend", help="model spend of the current UTC month")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -175,6 +212,10 @@ def main(argv: list[str] | None = None) -> int:
     cfg = config_mod.load(args.config)
     if args.command == "poll":
         return cmd_poll(cfg, args.once)
+    if args.command == "proxy":
+        return cmd_proxy(cfg)
+    if args.command == "spend":
+        return cmd_spend(cfg)
     return cmd_check_setup(cfg)
 
 
