@@ -406,3 +406,144 @@ def test_month_totals_split_settled_and_incomplete(state):
 def test_iteration_with_a_non_string_model_uses_the_response_model(prices):
     usage = {"iterations": [{"model": 7, "input_tokens": 1000}]}
     assert cost_usd("claude-opus-5-5", usage, prices) == pytest.approx(1000 * 4 / M)
+
+
+# --- gate review round 1 -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "model", ["claude-haiku-4-5-20251001\n", "claude-haiku-4-5-２０２５１００１"]
+)
+def test_a_dated_id_needs_exactly_eight_ascii_digits(prices, model):
+    usage = {"input_tokens": 1000, "output_tokens": 100}
+    assert ledger.resolve_price(model, prices) is None
+    highest = max(cost_usd(m, usage, prices) for m in prices.models)
+    assert cost_usd(model, usage, prices) == pytest.approx(highest)
+
+
+def test_expiry_keeps_sub_second_precision(state):
+    clock = Clock(1_800_000_000.6)
+    tokens = TokenStore(state, clock=clock)
+    token = tokens.issue("r1", budget_usd=1.0, ttl_seconds=1)
+    clock.now += 0.5
+    assert tokens.lookup(token) is not None
+    clock.now += 0.5
+    assert tokens.lookup(token) is None
+
+
+@pytest.mark.parametrize("big", [2**63, 2**53 + 1])
+def test_counts_out_of_range_are_malformed(prices, big):
+    with pytest.raises(ValueError):
+        Usage.from_api({"input_tokens": big})
+    clean, bad = ledger.clean_usage({"input_tokens": big, "output_tokens": 5})
+    assert bad and clean == {"output_tokens": 5}
+
+
+def test_an_aggregate_out_of_range_is_malformed():
+    half = 2**52 + 1
+    usage = {"iterations": [{"input_tokens": half}, {"input_tokens": half}]}
+    with pytest.raises(ValueError):
+        Usage.from_api(usage)
+
+
+def test_settle_refuses_values_sqlite_cannot_hold(state):
+    book = Ledger(state)
+    call = book.start_call("r1", "/v1/messages")
+    with pytest.raises(ValueError):
+        book.settle(
+            call,
+            state="settled",
+            http_status=200,
+            model=None,
+            request_id=None,
+            usage=Usage(input_tokens=2**63),
+            cost_usd=0.0,
+        )
+    with pytest.raises(ValueError):
+        book.settle(
+            call,
+            state="settled",
+            http_status=200,
+            model=None,
+            request_id=None,
+            usage=Usage(),
+            cost_usd=math.inf,
+        )
+    assert book.row(call)["state"] == "pending"
+
+
+def test_clean_usage_keeps_valid_counters_and_flags_the_rest():
+    raw = {
+        "input_tokens": 10,
+        "output_tokens": None,
+        "cache_read_input_tokens": "7",
+        "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h": 1},
+        "server_tool_use": {"web_search_requests": -1},
+        "iterations": [{"model": 5, "input_tokens": 1, "output_tokens": 2}, "x"],
+        "service_tier": "standard",
+    }
+    clean, bad = ledger.clean_usage(raw)
+    assert bad
+    assert clean == {
+        "input_tokens": 10,
+        "cache_creation": {"ephemeral_5m_input_tokens": 3},
+        "server_tool_use": {},
+        "iterations": [{"input_tokens": 1, "output_tokens": 2}],
+    }
+    assert ledger.clean_usage({"input_tokens": 1, "output_tokens": 2}) == (
+        {"input_tokens": 1, "output_tokens": 2},
+        False,
+    )
+    assert ledger.clean_usage("nope") == ({}, True)
+
+
+def test_merge_usage_merges_nested_objects_by_field():
+    start = {
+        "input_tokens": 10,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 30,
+        },
+    }
+    update = {"output_tokens": 5, "cache_creation": {"ephemeral_5m_input_tokens": 4}}
+    assert ledger.merge_usage(start, update) == {
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": 4,
+            "ephemeral_1h_input_tokens": 30,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("usage", "complete"),
+    [
+        ({"input_tokens": 1, "output_tokens": 0}, True),
+        ({}, False),
+        ({"output_tokens": 5}, False),
+        ({"input_tokens": 5}, False),
+        ({"iterations": [{"input_tokens": 1, "output_tokens": 1}]}, True),
+        (
+            {
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "iterations": [{"input_tokens": 1}],
+            },
+            False,
+        ),
+    ],
+)
+def test_has_totals_needs_input_and_output_counts(usage, complete):
+    assert ledger.has_totals(usage) is complete
+
+
+def test_discard_removes_a_pending_row_only(state):
+    book = Ledger(state)
+    pending = book.start_call("r1", "/v1/messages")
+    done = book.start_call("r1", "/v1/messages")
+    _settle(book, done)
+    assert book.discard(pending) is True
+    assert book.discard(done) is False
+    ids = [r[0] for r in state.db.execute("SELECT id FROM calls")]
+    assert ids == [done]
