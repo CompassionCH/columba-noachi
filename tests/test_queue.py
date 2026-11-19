@@ -979,83 +979,73 @@ def test_positions_and_dispatch_use_recorded_enqueue_order_after_reactivation(
         scheduler.close()
 
 
-# --- story 1.5: review-local's claim through the queue -------------------------
+# --- story 1.5: claim-bound token issuance, verified triage at dispatch ----
 
 
-def local_claim(state, budget="2"):
-    return Queue(state).claim_local(
-        HEAD, budget_usd=Decimal(budget), check=lambda conn: None
-    )
+def running_claim(state, cfg, *, budget=0.99, triage_json=None, review_id="claim-1"):
+    """A scheduler claim as _claim writes it."""
+    job = Queue(state).enqueue(HEAD, triage([], cfg))
+    with state.db:
+        state.db.execute(
+            "UPDATE jobs SET state = 'running', review_id = ?, budget_usd = ?,"
+            " started_at = 'now', triage_json = COALESCE(?, triage_json)"
+            " WHERE id = ?",
+            (review_id, budget, triage_json, job.id),
+        )
+    return load_job(state, job.id)
 
 
-def test_a_local_claim_is_a_running_job_with_its_own_review_id(state):
-    claim = local_claim(state)
-    assert claim.state == JobState.RUNNING and claim.reason == "review-local"
-    assert claim.review_id and claim.budget_usd == claim.estimate_usd == 2.0
-    assert claim.triage == {} and claim.started_at
+def issuer(state, claim):
+    from columba.controller.queue import ClaimTokens
+
+    return ClaimTokens(state, claim, TokenStore(state))
 
 
-def test_a_local_claim_runs_its_check_in_the_same_transaction(state):
-    seen = []
-
-    def check(conn):
-        seen.append(conn.in_transaction)
-        return "no room"
-
-    assert Queue(state).claim_local(HEAD, budget_usd=Decimal(2), check=check) == (
-        "no room"
-    )
-    assert seen == [True]
-    assert state.db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+def test_a_claims_token_carries_exactly_the_rows_budget(state, cfg):
+    """Gate r3: a 0.99 claim got a token at the launcher's 2.00 default."""
+    claim = running_claim(state, cfg, budget=0.99)
+    token = issuer(state, claim).issue(claim.review_id, budget_usd=2.0, ttl_seconds=9)
+    assert TokenStore(state).lookup(token).budget_usd == 0.99
 
 
-def test_only_the_claims_owner_ends_it(state, cfg):
-    queue = Queue(state)
-    claim = local_claim(state)
-    assert not queue.set_state(claim.id, JobState.DONE, expect=JobState.RUNNING)
-    assert not queue.set_state(
-        claim.id, JobState.DONE, expect=JobState.RUNNING, review_id="another"
-    )
-    assert queue.set_state(
-        claim.id,
-        JobState.DONE,
-        "review-local",
-        expect=JobState.RUNNING,
-        review_id=claim.review_id,
-    )
-    assert load_job(state, claim.id).state == JobState.DONE
-    # a finished claim is not ended twice
-    assert not queue.set_state(
-        claim.id, JobState.FAILED, expect=JobState.RUNNING, review_id=claim.review_id
-    )
+def test_a_stop_requested_claim_gets_no_token(state, cfg):
+    """Gate r3: a PR closed before issuance still got its token."""
+    from columba.controller.queue import ClaimLost
+
+    claim = running_claim(state, cfg)
+    Queue(state).cancel_closed(set(), HEAD.repo)
+    with pytest.raises(ClaimLost):
+        issuer(state, claim).issue(claim.review_id, budget_usd=1, ttl_seconds=9)
+    assert TokenStore(state).budget_usd(claim.review_id) is None
 
 
-def test_a_stop_requested_during_a_local_claim_wins_at_its_end(state, cfg):
-    queue = Queue(state)
-    claim = local_claim(state)
-    newer = queue.enqueue(replace(HEAD, head_sha="f" * 40), triage([], cfg))
-    assert queue.set_state(
-        claim.id, JobState.DONE, expect=JobState.RUNNING, review_id=claim.review_id
-    )
-    ended = load_job(state, claim.id)
-    assert (ended.state, ended.superseded_by) == (JobState.SUPERSEDED, newer.head_sha)
+def test_a_lost_claim_or_another_review_id_gets_no_token(state, cfg):
+    from columba.controller.queue import ClaimLost
+
+    claim = running_claim(state, cfg)
+    with pytest.raises(ClaimLost):
+        issuer(state, claim).issue("another", budget_usd=1, ttl_seconds=9)
+    with state.db:
+        state.db.execute("UPDATE jobs SET review_id = 'claim-2'")
+    with pytest.raises(ClaimLost):
+        issuer(state, claim).issue(claim.review_id, budget_usd=1, ttl_seconds=9)
 
 
 def test_recovery_revokes_a_token_issued_after_its_first_revocation(
-    state, schedulers, monkeypatch
+    state, cfg, schedulers, monkeypatch
 ):
-    """Gate r2: issuance and recovery are serialized on the claim."""
-    from columba.controller.queue import ClaimLost, ClaimTokens
+    """Issuance and recovery are serialized on the claim."""
+    from columba.controller.queue import ClaimLost
 
-    claim = local_claim(state)
-    issuer = ClaimTokens(state, claim, TokenStore(state))
+    claim = running_claim(state, cfg)
+    claimed = issuer(state, claim)
     real_revoke = TokenStore.revoke
     issued = []
 
     def revoke_then_issue(self, review_id):
         real_revoke(self, review_id)
         if not issued:  # between recovery's first revocation and its takeover
-            issued.append(issuer.issue(claim.review_id, budget_usd=2, ttl_seconds=60))
+            issued.append(claimed.issue(claim.review_id, budget_usd=2, ttl_seconds=60))
 
     monkeypatch.setattr(TokenStore, "revoke", revoke_then_issue)
     monkeypatch.setattr(launcher, "Docker", RecoveryDocker)
@@ -1063,14 +1053,35 @@ def test_recovery_revokes_a_token_issued_after_its_first_revocation(
     assert issued and TokenStore(state).lookup(issued[0]) is None
     assert load_job(state, claim.id).state == JobState.QUEUED
     with pytest.raises(ClaimLost):
-        issuer.issue(claim.review_id, budget_usd=2, ttl_seconds=60)
+        claimed.issue(claim.review_id, budget_usd=2, ttl_seconds=60)
 
 
-def test_a_claim_issues_only_its_own_review_id(state):
-    from columba.controller.queue import ClaimLost, ClaimTokens
+@pytest.mark.parametrize(
+    "placeholder", ["{}", json.dumps({"incomplete_reason": "file list unreadable"})]
+)
+def test_dispatch_never_claims_a_row_without_verified_triage(
+    state, cfg, schedulers, placeholder
+):
+    """Gate r3: an empty-triage placeholder was redispatched at a guessed
+    estimate."""
+    job = Queue(state).enqueue(HEAD, triage([], cfg))
+    with state.db:
+        state.db.execute(
+            "UPDATE jobs SET triage_json = ? WHERE id = ?", (placeholder, job.id)
+        )
+    scheduler = schedulers(lambda *_: pytest.fail("no dispatch"))
+    assert scheduler.tick().claimed == []
+    waiting = load_job(state, job.id)
+    assert (waiting.state, waiting.reason) == (JobState.QUEUED, "no verified triage")
+    # the head's triage arrives again: dispatchable
+    Queue(state).enqueue(HEAD, triage([], cfg))
+    assert load_job(state, job.id).triage != json.loads(placeholder)
 
-    claim = local_claim(state)
-    issuer = ClaimTokens(state, claim, TokenStore(state))
-    with pytest.raises(ClaimLost):
-        issuer.issue("another-review", budget_usd=2, ttl_seconds=60)
-    assert issuer.issue(claim.review_id, budget_usd=2, ttl_seconds=60)
+
+def test_a_running_claim_keeps_verified_triage_that_arrives_meanwhile(state, cfg):
+    claim = running_claim(state, cfg, triage_json="{}")
+    verified = triage([], cfg)
+    Queue(state).enqueue(HEAD, verified)
+    job = load_job(state, claim.id)
+    assert job.state == JobState.RUNNING and job.review_id == claim.review_id
+    assert job.triage == verified.to_json()
