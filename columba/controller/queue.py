@@ -1,0 +1,547 @@
+"""The SQLite queue and its state transitions."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import secrets
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from enum import Enum
+from pathlib import Path
+from threading import Lock, Thread
+from typing import Protocol, Self, TextIO
+
+from columba.config import Config
+from columba.controller import launcher
+from columba.controller.eligibility import PullHead
+from columba.controller.jobs import (
+    UNFINISHED_STATES,
+    Job,
+    JobState,
+    load_job,
+    load_jobs,
+)
+from columba.controller.ledger import TokenStore
+from columba.controller.state import State
+from columba.controller.triage import Triage, TriageIncomplete
+
+log = logging.getLogger(__name__)
+_WAIT_STATES = {
+    "WAIT_FUNDS": JobState.WAITING_FUNDS,
+    "WAIT_OK": JobState.WAITING_OK,
+}
+_DISPATCHABLE = frozenset({JobState.QUEUED, *_WAIT_STATES.values()})
+_UNRESOLVED = frozenset(
+    {"container_not_removed", "container_state_unknown", "proxy_token_not_revoked"}
+)
+_INCOMPLETE_REASON = "incomplete_reason"
+
+
+def _stamp(now: datetime | None = None) -> str:
+    return (now or datetime.now(UTC)).isoformat()
+
+
+def _next_enqueue_stamp(job: Job) -> str:
+    previous = datetime.fromisoformat(job.enqueued_at)
+    return _stamp(max(datetime.now(UTC), previous + timedelta(microseconds=1)))
+
+
+@contextmanager
+def _write(state: State) -> Iterator[None]:
+    with state.db:
+        state.db.execute("BEGIN IMMEDIATE")
+        yield
+
+
+class Queue:
+    def __init__(self, state: State):
+        self.state = state
+
+    def enqueue(self, head: PullHead, triage: Triage | TriageIncomplete) -> Job:
+        incomplete = isinstance(triage, TriageIncomplete)
+        now = _stamp()
+        with _write(self.state):
+            row = self.state.db.execute(
+                "SELECT * FROM jobs WHERE repo = ? AND pr = ? AND head_sha = ?",
+                (head.repo, head.number, head.head_sha),
+            ).fetchone()
+            if row is None:
+                job_id = self.state.db.execute(
+                    "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
+                    " reason, estimate_usd, changed_lines, triage_json, enqueued_at,"
+                    " finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        head.repo,
+                        head.number,
+                        head.head_sha,
+                        head.base_sha,
+                        head.author,
+                        JobState.FAILED if incomplete else JobState.QUEUED,
+                        triage.reason if incomplete else None,
+                        0 if incomplete else float(round(triage.estimate_usd, 6)),
+                        0 if incomplete else triage.changed_lines,
+                        json.dumps({} if incomplete else triage.to_json()),
+                        now,
+                        now if incomplete else None,
+                    ),
+                ).lastrowid
+            else:
+                job = Job.from_row(row)
+                job_id = job.id
+                self._enqueue_existing(job, head, triage)
+            for other in self._unfinished(head.repo, head.number):
+                if other.id != job_id:
+                    self._stop(other, JobState.SUPERSEDED, head.head_sha)
+
+            job = load_job(self.state, job_id)
+            assert job is not None
+            return job
+
+    def _enqueue_existing(
+        self, job: Job, head: PullHead, triage: Triage | TriageIncomplete
+    ) -> None:
+        if job.state in {JobState.DONE, JobState.FAILED}:
+            return
+        incomplete = isinstance(triage, TriageIncomplete)
+        ended = job.state in {JobState.SUPERSEDED, JobState.CANCELLED}
+        new_base = head.base_sha != job.base_sha
+        verified = bool(job.triage) and _INCOMPLETE_REASON not in job.triage
+        # A failed repeat read leaves verified triage usable for this base.
+        # The current head still needs its lifecycle transition.
+        fields = {}
+        if new_base or not verified:
+            if incomplete:
+                data = (
+                    {_INCOMPLETE_REASON: triage.reason}
+                    if job.state == JobState.RUNNING
+                    else {}
+                )
+                fields.update(
+                    estimate_usd=0, changed_lines=0, triage_json=json.dumps(data)
+                )
+            else:
+                fields.update(
+                    estimate_usd=float(round(triage.estimate_usd, 6)),
+                    changed_lines=triage.changed_lines,
+                    triage_json=json.dumps(triage.to_json()),
+                )
+            fields["base_sha"] = head.base_sha
+
+        if job.state == JobState.RUNNING:
+            if new_base or (
+                job.stop_reason is not None
+                and (job.superseded_by != job.head_sha or fields)
+            ):
+                # A self-reference marks the desired head while the old claim
+                # still owns its slot. Keep its original stop request latched.
+                self._set_state(
+                    job,
+                    JobState.RUNNING,
+                    job.reason,
+                    superseded_by=job.head_sha,
+                    stop_reason=job.stop_reason or f"superseded:{job.head_sha}",
+                    **fields,
+                )
+        elif incomplete and fields:
+            self._set_state(job, JobState.FAILED, triage.reason, **fields)
+        elif ended or fields:
+            self._reactivate(job, **fields)
+
+    def positions(self) -> dict[int, int]:
+        return {
+            job.id: position
+            for position, job in enumerate(
+                load_jobs(self.state, frozenset({JobState.QUEUED})), 1
+            )
+        }
+
+    def set_state(
+        self,
+        job_id: int,
+        state: JobState,
+        reason: str | None = None,
+        *,
+        expect: JobState | None = None,
+    ) -> bool:
+        with _write(self.state):
+            job = load_job(self.state, job_id)
+            if job is None or job.state not in UNFINISHED_STATES:
+                return False
+            if job.state == JobState.RUNNING and job.review_id is not None:
+                return False
+            if expect is not None and job.state != expect:
+                return False
+            self._set_state(job, state, reason)
+            return True
+
+    def cancel_closed(self, open_prs: set[int], repo: str) -> None:
+        """Apply the result of a complete, successful poll of this repo."""
+        with _write(self.state):
+            for job in self._unfinished(repo):
+                if job.pr not in open_prs:
+                    self._stop(job, JobState.CANCELLED, "PR closed")
+
+    def stop_requested(self, job_id: int) -> str | None:
+        row = self.state.db.execute(
+            "SELECT stop_reason FROM jobs WHERE id = ?", (job_id,)
+        ).fetchone()
+        return row[0] if row is not None else None
+
+    def _unfinished(self, repo: str, pr: int | None = None) -> Iterator[Job]:
+        states = tuple(UNFINISHED_STATES)
+        marks = ",".join("?" * len(states))
+        query = f"SELECT * FROM jobs WHERE repo = ? AND state IN ({marks})"
+        params = (repo, *states)
+        if pr is not None:
+            query += " AND pr = ?"
+            params += (pr,)
+        rows = self.state.db.execute(query, params).fetchall()
+        for row in rows:
+            yield Job.from_row(row)
+
+    def _stop(self, job: Job, state: JobState, detail: str) -> None:
+        if job.state == JobState.RUNNING:
+            self.state.db.execute(
+                "UPDATE jobs SET stop_reason = ?, superseded_by = NULL WHERE id = ?",
+                (f"{state}:{detail}", job.id),
+            )
+        elif state == JobState.SUPERSEDED:
+            self._set_state(job, state, "newer head", superseded_by=detail)
+        else:
+            self._set_state(job, state, detail)
+
+    def _has_spent(self, job: Job) -> bool:
+        if job.review_id is None:
+            return False
+        call = self.state.db.execute(
+            "SELECT 1 FROM calls WHERE review_id = ? LIMIT 1", (job.review_id,)
+        ).fetchone()
+        return call is not None or TokenStore(self.state).exhausted(job.review_id)
+
+    def _finish_stop(self, job: Job, warning: str | None = None) -> bool:
+        if job.stop_reason is None:
+            return False
+        incomplete = job.triage.get(_INCOMPLETE_REASON)
+        if job.superseded_by == job.head_sha:
+            if incomplete is not None:
+                self._set_state(
+                    job,
+                    JobState.FAILED,
+                    _with_warning(incomplete, warning),
+                    triage_json="{}",
+                )
+            else:
+                self._reactivate(job, warning)
+            return True
+        kind, detail = job.stop_reason.split(":", 1)
+        state = JobState(kind)
+        reason = "newer head" if state == JobState.SUPERSEDED else detail
+        fields = {"triage_json": "{}"} if incomplete is not None else {}
+        self._set_state(
+            job,
+            state,
+            _with_warning(reason, warning),
+            superseded_by=detail if state == JobState.SUPERSEDED else None,
+            **fields,
+        )
+        return True
+
+    def _reactivate(self, job: Job, warning: str | None = None, **fields) -> None:
+        fields["enqueued_at"] = _next_enqueue_stamp(job)
+        if self._has_spent(job):
+            reason = _with_warning("interrupted after spending", warning)
+            self._set_state(job, JobState.PAUSED, reason, **fields)
+        else:
+            self._requeue(job, warning, **fields)
+
+    def _requeue(self, job: Job, reason: str | None = None, **fields) -> None:
+        self._set_state(
+            job,
+            JobState.QUEUED,
+            reason,
+            review_id=None,
+            budget_usd=None,
+            started_at=None,
+            **fields,
+        )
+
+    def _current_claim(self, claim: Job) -> Job | None:
+        job = load_job(self.state, claim.id)
+        if (
+            job is not None
+            and job.state == JobState.RUNNING
+            and job.review_id == claim.review_id
+        ):
+            return job
+        return None
+
+    def _set_state(
+        self,
+        job: Job,
+        state: JobState,
+        reason: str | None = None,
+        *,
+        superseded_by: str | None = None,
+        **fields: str | float | None,
+    ) -> None:
+        """The transition writer. Its caller holds the write transaction."""
+        if (
+            state in _DISPATCHABLE
+            and state != job.state
+            and "enqueued_at" not in fields
+        ):
+            # A return to the same state must never revive an old approval read.
+            fields["enqueued_at"] = _next_enqueue_stamp(job)
+        if state == JobState.RUNNING and superseded_by is None:
+            superseded_by = job.superseded_by
+        if state != JobState.RUNNING:
+            fields["stop_reason"] = None
+        fields.update(
+            state=state,
+            reason=reason,
+            finished_at=None if state in UNFINISHED_STATES else _stamp(),
+            superseded_by=superseded_by,
+        )
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        self.state.db.execute(
+            f"UPDATE jobs SET {assignments} WHERE id = ?", (*fields.values(), job.id)
+        )
+
+
+class Position(Protocol):
+    def reserve(self, amount: Decimal) -> Self: ...
+
+
+class Decision(Protocol):
+    kind: str | Enum
+    reason: str | None
+    budget_usd: Decimal | None
+
+
+class Decide(Protocol):
+    def __call__(
+        self, job: Job, position: Position, cfg: Config, *, approved: bool
+    ) -> Decision: ...
+
+
+@dataclass(frozen=True)
+class TickResult:
+    claimed: list[Job]
+    waits: list[tuple[Job, JobState, str | None]]
+
+
+class Scheduler:
+    def __init__(
+        self,
+        state_path: Path | str,
+        cfg: Config,
+        *,
+        approval: Callable[[Job], bool],
+        month_position: Callable[[sqlite3.Connection, Config, datetime], Position],
+        decide: Decide,
+        start: Callable[[Job, Callable[[], str | None]], launcher.RunResult],
+    ):
+        self.state_path = state_path
+        self.cfg = cfg
+        self.approval = approval
+        self.month_position = month_position
+        self.decide = decide
+        self.start = start
+        self._guard = Lock()
+        self._lock_file: TextIO | None = None
+        self._closed = False
+        self._workers: dict[str, Thread] = {}
+
+    def _lock_scheduler(self) -> None:
+        """Caller holds the guard. Keep the process lease until close()."""
+        if self._closed:
+            raise RuntimeError("scheduler is closed")
+        if self._lock_file is None:
+            self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            file = (self.cfg.state_dir / "scheduler.lock").open("a")
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException:
+                file.close()
+                raise
+            self._lock_file = file
+
+    def close(self) -> None:
+        with self._guard:
+            self._closed = True
+            workers = list(self._workers.values())
+        for worker in workers:
+            worker.join()
+        with self._guard:
+            if self._lock_file is not None:
+                self._lock_file.close()
+                self._lock_file = None
+
+    def recover(self) -> None:
+        """Resolve abandoned claims while holding the scheduler's process lease."""
+        with self._guard:
+            self._lock_scheduler()
+            state = State(self.state_path)
+            with closing(state.db):
+                queue = Queue(state)
+                docker = launcher.Docker()
+                tokens = TokenStore(state)
+                for claim in load_jobs(state, frozenset({JobState.RUNNING})):
+                    if claim.review_id is None or claim.review_id in self._workers:
+                        continue
+                    problem = launcher.remove_review_containers(docker, claim.review_id)
+                    try:
+                        tokens.revoke(claim.review_id)
+                    except sqlite3.Error:
+                        log.error(
+                            "could not revoke the proxy token for job %d", claim.id
+                        )
+                        problem = problem or "proxy_token_not_revoked"
+                    with _write(state):
+                        job = queue._current_claim(claim)
+                        if job is None:
+                            continue
+                        if problem is not None:
+                            reason = (
+                                "recovery: container state unknown"
+                                if problem == "container_state_unknown"
+                                else "cleanup unresolved"
+                            )
+                            queue._set_state(job, JobState.RUNNING, reason)
+                        elif queue._finish_stop(job):
+                            continue
+                        elif queue._has_spent(job):
+                            queue._set_state(
+                                job, JobState.PAUSED, "interrupted after spending"
+                            )
+                        else:
+                            queue._requeue(job)
+
+    def tick(self) -> TickResult:
+        with self._guard:
+            self._lock_scheduler()
+            state = State(self.state_path)
+        with closing(state.db):
+            approvals = []
+            for job in load_jobs(state, _DISPATCHABLE):
+                try:
+                    approved = self.approval(job)
+                except Exception:
+                    approved = False
+                approvals.append((job, approved))
+
+            with self._guard:
+                self._lock_scheduler()
+                result = self._claim(Queue(state), approvals)
+                for job in result.claimed:
+                    assert job.review_id is not None
+                    try:
+                        worker = Thread(target=self._work, args=(job,))
+                        self._workers[job.review_id] = worker
+                        worker.start()
+                    except Exception:
+                        self._workers.pop(job.review_id, None)
+                        log.warning("could not start review worker for job %d", job.id)
+                        self._finish(Queue(state), job, thread_failed=True)
+            return result
+
+    def _claim(self, queue: Queue, approvals: list[tuple[Job, bool]]) -> TickResult:
+        state = queue.state
+        result = TickResult([], [])
+        with _write(state):
+            now = datetime.now(UTC)
+            position = self.month_position(state.db, self.cfg, now)
+            running = state.db.execute(
+                "SELECT count(*) FROM jobs WHERE state = ?", (JobState.RUNNING,)
+            ).fetchone()[0]
+            for snapshot, approved in approvals:
+                job = load_job(state, snapshot.id)
+                if job is None or job != snapshot:
+                    continue
+                decision = self.decide(job, position, self.cfg, approved=approved)
+                kind = decision.kind
+                if isinstance(kind, Enum):
+                    kind = kind.name
+                if kind in _WAIT_STATES:
+                    wait = _WAIT_STATES[kind]
+                    if (job.state, job.reason) != (wait, decision.reason):
+                        queue._set_state(job, wait, decision.reason)
+                    result.waits.append((job, wait, decision.reason))
+                elif kind != "ADMIT" or decision.budget_usd is None:
+                    raise ValueError("invalid admission decision")
+                elif running < self.cfg.concurrency:
+                    review_id = launcher.new_review_id(job, now, secrets.token_hex(4))
+                    queue._set_state(
+                        job,
+                        JobState.RUNNING,
+                        review_id=review_id,
+                        budget_usd=float(round(decision.budget_usd, 6)),
+                        started_at=_stamp(now),
+                    )
+                    claimed = load_job(state, job.id)
+                    assert claimed is not None
+                    result.claimed.append(claimed)
+                    running += 1
+                    position = position.reserve(decision.budget_usd)
+                elif job.state != JobState.QUEUED or job.reason is not None:
+                    queue._set_state(job, JobState.QUEUED)
+        return result
+
+    def _work(self, job: Job) -> None:
+        assert job.review_id is not None
+        try:
+            state = State(self.state_path)
+            with closing(state.db):
+                queue = Queue(state)
+                try:
+                    result = self.start(job, lambda: self._read_stop(job.id))
+                except Exception:
+                    log.error("review worker failed for job %d", job.id)
+                    result = None
+                self._finish(queue, job, result)
+        finally:
+            with self._guard:
+                self._workers.pop(job.review_id, None)
+
+    def _read_stop(self, job_id: int) -> str | None:
+        state = State(self.state_path)
+        with closing(state.db):
+            return Queue(state).stop_requested(job_id)
+
+    def _finish(
+        self,
+        queue: Queue,
+        claim: Job,
+        result: launcher.RunResult | None = None,
+        *,
+        thread_failed: bool = False,
+    ) -> None:
+        with _write(queue.state):
+            job = queue._current_claim(claim)
+            if job is None:
+                return
+            warning = None
+            if result is not None and "github_token_not_revoked" in result.cleanup:
+                warning = "github token expires on its own"
+                log.warning("job %d: %s", job.id, warning)
+            if not thread_failed and (
+                result is None or _UNRESOLVED.intersection(result.cleanup)
+            ):
+                queue._set_state(job, JobState.RUNNING, "cleanup unresolved")
+            elif queue._finish_stop(job, warning):
+                return
+            elif thread_failed:
+                queue._requeue(job)
+            elif result is not None:
+                state = JobState.DONE if result.outcome == "ok" else JobState.FAILED
+                queue._set_state(job, state, _with_warning(result.error, warning))
+
+
+def _with_warning(reason: str | None, warning: str | None) -> str | None:
+    return "; ".join(part for part in (reason, warning) if part) or None

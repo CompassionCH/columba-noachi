@@ -29,8 +29,9 @@ TOKEN_MARGIN = timedelta(minutes=5)
 
 
 class GitHubError(RuntimeError):
-    def __init__(self, status: int, method: str, path: str, message: str):
-        super().__init__(f"GitHub {method} {path} -> {status}: {message}")
+    def __init__(self, status: int, method: str, path: str, message: str | None = None):
+        diagnostic = f"GitHub {method} {path} -> {status}"
+        super().__init__(f"{diagnostic}: {message}" if message else diagnostic)
         self.status = status
 
 
@@ -98,20 +99,17 @@ def new_http_client(transport: httpx.BaseTransport | None = None) -> httpx.Clien
 def _check(response: httpx.Response) -> httpx.Response:
     if response.is_success:
         return response
+    # Errors also reach poll logs and SQLite. Never fall back to the raw body.
     try:
         data = response.json()
-    except ValueError:
-        message = response.text[:200]
-    else:
-        # an error body of any shape is still a GitHubError
-        message = data.get("message") if isinstance(data, dict) else None
-        if not isinstance(message, str):
-            message = ""
+    except (ValueError, RecursionError):
+        data = None
+    message = data.get("message") if isinstance(data, dict) else None
     raise GitHubError(
         response.status_code,
         response.request.method,
         response.request.url.path,
-        message,
+        message if isinstance(message, str) else None,
     )
 
 
