@@ -71,7 +71,7 @@ MAX_BODY = 32 * 1024 * 1024
 UPSTREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_read=600)
 
 WEB_SEARCH_MAX_USES = 5
-BUDGET_EXHAUSTED = "Columba: review budget exhausted"
+BUDGET_EXHAUSTED = "Columba: this review reached its spending limit"
 
 _HOP_BY_HOP = frozenset(
     {
@@ -292,11 +292,21 @@ def cap_web_search(body: dict[str, Any]) -> bool:
 
 class BudgetHooks:
     """Design §5: refuse what cannot be bounded, cap web search, and reserve the
-    worst case of the bytes sent against the token's hard budget."""
+    worst case of the bytes sent against the token's hard budget.
 
-    def __init__(self, ledger: Ledger, prices: PricesConfig):
+    The runaway guard (story 1.5, FR35): the first paid call whose worst case
+    does not fit the budget left, or a settlement that leaves the review above
+    its budget, latches the review; every later paid call of it is refused,
+    however small, also after a restart (the latch is in SQLite)."""
+
+    def __init__(self, ledger: Ledger, prices: PricesConfig, tokens: TokenStore):
         self._ledger = ledger
         self._prices = prices
+        self._tokens = tokens
+
+    def _latch(self, review_id: str) -> None:
+        if self._tokens.mark_exhausted(review_id):
+            log.warning("review=%s reached its spending limit", review_id)
 
     def before_forward(
         self, call_id: int, review_id: str, endpoint: str, body: dict[str, Any]
@@ -318,6 +328,8 @@ class BudgetHooks:
     ) -> Refusal | None:
         if endpoint != MESSAGES:
             return None
+        if self._tokens.exhausted(token.review_id):
+            return Refusal(403, "permission_error", BUDGET_EXHAUSTED)
         searches = _web_searches(body)
         if not _is_int(body.get("max_tokens")) or not all(
             _is_int(t.get("max_uses")) for t in searches
@@ -333,13 +345,19 @@ class BudgetHooks:
         )
         committed = self._ledger.committed_usd(token.review_id, exclude_call_id=call_id)
         if worst > token.budget_usd - committed:
+            self._latch(token.review_id)
             # 403, never 429: Claude Code retries a 429
             return Refusal(403, "permission_error", BUDGET_EXHAUSTED)
         self._ledger.reserve(call_id, worst)
         return None
 
     def after_call(self, call_id: int, row: dict[str, Any]) -> None:
-        return None
+        # a call can cost more than its reservation (an answer priced at a
+        # dearer model than the request named)
+        review_id = row["review_id"]
+        budget = self._tokens.budget_usd(review_id)
+        if budget is not None and self._ledger.committed_usd(review_id) > budget:
+            self._latch(review_id)
 
 
 # --- usage readers -----------------------------------------------------------
@@ -792,7 +810,7 @@ class Proxy:
         self._key = api_key
         self.ledger = Ledger(state)
         self.tokens = TokenStore(state)
-        self.hooks: Hooks = hooks or BudgetHooks(self.ledger, cfg.prices)
+        self.hooks: Hooks = hooks or BudgetHooks(self.ledger, cfg.prices, self.tokens)
         self._timeout = timeout
         self._locks: dict[str, asyncio.Lock] = {}
         self._session: aiohttp.ClientSession | None = None

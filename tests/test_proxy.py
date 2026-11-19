@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import zlib
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,13 @@ from multidict import CIMultiDict
 from columba import config
 from columba.controller import proxy
 from columba.controller.github import SecretFileError
-from columba.controller.ledger import Ledger, TokenStore, Usage, worst_case_usd
+from columba.controller.ledger import (
+    Ledger,
+    TokenInfo,
+    TokenStore,
+    Usage,
+    worst_case_usd,
+)
 from columba.controller.state import State
 
 FAKE_KEY = "sk-ant-fake-REALKEY-0123456789abcdef"
@@ -438,18 +445,19 @@ async def test_budget_fits_one_call_but_not_two_concurrent_ones(env):
     second = await env.post(token, body)
     assert second.status == 403
     assert await error_of(second) == "permission_error"
-    assert "budget exhausted" in (await second.json())["error"]["message"]
+    assert (await second.json())["error"]["message"] == SPENDING_LIMIT
     gate.set()
     resp = await first
     assert resp.status == 200
     await resp.read()
-    # settled at its real cost, the reservation is free again
+    # story 1.5: that refusal latched the review; the freed reservation does
+    # not reopen it (FR35)
+    assert env.tokens.exhausted("r1")
     third = await env.post(token, body)
-    assert third.status == 200
-    await third.read()
-    assert len(env.upstream.seen) == 2
+    assert third.status == 403
+    assert len(env.upstream.seen) == 1
     states = [(r["state"], r["http_status"]) for r in env.rows()]
-    assert states == [("settled", 200), ("settled", 200)]
+    assert states == [("settled", 200)]
 
 
 async def test_the_reservation_is_the_worst_case(env):
@@ -477,6 +485,89 @@ async def test_an_incomplete_call_keeps_its_reservation(env):
     assert row["cost_usd"] == pytest.approx(row["reserved_usd"])
     assert row["cost_usd"] > 1.0
     assert (await env.post(token, body)).status == 403
+
+
+# --- story 1.5 AC5: the runaway latch ----------------------------------------
+
+SPENDING_LIMIT = "Columba: this review reached its spending limit"
+
+
+async def test_a_refused_first_call_latches_the_review(env):
+    token = env.token(budget=0.5)
+    first = await env.post(token, msg(max_tokens=100_000))  # worst case ~1.0 USD
+    assert first.status == 403
+    assert await error_of(first) == "permission_error"
+    assert (await first.json())["error"]["message"] == SPENDING_LIMIT
+    assert env.tokens.exhausted("r1")
+    smaller = await env.post(token, msg(max_tokens=10))
+    assert smaller.status == 403
+    assert (await smaller.json())["error"]["message"] == SPENDING_LIMIT
+    assert env.upstream.seen == [] and env.rows() == []
+    # count_tokens is free: not a paid call
+    free = await env.post(token, msg(), path="/v1/messages/count_tokens")
+    assert free.status == 200
+    # another review is not affected
+    other = await env.post(env.token("r2", budget=0.5), msg(max_tokens=10))
+    assert other.status == 200
+    await other.read()
+
+
+async def test_the_latch_survives_a_proxy_restart(env):
+    token = env.token(budget=0.5)
+    assert (await env.post(token, msg(max_tokens=100_000))).status == 403
+    state = State(env.cfg.db_path)  # what a restarted proxy opens
+    hooks = proxy.BudgetHooks(Ledger(state), env.cfg.prices, TokenStore(state))
+    info = TokenStore(state).lookup(token)
+    refusal = hooks.admit(1, info, proxy.MESSAGES, msg(max_tokens=1), 100)
+    assert refusal == proxy.Refusal(403, "permission_error", SPENDING_LIMIT)
+
+
+async def test_an_over_limit_settlement_latches_the_review(env):
+    # the request names a cheap model; the answer is priced at its own model
+    async def dearer(request, body):
+        message = json_message(
+            model="claude-fable-5-2", input_tokens=10_000, output_tokens=2_000
+        )
+        return web.json_response(message)
+
+    env.upstream.respond = dearer
+    token = env.token(budget=0.05)
+    resp = await env.post(token, msg(model="claude-haiku-5-5", max_tokens=1000))
+    assert resp.status == 200
+    await resp.read()
+    (row,) = env.rows()
+    assert row["cost_usd"] == pytest.approx(0.16)
+    assert row["cost_usd"] > row["reserved_usd"]
+    assert env.tokens.exhausted("r1")
+    later = await env.post(token, msg(model="claude-haiku-5-5", max_tokens=10))
+    assert later.status == 403
+    assert len(env.upstream.seen) == 1
+
+
+async def test_a_settlement_within_the_budget_leaves_no_latch(env):
+    token = env.token(budget=0.5)
+    for _ in range(2):
+        resp = await env.post(token, msg(max_tokens=1000))
+        assert resp.status == 200
+        await resp.read()
+    assert not env.tokens.exhausted("r1")
+
+
+async def test_a_refusal_for_another_reason_leaves_no_latch(env):
+    token = env.token(budget=0.5)
+    unbounded = await env.post(token, msg(speed="fast"))
+    assert unbounded.status == 400
+    no_limit = await env.post(token, {**msg(), "max_tokens": "many"})
+    assert no_limit.status == 400
+    env.tokens.revoke("r1")
+    stale = await env.post(token, msg(max_tokens=100_000))
+    assert stale.status == 401
+    assert not env.tokens.exhausted("r1")
+    hooks = proxy.BudgetHooks(env.ledger, env.cfg.prices, env.tokens)
+    info = TokenInfo("r1", 0.5, datetime.now(UTC) + timedelta(hours=1))
+    bad = {**msg(), "max_tokens": None}
+    assert hooks.admit(1, info, proxy.MESSAGES, bad, 10).status == 400
+    assert not env.tokens.exhausted("r1")
 
 
 # --- AC3: routes -------------------------------------------------------------
@@ -1584,8 +1675,8 @@ def test_bytes_after_a_deflate_stream_fail_the_decoder():
 class RewritingHooks(proxy.BudgetHooks):
     """Turns a tool-schema default 1 into true: equal in Python, not in JSON."""
 
-    def __init__(self, ledger, prices, *, flag: bool):
-        super().__init__(ledger, prices)
+    def __init__(self, ledger, prices, tokens, *, flag: bool):
+        super().__init__(ledger, prices, tokens)
         self.flag = flag
         self.admitted: list[tuple[dict, int]] = []
 
@@ -1615,7 +1706,7 @@ async def test_forward_and_admit_see_the_same_bytes(
 ):
     cfg = make_cfg(tmp_path, upstream.url)
     state = State(cfg.db_path)
-    hooks = RewritingHooks(Ledger(state), cfg.prices, flag=flag)
+    hooks = RewritingHooks(Ledger(state), cfg.prices, TokenStore(state), flag=flag)
     app = proxy.create_app(cfg, state, hooks=hooks)
     server = await aiohttp_server(app, **proxy.SERVER_KWARGS)
     env = Env(await aiohttp_client(server), state, cfg, upstream)

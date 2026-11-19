@@ -88,6 +88,26 @@ def test_issuing_again_replaces_the_old_token(state):
     assert tokens.budget_usd("r1") == 3.0
 
 
+def test_exhausted_is_a_latch_stamped_once(state):
+    """Story 1.5 AC5: the runaway latch outlives revocation and restarts."""
+    clock = Clock()
+    tokens = TokenStore(state, clock=clock)
+    tokens.issue("r1", budget_usd=1.0, ttl_seconds=60)
+    assert tokens.exhausted("r1") is False
+    assert tokens.exhausted("unknown") is False
+    assert tokens.mark_exhausted("unknown") is False
+    assert tokens.mark_exhausted("r1") is True
+    stamp = state.db.execute("SELECT exhausted_at FROM proxy_tokens").fetchone()[0]
+    assert stamp is not None
+    clock.now += 10
+    assert tokens.mark_exhausted("r1") is False
+    tokens.revoke("r1")
+    clock.now += 3600
+    again = state.db.execute("SELECT exhausted_at FROM proxy_tokens").fetchone()[0]
+    assert again == stamp
+    assert TokenStore(state).exhausted("r1") is True
+
+
 @pytest.mark.parametrize("budget", [0, -1, math.inf, math.nan, True, "2"])
 def test_issue_refuses_a_budget_that_is_not_finite_positive(state, budget):
     with pytest.raises(ValueError):
