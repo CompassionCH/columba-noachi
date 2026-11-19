@@ -2045,3 +2045,107 @@ def test_launch_passes_stop_requests_to_the_container_supervisor(remote, config,
     assert (result.outcome, result.error) == ("stopped", "cancelled:PR closed")
     assert result.cleanup == ()
     assert not docker.live and not tokens.live
+
+
+def test_image_build_checks_tools_before_replacing_the_old_image(
+    cfg, tmp_path, monkeypatch
+):
+    from columba.controller import image
+
+    cfg = dataclasses.replace(cfg, state_dir=tmp_path / "state")
+    versions = {
+        "claude-agent-sdk": "2.0",
+        "claude-code": "2.1",
+        "pre-commit": "4.7",
+        "ruff": "0.18",
+    }
+    calls = []
+
+    def docker(args, **kwargs):
+        assert args[0] == "docker"
+        calls.append(args[1:])
+        output = json.dumps(versions) if args[1] == "run" else ""
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+    image.build_image(cfg)
+    build, probe, tag, discard = calls
+    assert build[:5] == ["build", "--platform", "linux/amd64", "--pull", "--build-arg"]
+    assert build[-3:] == ["-f", "images/review/Dockerfile", "."]
+    stage = build[build.index("-t") + 1]
+    assert stage != cfg.review.image
+    assert probe[:2] == ["run", "--rm"] and stage in probe
+    assert probe[probe.index("--network") + 1] == "none"
+    assert tag == ["image", "tag", stage, cfg.review.image]
+    assert discard == ["image", "rm", stage]
+    metadata = json.loads((cfg.state_dir / "image.json").read_text())
+    built_at = datetime.fromisoformat(metadata["built_at"])
+    assert built_at.tzinfo == UTC
+    assert "columba.built_at=" + metadata["built_at"] in build
+    assert "TOOLS_REFRESH=" + built_at.strftime("%Y-%m-%dT%H") in build
+    assert metadata["versions"] == versions
+
+
+@pytest.mark.parametrize("failure", ["build", "run"])
+def test_failed_image_build_leaves_old_tag_and_metadata(
+    cfg, tmp_path, monkeypatch, failure
+):
+    from columba.controller import image
+
+    cfg = dataclasses.replace(cfg, state_dir=tmp_path)
+    (tmp_path / "image.json").write_text("old manifest")
+    calls = []
+
+    def docker(args, **kwargs):
+        calls.append(args[1:])
+        if args[1] == failure:
+            raise subprocess.CalledProcessError(1, args)
+        return subprocess.CompletedProcess(args, 0, stdout="")
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+    with pytest.raises(image.ImageBuildError):
+        image.build_image(cfg)
+    assert not any(call[:2] == ["image", "tag"] for call in calls)
+    assert (tmp_path / "image.json").read_text() == "old manifest"
+
+
+@pytest.mark.parametrize(
+    ("label", "hours", "stale"),
+    [
+        ("2026-11-19T09:15:00Z", 1, False),
+        ("2026-11-18T10:15:00+00:00", 24, False),
+        ("2026-11-18T09:15:00+00:00", 25, True),
+        ("2026-11-18", None, True),
+        ("", None, True),
+        (None, None, True),
+    ],
+)
+def test_image_freshness_from_the_image_label(cfg, monkeypatch, label, hours, stale):
+    from columba.controller import image
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    def docker(args, **kwargs):
+        assert args[1:3] == ["image", "inspect"]
+        if label is None:
+            raise subprocess.CalledProcessError(1, args)
+        return subprocess.CompletedProcess(args, 0, stdout=label)
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+    monkeypatch.setattr(image, "datetime", FrozenDateTime)
+    assert image.image_age_hours(cfg) == hours
+    assert image.image_is_stale(cfg) is stale
+
+
+def test_dockerfile_refreshes_tools_after_frozen_install():
+    dockerfile = Path("images/review/Dockerfile").read_text()
+    _, refresh = dockerfile.rsplit("RUN uv sync --frozen", 1)
+    _, install = refresh.split("ARG TOOLS_REFRESH", 1)
+    install = install.split("\n\n", 1)[0]
+    assert "uv pip install" in install
+    assert all(
+        package in install for package in ("claude-agent-sdk", "pre-commit", "ruff")
+    )
