@@ -12,6 +12,7 @@ import re
 import secrets
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from importlib.resources import files
@@ -2065,17 +2066,20 @@ def test_image_build_checks_tools_before_replacing_the_old_image(
         assert args[0] == "docker"
         calls.append(args[1:])
         output = json.dumps(versions) if args[1] == "run" else ""
+        if args[1:3] == ["image", "inspect"]:
+            output = "sha256:" + "a" * 64
         return subprocess.CompletedProcess(args, 0, stdout=output)
 
     monkeypatch.setattr(image.subprocess, "run", docker)
     image.build_image(cfg)
-    build, probe, tag, discard = calls
+    build, probe, inspect, tag, discard = calls
     assert build[:5] == ["build", "--platform", "linux/amd64", "--pull", "--build-arg"]
     assert build[-3:] == ["-f", "images/review/Dockerfile", "."]
     stage = build[build.index("-t") + 1]
     assert stage != cfg.review.image
     assert probe[:2] == ["run", "--rm"] and stage in probe
     assert probe[probe.index("--network") + 1] == "none"
+    assert inspect == ["image", "inspect", "--format", "{{.Id}}", cfg.review.image]
     assert tag == ["image", "tag", stage, cfg.review.image]
     assert discard == ["image", "rm", stage]
     metadata = json.loads((cfg.state_dir / "image.json").read_text())
@@ -2197,6 +2201,8 @@ def test_concurrent_image_builds_keep_metadata_with_the_tagged_image(
                     ("claude-agent-sdk", "claude-code", "pre-commit", "ruff"), name
                 )
             )
+        if args[1:3] == ["image", "inspect"]:
+            output = "sha256:" + "a" * 64
         if args[1:3] == ["image", "tag"]:
             current = args[3]
             if name == "first":
@@ -2220,3 +2226,121 @@ def test_concurrent_image_builds_keep_metadata_with_the_tagged_image(
         two.result(6)
     metadata = json.loads((tmp_path / "image.json").read_text())
     assert metadata["versions"]["ruff"] == by_stage[current]
+
+
+@pytest.mark.parametrize("blocked_at", ["start", "progress"])
+def test_stop_is_checked_and_the_container_is_ended_during_a_blocking_call(
+    remote, config, blocked_at
+):
+    dirs = prepare(remote, config)
+    blocked = threading.Event()
+    removed = threading.Event()
+    poll_delays = []
+    finished_while_blocked = []
+    reason = "cancelled:PR closed"
+    started_at = 0.0
+
+    def hold():
+        nonlocal started_at
+        started_at = time.monotonic()
+        blocked.set()
+        finished_while_blocked.append(removed.wait(1.35))
+        blocked.clear()
+
+    class SlowDocker(FakeDocker):
+        def start(self, cid, log=None):
+            waiter = super().start(cid, log)
+            if blocked_at == "start":
+                hold()
+            return waiter
+
+        def rm(self, cid):
+            super().rm(cid)
+            removed.set()
+
+    def should_stop():
+        if blocked.is_set():
+            poll_delays.append(time.monotonic() - started_at)
+            return reason
+        return None
+
+    progress_line = {"ts": "2026-11-19T10:15:00+00:00", "step": "reviewing"}
+    docker = SlowDocker(
+        steps=[write(dirs, "progress.jsonl", json.dumps(progress_line) + "\n")]
+    )
+    result = launcher.run(
+        dirs,
+        proxy_token="pt",
+        github_token="gh",
+        context7_key=None,
+        on_progress=lambda _: hold() if blocked_at == "progress" else None,
+        docker=docker,
+        should_stop=should_stop,
+    )
+    assert (result.outcome, result.error, result.cleanup) == ("stopped", reason, ())
+    assert finished_while_blocked == [True]
+    assert 0 <= poll_delays[0] <= 1
+    assert not docker.live
+
+
+def test_long_repo_claim_id_is_valid_for_prepare(remote, config):
+    name = "r" * 75
+    repo = dataclasses.replace(config.repos[0], name=name)
+    config = dataclasses.replace(config, repos=(repo,))
+    head = pull_head(remote, repo=name)
+    nonce = "1badcafe"
+    claim = launcher.new_review_id(head, NOW, nonce)
+    dirs = launcher.prepare(
+        head, config, "reader", review_id=claim, remote_url=remote.url
+    )
+    assert len(dirs.review_id) <= 100
+    assert dirs.review_id.endswith(f"-{nonce}")
+    assert json.loads(dirs.job.read_text())["review_id"] == dirs.review_id
+
+
+@pytest.mark.parametrize("had_image", [True, False])
+def test_image_build_restores_the_previous_id_if_manifest_replacement_fails(
+    cfg, tmp_path, monkeypatch, had_image
+):
+    from columba.controller import image
+
+    cfg = dataclasses.replace(cfg, state_dir=tmp_path)
+    manifest = tmp_path / "image.json"
+    manifest.write_text("old manifest")
+    old_id = "sha256:" + "a" * 64 if had_image else None
+    staged = None
+    active = old_id
+
+    def docker(args, **kwargs):
+        nonlocal active, staged
+        output = ""
+        if args[1] == "build":
+            staged = args[args.index("-t") + 1]
+        elif args[1] == "run":
+            output = json.dumps(
+                dict.fromkeys(
+                    ("claude-agent-sdk", "claude-code", "pre-commit", "ruff"), "1"
+                )
+            )
+        elif args[1:3] == ["image", "inspect"]:
+            assert args[-1] == cfg.review.image
+            if active is None:
+                raise subprocess.CalledProcessError(1, args, stderr="No such image")
+            output = active
+        elif args[1:3] == ["image", "tag"]:
+            active = args[3]
+            assert args[-1] == cfg.review.image
+        elif args[1:3] == ["image", "rm"] and args[-1] == cfg.review.image:
+            active = None
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    def replace_manifest(self, destination):
+        assert destination == manifest and active == staged
+        raise OSError("rename failed")
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+    monkeypatch.setattr(Path, "replace", replace_manifest)
+    with pytest.raises(image.ImageBuildError):
+        image.build_image(cfg)
+    assert manifest.read_text() == "old manifest"
+    assert active == old_id

@@ -18,6 +18,7 @@ import base64
 import dataclasses
 import errno
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -30,7 +31,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -74,6 +75,8 @@ PROGRESS_LINE_MAX = 1024
 PROGRESS_MAX_LINES = 10_000
 
 _CONTAINER_ID = re.compile(r"^[0-9a-f]{64}$")
+_MAX_REVIEW_ID = 100
+_REVIEW_ID = re.compile(rf"[A-Za-z0-9._-]{{1,{_MAX_REVIEW_ID}}}")
 
 # What the controller may show of an agent's progress step: a fixed label,
 # never the agent's own words (they may quote the PR or a secret).
@@ -183,7 +186,13 @@ class TokenMinter(Protocol):
 def new_review_id(head: PullHead | Job, now: datetime, nonce: str) -> str:
     stamp = now.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
     number = head.number if isinstance(head, PullHead) else head.pr
-    return f"{head.repo}-{number}-{head.head_sha[:7]}-{stamp}-{nonce}"
+    suffix = f"-{number}-{head.head_sha[:7]}-{stamp}-{nonce}"
+    repo = head.repo
+    room = _MAX_REVIEW_ID - len(suffix)
+    if len(repo) > room:
+        digest = hashlib.blake2s(repo.encode(), digest_size=4).hexdigest()
+        repo = f"{repo[: room - len(digest) - 1]}-{digest}"
+    return repo + suffix
 
 
 def prepare(
@@ -215,7 +224,7 @@ def prepare(
         root = reviews / review_id
         root.mkdir(mode=0o700)  # fails if it exists: one directory per launch
     else:
-        if re.fullmatch(r"[A-Za-z0-9._-]{1,100}", review_id) is None:
+        if _REVIEW_ID.fullmatch(review_id) is None:
             raise LaunchError("invalid review id")
         root = Path(tempfile.mkdtemp(prefix=f"{review_id}-", dir=reviews))
     dirs = ReviewDirs(review_id, root, head, cfg)
@@ -729,6 +738,71 @@ class _Ended:
     reason: str | None = None
 
 
+class _StopMonitor:
+    """Keep observing stops while the supervisor is inside a blocking call."""
+
+    def __init__(self, should_stop: Callable[[], str | None] | None, docker: Any):
+        self.should_stop = should_stop
+        self.docker = docker
+        self._container_id: str | None = None
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self._stopped: _Ended | None = None
+        self._error: BaseException | None = None
+
+    @contextmanager
+    def active(self) -> Iterator[None]:
+        if self.should_stop is None:
+            yield
+            return
+        watcher = threading.Thread(target=self._watch)
+        watcher.start()
+        try:
+            yield
+        finally:
+            self._done.set()
+            watcher.join()
+
+    def track(self, container_id: str) -> None:
+        with self._lock:
+            self._container_id = container_id
+
+    def check(self, *, refresh: bool = True) -> _Ended | None:
+        if self.should_stop is None:
+            return None
+        with self._lock:
+            if self._error is not None:
+                raise self._error
+            if refresh and self._stopped is None:
+                try:
+                    reason = self.should_stop()
+                except BaseException as error:
+                    self._error = error
+                    raise
+                if reason is not None:
+                    self._stopped = _Ended("stopped", reason=reason)
+            return self._stopped
+
+    def _watch(self) -> None:
+        while not self._done.wait(0.5):
+            try:
+                if self.check() is None:
+                    continue
+            except BaseException:
+                # The supervisor will raise the saved error and confirm cleanup.
+                pass
+            with self._lock:
+                cid = self._container_id
+            if cid is not None:
+                # Force removal also prevents a pending Docker start from
+                # starting this container after a kill races with startup.
+                with suppress(Exception):
+                    self.docker.kill(cid)
+                with suppress(Exception):
+                    self.docker.rm(cid)
+            return
+
+
 def run(
     dirs: ReviewDirs,
     *,
@@ -764,18 +838,20 @@ def run(
         )
 
     containers = _Containers()
+    stop = _StopMonitor(should_stop, docker)
     try:
-        ended = _supervise(
-            dirs,
-            docker,
-            env,
-            containers,
-            on_progress,
-            clock,
-            sleep,
-            poll_seconds,
-            should_stop,
-        )
+        with stop.active():
+            ended = _supervise(
+                dirs,
+                docker,
+                env,
+                containers,
+                on_progress,
+                clock,
+                sleep,
+                poll_seconds,
+                stop,
+            )
     except BaseException as e:
         problem = _end(docker, dirs.review_id, containers, sleep)
         if problem:
@@ -814,38 +890,43 @@ def _supervise(
     clock: Callable[[], float],
     sleep: Callable[[float], None],
     poll_seconds: float,
-    should_stop: Callable[[], str | None] | None,
+    stop: _StopMonitor,
 ) -> _Ended:
     """Create, start and watch the container. Cleanup is the caller's: it
     finds a container whose id never came back by its review identity."""
-    if should_stop is not None and (reason := should_stop()) is not None:
-        return _Ended("stopped", reason=reason)
+    if (ended := stop.check()) is not None:
+        return ended
     try:
         containers.ids.append(docker.create(container_args(dirs), env))
     except DockerError:
-        return _Ended("create_failed")
-    if should_stop is not None and (reason := should_stop()) is not None:
-        return _Ended("stopped", reason=reason)
+        return stop.check() or _Ended("create_failed")
     container_id = containers.ids[0]
+    stop.track(container_id)
+    if (ended := stop.check()) is not None:
+        return ended
     try:
         docker.start(container_id)
+        if (ended := stop.check()) is not None:
+            return ended
         containers.process = docker.wait(container_id)
     except DockerError:
-        return _Ended("start_failed")
+        return stop.check() or _Ended("start_failed")
     reader = ProgressReader(dirs.out)
     deadline = clock() + dirs.cfg.review.timeout_minutes * 60
     while True:
         checked_at = clock()
-        if should_stop is not None and (reason := should_stop()) is not None:
-            return _Ended("stopped", reason=reason)
+        if (ended := stop.check()) is not None:
+            return ended
         code = containers.process.poll()
         for step in reader.read_new():
             on_progress(step)
+            if (ended := stop.check(refresh=False)) is not None:
+                return ended
         if code is not None:
             return _Ended("exited", code)
         if clock() >= deadline:
             return _Ended("timeout")
-        if should_stop is None:
+        if stop.should_stop is None:
             sleep(poll_seconds)
         else:
             sleep(max(0.0, min(poll_seconds, 1.0) - (clock() - checked_at)))
