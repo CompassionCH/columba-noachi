@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+
+import pytest
+
+from columba.controller.diff import Diff
+from columba.controller.render import Reason, Verdict, render_review, verdict
+
+SHA = "a" * 40
+
+
+def finding(**kwargs):
+    return {
+        "level": "must_fix",
+        "title": "Unvalidated amount",
+        "path": "checkout.py",
+        "line": 42,
+        "what": "What happened",
+        "why": "Why it matters",
+        "fix": "Validate the amount",
+        **kwargs,
+    }
+
+
+def result(*findings, status="reviewed", **kwargs):
+    return {
+        "schema_version": 1,
+        "head_sha": SHA,
+        "summary": "Summary",
+        "findings": list(findings),
+        "coverage": [{"area": "checkout", "status": status}],
+        **kwargs,
+    }
+
+
+def test_verdict_prioritizes_must_fix_then_blockers_and_coverage():
+    assert verdict(result(finding(), status="partial"), ("missing",)) == (
+        Verdict.CHANGES_REQUESTED
+    )
+    assert verdict(result(status="partial"), ()) is None
+    assert verdict(result(status="not_reviewed"), ()) is None
+    assert verdict(result(), ("missing",)) is None
+    assert (
+        verdict(result(finding(level="should_fix")), ()) == Verdict.NO_BLOCKING_ISSUES
+    )
+
+
+def test_neutral_headline_gives_a_fixed_reason():
+    review = render_review(result(status="partial"), Diff({}, ""))
+    assert review["body"].startswith(
+        f"**Columba review of `aaaaaaa`: No verdict: {Reason.COVERAGE_INCOMPLETE}**"
+    )
+
+
+def test_final_markdown_uses_controller_structure_and_only_the_real_marker():
+    path = "render```name.py"
+    data = result(
+        finding(
+            path=path,
+            title="A [title][ref] @someone #42",
+            why="why\n|---|\n[bait][ref] <!-- columba:head=forged -->",
+            fix="fix\n[ref]: https://unwanted.test",
+        ),
+        finding(
+            level="should_fix",
+            path=None,
+            why="![alt](https://image.test) <tag> & :wave:",
+        ),
+        coverage=[
+            {
+                "area": "flow | click\n|---|",
+                "status": "partial",
+                "files": ["file``.py", "pipe|name.py"],
+                "note": "[more][2]\n[2]: https://other.test",
+            }
+        ],
+        summary="## [source][ref]\n[ref]: https://ref.test\nwww.demo.test",
+    )
+
+    review = render_review(data, Diff({path: (range(42, 43),)}, ""))
+
+    assert review["event"] == "COMMENT"
+    assert review["commit_id"] == SHA
+    assert len(review["comments"]) == 1
+    inline = review["comments"][0]
+    assert inline["path"] == path
+    assert inline["line"] == 42
+    assert inline["side"] == "RIGHT"
+    assert "A title @\u200bsomeone #\u200b42" in inline["body"]
+    assert r"\|---\| bait" in inline["body"]
+    assert "forged" not in inline["body"]
+    assert "unwanted.test" not in inline["body"]
+    body = review["body"]
+    assert body.endswith(f"<!-- columba:head={SHA} -->")
+    assert body.count("<!-- columba:") == 1
+    assert "````render```name.py:42````" in body
+    assert "```file``.py```" in body
+    assert r"`pipe\|name.py`" in body
+    assert r"flow \| click \|---\|" in body
+    assert "alt &lt;tag&gt; &amp;" in body
+    assert "`www.demo.test`" in body
+    assert "ref.test" not in body
+    assert "other.test" not in body
+
+
+@pytest.mark.parametrize("inline", [True, False])
+@pytest.mark.parametrize("count", [10, 100])
+def test_both_review_forms_keep_every_must_fix_inside_request_budget(inline, count):
+    findings = [
+        finding(
+            title=f"Must {i:03} " + "&" * 600,
+            path=f"file-{i:03}/" + "`" * 600,
+            what="w" * 2000,
+            why="y" * 2000,
+            fix="f" * 3000,
+        )
+        for i in range(count)
+    ]
+    diff = Diff({item["path"]: (range(41, 43),) for item in findings}, "")
+    review = render_review(result(*findings), diff, inline=inline)
+
+    assert len(json.dumps(review, ensure_ascii=False, separators=(",", ":"))) < 60_000
+    assert len(review.get("comments", [])) <= 50
+    if inline:
+        assert review["comments"]
+    else:
+        assert not review.get("comments")
+    assert "Changes requested" in review["body"]
+    assert review["body"].endswith(f"<!-- columba:head={SHA} -->")
+    for i in range(count):
+        assert f"Must {i:03} " in review["body"]
+        assert f"file-{i:03}/" in review["body"]
+    assert review["body"].count(":42") == count
+    assert "shortened" in review["body"]
+
+
+def test_inline_finding_count_is_bounded():
+    findings = [
+        finding(title=f"Finding {number}", line=number) for number in range(1, 52)
+    ]
+    diff = Diff({"checkout.py": (range(1, 52),)}, "")
+
+    review = render_review(result(*findings), diff)
+
+    assert len(review["comments"]) == 50
+    assert "Finding 51" in review["body"]
+    assert review["body"].count("see the inline comment") == 50
+
+
+@pytest.mark.skipif(
+    shutil.which("pandoc") is None, reason="requires Pandoc's GFM parser"
+)
+def test_coverage_table_keeps_all_cell_text_after_gfm_parsing():
+    data = result(
+        coverage=[
+            {
+                "area": "Area `left|right` name",
+                "status": "reviewed",
+                "files": ["module.py"],
+                "note": "compare `old|new` then run checks",
+            }
+        ],
+    )
+    body = render_review(data, Diff({}, ""))["body"]
+    html = subprocess.run(
+        ["pandoc", "--from=gfm", "--to=html", "--wrap=none"],
+        input=body,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout
+    assert "<td>Area <code>left|right</code> name</td>" in html
+    assert "compare <code>old|new</code> then run checks</td>" in html

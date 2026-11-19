@@ -195,6 +195,131 @@ def cmd_spend(cfg: Config) -> int:
     return 0
 
 
+def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
+    import json
+    from dataclasses import replace
+    from importlib.resources import files
+    from pathlib import Path
+
+    import httpx
+
+    from columba.controller.eligibility import PullHead, refusal
+    from columba.controller.publisher import Outcome, Publisher, valid_findings
+    from columba.controller.render import Reason, Status, verdict, verdict_reason
+
+    if not cfg.repos or args.pr < 1:
+        print("A watched repository and a positive PR number are required.")
+        return 2
+    repo = cfg.repos[0]
+    sample = args.findings == "sample"
+    try:
+        with new_http_client() as http:
+            app = GitHubApp.from_config(cfg, http)
+            reader = app.client(Role.READER)
+            path = f"/repos/{cfg.github.org}/{repo.name}/pulls/{args.pr}"
+            head = PullHead.from_api(repo.name, reader.get(path))
+            try:
+                roster = read_roster(reader, cfg.github.org, cfg.github.roster_team)
+            except httpx.HTTPError:
+                print("Cannot read the roster (GitHub connection failed).")
+                return 2
+            except RosterUnreadable as error:
+                cause = error.__cause__
+                if isinstance(cause, GitHubError):
+                    print(f"Cannot read the roster (GitHub HTTP {cause.status}).")
+                else:
+                    print("Roster is empty.")
+                return 2
+            reason = (
+                refusal(head, repo, roster, cfg.github.bot_allowlist)
+                if head.state == "open"
+                else "PR is closed"
+            )
+            if reason:
+                print(reason)
+                return 2
+
+            if sample:
+                findings_path = files("columba.schemas").joinpath(
+                    "findings-sample.json"
+                )
+            else:
+                cfg = replace(cfg, mode="dry-run")
+                findings_path = Path(args.findings)
+            try:
+                data = json.loads(findings_path.read_text(encoding="utf-8"))
+            except OSError:
+                print("The findings file could not be read.")
+                return 1
+            except ValueError:
+                data = None
+            if sample and isinstance(data, dict):
+                data["head_sha"] = head.head_sha
+
+            state = State(cfg.db_path)
+            publisher = Publisher(cfg, app, state, allow_inline=not sample)
+            try:
+                if not valid_findings(head, data):
+                    if (
+                        not sample
+                        and publisher.review_status(head, resume=False) is None
+                    ):
+                        publisher.start(head, 1)
+                        publisher.finalize(
+                            head, None, Reason.INVALID_RESULT, status=Status.FAILED
+                        )
+                    print("invalid")
+                    return 1
+
+                outcome = publisher.review_status(head) or publisher.start(head, 1)
+                if outcome is None:
+                    outcome = publisher.set_status(head, Status.RUNNING)
+                if outcome is None:
+                    for step in args.steps.split(","):
+                        publisher.progress(head, step, secrets=(), diff_text="")
+                    outcome = publisher.publish_review(head, data, secrets=())
+                match outcome:
+                    case Outcome.PUBLISHED:
+                        result = verdict(data, ())
+                        reason = verdict_reason(()) if result is None else None
+                        outcome = (
+                            publisher.finalize(
+                                head,
+                                result,
+                                reason,
+                                status=Status.DONE,
+                                review_url=publisher.review_url(head),
+                            )
+                            or outcome
+                        )
+                    case Outcome.SUPERSEDED | Outcome.CLOSED:
+                        reason = (
+                            Reason.SUPERSEDED
+                            if outcome == Outcome.SUPERSEDED
+                            else Reason.PR_CLOSED
+                        )
+                        outcome = publisher.finalize(head, None, reason) or outcome
+                    case Outcome.INVALID:
+                        publisher.finalize(
+                            head, None, Reason.INVALID_RESULT, status=Status.FAILED
+                        )
+            finally:
+                publisher.cancel_progress(head)
+                state.db.close()
+    except GitHubError as error:
+        log.error("Publication test failed (GitHub HTTP %d)", error.status)
+        return 1
+    except httpx.HTTPError:
+        log.error("Publication test could not reach GitHub")
+        return 1
+    except (OSError, SecretFileError):
+        log.error("Publication test could not access a local file")
+        return 1
+
+    print(outcome.value.replace("_", " "))
+    return {Outcome.INVALID: 1, Outcome.PENDING: 3}.get(outcome, 0)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="columba")
     parser.add_argument("--config", default="config/columba.yaml")
@@ -204,6 +329,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check-setup", help="check the App, secrets and roster")
     sub.add_parser("proxy", help="serve the metering proxy to the review agents")
     sub.add_parser("spend", help="model spend of the current UTC month")
+    publish = sub.add_parser(
+        "publish-test", help="exercise publication on a watched PR"
+    )
+    publish.add_argument("--pr", required=True, type=int)
+    publish.add_argument("--findings", required=True, metavar="sample|FILE")
+    publish.add_argument("--steps", default="", help="comma-separated progress labels")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -216,6 +347,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_proxy(cfg)
     if args.command == "spend":
         return cmd_spend(cfg)
+    if args.command == "publish-test":
+        return cmd_publish_test(cfg, args)
     return cmd_check_setup(cfg)
 
 

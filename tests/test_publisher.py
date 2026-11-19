@@ -1,0 +1,1510 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+import pytest
+
+from columba.config import RepoConfig
+from columba.controller.eligibility import PullHead
+from columba.controller.github import GitHub, GitHubApp, GitHubError, role_scopes
+from columba.controller.publisher import Outcome, Publisher, step_label
+from columba.controller.render import Reason, Status, Verdict
+from columba.controller.state import State
+from tests.test_render import finding, result
+
+
+@pytest.mark.parametrize(
+    ("status", "retry_after", "delay"), [(403, "4", 4), (429, None, 60)]
+)
+def test_github_writes_are_paced_and_retry_once(fake, status, retry_after, delay):
+    now = 0.0
+    sent = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def response(request):
+        sent.append((now, request.method, json.loads(request.content)))
+        if len(sent) in (2, 3):
+            headers = {"retry-after": retry_after} if retry_after else {}
+            return httpx.Response(status, headers=headers, json={"message": "limited"})
+        return {"id": 1}
+
+    fake.on("POST", "/publication", response)
+    fake.on("PATCH", "/publication", response)
+    gh = GitHub(fake.http(), lambda: "fake", sleep=sleep, clock=lambda: now)
+    assert gh.post("/publication", {"body": "create"}) == {"id": 1}
+    with pytest.raises(GitHubError) as error:
+        gh.patch("/publication", {"body": "update"})
+    assert error.value.status == status
+    assert sent == [
+        (0, "POST", {"body": "create"}),
+        (1, "PATCH", {"body": "update"}),
+        (1 + delay, "PATCH", {"body": "update"}),
+    ]
+
+
+SHA = "a" * 40
+BASE = "b" * 40
+PR = "/repos/acme/site/pulls/1"
+FILES = f"{PR}/files"
+STARTED = "/repos/acme/site/issues/1/comments"
+REVIEWS = f"{PR}/reviews"
+CHECKS = "/repos/acme/site/check-runs"
+CHECK_LIST = f"/repos/acme/site/commits/{SHA}/check-runs"
+BOT = {"login": "columba[bot]", "type": "Bot"}
+URL = "https://github.com/acme/site/pull/1#pullrequestreview-99"
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+        self.callbacks = []
+
+    def __call__(self):
+        return self.now
+
+    def later(self, delay, callback):
+        from threading import Event
+
+        cancelled = Event()
+        self.callbacks.append((self.now + delay, callback, cancelled))
+        return cancelled.set
+
+    def advance(self, seconds):
+        self.now += seconds
+        while self.callbacks and min(row[0] for row in self.callbacks) <= self.now:
+            self.callbacks.sort(key=lambda row: row[0])
+            _, callback, cancelled = self.callbacks.pop(0)
+            if not cancelled.is_set():
+                callback()
+
+
+def pr_data(number=1, sha=SHA, base=BASE, state="open", **fields):
+    return {
+        "number": number,
+        "head": {"sha": sha, "ref": "branch", "repo": {"full_name": "acme/site"}},
+        "base": {"sha": base, "ref": "18.0"},
+        "user": {"login": "person", "type": "User"},
+        "state": state,
+        **fields,
+    }
+
+
+class Remote:
+    """GitHub state survives swapping the publisher or its database."""
+
+    def __init__(self, fake):
+        self.fake = fake
+        self.checks = []
+        self.created = 40
+        self.comments = {1: []}
+        self.reviews = {1: []}
+        self.add_pr(1)
+
+        def checks(request):
+            assert request.url.params["filter"] == "all"
+            assert request.url.params["check_name"] == "Columba review"
+            assert request.url.params["app_id"] == "42"
+            return {"check_runs": self.checks}
+
+        fake.on("GET", CHECK_LIST, checks)
+        fake.on(
+            "POST",
+            CHECKS,
+            lambda request: self.create(
+                request, self.checks, CHECKS, {"app": {"id": 42}}
+            ),
+        )
+
+    def add_pr(self, pr):
+        self.comments.setdefault(pr, [])
+        self.reviews.setdefault(pr, [])
+        base = f"/repos/acme/site/pulls/{pr}"
+        issue = f"/repos/acme/site/issues/{pr}/comments"
+        self.fake.on("GET", base, pr_data(pr))
+        self.fake.on("GET", f"{base}/files", [])
+        self.fake.on("GET", issue, self.comments[pr])
+        self.fake.on("GET", f"{base}/reviews", self.reviews[pr])
+        self.fake.on(
+            "POST",
+            issue,
+            lambda request: self.create(
+                request,
+                self.comments[pr],
+                "/repos/acme/site/issues/comments",
+                {"user": BOT},
+            ),
+        )
+        self.fake.on(
+            "POST",
+            f"{base}/reviews",
+            lambda request: self.create(
+                request,
+                self.reviews[pr],
+                f"{base}/reviews",
+                {"user": BOT, "state": "COMMENTED", "html_url": URL},
+            ),
+        )
+
+    def create(self, request, collection, patch_base, extra):
+        self.created += 1
+        item = {"id": self.created, **json.loads(request.content), **extra}
+        collection.append(item)
+
+        def update(request):
+            item.update(json.loads(request.content))
+            return item
+
+        self.fake.on("PATCH", f"{patch_base}/{self.created}", update)
+        self.fake.on("GET", f"{patch_base}/{self.created}", item)
+        return item
+
+
+@pytest.fixture
+def setup(cfg, tmp_path, fake, rsa_key):
+    cfg = replace(
+        cfg,
+        state_dir=tmp_path / "state",
+        repos=(replace(cfg.repos[0], live_prs=(1,)), RepoConfig("other", ("18.0",))),
+    )
+    fake.on("GET", "/app", {"id": 42, "slug": "columba"})
+    fake.on("GET", "/orgs/acme/installation", {"id": 7})
+    fake.on(
+        "POST",
+        "/app/installations/7/access_tokens",
+        {"token": "fake", "expires_at": "2099-01-01T00:00:00Z"},
+    )
+    return cfg, make_app(cfg, fake, rsa_key), Remote(fake)
+
+
+def make_app(cfg, fake, rsa_key, clock=None):
+    def sleep(seconds):
+        if clock is not None:
+            clock.now += seconds
+
+    return GitHubApp(
+        app_id=42,
+        org=cfg.github.org,
+        private_key=rsa_key[1],
+        scopes=role_scopes(cfg),
+        http=fake.http(),
+        sleep=sleep,
+        **({"monotonic": clock} if clock is not None else {}),
+    )
+
+
+def publisher(setup, mode="live", *, clock=None, state=None):
+    cfg, app, _ = setup
+    cfg = replace(cfg, mode=mode)
+    clock = clock or Clock()
+    return Publisher(
+        cfg,
+        app,
+        state or State(cfg.db_path),
+        monotonic=clock,
+        call_later=clock.later,
+        now=lambda: datetime.fromtimestamp(clock.now, UTC),
+    )
+
+
+def publication_requests(fake):
+    return [
+        request
+        for request in fake.requests
+        if request.method in {"POST", "PATCH", "PUT"}
+        and request.url.path.startswith("/repos/")
+    ]
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "replay", "live"])
+@pytest.mark.parametrize(("repo", "number"), [("site", 1), ("site", 2), ("other", 1)])
+def test_live_write_gate(setup, mode, repo, number):
+    pub = publisher(setup, mode)
+    assert pub.may_write(repo, number) == (
+        mode == "live" and repo == "site" and number == 1
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "number"), [("dry-run", 1), ("replay", 1), ("live", 2)]
+)
+def test_closed_gate_writes_equivalent_files(setup, fake, mode, number):
+    cfg, _, remote = setup
+    remote.add_pr(number)
+    head = PullHead.from_api("site", pr_data(number))
+    pub = publisher(setup, mode)
+    pub.start(head, 2)
+    pub.set_status(head, Status.RUNNING)
+    pub.progress(head, "Analyse en cours", secrets=(), diff_text="")
+    assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.PUBLISHED
+    pub.finish(head, Verdict.CHANGES_REQUESTED, None)
+    pub.set_status(head, Status.DONE, verdict=Verdict.CHANGES_REQUESTED)
+
+    directory = cfg.state_dir / "dry-run" / "site" / str(number) / SHA
+    assert (
+        (directory / "started.md")
+        .read_text()
+        .endswith(f"<!-- columba:started head={SHA} -->")
+    )
+    checks = [
+        json.loads(line)
+        for line in (directory / "check.jsonl").read_text().splitlines()
+    ]
+    assert [check["status"] for check in checks] == [
+        "queued",
+        "in_progress",
+        "completed",
+    ]
+    request = json.loads((directory / "review.json").read_text())
+    assert request["event"] == "COMMENT"
+    assert request["commit_id"] == SHA
+    assert (directory / "review.md").read_text() == request["body"]
+    assert (directory / "findings.json").is_file()
+    assert not publication_requests(fake)
+
+
+def test_started_comment_is_edited_with_typed_templates(setup, fake):
+    cfg, app, remote = setup
+    cfg = replace(cfg, mode="live", spend=replace(cfg.spend, gate_ratio=0.375))
+    pub = Publisher(cfg, app, State(cfg.db_path))
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 5)
+    marker = f"<!-- columba:started head={SHA} -->"
+    assert remote.comments[1][0]["body"] == (
+        "Columba started reviewing `aaaaaaa`. "
+        f"Waiting in the queue (position 5).\n\n{marker}"
+    )
+    pub.set_status(head, "waiting_ok")
+    assert remote.comments[1][0]["body"] == (
+        "The review of `aaaaaaa` is estimated above 37.5% of the monthly budget, so it "
+        f"waits for Noé's OK: a comment `/columba go {SHA}` on this PR.\n\n{marker}"
+    )
+    pub.set_status(head, "e2e_blocked", reason=Reason.UNKNOWN_PUSHER)
+    assert remote.comments[1][0]["body"] == (
+        f"E2E tests are blocked for `aaaaaaa`: the pusher is unknown. "
+        f"The code review goes on.\n\n{marker}"
+    )
+    for status, details in [
+        ("superseded", {"new_sha": "Z" * 40}),
+        ("e2e_blocked", {"reason": "agent output"}),
+        ("done", {"verdict": "agent output"}),
+        (
+            "done",
+            {"verdict": Verdict.CHANGES_REQUESTED, "review_url": "https://evil.test"},
+        ),
+    ]:
+        with pytest.raises(ValueError):
+            pub.set_status(head, status, **details)
+    assert len(fake.calls("POST", STARTED)) == 1
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "mail private@hidden.test",
+        "www.private.test",
+        "https://private.test",
+        "sk-ant-synthetic",
+        "exact secret here",
+        "two\nlines",
+        "emoji 😀",
+        "a" * 200,
+        None,
+        {"step": "Unexpected object"},
+    ],
+)
+def test_untrusted_progress_cannot_change_last_valid_step(raw):
+    assert step_label(raw, secrets=("exact secret",), diff_text="") is None
+    assert step_label("  Vérifié 3 (日本語) - lint / tests.  ") == (
+        "Vérifié 3 (日本語) - lint / tests."
+    )
+
+
+def test_check_has_one_run_and_coalesces_to_latest_valid_step(setup, fake):
+    _, _, remote = setup
+    clock = Clock()
+    pub = publisher(setup, clock=clock)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 2)
+    check = remote.checks[0]
+    assert check["name"] == "Columba review"
+    assert check["external_id"] == f"site#1@{SHA}"
+    assert check["status"] == "queued"
+    assert check["output"]["title"] == "Queued"
+    assert check["output"]["summary"] == "Position 2 in the queue."
+
+    pub.set_queue_position(head, 1)
+    assert check["output"]["summary"] == "Position 1 in the queue."
+    patch_path = f"{CHECKS}/{check['id']}"
+    pub.progress(head, "first", secrets=(), diff_text="")
+    assert check["status"] == "in_progress"
+    assert check["output"]["title"] == "first"
+    clock.advance(5)
+    pub.progress(head, "obsolete", secrets=(), diff_text="")
+    pub.progress(head, "latest", secrets=(), diff_text="")
+    pub.progress(head, "bad@private.test", secrets=(), diff_text="")
+    assert len(fake.calls("PATCH", patch_path)) == 2
+    clock.advance(5)
+    assert check["output"]["title"] == "latest"
+    pub.progress(head, "too late", secrets=(), diff_text="")
+    pub.finish(head, None, Reason.PR_CLOSED)
+    assert check["status"] == "completed"
+    assert check["conclusion"] == "neutral"
+    assert check["output"]["title"] == "No verdict: PR closed"
+    pub.progress(head, "after finish", secrets=(), diff_text="")
+    pub.set_queue_position(head, 1)
+    pub.finish(head, Verdict.NO_BLOCKING_ISSUES, None)
+    clock.advance(20)
+    assert len(fake.calls("PATCH", patch_path)) == 4
+    assert len(fake.calls("POST", CHECKS)) == 1
+
+
+@pytest.mark.parametrize(
+    ("changed", "expected", "message"),
+    [
+        ({"state": "closed"}, Outcome.CLOSED, "Waiting in the queue"),
+        ({"sha": "c" * 40}, Outcome.SUPERSEDED, "A newer commit `ccccccc` replaced"),
+        ({"base": "c" * 40}, Outcome.SUPERSEDED, "The base branch moved"),
+    ],
+)
+def test_review_rechecks_pr_and_marks_the_old_head(
+    setup, fake, changed, expected, message
+):
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+    fake.on("GET", PR, pr_data(**changed))
+
+    assert pub.publish_review(head, result(finding()), secrets=()) == expected
+    assert message in remote.comments[1][0]["body"]
+    assert not fake.calls("POST", REVIEWS)
+
+
+def test_pr_is_refetched_after_files_and_review_reconciliation(setup, fake):
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+
+    def list_reviews(request):
+        fake.on("GET", PR, pr_data(base="c" * 40))
+        return []
+
+    fake.on("GET", REVIEWS, list_reviews)
+    assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.SUPERSEDED
+    assert "The base branch moved" in remote.comments[1][0]["body"]
+    assert not fake.calls("POST", REVIEWS)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "patch", "secrets", "expected"),
+    [
+        ("why", "person@hidden.test", None, (), Outcome.HELD),
+        ("why", "person@hidden.test", "-person@hidden.test", (), Outcome.PUBLISHED),
+        ("why", "person@hidden.test", " person@hidden.test", (), Outcome.HELD),
+        ("why", "person@example.com", None, (), Outcome.PUBLISHED),
+        ("what", "ghs_testvalueonly", "+ghs_testvalueonly", (), Outcome.HELD),
+        (
+            "coverage_file",
+            "some/exact synthetic secret.py",
+            None,
+            ("exact synthetic secret",),
+            Outcome.HELD,
+        ),
+        ("why", "person[at](@)@hidden.test", None, (), Outcome.HELD),
+    ],
+)
+def test_guard_runs_on_raw_results_before_publication(
+    setup, fake, key, value, patch, secrets, expected
+):
+    cfg, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+    fake.on(
+        "GET",
+        FILES,
+        [
+            {
+                "filename": "checkout.py",
+                "patch": "@@ -40,2 +40,2 @@\n prior\n" + (patch or "") + "\n next",
+            }
+        ],
+    )
+    data = result(finding())
+    if key == "coverage_file":
+        data["coverage"][0]["files"] = [value]
+    else:
+        data["findings"][0][key] = value
+
+    assert pub.publish_review(head, data, secrets=secrets) == expected
+    if expected == Outcome.HELD:
+        assert not fake.calls("POST", REVIEWS)
+        assert "it contained personal data" in remote.comments[1][0]["body"]
+        assert remote.checks[0]["conclusion"] == "neutral"
+        assert remote.checks[0]["output"]["title"] == "No verdict: result held"
+        copies = list(cfg.state_dir.rglob("findings.json"))
+        assert len(copies) == 1 and json.loads(copies[0].read_text()) == data
+        assert value not in json.dumps(publication_bodies(fake))
+    else:
+        assert len(fake.calls("POST", REVIEWS)) == 1
+
+
+def publication_bodies(fake):
+    return [json.loads(request.content) for request in publication_requests(fake)]
+
+
+@pytest.mark.parametrize("identifier", ["reader@xn--bcher-kva.test", "0800 123 456"])
+def test_review_holds_additional_identifier_forms_with_no_diff(setup, fake, identifier):
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+
+    assert (
+        pub.publish_review(head, result(finding(why=identifier)), secrets=())
+        == Outcome.HELD
+    )
+    assert not fake.calls("POST", REVIEWS)
+
+
+def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    fake.on(
+        "GET",
+        FILES,
+        lambda request: httpx.Response(
+            200,
+            headers={"link": '<https://api.github.com/second-page>; rel="next"'},
+            json=[{"filename": "file.png"}],
+        ),
+    )
+    fake.on(
+        "GET",
+        "/second-page",
+        [{"filename": "checkout.py", "patch": "@@ -42 +42,2 @@\n prior\n+next"}],
+    )
+    attempts = []
+
+    def create(request):
+        attempts.append(json.loads(request.content))
+        assert fake.requests[-2].url.path == PR
+        if len(attempts) == 1:
+            return httpx.Response(422, json={"message": "line cannot be resolved"})
+        return remote.create(
+            request,
+            remote.reviews[1],
+            REVIEWS,
+            {
+                "state": "COMMENTED",
+                "user": BOT,
+                "html_url": URL,
+            },
+        )
+
+    fake.on("POST", REVIEWS, create)
+    assert pub.publish_review(
+        head, result(finding(start_line=42, line=43)), secrets=()
+    ) == (Outcome.PUBLISHED)
+    assert [attempt["event"] for attempt in attempts] == ["COMMENT", "COMMENT"]
+    assert [attempt["commit_id"] for attempt in attempts] == [SHA, SHA]
+    assert attempts[0]["comments"] == [
+        {
+            "path": "checkout.py",
+            "line": 43,
+            "side": "RIGHT",
+            "start_line": 42,
+            "start_side": "RIGHT",
+            "body": (
+                "**Must fix: Unvalidated amount**\n\nWhat: What happened\n"
+                "Why: Why it matters\nHow to fix: Validate the amount"
+            ),
+        }
+    ]
+    assert "see the inline comment" in attempts[0]["body"]
+    assert not attempts[1].get("comments")
+    assert "How to fix: Validate the amount" in attempts[1]["body"]
+    assert pub.review_url(head) == URL
+
+
+def complete(pub, head):
+    pub.finish(head, Verdict.CHANGES_REQUESTED, None)
+    pub.set_status(
+        head,
+        Status.DONE,
+        verdict=Verdict.CHANGES_REQUESTED,
+        review_url=pub.review_url(head),
+    )
+
+
+def test_remote_objects_reused_with_empty_state_and_left_final(setup, fake, tmp_path):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    original = publisher(setup)
+    data = result(finding())
+    original.start(head, 1)
+    assert original.publish_review(head, data, secrets=()) == Outcome.PUBLISHED
+    complete(original, head)
+    bodies = publication_bodies(fake)
+    fresh = publisher(setup, state=State(tmp_path / "new.sqlite"))
+
+    fresh.start(head, 13)
+    fresh.set_status(head, Status.RUNNING)
+    fresh.progress(head, "restarted", secrets=(), diff_text="")
+    assert fresh.publish_review(head, data, secrets=()) == Outcome.ALREADY_PUBLISHED
+    fresh.finish(head, None, Reason.INVALID_RESULT)
+    fresh.set_status(head, Status.HELD)
+    assert publication_bodies(fake) == bodies
+    assert remote.checks[0]["conclusion"] == "failure"
+    assert remote.comments[1][0]["body"].endswith(
+        f"The review: {URL}\n\n<!-- columba:started head={SHA} -->"
+    )
+
+
+@pytest.mark.parametrize("kind", ["started", "check", "review"])
+def test_reconciles_crash_after_create_and_delayed_listings(setup, fake, kind):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    data = result(finding())
+    post_path, list_path = {
+        "started": (STARTED, STARTED),
+        "check": (CHECKS, CHECK_LIST),
+        "review": (REVIEWS, REVIEWS),
+    }[kind]
+    create = fake.routes[("POST", post_path)]
+    listing = fake.routes[("GET", list_path)]
+    empty = {"check_runs": []} if kind == "check" else []
+
+    def disconnected(request):
+        create(request)
+        fake.on("GET", list_path, empty)
+        fake.on("POST", post_path, create)
+        raise httpx.ReadError("lost after the server write", request=request)
+
+    def next_attempt(pub):
+        if kind == "review":
+            return pub.publish_review(head, data, secrets=())
+        return pub.start(head, 1)
+
+    fake.on("POST", post_path, disconnected)
+    with pytest.raises(httpx.ReadError):
+        next_attempt(publisher(setup))
+    assert next_attempt(publisher(setup)) == Outcome.PENDING
+    assert next_attempt(publisher(setup)) == Outcome.PENDING
+    fake.on("GET", list_path, listing)
+    expected = Outcome.ALREADY_PUBLISHED if kind == "review" else None
+    assert next_attempt(publisher(setup)) == expected
+    assert len(fake.calls("POST", post_path)) == 1
+
+
+def test_pending_can_retry_only_after_its_window_expires(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    clock = Clock()
+    fake.on("POST", REVIEWS, 503)
+    with pytest.raises(GitHubError):
+        publisher(setup, clock=clock).publish_review(
+            head, result(finding()), secrets=()
+        )
+    clock.advance(600)
+    pub = publisher(setup, clock=clock)
+    assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.PENDING
+    assert len(fake.calls("POST", REVIEWS)) == 1
+    fake.on(
+        "POST",
+        REVIEWS,
+        lambda request: remote.create(
+            request,
+            remote.reviews[1],
+            REVIEWS,
+            {"user": BOT, "state": "COMMENTED"},
+        ),
+    )
+    clock.advance(1)
+    assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.PUBLISHED
+    assert len(fake.calls("POST", REVIEWS)) == 2
+    assert len(remote.reviews[1]) == 1
+
+
+def test_two_prs_on_one_commit_have_separate_check_runs(setup):
+    cfg, app, remote = setup
+    remote.add_pr(2)
+    cfg = replace(cfg, repos=(replace(cfg.repos[0], live_prs=(1, 2)),), mode="live")
+    pub = Publisher(cfg, app, State(cfg.db_path))
+    for pr in (1, 2):
+        pub.start(PullHead.from_api("site", pr_data(pr)), pr)
+    assert [item["external_id"] for item in remote.checks] == [
+        f"site#1@{SHA}",
+        f"site#2@{SHA}",
+    ]
+
+
+def test_does_not_reconcile_objects_with_wrong_identity_or_marker(setup):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    started = {"body": f"<!-- columba:started head={SHA} -->", "id": 1, "user": BOT}
+    remote.comments[1].extend(
+        [
+            {**started, "user": {"type": "User", "login": "columba[bot]"}},
+            {**started, "user": {"type": "Bot", "login": "other[bot]"}},
+            {**started, "body": started["body"] + "\n"},
+        ]
+    )
+    check = {"name": "Columba review", "external_id": f"site#1@{SHA}", "id": 2}
+    remote.checks.extend(
+        [
+            {**check, "app": {"id": 9}},
+            {**check, "name": "Other review", "app": {"id": 42}},
+        ]
+    )
+    review = {
+        "body": f"<!-- columba:head={SHA} -->",
+        "id": 3,
+        "user": BOT,
+        "commit_id": SHA,
+        "state": "COMMENTED",
+    }
+    remote.reviews[1].extend(
+        [
+            {**review, "state": "CHANGES_REQUESTED"},
+            {**review, "commit_id": BASE},
+            {**review, "user": {"type": "Bot", "login": "other[bot]"}},
+        ]
+    )
+
+    pub = publisher(setup)
+    pub.start(head, 1)
+    assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.PUBLISHED
+    assert len(remote.comments[1]) == 4
+    assert len(remote.checks) == 3
+    assert len(remote.reviews[1]) == 4
+
+
+def test_invalid_results_and_http_errors_keep_values_out_of_logs(setup, fake, caplog):
+    head = PullHead.from_api("site", pr_data())
+    sentinel = "PRIVATE-FINDINGS-SENTINEL"
+    pub = publisher(setup)
+
+    invalid = result(finding(level=sentinel))
+    assert pub.publish_review(head, invalid, secrets=()) == Outcome.INVALID
+    assert (
+        pub.publish_review(head, result(finding(), head_sha=BASE), secrets=())
+        == Outcome.INVALID
+    )
+    assert not publication_requests(fake)
+    fake.on(
+        "POST",
+        REVIEWS,
+        lambda request: httpx.Response(
+            500, json={"message": "PRIVATE-GITHUB-SENTINEL"}
+        ),
+    )
+    with pytest.raises(GitHubError, match="PRIVATE-GITHUB-SENTINEL"):
+        pub.publish_review(head, result(finding(why=sentinel)), secrets=())
+    assert "PRIVATE-FINDINGS-SENTINEL" not in caplog.text
+    assert "PRIVATE-GITHUB-SENTINEL" not in caplog.text
+
+
+def test_rate_limit_retry_rechecks_the_target_before_sending_again(setup, fake):
+    cfg, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+
+    def limited(request):
+        fake.on("GET", PR, pr_data(base="c" * 40))
+        return httpx.Response(429, headers={"retry-after": "1"})
+
+    fake.on("POST", REVIEWS, limited)
+    assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.SUPERSEDED
+    assert len(fake.calls("POST", REVIEWS)) == 1
+    assert "The base branch moved" in remote.comments[1][0]["body"]
+    state = State(cfg.db_path)
+    with closing(state.db):
+        assert state.get_post("site", 1, SHA, "review")["state"] == "pending"
+
+
+@pytest.fixture
+def publish_test(setup, fake, monkeypatch):
+    from columba import cli
+
+    cfg, app, _ = setup
+    fake.on("GET", "/orgs/acme/teams/staff/members", [{"login": "person"}])
+    monkeypatch.setattr(cli, "new_http_client", fake.http)
+    monkeypatch.setattr(
+        cli.GitHubApp, "from_config", classmethod(lambda cls, cfg, http: app)
+    )
+
+    def run(source, *, mode="live", steps=None):
+        monkeypatch.setattr(
+            cli.config_mod, "load", lambda path: replace(cfg, mode=mode)
+        )
+        args = ["publish-test", "--pr", "1", "--findings", str(source)]
+        if steps:
+            args.extend(["--steps", steps])
+        return cli.main(args)
+
+    return run
+
+
+def test_cli_sample_dry_run_runs_steps_and_writes_body_only(setup, fake, publish_test):
+    cfg, _, _ = setup
+    fake.on(
+        "GET",
+        FILES,
+        [
+            {
+                "filename": "website_compassion/controllers/checkout.py",
+                "patch": "@@ -42 +42 @@\n-old\n+new",
+            }
+        ],
+    )
+    assert publish_test("sample", mode="dry-run", steps="Indexing,Linting") == 0
+    assert not publication_requests(fake)
+    directory = cfg.state_dir / "dry-run" / "site" / "1" / SHA
+    payload = json.loads((directory / "review.json").read_text())
+    assert payload["commit_id"] == SHA
+    assert not payload.get("comments")
+    assert "Waiting in the queue" not in (directory / "started.md").read_text()
+    history = [
+        json.loads(line)
+        for line in (directory / "check.jsonl").read_text().splitlines()
+    ]
+    assert [item["output"]["title"] for item in history] == [
+        "Queued",
+        "Indexing",
+        "Changes requested",
+    ]
+
+
+def test_cli_sample_live_run_is_idempotent(setup, fake, publish_test):
+    _, _, remote = setup
+    assert publish_test("sample") == 0
+    assert len(fake.calls("POST", STARTED)) == 1
+    assert len(fake.calls("POST", CHECKS)) == 1
+    assert len(fake.calls("POST", REVIEWS)) == 1
+    assert remote.checks[0]["status"] == "completed"
+    assert remote.checks[0]["conclusion"] == "failure"
+    assert URL in remote.comments[1][0]["body"]
+    before = publication_bodies(fake)
+    assert publish_test("sample", steps="Different step") == 0
+    assert publication_bodies(fake) == before
+
+
+def test_installed_wheel_publish_test_can_load_the_sample(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    wheels = tmp_path / "wheels"
+    target = tmp_path / "installed"
+    subprocess.run(
+        ["uv", "build", "--offline", "--wheel", "--out-dir", str(wheels)],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    (wheel,) = wheels.glob("columba-*.whl")
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--offline",
+            "--no-deps",
+            "--target",
+            str(target),
+            str(wheel),
+        ],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    script = """
+import runpy
+import sys
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+from columba import cli, config
+from columba.controller.github import GitHub
+from tests.conftest import BASE_CONFIG, FakeGitHub
+from tests.test_publisher import Remote, publication_requests
+
+target = Path(sys.argv[1])
+assert Path(cli.__file__).is_relative_to(target)
+fake = FakeGitHub()
+Remote(fake)
+fake.on("GET", "/orgs/acme/teams/staff/members", [{"login": "person"}])
+cfg = config.parse(BASE_CONFIG, secrets_dir=str(Path.cwd() / "synthetic-secrets"))
+cli.config_mod.load = lambda path: replace(cfg, state_dir=Path.cwd() / "state")
+cli.new_http_client = fake.http
+cli.GitHubApp.from_config = lambda cfg, http: SimpleNamespace(
+    client=lambda role, **kwargs: GitHub(http, lambda: "synthetic")
+)
+entrypoint = target / "bin" / "columba"
+sys.argv = [str(entrypoint), "publish-test", "--pr", "1", "--findings", "sample"]
+try:
+    runpy.run_path(str(entrypoint), run_name="__main__")
+except SystemExit as exit:
+    assert exit.code == 0, exit.code
+assert len(list((Path.cwd() / "state").rglob("review.json"))) == 1
+assert not publication_requests(fake)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(target)],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (target, repo)))},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("state", "status", "code", "comment", "title"),
+    [
+        (SHA, "reviewed", 0, "no blocking issues", "No blocking issues"),
+        (
+            SHA,
+            "partial",
+            0,
+            "no verdict: coverage incomplete",
+            "No verdict: coverage incomplete",
+        ),
+        (BASE, "reviewed", 1, "could not finish", "No verdict: invalid result"),
+    ],
+)
+def test_cli_file_is_local_even_on_live_allowlist(
+    setup, fake, tmp_path, publish_test, state, status, code, comment, title
+):
+    cfg, _, _ = setup
+    data = tmp_path / "input.json"
+    data.write_text(json.dumps(result(head_sha=state, status=status)))
+    assert publish_test(data) == code
+    assert not publication_requests(fake)
+    directory = cfg.state_dir / "dry-run" / "site" / "1" / SHA
+    assert comment in (directory / "started.md").read_text()
+    check = json.loads((directory / "check.jsonl").read_text().splitlines()[-1])
+    assert check["output"]["title"] == title
+    assert (directory / "review.json").is_file() == (code == 0)
+
+
+@pytest.mark.parametrize(
+    ("pr", "roster", "reason"),
+    [
+        (pr_data(draft=True), [{"login": "person"}], "draft"),
+        (pr_data(state="closed"), [{"login": "person"}], "PR is closed"),
+        (pr_data(), [], "Roster is empty"),
+        (pr_data(), 404, "Cannot read the roster"),
+        (pr_data(), [{"login": "another"}], "not in the roster"),
+    ],
+)
+def test_cli_refuses_before_writing(
+    setup, fake, publish_test, capsys, pr, roster, reason
+):
+    cfg, _, _ = setup
+    fake.on("GET", PR, pr)
+    fake.on("GET", "/orgs/acme/teams/staff/members", roster)
+    assert publish_test("sample") == 2
+    assert reason in capsys.readouterr().out
+    assert not cfg.state_dir.exists()
+    assert not publication_requests(fake)
+
+
+def test_cli_refuses_if_roster_read_disconnects(setup, fake, publish_test, capsys):
+    cfg, _, _ = setup
+
+    def disconnect(request):
+        raise httpx.ReadError("transport sentinel", request=request)
+
+    fake.on("GET", "/orgs/acme/teams/staff/members", disconnect)
+    assert publish_test("sample") == 2
+    assert "Cannot read the roster" in capsys.readouterr().out
+    assert not cfg.state_dir.exists()
+    assert not publication_requests(fake)
+
+
+@pytest.mark.parametrize(
+    ("changed", "check_title", "comment"),
+    [
+        ({"state": "closed"}, "No verdict: PR closed", "Columba is reviewing"),
+        ({"sha": "c" * 40}, "No verdict: superseded", "A newer commit"),
+        ({"base": "c" * 40}, "No verdict: superseded", "The base branch moved"),
+    ],
+)
+def test_cli_finishes_when_the_pr_changes(
+    setup, fake, publish_test, changed, check_title, comment
+):
+    _, _, remote = setup
+    initial = iter([pr_data(), pr_data(**changed)])
+    fake.on("GET", PR, lambda request: next(initial))
+    assert publish_test("sample") == 0
+    assert not fake.calls("POST", REVIEWS)
+    assert remote.checks[0]["output"]["title"] == check_title
+    assert remote.checks[0]["conclusion"] == "neutral"
+    assert comment in remote.comments[1][0]["body"]
+
+
+@pytest.mark.parametrize(
+    ("changed", "reason", "comment"),
+    [
+        ({"state": "closed"}, Reason.PR_CLOSED, "Columba is reviewing"),
+        ({"sha": "c" * 40}, Reason.SUPERSEDED, "A newer commit"),
+        ({"base": "c" * 40}, Reason.SUPERSEDED, "The base branch moved"),
+    ],
+)
+@pytest.mark.parametrize("lookup_fails", [False, True])
+def test_cli_confirms_neutral_if_target_changes_before_first_review_post(
+    setup, fake, publish_test, changed, reason, comment, lookup_fails
+):
+    cfg, _, remote = setup
+
+    def move_target_on_final_listing(request):
+        if fake.calls("GET", FILES):
+            fake.on("GET", PR, pr_data(**changed))
+            if lookup_fails:
+                check_path = f"{CHECKS}/{remote.checks[0]['id']}"
+                fake.on("GET", check_path, 503)
+        return []
+
+    fake.on("GET", REVIEWS, move_target_on_final_listing)
+    code = publish_test("sample")
+    assert not fake.calls("POST", REVIEWS)
+    assert code == (3 if lookup_fails else 0)
+    check = remote.checks[0]
+    assert check["status"] == ("queued" if lookup_fails else "completed")
+    state = State(cfg.db_path)
+    with closing(state.db):
+        assert state.get_post("site", 1, SHA, "review") is None
+    assert remote.comments[1][0]["body"].startswith(comment)
+    if lookup_fails:
+        fake.on("GET", f"{CHECKS}/{check['id']}", check)
+        head = PullHead.from_api("site", pr_data())
+        assert publisher(setup).finalize(head, None, reason) is None
+    assert check["status"] == "completed"
+    assert check["conclusion"] == "neutral"
+    assert check["output"]["title"] == f"No verdict: {reason}"
+
+
+def test_cli_does_not_echo_github_error_or_finalize_pending_review(
+    setup, fake, publish_test, caplog, capsys
+):
+    _, _, remote = setup
+    fake.on(
+        "POST",
+        REVIEWS,
+        lambda request: httpx.Response(
+            500, json={"message": "REMOTE-PRIVATE-SENTINEL"}
+        ),
+    )
+    assert publish_test("sample") == 1
+    assert "REMOTE-PRIVATE-SENTINEL" not in caplog.text
+    assert "REMOTE-PRIVATE-SENTINEL" not in capsys.readouterr().out
+    before = publication_bodies(fake)
+    assert publish_test("sample", steps="Retry step") == 3
+    assert publication_bodies(fake) == before
+    assert remote.checks[0]["status"] == "queued"
+    assert remote.comments[1][0]["body"].startswith("Columba is reviewing")
+
+
+def test_pending_window_starts_again_at_a_lost_rate_limit_retry(setup, fake, rsa_key):
+    cfg, _, remote = setup
+    clock = Clock()
+    setup = (cfg, make_app(cfg, fake, rsa_key, clock), remote)
+    head = PullHead.from_api("site", pr_data())
+    attempts = []
+
+    def create(request):
+        attempts.append(clock.now)
+        if len(attempts) == 1:
+            return httpx.Response(429, headers={"retry-after": "660"})
+        item = remote.create(
+            request,
+            remote.reviews[1],
+            REVIEWS,
+            {"user": BOT, "state": "COMMENTED", "html_url": URL},
+        )
+        if len(attempts) == 2:
+            fake.on("GET", REVIEWS, [])
+            raise httpx.ReadError("lost after commit", request=request)
+        return item
+
+    fake.on("POST", REVIEWS, create)
+    with pytest.raises(httpx.ReadError):
+        publisher(setup, clock=clock).publish_review(
+            head, result(finding()), secrets=()
+        )
+    assert attempts == [0, 660]
+
+    restarted = publisher(setup, clock=clock)
+    assert (
+        restarted.publish_review(head, result(finding()), secrets=()) == Outcome.PENDING
+    )
+    assert len(fake.calls("POST", REVIEWS)) == 2
+    assert len(remote.reviews[1]) == 1
+
+
+@pytest.mark.parametrize("lost_response", [False, True])
+def test_guard_hit_cannot_replace_published_or_unresolved_evidence(
+    setup, fake, lost_response
+):
+    cfg, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    original = result(finding(why="Original archive"))
+
+    if lost_response:
+        create = fake.routes["POST", REVIEWS]
+
+        def disconnect_before_listing(request):
+            create(request)
+            fake.on("GET", REVIEWS, [])
+            raise httpx.ReadError("lost after commit", request=request)
+
+        fake.on("POST", REVIEWS, disconnect_before_listing)
+        with pytest.raises(httpx.ReadError):
+            pub.publish_review(head, original, secrets=())
+    else:
+        assert pub.publish_review(head, original, secrets=()) == Outcome.PUBLISHED
+
+    before = publication_bodies(fake)
+    new = result(finding(why="second@private.test"))
+    expected = Outcome.PENDING if lost_response else Outcome.ALREADY_PUBLISHED
+    assert publisher(setup).publish_review(head, new, secrets=()) == expected
+    assert publication_bodies(fake) == before
+    assert remote.checks[0]["status"] == "queued"
+    archive = cfg.state_dir / "findings" / "site" / "1" / SHA
+    assert json.loads((archive / "findings.json").read_text()) == original
+    assert json.loads((archive / "held" / "findings.json").read_text()) == new
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"user": {"login": "columba[bot]", "type": "User"}},
+        {"user": {"login": "another[bot]", "type": "Bot"}},
+        {"body": "different marker"},
+        {"state": "APPROVED"},
+        {"commit_id": BASE},
+        None,
+    ],
+)
+def test_cached_review_is_verified_by_id_when_listing_does_not_match(
+    setup, fake, changed
+):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    data = result(finding())
+    assert publisher(setup).publish_review(head, data, secrets=()) == Outcome.PUBLISHED
+    review = remote.reviews[1][0]
+    direct = f"{REVIEWS}/{review['id']}"
+    if changed is None:
+        fake.on("GET", REVIEWS, [])
+        expected = Outcome.ALREADY_PUBLISHED
+    else:
+        review.update(changed)
+        expected = Outcome.PENDING
+
+    assert publisher(setup).publish_review(head, data, secrets=()) == expected
+    assert len(fake.calls("POST", REVIEWS)) == 1
+    assert len(fake.calls("GET", direct)) == 1
+
+
+def test_restarted_publisher_updates_known_check_missing_from_listing(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    publisher(setup).start(head, 1)
+    check = remote.checks[0]
+    path = f"{CHECKS}/{check['id']}"
+    fake.on("GET", CHECK_LIST, {"check_runs": []})
+
+    publisher(setup).progress(head, "Resumed", secrets=(), diff_text="")
+
+    assert fake.calls("GET", path)
+    assert check["status"] == "in_progress"
+    assert check["output"]["title"] == "Resumed"
+    assert len(fake.calls("POST", CHECKS)) == 1
+
+
+def test_confirmed_check_completion_survives_stale_github_reads(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    original = publisher(setup)
+    original.start(head, 1)
+    check = remote.checks[0]
+    path = f"{CHECKS}/{check['id']}"
+    stale = check.copy()
+    original.finish(head, Verdict.NO_BLOCKING_ISSUES, None)
+    fake.on("GET", CHECK_LIST, {"check_runs": [stale]})
+    fake.on("GET", path, stale)
+    before = publication_bodies(fake)
+
+    restarted = publisher(setup)
+    restarted.progress(head, "Late step", secrets=(), diff_text="")
+    restarted.set_queue_position(head, 2)
+    restarted.finish(head, None, Reason.PR_CLOSED)
+
+    assert publication_bodies(fake) == before
+    assert check["status"] == "completed"
+    assert check["conclusion"] == "success"
+
+
+def test_unconfirmed_check_finish_retries_its_original_payload(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    original = publisher(setup)
+    original.start(head, 1)
+    check = remote.checks[0]
+    path = f"{CHECKS}/{check['id']}"
+    update = fake.routes["PATCH", path]
+    fake.on("PATCH", path, check.copy())
+
+    original.finish(head, Verdict.CHANGES_REQUESTED, None)
+    assert check["status"] == "queued"
+    fake.on("PATCH", path, update)
+
+    restarted = publisher(setup)
+    restarted.progress(head, "Late step", secrets=(), diff_text="")
+    assert check["status"] == "completed"
+    assert check["conclusion"] == "failure"
+    assert [
+        json.loads(request.content)["status"] for request in fake.calls("PATCH", path)
+    ] == ["completed", "completed"]
+
+
+def test_publishers_share_progress_deadline_and_keep_only_latest_step(setup, fake):
+    _, _, remote = setup
+    clock = Clock()
+    first = publisher(setup, clock=clock)
+    second = publisher(setup, clock=clock)
+    head = PullHead.from_api("site", pr_data())
+    first.start(head, 1)
+    path = f"{CHECKS}/{remote.checks[0]['id']}"
+    first.progress(head, "First", secrets=(), diff_text="")
+    clock.advance(2)
+    second.progress(head, "Intermediate", secrets=(), diff_text="")
+    clock.advance(1)
+    first.progress(head, "Latest", secrets=(), diff_text="")
+
+    assert len(fake.calls("PATCH", path)) == 1
+    clock.advance(7)
+    assert [
+        json.loads(req.content)["output"]["title"] for req in fake.calls("PATCH", path)
+    ] == ["First", "Latest"]
+
+
+def test_independent_apps_share_one_second_publication_deadline(setup, fake, rsa_key):
+    cfg, _, remote = setup
+    clock = Clock()
+    first_app = make_app(cfg, fake, rsa_key, clock)
+    second_app = make_app(cfg, fake, rsa_key, clock)
+    head = PullHead.from_api("site", pr_data())
+    first = publisher((cfg, first_app, remote), clock=clock)
+    second = publisher((cfg, second_app, remote), clock=clock)
+    first.start(head, 1)
+    path = f"/repos/acme/site/issues/comments/{remote.comments[1][0]['id']}"
+    update = fake.routes["PATCH", path]
+    seen = []
+
+    def record(request):
+        seen.append(clock.now)
+        return update(request)
+
+    fake.on("PATCH", path, record)
+    first.set_status(head, Status.RUNNING)
+    second.set_status(head, Status.WAITING_FUNDS)
+
+    assert len(seen) == 2
+    assert seen[1] - seen[0] >= 1
+
+
+def test_cli_resumes_unconfirmed_check_completion_before_marking_done(
+    setup, fake, publish_test
+):
+    _, _, remote = setup
+    create = fake.routes["POST", REVIEWS]
+
+    def review_then_check_disconnect(request):
+        item = create(request)
+        check = remote.checks[0]
+        path = f"{CHECKS}/{check['id']}"
+        direct = fake.routes["GET", path]
+
+        def disconnect_once(request):
+            fake.on("GET", path, direct)
+            return httpx.Response(503)
+
+        fake.on("GET", path, disconnect_once)
+        return item
+
+    fake.on("POST", REVIEWS, review_then_check_disconnect)
+    assert publish_test("sample") == 3
+    assert remote.checks[0]["status"] == "queued"
+    assert remote.comments[1][0]["body"].startswith("Columba is reviewing")
+    assert publish_test("sample", steps="Retry step") == 0
+    assert remote.checks[0]["status"] == "completed"
+    assert remote.checks[0]["conclusion"] == "failure"
+    assert remote.comments[1][0]["body"].startswith("Columba finished reviewing")
+    assert len(fake.calls("POST", REVIEWS)) == 1
+
+
+@pytest.mark.parametrize(
+    ("change", "expected", "prefix"),
+    [
+        ({"state": "closed"}, Outcome.CLOSED, "Columba started"),
+        ({"sha": "c" * 40}, Outcome.SUPERSEDED, "A newer commit"),
+        ({"base": "c" * 40}, Outcome.SUPERSEDED, "The base branch moved"),
+    ],
+)
+def test_pending_review_rechecks_target_and_keeps_its_reservation(
+    setup, fake, change, expected, prefix
+):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    data = result(finding())
+    fake.on("POST", REVIEWS, 503)
+    with pytest.raises(GitHubError):
+        pub.publish_review(head, data, secrets=())
+
+    fake.on("GET", PR, pr_data(**change))
+    assert publisher(setup).publish_review(head, data, secrets=()) == expected
+    assert remote.comments[1][0]["body"].startswith(prefix)
+    fake.on("GET", PR, pr_data())
+    assert publisher(setup).publish_review(head, data, secrets=()) == Outcome.PENDING
+    assert len(fake.calls("POST", REVIEWS)) == 1
+
+
+def test_closed_target_is_recognized_when_review_listing_fails(setup, fake):
+    head = PullHead.from_api("site", pr_data())
+    fake.on("GET", PR, pr_data(state="closed"))
+    fake.on("GET", REVIEWS, 503)
+
+    assert (
+        publisher(setup).publish_review(head, result(finding()), secrets=())
+        == Outcome.CLOSED
+    )
+    assert not fake.calls("GET", REVIEWS)
+    assert not fake.calls("POST", REVIEWS)
+
+
+def test_review_preflight_recognizes_closed_target_on_listing_error(setup, fake):
+    head = PullHead.from_api("site", pr_data())
+    fake.on("GET", PR, pr_data(state="closed"))
+    fake.on("GET", REVIEWS, 503)
+
+    assert publisher(setup).review_status(head) == Outcome.CLOSED
+    assert not publication_requests(fake)
+
+
+def test_blocked_finish_reports_the_changed_target_and_keeps_the_review_pending(
+    setup, fake
+):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    fake.on("POST", REVIEWS, 503)
+    with pytest.raises(GitHubError):
+        pub.publish_review(head, result(finding()), secrets=())
+    fake.on("GET", PR, pr_data(base="c" * 40))
+
+    assert pub.finish(head, None, Reason.SUPERSEDED) == Outcome.SUPERSEDED
+    assert remote.checks[0]["status"] == "queued"
+    assert remote.comments[1][0]["body"].startswith("The base branch moved")
+    fake.on("GET", PR, pr_data())
+    assert pub.review_status(head) == Outcome.PENDING
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["wrong_head", "bad_json", "bad_schema"],
+)
+def test_cli_validates_file_before_existing_dry_review_shortcut(
+    setup, fake, publish_test, tmp_path, invalid
+):
+    cfg, _, _ = setup
+    source = tmp_path / "findings.json"
+    source.write_text(json.dumps(result(finding())), encoding="utf-8")
+    assert publish_test(source) == 0
+    before = {
+        path.relative_to(cfg.state_dir): path.read_bytes()
+        for path in (cfg.state_dir / "dry-run").rglob("*")
+        if path.is_file()
+    }
+    bad = {
+        "wrong_head": json.dumps(result(finding(), head_sha=BASE)),
+        "bad_json": "{",
+        "bad_schema": json.dumps(result(finding(level="unknown"))),
+    }
+    source.write_text(bad[invalid], encoding="utf-8")
+
+    assert publish_test(source, steps="Different step") == 1
+    after = {
+        path.relative_to(cfg.state_dir): path.read_bytes()
+        for path in (cfg.state_dir / "dry-run").rglob("*")
+        if path.is_file()
+    }
+    assert after == before
+    assert not publication_requests(fake)
+
+
+@pytest.mark.parametrize("interleave_before", ["start", "set_status", "progress"])
+def test_cli_rechecks_pending_before_overlapping_status_or_progress(
+    setup, fake, publish_test, monkeypatch, interleave_before
+):
+    head = PullHead.from_api("site", pr_data())
+    cfg, app, _ = setup
+    other = Publisher(replace(cfg, mode="live"), app, State(cfg.db_path))
+    original = getattr(Publisher, interleave_before)
+    snapshots = []
+
+    def interleave(self, *args, **kwargs):
+        fake.on("POST", REVIEWS, 503)
+        with pytest.raises(GitHubError):
+            other.publish_review(head, result(finding()), secrets=())
+        snapshots.append(publication_bodies(fake))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Publisher, interleave_before, interleave)
+    assert publish_test("sample", steps="First step") == 3
+    assert len(snapshots) == 1
+    assert publication_bodies(fake) == snapshots[0]
+
+
+def test_progress_retries_latest_step_after_transient_check_read(setup, fake):
+    _, _, remote = setup
+    clock = Clock()
+    pub = publisher(setup, clock=clock)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+    check = remote.checks[0]
+    path = f"{CHECKS}/{check['id']}"
+    direct = fake.routes["GET", path]
+
+    def fail_once(request):
+        fake.on("GET", path, direct)
+        return httpx.Response(503)
+
+    fake.on("GET", path, fail_once)
+    pub.progress(head, "Indexing", secrets=(), diff_text="")
+    assert check["status"] == "queued"
+    assert not fake.calls("PATCH", path)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(clock.advance, 30).result()
+    assert check["status"] == "in_progress"
+    assert check["output"]["title"] == "Indexing"
+    assert len(fake.calls("PATCH", path)) == 1
+
+
+def test_cli_edits_verified_comment_even_when_listing_omits_it(
+    setup, fake, publish_test
+):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    publisher(setup).start(head, 1)
+    comment = remote.comments[1][0]
+    path = f"/repos/acme/site/issues/comments/{comment['id']}"
+    fake.on("GET", STARTED, [])
+
+    assert publish_test("sample") == 0
+    assert fake.calls("GET", path)
+    assert remote.checks[0]["status"] == "completed"
+    assert comment["body"].startswith("Columba finished reviewing")
+    assert len(fake.calls("POST", STARTED)) == 1
+    before = publication_bodies(fake)
+    fake.on("GET", STARTED, remote.comments[1])
+    assert publish_test("sample") == 0
+    assert publication_bodies(fake) == before
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_cli_resumes_unconfirmed_final_comment_edit_without_reposting(
+    setup, fake, publish_test, committed
+):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    publisher(setup).start(head, 1)
+    comment = remote.comments[1][0]
+    path = f"/repos/acme/site/issues/comments/{comment['id']}"
+    edit = fake.routes["PATCH", path]
+
+    def lose_final_edit(request):
+        if json.loads(request.content)["body"].startswith("Columba finished"):
+            fake.on("PATCH", path, edit)
+            if committed:
+                edit(request)
+            raise httpx.ReadError("lost final edit response", request=request)
+        return edit(request)
+
+    fake.on("PATCH", path, lose_final_edit)
+    assert publish_test("sample") == 3
+    assert remote.checks[0]["status"] == "completed"
+    assert publish_test("sample") == 0
+    assert comment["body"].startswith("Columba finished reviewing")
+    assert len(fake.calls("POST", REVIEWS)) == 1
+    assert len(fake.calls("PATCH", path)) == (2 if committed else 3)
+
+
+def test_confirmed_final_comment_survives_stale_direct_read(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    comment = remote.comments[1][0]
+    stale = comment.copy()
+    assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.PUBLISHED
+    assert (
+        pub.finalize(
+            head,
+            Verdict.CHANGES_REQUESTED,
+            None,
+            status=Status.DONE,
+            review_url=pub.review_url(head),
+        )
+        is None
+    )
+
+    path = f"/repos/acme/site/issues/comments/{comment['id']}"
+    fake.on("GET", path, stale)
+    before = publication_bodies(fake)
+    publisher(setup).set_status(head, Status.RUNNING)
+    assert publication_bodies(fake) == before
+    assert comment["body"].startswith("Columba finished reviewing")
+
+
+def test_timed_progress_rechecks_pending_review_before_sending(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    clock = Clock()
+    pub = publisher(setup, clock=clock)
+    pub.start(head, 1)
+    pub.progress(head, "First step", secrets=(), diff_text="")
+    clock.advance(2)
+    pub.progress(head, "Queued step", secrets=(), diff_text="")
+    fake.on("POST", REVIEWS, 503)
+    with pytest.raises(GitHubError):
+        publisher(setup, clock=clock).publish_review(
+            head, result(finding()), secrets=()
+        )
+
+    before = publication_bodies(fake)
+    clock.advance(10)
+    assert publication_bodies(fake) == before
+    assert remote.checks[0]["output"]["title"] == "First step"
