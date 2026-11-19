@@ -7,7 +7,16 @@ import subprocess
 import pytest
 
 from columba.controller.diff import Diff
-from columba.controller.render import Reason, Verdict, render_review, verdict
+from columba.controller.render import (
+    PauseReason,
+    Reason,
+    Status,
+    Verdict,
+    render_review,
+    started_body,
+    started_is_final,
+    verdict,
+)
 
 SHA = "a" * 40
 
@@ -174,3 +183,52 @@ def test_coverage_table_keeps_all_cell_text_after_gfm_parsing():
     ).stdout
     assert "<td>Area <code>left|right</code> name</td>" in html
     assert "compare <code>old|new</code> then run checks</td>" in html
+
+
+# --- story 1.5: paused ---------------------------------------------------------
+
+
+def test_paused_says_why_the_runaway_guard_stopped_the_review():
+    marker = f"<!-- columba:started head={SHA} -->"
+    runaway = started_body(
+        SHA, Status.PAUSED, gate_ratio=0.2, pause=PauseReason.RUNAWAY, runaway_factor=3
+    )
+    assert runaway == (
+        "Columba paused its review of `aaaaaaa`: its next model call could have "
+        "taken it past 3× its estimate. The work so far is kept.\n\n" + marker
+    )
+    funds = started_body(SHA, Status.PAUSED, gate_ratio=0.2, pause="funds")
+    assert funds == (
+        "Columba paused its review of `aaaaaaa`: its next model call could have "
+        "gone past the room left in this month's budget. The work so far is kept."
+        "\n\n" + marker
+    )
+    assert "past 2.5× its" in started_body(
+        SHA, "paused", gate_ratio=0.2, pause="runaway", runaway_factor=2.5
+    )
+    assert not started_is_final(runaway)
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {},
+        {"pause": "agent output"},
+        {"pause": PauseReason.RUNAWAY},
+        {"pause": PauseReason.RUNAWAY, "runaway_factor": 0.5},
+        {"pause": PauseReason.RUNAWAY, "runaway_factor": True},
+        {"pause": PauseReason.RUNAWAY, "runaway_factor": float("nan")},
+        {"pause": PauseReason.RUNAWAY, "runaway_factor": float("inf")},
+    ],
+)
+def test_paused_needs_a_known_reason_and_factor(details):
+    with pytest.raises(ValueError):
+        started_body(SHA, Status.PAUSED, gate_ratio=0.2, **details)
+
+
+def test_paused_accepts_every_factor_the_config_accepts():
+    """Gate r1: the config allows any finite factor >= 1; 1000 was refused."""
+    body = started_body(
+        SHA, Status.PAUSED, gate_ratio=0.2, pause="runaway", runaway_factor=1000
+    )
+    assert "past 1000× its estimate" in body

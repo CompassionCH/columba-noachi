@@ -20,9 +20,11 @@ import math
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from typing import Any
 
 from columba.config import LongContextPrice, ModelPrice, PricesConfig
@@ -58,7 +60,72 @@ def _hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def usd(value: Decimal | float | int) -> Decimal:
+    """A money value as Decimal: a float from SQLite or the config through its
+    shortest repr. Money is computed, summed and compared this way, never as
+    floats (story 1.5)."""
+    return value if isinstance(value, Decimal) else Decimal(str(value))
+
+
+MICRO = Decimal("0.000001")
+PER_MILLION = Decimal(1_000_000)
+PER_THOUSAND = Decimal(1000)
+
+
+def _real(amount: Decimal | float, rounding: str) -> float:
+    """The SQLite boundary: money is stored as REAL in micro-dollars (the
+    contract's float(round(d, 6))), so it reads back exactly."""
+    return float(usd(amount).quantize(MICRO, rounding=rounding))
+
+
+def held_usd(db: Any, review_id: str, *, exclude_call_id: int | None = None):
+    """What a review's calls hold, exactly: settled and incomplete cost plus
+    the reservations of calls in flight, summed one by one as Decimal."""
+    rows = db.execute(
+        "SELECT state, cost_usd, reserved_usd FROM calls"
+        " WHERE review_id = ? AND id IS NOT ?",
+        (review_id, exclude_call_id),
+    )
+    return sum(
+        (
+            usd(reserved if state == "pending" else cost)
+            for state, cost, reserved in rows
+        ),
+        Decimal(0),
+    )
+
+
+def _latch_if_over(db: Any, review_id: str, when: str) -> bool:
+    """Stamp the review's runaway latch if its calls hold more than its
+    token's budget. Runs inside the caller's transaction."""
+    row = db.execute(
+        "SELECT budget_usd FROM proxy_tokens"
+        " WHERE review_id = ? AND exhausted_at IS NULL",
+        (review_id,),
+    ).fetchone()
+    if row is None or held_usd(db, review_id) <= usd(row[0]):
+        return False
+    db.execute(
+        "UPDATE proxy_tokens SET exhausted_at = ?"
+        " WHERE review_id = ? AND exhausted_at IS NULL",
+        (when, review_id),
+    )
+    log.warning("review=%s went past its budget: latched", review_id)
+    return True
+
+
 # --- tokens ------------------------------------------------------------------
+
+
+@contextmanager
+def _writing(db: Any) -> Iterator[None]:
+    """Write inside the caller's transaction when one is open (the caller
+    commits: a claim's issuance or a recovery's takeover), else in our own."""
+    if db.in_transaction:
+        yield
+    else:
+        with db:
+            yield
 
 
 @dataclass(frozen=True)
@@ -87,7 +154,7 @@ class TokenStore:
             raise ValueError("ttl_seconds must be positive")
         token = secrets.token_urlsafe(32)
         now = self._clock()
-        with self._db:
+        with _writing(self._db):
             self._db.execute(
                 "INSERT OR REPLACE INTO proxy_tokens"
                 " (review_id, token_hash, issued_at, expires_at, revoked_at,"
@@ -103,7 +170,7 @@ class TokenStore:
         return token
 
     def revoke(self, review_id: str) -> None:
-        with self._db:
+        with _writing(self._db):
             self._db.execute(
                 "UPDATE proxy_tokens SET revoked_at = ?"
                 " WHERE review_id = ? AND revoked_at IS NULL",
@@ -131,6 +198,24 @@ class TokenStore:
             "SELECT budget_usd FROM proxy_tokens WHERE review_id = ?", (review_id,)
         ).fetchone()
         return None if row is None else row[0]
+
+    def exhausted(self, review_id: str) -> bool:
+        """Whether the review's runaway latch is set (story 1.5, FR35): it
+        outlives revocation, expiry and a proxy restart."""
+        row = self._db.execute(
+            "SELECT exhausted_at FROM proxy_tokens WHERE review_id = ?", (review_id,)
+        ).fetchone()
+        return row is not None and row[0] is not None
+
+    def mark_exhausted(self, review_id: str) -> bool:
+        """Set the review's runaway latch, once. True if this call set it."""
+        with _writing(self._db):
+            cursor = self._db.execute(
+                "UPDATE proxy_tokens SET exhausted_at = ?"
+                " WHERE review_id = ? AND exhausted_at IS NULL",
+                (_iso_precise(self._clock()), review_id),
+            )
+        return cursor.rowcount == 1
 
 
 # --- usage and prices --------------------------------------------------------
@@ -346,18 +431,18 @@ def _rates(price: ModelPrice, context_tokens: int) -> ModelPrice | LongContextPr
     return price
 
 
-def _token_cost(price: ModelPrice, u: Usage) -> float:
+def _token_cost(price: ModelPrice, u: Usage) -> Decimal:
     r = _rates(price, u.context_tokens)
     return (
-        u.input_tokens * r.input
-        + u.cache_write_5m_tokens * r.cache_write_5m
-        + u.cache_write_1h_tokens * r.cache_write_1h
-        + u.cache_read_tokens * r.cache_read
-        + u.output_tokens * r.output
-    ) / 1_000_000
+        u.input_tokens * usd(r.input)
+        + u.cache_write_5m_tokens * usd(r.cache_write_5m)
+        + u.cache_write_1h_tokens * usd(r.cache_write_1h)
+        + u.cache_read_tokens * usd(r.cache_read)
+        + u.output_tokens * usd(r.output)
+    ) / PER_MILLION
 
 
-def _priced(model: str | None, u: Usage, prices: PricesConfig) -> float:
+def _priced(model: str | None, u: Usage, prices: PricesConfig) -> Decimal:
     price = resolve_price(model, prices)
     if price is not None:
         return _token_cost(price, u)
@@ -371,7 +456,7 @@ def _priced(model: str | None, u: Usage, prices: PricesConfig) -> float:
         else:
             shown = "<malformed>"
         log.warning("unknown model %s: priced as the most expensive one", shown)
-    return max((_token_cost(p, u) for p in prices.models.values()), default=0.0)
+    return max((_token_cost(p, u) for p in prices.models.values()), default=Decimal(0))
 
 
 def _model_of(iteration: dict[str, Any]) -> str | None:
@@ -379,7 +464,7 @@ def _model_of(iteration: dict[str, Any]) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
-def cost_usd(model: str | None, usage: dict[str, Any], prices: PricesConfig) -> float:
+def cost_usd(model: str | None, usage: dict[str, Any], prices: PricesConfig) -> Decimal:
     """USD cost of an API `usage` object answered by `model`.
 
     Iterations are priced each at its own model (the response's when it has
@@ -393,8 +478,8 @@ _TOKEN_FIELDS = tuple(f.name for f in fields(Usage) if f.name != "web_search_req
 
 def measure(
     model: str | None, usage: dict[str, Any], prices: PricesConfig
-) -> tuple[Usage, float, bool]:
-    """Counts to store, cost, and whether a summed count was out of range.
+) -> tuple[Usage, Decimal, bool]:
+    """Counts to store, exact cost, and whether a summed count was out of range.
 
     Each count is summed over the iterations on its own: one out of range is
     dropped (stored and priced as 0) and the others are kept. Raises
@@ -411,8 +496,8 @@ def measure(
     if dropped:
         parts = [(m, replace(p, **dict.fromkeys(dropped, 0))) for m, p in parts]
         totals.update(dict.fromkeys(dropped, 0))
-    cost = sum(_priced(m, p, prices) for m, p in parts)
-    cost += searches * prices.web_search_per_1k / 1000
+    cost = sum((_priced(m, p, prices) for m, p in parts), Decimal(0))
+    cost += searches * usd(prices.web_search_per_1k) / PER_THOUSAND
     return Usage(**totals, web_search_requests=searches), cost, bool(dropped)
 
 
@@ -423,8 +508,8 @@ def worst_case_usd(
     max_tokens: int,
     web_search_uses: int,
     prices: PricesConfig,
-) -> float:
-    """The most a /v1/messages call can cost (design §5).
+) -> Decimal:
+    """The most a /v1/messages call can cost (design §5), exactly.
 
     The body's UTF-8 length bounds its input tokens. Each server-side search
     bills the input again, plus up to SEARCH_RESULT_TOKENS of results; all
@@ -441,12 +526,12 @@ def worst_case_usd(
         rates = [_rates(price, bound + results)]
     else:
         rates = [_rates(p, bound + results) for p in prices.models.values()]
-    write_1h = max(r.cache_write_1h for r in rates)
-    output = max(r.output for r in rates)
+    write_1h = max(usd(r.cache_write_1h) for r in rates)
+    output = max(usd(r.output) for r in rates)
     return (
-        (bound * (1 + uses) + results) * write_1h / 1_000_000
-        + out * output / 1_000_000
-        + uses * prices.web_search_per_1k / 1000
+        (bound * (1 + uses) + results) * write_1h / PER_MILLION
+        + out * output / PER_MILLION
+        + uses * usd(prices.web_search_per_1k) / PER_THOUSAND
     )
 
 
@@ -509,21 +594,32 @@ class Ledger:
             )
         return int(cursor.lastrowid)
 
-    def reserve(self, call_id: int, usd: float) -> None:
+    def reserve(self, call_id: int, amount: Decimal | float) -> None:
+        """Store a call's worst case, rounded up to the micro-dollar."""
         with self._db:
             self._db.execute(
                 "UPDATE calls SET reserved_usd = ? WHERE id = ? AND state = 'pending'",
-                (usd, call_id),
+                (_real(amount, ROUND_CEILING), call_id),
             )
 
-    def committed_usd(self, review_id: str, *, exclude_call_id: int | None = None):
-        """Settled + incomplete cost + reservations of in-flight calls."""
+    def committed_usd(
+        self, review_id: str, *, exclude_call_id: int | None = None
+    ) -> Decimal:
+        """Settled + incomplete cost + reservations of in-flight calls,
+        exactly (Decimal)."""
+        return held_usd(self._db, review_id, exclude_call_id=exclude_call_id)
+
+    def reserved_in_flight(
+        self, review_id: str, *, exclude_call_id: int | None = None
+    ) -> int:
+        """How many of the review's calls are pending with a reservation:
+        forwarded calls whose settlement can free budget."""
         row = self._db.execute(
-            "SELECT COALESCE(SUM(CASE state WHEN 'pending' THEN reserved_usd"
-            " ELSE cost_usd END), 0) FROM calls WHERE review_id = ? AND id IS NOT ?",
+            "SELECT COUNT(*) FROM calls WHERE review_id = ? AND state = 'pending'"
+            " AND reserved_usd > 0 AND id IS NOT ?",
             (review_id, exclude_call_id),
         ).fetchone()
-        return float(row[0])
+        return int(row[0])
 
     def settle(
         self,
@@ -534,17 +630,20 @@ class Ledger:
         model: str | None,
         request_id: str | None,
         usage: Usage,
-        cost_usd: float,
+        cost_usd: Decimal | float,
     ) -> bool:
         """Settle a pending row once. An incomplete call costs at least its
-        reservation. False if the row was already settled. Raises ValueError,
-        touching nothing, on a value the row cannot hold."""
+        reservation. A settlement that leaves the review above its token's
+        budget stamps its runaway latch in the same transaction (story 1.5).
+        False if the row was already settled. Raises ValueError, touching
+        nothing, on a value the row cannot hold."""
         if state not in ("settled", "incomplete"):
             raise ValueError(state)
         counts = [getattr(usage, f.name) for f in fields(usage)]
         if not all(0 <= c <= _SQLITE_MAX for c in counts):
             raise ValueError("usage count out of range")
-        if not math.isfinite(cost_usd) or cost_usd < 0:
+        amount = usd(cost_usd)
+        if not amount.is_finite() or amount < 0:
             raise ValueError("cost must be finite")
         cost = "MAX(reserved_usd, ?)" if state == "incomplete" else "?"
         with self._db:
@@ -566,10 +665,15 @@ class Ledger:
                     usage.cache_read_tokens,
                     usage.output_tokens,
                     usage.web_search_requests,
-                    cost_usd,
+                    _real(amount, ROUND_HALF_UP),
                     call_id,
                 ),
             )
+            if cursor.rowcount == 1:
+                (review_id,) = self._db.execute(
+                    "SELECT review_id FROM calls WHERE id = ?", (call_id,)
+                ).fetchone()
+                _latch_if_over(self._db, review_id, _iso_precise(self._clock()))
         return cursor.rowcount == 1
 
     def discard(self, call_id: int) -> bool:
@@ -594,6 +698,25 @@ class Ledger:
                 (_iso(self._clock()),),
             )
         return cursor.rowcount
+
+    def latch_overruns(self) -> int:
+        """At startup: latch every review whose calls hold more than its
+        token's budget and that is not latched yet. Returns how many."""
+        when = _iso_precise(self._clock())
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            reviews = [
+                row[0]
+                for row in self._db.execute(
+                    "SELECT review_id FROM proxy_tokens WHERE exhausted_at IS NULL"
+                )
+            ]
+            latched = sum(_latch_if_over(self._db, r, when) for r in reviews)
+        except BaseException:
+            self._db.rollback()
+            raise
+        self._db.commit()
+        return latched
 
     def month_totals(self) -> MonthTotals:
         """Spend of the current UTC calendar month, per review."""

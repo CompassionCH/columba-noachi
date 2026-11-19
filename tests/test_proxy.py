@@ -11,8 +11,11 @@ import os
 import signal
 import socket
 import sqlite3
+import time
 import zlib
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +28,13 @@ from multidict import CIMultiDict
 from columba import config
 from columba.controller import proxy
 from columba.controller.github import SecretFileError
-from columba.controller.ledger import Ledger, TokenStore, Usage, worst_case_usd
+from columba.controller.ledger import (
+    Ledger,
+    TokenInfo,
+    TokenStore,
+    Usage,
+    worst_case_usd,
+)
 from columba.controller.state import State
 
 FAKE_KEY = "sk-ant-fake-REALKEY-0123456789abcdef"
@@ -429,27 +438,27 @@ async def test_an_unchanged_body_is_forwarded_byte_for_byte(env):
 
 
 async def test_budget_fits_one_call_but_not_two_concurrent_ones(env):
+    """The second call waits for the first to settle, then fits (story 1.5:
+    a concurrent call never latches the review)."""
     gate = asyncio.Event()
     env.upstream.respond = chunks(stream(), gate=gate)
     body = msg(max_tokens=100_000, stream=True)  # worst case ~1.0 USD
     token = env.token(budget=1.5)
     first = asyncio.create_task(env.post(token, body))
     await until(lambda: len(env.upstream.seen) == 1)
-    second = await env.post(token, body)
-    assert second.status == 403
-    assert await error_of(second) == "permission_error"
-    assert "budget exhausted" in (await second.json())["error"]["message"]
-    gate.set()
-    resp = await first
-    assert resp.status == 200
-    await resp.read()
-    # settled at its real cost, the reservation is free again
-    third = await env.post(token, body)
-    assert third.status == 200
-    await third.read()
+    second = asyncio.create_task(env.post(token, body))
+    await until(lambda: env.proxy.waiting == 1)
+    assert len(env.upstream.seen) == 1 and not second.done()
+    gate.set()  # the first settles at its real, small cost
+    for task in (first, second):
+        resp = await task
+        assert resp.status == 200
+        await resp.read()
     assert len(env.upstream.seen) == 2
     states = [(r["state"], r["http_status"]) for r in env.rows()]
     assert states == [("settled", 200), ("settled", 200)]
+    assert not env.tokens.exhausted("r1")
+    assert env.proxy.waiting == 0
 
 
 async def test_the_reservation_is_the_worst_case(env):
@@ -477,6 +486,359 @@ async def test_an_incomplete_call_keeps_its_reservation(env):
     assert row["cost_usd"] == pytest.approx(row["reserved_usd"])
     assert row["cost_usd"] > 1.0
     assert (await env.post(token, body)).status == 403
+
+
+# --- story 1.5 AC5: the runaway latch ----------------------------------------
+
+SPENDING_LIMIT = "Columba: this review reached its spending limit"
+
+
+async def test_a_refused_first_call_latches_the_review(env):
+    token = env.token(budget=0.5)
+    first = await env.post(token, msg(max_tokens=100_000))  # worst case ~1.0 USD
+    assert first.status == 403
+    assert await error_of(first) == "permission_error"
+    assert (await first.json())["error"]["message"] == SPENDING_LIMIT
+    assert env.tokens.exhausted("r1")
+    smaller = await env.post(token, msg(max_tokens=10))
+    assert smaller.status == 403
+    assert (await smaller.json())["error"]["message"] == SPENDING_LIMIT
+    assert env.upstream.seen == [] and env.rows() == []
+    # count_tokens is free: not a paid call
+    free = await env.post(token, msg(), path="/v1/messages/count_tokens")
+    assert free.status == 200
+    # another review is not affected
+    other = await env.post(env.token("r2", budget=0.5), msg(max_tokens=10))
+    assert other.status == 200
+    await other.read()
+
+
+async def test_a_waiting_call_that_still_does_not_fit_latches(env):
+    gate = asyncio.Event()
+    # the first call's stream is cut: incomplete, it keeps its ~1.0 reservation
+    env.upstream.respond = chunks(stream(stop=False), gate=gate)
+    body = msg(max_tokens=100_000, stream=True)
+    token = env.token(budget=1.5)
+    first = asyncio.create_task(env.post(token, body))
+    await until(lambda: len(env.upstream.seen) == 1)
+    second = asyncio.create_task(env.post(token, body))
+    await until(lambda: env.proxy.waiting == 1)
+    assert not env.tokens.exhausted("r1")
+    gate.set()
+    await (await first).read()
+    # woken by the settlement, not by the 120-second limit
+    refused = await asyncio.wait_for(second, 5)
+    assert refused.status == 403
+    assert (await refused.json())["error"]["message"] == SPENDING_LIMIT
+    assert env.tokens.exhausted("r1")
+    assert len(env.upstream.seen) == 1
+    assert [r["state"] for r in env.rows()] == ["incomplete"]
+
+
+async def test_a_call_waits_at_most_the_limit_then_latches(
+    tmp_path, upstream, aiohttp_server, aiohttp_client
+):
+    env = await start(
+        tmp_path, upstream, aiohttp_server, aiohttp_client, wait_seconds=0.3
+    )
+    assert proxy.WAIT_FOR_SETTLEMENT == 120
+    gate = asyncio.Event()
+    env.upstream.respond = chunks(stream(), gate=gate)
+    body = msg(max_tokens=100_000, stream=True)
+    token = env.token(budget=1.5)
+    first = asyncio.create_task(env.post(token, body))
+    await until(lambda: len(env.upstream.seen) == 1)
+    started = time.monotonic()
+    second = await env.post(token, body)  # nothing settles meanwhile
+    assert time.monotonic() - started >= 0.3
+    assert second.status == 403
+    assert (await second.json())["error"]["message"] == SPENDING_LIMIT
+    assert env.tokens.exhausted("r1")
+    assert env.proxy.waiting == 0
+    gate.set()
+    resp = await first
+    assert resp.status == 200
+    await resp.read()
+    assert len(env.upstream.seen) == 1
+
+
+async def test_a_waiting_call_wakes_when_another_settlement_overruns(env):
+    # the first answer is priced above its reservation: the review latches
+    # while the second waits, and the second is refused at once
+    gate = asyncio.Event()
+
+    async def dearer(request, body):
+        await gate.wait()
+        message = json_message(
+            model="claude-fable-5-2", input_tokens=10_000, output_tokens=2_000
+        )
+        return web.json_response(message)
+
+    env.upstream.respond = dearer
+    token = env.token(budget=0.1)
+    cheap = msg(model="claude-haiku-5-5", max_tokens=1000)
+    first = asyncio.create_task(env.post(token, cheap))
+    await until(lambda: len(env.upstream.seen) == 1)
+    # ~0.0999: fits alone, not beside the first call's ~0.0005 reservation
+    second = asyncio.create_task(env.post(token, msg(max_tokens=9_950)))
+    await until(lambda: env.proxy.waiting == 1)
+    gate.set()
+    await (await first).read()
+    assert (await asyncio.wait_for(second, 5)).status == 403
+    assert env.tokens.exhausted("r1")
+    assert len(env.upstream.seen) == 1
+
+
+async def test_queued_calls_without_a_reservation_are_not_waited_for(env):
+    """A call that does not fit waits only for calls that hold a reservation:
+    one queued behind the review's lock is not one of them."""
+    token = env.token(budget=0.5)
+    ledger = env.ledger
+    queued = ledger.start_call("r1", proxy.MESSAGES)  # row, no reservation
+    started = time.monotonic()
+    resp = await env.post(token, msg(max_tokens=100_000))
+    assert resp.status == 403
+    assert time.monotonic() - started < 5
+    assert env.tokens.exhausted("r1")
+    ledger.discard(queued)
+
+
+def gated_calls(env: Env) -> list[asyncio.Event]:
+    """Each forwarded call streams once its own gate (by arrival) opens."""
+    gates = [asyncio.Event() for _ in range(5)]
+
+    async def respond(request, body):
+        gate = gates[len(env.upstream.seen) - 1]
+        return await chunks(stream(), gate=gate)(request, body)
+
+    env.upstream.respond = respond
+    return gates
+
+
+async def test_each_wait_counts_from_its_own_arrival(
+    tmp_path, upstream, aiohttp_server, aiohttp_client
+):
+    """Gate r1: time spent behind another waiter used to escape the limit
+    (0.6 s became 1 s)."""
+    env = await start(
+        tmp_path, upstream, aiohttp_server, aiohttp_client, wait_seconds=0.6
+    )
+    gates = gated_calls(env)
+    body = msg(max_tokens=100_000, stream=True)  # worst case ~1.0 USD each
+    token = env.token(budget=1.5)
+    a = asyncio.create_task(env.post(token, body))
+    await until(lambda: len(env.upstream.seen) == 1)
+    b = asyncio.create_task(env.post(token, body))
+    c_started = time.monotonic()
+    c = asyncio.create_task(env.post(token, body))
+    await until(lambda: env.proxy.waiting == 2)
+    await asyncio.sleep(0.35)
+    gates[0].set()  # a settles cheaply: b fits; c still does not
+    await (await a).read()
+    await until(lambda: len(env.upstream.seen) == 2)
+    refused = await c
+    assert refused.status == 403
+    assert time.monotonic() - c_started < 0.6 + 0.2
+    assert env.tokens.exhausted("r1")
+    gates[1].set()
+    assert (await b).status == 200
+
+
+async def test_a_token_revoked_while_waiting_is_stale_not_latched(
+    tmp_path, upstream, aiohttp_server, aiohttp_client
+):
+    env = await start(
+        tmp_path, upstream, aiohttp_server, aiohttp_client, wait_seconds=0.3
+    )
+    gates = gated_calls(env)
+    body = msg(max_tokens=100_000, stream=True)
+    token = env.token(budget=1.5)
+    a = asyncio.create_task(env.post(token, body))
+    await until(lambda: len(env.upstream.seen) == 1)
+    b = asyncio.create_task(env.post(token, body))
+    await until(lambda: env.proxy.waiting == 1)
+    env.tokens.revoke("r1")
+    stale = await b
+    assert stale.status == 401
+    assert not env.tokens.exhausted("r1")
+    gates[0].set()
+    await (await a).read()
+
+
+def settled_call(book: Ledger, review_id: str, cost: float) -> int:
+    call = book.start_call(review_id, proxy.MESSAGES)
+    book.settle(
+        call,
+        state="settled",
+        http_status=200,
+        model=None,
+        request_id=None,
+        usage=Usage(),
+        cost_usd=cost,
+    )
+    return call
+
+
+async def test_a_call_that_fits_exactly_is_forwarded(env):
+    """Gate r1: 0.989604 committed + a 0.010396 worst case = 1 exactly; float
+    arithmetic refused it and latched the review."""
+    raw = json.dumps(msg()).encode()
+    assert len(raw) == 99
+    worst = worst_case_usd(
+        "claude-sonnet-5-5",
+        body_bytes=99,
+        max_tokens=1000,
+        web_search_uses=0,
+        prices=env.cfg.prices,
+    )
+    assert str(worst) == "0.010396"
+    token = env.token(budget=1.0)
+    settled_call(env.ledger, "r1", 0.989604)
+    resp = await env.post(token, raw)
+    assert resp.status == 200
+    await resp.read()
+    assert not env.tokens.exhausted("r1")
+    # a micro-dollar more does not fit, and nothing else is in flight
+    other = env.token("r2", budget=1.0)
+    settled_call(env.ledger, "r2", 0.989605)
+    assert (await env.post(other, raw)).status == 403
+    assert env.tokens.exhausted("r2")
+
+
+async def test_an_exactly_affordable_call_priced_in_decimal_is_forwarded(env):
+    """Gate r2: 0.998018 committed + 98 bytes and 159 output tokens (0.001982)
+    priced at 0.0019820000000000003 as floats, and latched a 1.00 review."""
+    raw = json.dumps(
+        {
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 159,
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+    ).encode()
+    assert len(raw) == 98
+    token = env.token(budget=1.0)
+    settled_call(env.ledger, "r1", 0.998018)
+    resp = await env.post(token, raw)
+    assert resp.status == 200
+    await resp.read()
+    assert not env.tokens.exhausted("r1")
+    (_, row) = env.rows()
+    assert row["reserved_usd"] == 0.001982
+
+
+def test_a_settlement_exactly_at_the_budget_does_not_latch(tmp_path):
+    """Gate r1: 0.1 + 0.2 is 0.30000000000000004 as floats."""
+    state = State(tmp_path / "db.sqlite3")
+    TokenStore(state).issue("r1", budget_usd=0.3, ttl_seconds=60)
+    book = Ledger(state)
+    settled_call(book, "r1", 0.1)
+    settled_call(book, "r1", 0.2)
+    assert not TokenStore(state).exhausted("r1")
+    settled_call(book, "r1", 0.000001)
+    assert TokenStore(state).exhausted("r1")
+
+
+def test_an_overrunning_settlement_latches_in_the_same_transaction(tmp_path):
+    """Gate r1: the stamp used to follow the settlement's commit; a crash in
+    between left the review over budget and unlatched."""
+    state = State(tmp_path / "db.sqlite3")
+    TokenStore(state).issue("r1", budget_usd=0.1, ttl_seconds=60)
+    book = Ledger(state)
+    call = book.start_call("r1", proxy.MESSAGES)
+    book.reserve(call, 0.01)
+    commits = []
+    state.db.set_trace_callback(
+        lambda sql: commits.append(sql) if sql.strip().upper() == "COMMIT" else None
+    )
+    book.settle(
+        call,
+        state="settled",
+        http_status=200,
+        model=None,
+        request_id=None,
+        usage=Usage(),
+        cost_usd=0.2,
+    )
+    state.db.set_trace_callback(None)
+    assert len(commits) == 1
+    assert TokenStore(state).exhausted("r1")
+
+
+async def test_startup_latches_a_review_left_over_its_budget(
+    tmp_path, upstream, aiohttp_server, aiohttp_client
+):
+    cfg = make_cfg(tmp_path, upstream.url)
+    state = State(cfg.db_path)
+    TokenStore(state).issue("r1", budget_usd=0.1, ttl_seconds=600)
+    TokenStore(state).issue("r2", budget_usd=0.3, ttl_seconds=600)
+    with state.db:  # as a crash between settlement and stamp left it
+        for review, cost in (("r1", 0.2), ("r2", 0.1), ("r2", 0.2)):
+            state.db.execute(
+                "INSERT INTO calls (review_id, endpoint, state, started_at,"
+                " cost_usd) VALUES (?, '/v1/messages', 'settled', ?, ?)",
+                (review, "2026-11-19T10:00:00+00:00", cost),
+            )
+    env = await start(tmp_path, upstream, aiohttp_server, aiohttp_client)
+    assert env.tokens.exhausted("r1")
+    assert not env.tokens.exhausted("r2")
+
+
+async def test_the_latch_survives_a_proxy_restart(env):
+    token = env.token(budget=0.5)
+    assert (await env.post(token, msg(max_tokens=100_000))).status == 403
+    state = State(env.cfg.db_path)  # what a restarted proxy opens
+    hooks = proxy.BudgetHooks(Ledger(state), env.cfg.prices, TokenStore(state))
+    info = TokenStore(state).lookup(token)
+    refusal = hooks.admit(1, info, proxy.MESSAGES, msg(max_tokens=1), 100)
+    assert refusal == proxy.Refusal(403, "permission_error", SPENDING_LIMIT)
+
+
+async def test_an_over_limit_settlement_latches_the_review(env):
+    # the request names a cheap model; the answer is priced at its own model
+    async def dearer(request, body):
+        message = json_message(
+            model="claude-fable-5-2", input_tokens=10_000, output_tokens=2_000
+        )
+        return web.json_response(message)
+
+    env.upstream.respond = dearer
+    token = env.token(budget=0.05)
+    resp = await env.post(token, msg(model="claude-haiku-5-5", max_tokens=1000))
+    assert resp.status == 200
+    await resp.read()
+    (row,) = env.rows()
+    assert row["cost_usd"] == pytest.approx(0.16)
+    assert row["cost_usd"] > row["reserved_usd"]
+    assert env.tokens.exhausted("r1")
+    later = await env.post(token, msg(model="claude-haiku-5-5", max_tokens=10))
+    assert later.status == 403
+    assert len(env.upstream.seen) == 1
+
+
+async def test_a_settlement_within_the_budget_leaves_no_latch(env):
+    token = env.token(budget=0.5)
+    for _ in range(2):
+        resp = await env.post(token, msg(max_tokens=1000))
+        assert resp.status == 200
+        await resp.read()
+    assert not env.tokens.exhausted("r1")
+
+
+async def test_a_refusal_for_another_reason_leaves_no_latch(env):
+    token = env.token(budget=0.5)
+    unbounded = await env.post(token, msg(speed="fast"))
+    assert unbounded.status == 400
+    no_limit = await env.post(token, {**msg(), "max_tokens": "many"})
+    assert no_limit.status == 400
+    env.tokens.revoke("r1")
+    stale = await env.post(token, msg(max_tokens=100_000))
+    assert stale.status == 401
+    assert not env.tokens.exhausted("r1")
+    hooks = proxy.BudgetHooks(env.ledger, env.cfg.prices, env.tokens)
+    info = TokenInfo("r1", 0.5, datetime.now(UTC) + timedelta(hours=1))
+    bad = {**msg(), "max_tokens": None}
+    assert hooks.admit(1, info, proxy.MESSAGES, bad, 10).status == 400
+    assert not env.tokens.exhausted("r1")
 
 
 # --- AC3: routes -------------------------------------------------------------
@@ -1013,13 +1375,15 @@ def test_cli_spend_with_no_calls(tmp_path, capsys):
 
 
 def sent_worst(env: Env, *, max_tokens: int, uses: int = 0) -> float:
-    return worst_case_usd(
+    """The reservation as stored: the exact worst case, up to the micro-dollar."""
+    worst = worst_case_usd(
         "claude-sonnet-5-5",
         body_bytes=len(env.upstream.seen[0].body),
         max_tokens=max_tokens,
         web_search_uses=uses,
         prices=env.cfg.prices,
     )
+    return float(worst.quantize(Decimal("0.000001"), rounding="ROUND_CEILING"))
 
 
 async def test_the_reservation_prices_the_exact_bytes_sent(env):
@@ -1584,8 +1948,8 @@ def test_bytes_after_a_deflate_stream_fail_the_decoder():
 class RewritingHooks(proxy.BudgetHooks):
     """Turns a tool-schema default 1 into true: equal in Python, not in JSON."""
 
-    def __init__(self, ledger, prices, *, flag: bool):
-        super().__init__(ledger, prices)
+    def __init__(self, ledger, prices, tokens, *, flag: bool):
+        super().__init__(ledger, prices, tokens)
         self.flag = flag
         self.admitted: list[tuple[dict, int]] = []
 
@@ -1598,6 +1962,7 @@ class RewritingHooks(proxy.BudgetHooks):
         return proxy.Forward(body, rewritten=self.flag)
 
     def admit(self, call_id, token, endpoint, body, wire_bytes):
+        # the documented five-argument hook (gate r2: it got HTTP 500)
         self.admitted.append((body, wire_bytes))
         return super().admit(call_id, token, endpoint, body, wire_bytes)
 
@@ -1615,7 +1980,7 @@ async def test_forward_and_admit_see_the_same_bytes(
 ):
     cfg = make_cfg(tmp_path, upstream.url)
     state = State(cfg.db_path)
-    hooks = RewritingHooks(Ledger(state), cfg.prices, flag=flag)
+    hooks = RewritingHooks(Ledger(state), cfg.prices, TokenStore(state), flag=flag)
     app = proxy.create_app(cfg, state, hooks=hooks)
     server = await aiohttp_server(app, **proxy.SERVER_KWARGS)
     env = Env(await aiohttp_client(server), state, cfg, upstream)

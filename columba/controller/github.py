@@ -349,13 +349,23 @@ class GitHub:
         """Yield items across pages, following the Link header.
 
         `key` names the list inside an object response, for endpoints such as
-        GET /installation/repositories that wrap their list.
+        GET /installation/repositories that wrap their list. A page that is
+        not a list raises GitHubError: a listing is never read as empty.
         """
         url: str | None = path
         query: dict[str, Any] | None = {"per_page": 100, **(params or {})}
         while url:
             response = self._request("GET", url, params=query)
             data = response.json()
-            yield from data[key] if key else data
+            if key:
+                data = data.get(key) if isinstance(data, dict) else None
+            if not isinstance(data, list):
+                raise GitHubError(
+                    response.status_code,
+                    "GET",
+                    response.request.url.path,
+                    "expected a list",
+                )
+            yield from data
             url = response.links.get("next", {}).get("url")
             query = None  # the next URL already carries the query

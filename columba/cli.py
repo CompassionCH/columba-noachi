@@ -195,6 +195,31 @@ def cmd_spend(cfg: Config) -> int:
     return 0
 
 
+def cmd_money(cfg: Config) -> int:
+    """The month's money position, the 75% alert and what each unfinished job
+    would get now (story 1.5). Reads only: no state change, no GitHub read."""
+    import sqlite3
+    from contextlib import closing
+    from datetime import UTC, datetime
+
+    from columba.controller.money import describe
+    from columba.controller.state import MIGRATIONS
+
+    if cfg.db_path.is_file():
+        uri = cfg.db_path.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+    else:
+        conn = State(":memory:").db  # nothing recorded yet
+    with closing(conn):
+        conn.row_factory = sqlite3.Row
+        if conn.execute("PRAGMA user_version").fetchone()[0] < len(MIGRATIONS):
+            print("The state database is older than this Columba: run it once first.")
+            return 1
+        for line in describe(conn, cfg, datetime.now(UTC)):
+            print(line)
+    return 0
+
+
 def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
     import json
     from dataclasses import replace
@@ -382,13 +407,7 @@ def cmd_review_local(
     if not proof.ok:
         return not_reviewed(f"no push proof: {proof.reason}")
 
-    if tokens is None:
-        try:
-            from columba.controller.ledger import TokenStore
-        except ImportError:
-            print("The metering proxy (story 1.4a) is not installed: nothing run.")
-            return 1
-        tokens = TokenStore(State(cfg.db_path))
+    state = State(cfg.db_path)
     if context7_key is None:
         try:
             context7_key = read_secret(cfg.secrets_dir / "context7.key").strip()
@@ -402,29 +421,85 @@ def cmd_review_local(
         if label:
             print(f"  ... {label}")
 
-    print(f"Reviewing {repo.name}#{number} at {head.head_sha[:7]} (dry run).")
+    # Every paid entry point is bounded (story 1.5): the head joins the queue
+    # (the same supersession), and the scheduler claims it by its own rules
+    # (gate, approval, room, slot, stop) and runs it here, in the foreground.
+    from decimal import Decimal
+
+    from columba.controller import money
+    from columba.controller.jobs import JobState, load_job
+    from columba.controller.ledger import TokenStore
+    from columba.controller.queue import ClaimTokens, Queue, Scheduler
+    from columba.controller.triage import TriageIncomplete, fetch_triage
+
     try:
-        result = (launch_fn or launcher.launch)(
-            head,
-            cfg,
-            app=app,
-            tokens=tokens,
-            reader_token=app.token(Role.READER),
-            context7_key=context7_key,
-            on_progress=show,
-            model=model,
-        )
-    except launcher.PRMoved as e:
-        return not_reviewed(str(e))
-    except launcher.LaunchError as e:
-        print(f"Cannot launch: {e}")
-        return 1
+        found: object = fetch_triage(reader, cfg, head)
+    except TriageIncomplete as e:
+        found = e
+    job = Queue(state).enqueue(head, found)  # type: ignore[arg-type]
+
+    def start(claim, should_stop):
+        worker = State(cfg.db_path)
+        try:
+            # the claim's issuance joins the worker's own transaction
+            issuer = tokens if tokens is not None else TokenStore(worker)
+            print(f"Reviewing {repo.name}#{number} at {head.head_sha[:7]} (dry run).")
+            return (launch_fn or launcher.launch)(
+                head,
+                cfg,
+                app=app,
+                tokens=ClaimTokens(worker, claim, issuer),
+                reader_token=app.token(Role.READER),
+                context7_key=context7_key,
+                on_progress=show,
+                model=model,
+                review_id=claim.review_id,
+                triage=claim.triage,
+                budget_usd=Decimal(str(claim.budget_usd)),
+                should_stop=should_stop,
+            )
+        finally:
+            worker.db.close()
+
+    scheduler = Scheduler(
+        cfg.db_path,
+        cfg,
+        approval=lambda queued: money.approval_is_current(reader, cfg, queued),
+        month_position=money.month_position,
+        decide=money.decide,
+        start=start,
+    )
+    try:
+        try:
+            # holding the scheduler's lease: any running claim has no live
+            # owner, so it is recovered first, as the controller would
+            scheduler.recover()
+            ran = scheduler.run_one(job.id)
+        except BlockingIOError:
+            return not_reviewed("the scheduler is in use (the controller runs)")
+        except launcher.PRMoved as e:
+            return not_reviewed(str(e))
+        except launcher.LaunchError as e:
+            print(f"Cannot launch: {e}")
+            return 1
+    finally:
+        scheduler.close()
+    if ran.claim is None:
+        if ran.state in (JobState.DONE, JobState.FAILED):
+            return not_reviewed(f"this head is already {ran.state}")
+        return not_reviewed(ran.reason or str(ran.state))
+    result = ran.result
+    assert result is not None
     print(f"Outcome: {result.outcome}" + (f" ({result.error})" if result.error else ""))
     if result.cleanup:
         print(f"Cleanup unresolved: {', '.join(result.cleanup)}")
     if result.frozen is not None:
         print(f"Frozen files: {result.frozen.dir}")
     print(f"Session: {result.session_dir}")
+    ended = load_job(state, job.id)
+    if ended is not None and ended.state == JobState.RUNNING:
+        print("Its budget stays reserved until recovery confirms the cleanup.")
+        return 4
     return {"ok": 0, "invalid_findings": 3}.get(result.outcome, 4)
 
 
@@ -472,6 +547,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check-setup", help="check the App, secrets and roster")
     sub.add_parser("proxy", help="serve the metering proxy to the review agents")
     sub.add_parser("spend", help="model spend of the current UTC month")
+    sub.add_parser("money", help="the month's room, the alert and each job's decision")
     publish = sub.add_parser(
         "publish-test", help="exercise publication on a watched PR"
     )
@@ -499,6 +575,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_proxy(cfg)
     if args.command == "spend":
         return cmd_spend(cfg)
+    if args.command == "money":
+        return cmd_money(cfg)
     if args.command == "publish-test":
         return cmd_publish_test(cfg, args)
     if args.command == "review-local":

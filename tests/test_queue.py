@@ -977,3 +977,111 @@ def test_positions_and_dispatch_use_recorded_enqueue_order_after_reactivation(
         )
     finally:
         scheduler.close()
+
+
+# --- story 1.5: claim-bound token issuance, verified triage at dispatch ----
+
+
+def running_claim(state, cfg, *, budget=0.99, triage_json=None, review_id="claim-1"):
+    """A scheduler claim as _claim writes it."""
+    job = Queue(state).enqueue(HEAD, triage([], cfg))
+    with state.db:
+        state.db.execute(
+            "UPDATE jobs SET state = 'running', review_id = ?, budget_usd = ?,"
+            " started_at = 'now', triage_json = COALESCE(?, triage_json)"
+            " WHERE id = ?",
+            (review_id, budget, triage_json, job.id),
+        )
+    return load_job(state, job.id)
+
+
+def issuer(state, claim):
+    from columba.controller.queue import ClaimTokens
+
+    return ClaimTokens(state, claim, TokenStore(state))
+
+
+def test_a_claims_token_carries_exactly_the_rows_budget(state, cfg):
+    """Gate r3: a 0.99 claim got a token at the launcher's 2.00 default."""
+    claim = running_claim(state, cfg, budget=0.99)
+    token = issuer(state, claim).issue(claim.review_id, budget_usd=2.0, ttl_seconds=9)
+    assert TokenStore(state).lookup(token).budget_usd == 0.99
+
+
+def test_a_stop_requested_claim_gets_no_token(state, cfg):
+    """Gate r3: a PR closed before issuance still got its token."""
+    from columba.controller.queue import ClaimLost
+
+    claim = running_claim(state, cfg)
+    Queue(state).cancel_closed(set(), HEAD.repo)
+    with pytest.raises(ClaimLost):
+        issuer(state, claim).issue(claim.review_id, budget_usd=1, ttl_seconds=9)
+    assert TokenStore(state).budget_usd(claim.review_id) is None
+
+
+def test_a_lost_claim_or_another_review_id_gets_no_token(state, cfg):
+    from columba.controller.queue import ClaimLost
+
+    claim = running_claim(state, cfg)
+    with pytest.raises(ClaimLost):
+        issuer(state, claim).issue("another", budget_usd=1, ttl_seconds=9)
+    with state.db:
+        state.db.execute("UPDATE jobs SET review_id = 'claim-2'")
+    with pytest.raises(ClaimLost):
+        issuer(state, claim).issue(claim.review_id, budget_usd=1, ttl_seconds=9)
+
+
+def test_recovery_revokes_a_token_issued_after_its_first_revocation(
+    state, cfg, schedulers, monkeypatch
+):
+    """Issuance and recovery are serialized on the claim."""
+    from columba.controller.queue import ClaimLost
+
+    claim = running_claim(state, cfg)
+    claimed = issuer(state, claim)
+    real_revoke = TokenStore.revoke
+    issued = []
+
+    def revoke_then_issue(self, review_id):
+        real_revoke(self, review_id)
+        if not issued:  # between recovery's first revocation and its takeover
+            issued.append(claimed.issue(claim.review_id, budget_usd=2, ttl_seconds=60))
+
+    monkeypatch.setattr(TokenStore, "revoke", revoke_then_issue)
+    monkeypatch.setattr(launcher, "Docker", RecoveryDocker)
+    schedulers(lambda *_: pytest.fail("no dispatch")).recover()
+    assert issued and TokenStore(state).lookup(issued[0]) is None
+    assert load_job(state, claim.id).state == JobState.QUEUED
+    with pytest.raises(ClaimLost):
+        claimed.issue(claim.review_id, budget_usd=2, ttl_seconds=60)
+
+
+@pytest.mark.parametrize(
+    "placeholder", ["{}", json.dumps({"incomplete_reason": "file list unreadable"})]
+)
+def test_dispatch_never_claims_a_row_without_verified_triage(
+    state, cfg, schedulers, placeholder
+):
+    """Gate r3: an empty-triage placeholder was redispatched at a guessed
+    estimate."""
+    job = Queue(state).enqueue(HEAD, triage([], cfg))
+    with state.db:
+        state.db.execute(
+            "UPDATE jobs SET triage_json = ? WHERE id = ?", (placeholder, job.id)
+        )
+    scheduler = schedulers(lambda *_: pytest.fail("no dispatch"))
+    assert scheduler.tick().claimed == []
+    waiting = load_job(state, job.id)
+    assert (waiting.state, waiting.reason) == (JobState.QUEUED, "no verified triage")
+    # the head's triage arrives again: dispatchable
+    Queue(state).enqueue(HEAD, triage([], cfg))
+    assert load_job(state, job.id).triage != json.loads(placeholder)
+
+
+def test_a_running_claim_keeps_verified_triage_that_arrives_meanwhile(state, cfg):
+    claim = running_claim(state, cfg, triage_json="{}")
+    verified = triage([], cfg)
+    Queue(state).enqueue(HEAD, verified)
+    job = load_job(state, claim.id)
+    assert job.state == JobState.RUNNING and job.review_id == claim.review_id
+    assert job.triage == verified.to_json()
