@@ -30,6 +30,7 @@ import time
 import zlib
 from collections.abc import Awaitable, Iterator, Mapping
 from dataclasses import dataclass
+from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -41,6 +42,7 @@ from yarl import URL
 from columba.config import Config, PricesConfig
 from columba.controller.github import SecretFileError, read_secret
 from columba.controller.ledger import (
+    MICRO,
     Ledger,
     TokenInfo,
     TokenStore,
@@ -327,9 +329,9 @@ class BudgetHooks:
         self._prices = prices
         self._tokens = tokens
 
-    def _fits(self, call_id: int, token: TokenInfo, worst: float) -> bool:
+    def _fits(self, call_id: int, token: TokenInfo, worst: Decimal) -> bool:
         committed = self._ledger.committed_usd(token.review_id, exclude_call_id=call_id)
-        return committed + usd(worst) <= usd(token.budget_usd)
+        return committed + worst <= usd(token.budget_usd)
 
     def _latch(self, review_id: str) -> None:
         if self._tokens.mark_exhausted(review_id):
@@ -371,7 +373,7 @@ class BudgetHooks:
             max_tokens=body["max_tokens"],
             web_search_uses=sum(max(0, t["max_uses"]) for t in searches),
             prices=self._prices,
-        )
+        ).quantize(MICRO, rounding=ROUND_CEILING)  # exactly what is reserved
         if self._fits(call_id, token, worst):
             self._ledger.reserve(call_id, worst)
             return None

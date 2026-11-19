@@ -18,6 +18,7 @@ import httpx
 import pytest
 import yaml
 
+from columba import config
 from columba.controller import money
 from columba.controller.github import GitHub
 from columba.controller.jobs import Job, JobState, load_job
@@ -446,6 +447,38 @@ def test_the_funds_boundary_is_exact(cfg, state):
     assert decide(job_of(39.98), position, cfg, approved=False) == Decision(
         DecisionKind.ADMIT, None, D("39.99")
     )
+
+
+def test_the_alert_counts_iteration_costs_exactly(cfg, state):
+    """Gate r2: two iterations worth 0.00019 left the month at
+    149.99999999999999999998 and the 150 alert silent."""
+    from columba.controller.ledger import measure
+
+    book = Ledger(state, clock=at(NOW))
+    settled(book, "r1", 149.99981)
+    usage = {
+        "iterations": [
+            {"model": "claude-sonnet-5-5", "input_tokens": 0, "output_tokens": 4},
+            {"model": "claude-haiku-5-5", "input_tokens": 0, "output_tokens": 300},
+        ],
+        "input_tokens": 0,
+        "output_tokens": 0,
+    }
+    prices = config.load("config/columba.yaml").prices
+    _, cost, _ = measure("claude-sonnet-5-5", usage, prices)
+    call = book.start_call("r2", MESSAGES)
+    book.settle(
+        call,
+        state="settled",
+        http_status=200,
+        model=None,
+        request_id=None,
+        usage=Usage(),
+        cost_usd=cost,
+    )
+    assert spend_alert(state, cfg, now=NOW, sink=LocalAlertSink(cfg, state)) == [
+        ("2026-11", AlertOutcome.RAISED)
+    ]
 
 
 def test_the_alert_threshold_is_exact(cfg, state):

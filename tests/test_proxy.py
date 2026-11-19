@@ -15,6 +15,7 @@ import time
 import zlib
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -704,6 +705,27 @@ async def test_a_call_that_fits_exactly_is_forwarded(env):
     assert env.tokens.exhausted("r2")
 
 
+async def test_an_exactly_affordable_call_priced_in_decimal_is_forwarded(env):
+    """Gate r2: 0.998018 committed + 98 bytes and 159 output tokens (0.001982)
+    priced at 0.0019820000000000003 as floats, and latched a 1.00 review."""
+    raw = json.dumps(
+        {
+            "model": "claude-sonnet-5-5",
+            "max_tokens": 159,
+            "messages": [{"role": "user", "content": "hi"}],
+        }
+    ).encode()
+    assert len(raw) == 98
+    token = env.token(budget=1.0)
+    settled_call(env.ledger, "r1", 0.998018)
+    resp = await env.post(token, raw)
+    assert resp.status == 200
+    await resp.read()
+    assert not env.tokens.exhausted("r1")
+    (_, row) = env.rows()
+    assert row["reserved_usd"] == 0.001982
+
+
 def test_a_settlement_exactly_at_the_budget_does_not_latch(tmp_path):
     """Gate r1: 0.1 + 0.2 is 0.30000000000000004 as floats."""
     state = State(tmp_path / "db.sqlite3")
@@ -1353,13 +1375,15 @@ def test_cli_spend_with_no_calls(tmp_path, capsys):
 
 
 def sent_worst(env: Env, *, max_tokens: int, uses: int = 0) -> float:
-    return worst_case_usd(
+    """The reservation as stored: the exact worst case, up to the micro-dollar."""
+    worst = worst_case_usd(
         "claude-sonnet-5-5",
         body_bytes=len(env.upstream.seen[0].body),
         max_tokens=max_tokens,
         web_search_uses=uses,
         prices=env.cfg.prices,
     )
+    return float(worst.quantize(Decimal("0.000001"), rounding="ROUND_CEILING"))
 
 
 async def test_the_reservation_prices_the_exact_bytes_sent(env):
