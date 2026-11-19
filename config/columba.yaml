@@ -1,0 +1,36 @@
+# Columba configuration (FR36). No secrets here: the GitHub App key and the
+# Anthropic key are files in the secrets directory (COLUMBA_SECRETS_DIR,
+# default ~/.config/columba), never in git.
+
+# dry-run: writes nothing to GitHub (FR37). replay and live come later.
+mode: dry-run
+
+github:
+  org: CompassionCH
+  # The App's ID is public; its private key is the secret.
+  app_id: 5830124
+  # PR authors must be in this team (FR2). Read on every poll.
+  roster_team: compassion-odoo-contributors
+  # Bot accounts whose PRs are reviewed anyway (FR2). Empty: none.
+  bot_allowlist: []
+  # Where alert issues go (FR38).
+  alerts_repo: columba-noachi
+
+# Repos Columba watches (FR1) and the base branches it reviews (FR2).
+repos:
+  compassion-website:
+    base_branches: ["18.0"]
+
+poll_interval_seconds: 120
+concurrency: 1
+retention_days: 365
+
+# SQLite state and archives, relative to the working directory.
+state_dir: var
+
+spend:
+  monthly_cap_usd: 200
+  alert_ratio: 0.75 # FR33
+  admit_ratio: 0.95 # admission stops here
+  gate_ratio: 0.20 # a review estimated above this waits for /columba go (FR34)
+  runaway_factor: 3 # FR35

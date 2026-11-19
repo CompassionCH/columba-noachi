@@ -1,0 +1,151 @@
+"""Command line: `columba poll` and `columba check-setup`."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import time
+
+from columba import config as config_mod
+from columba.config import Config
+from columba.controller.eligibility import RosterUnreadable, read_roster
+from columba.controller.github import (
+    GitHubApp,
+    GitHubError,
+    Role,
+    SecretFileError,
+    new_http_client,
+    read_secret,
+)
+from columba.controller.poller import Verdict, poll_once
+from columba.controller.state import State
+
+log = logging.getLogger("columba")
+
+SECRET_FILES = ("github-app.pem", "anthropic.key", "context7.key")
+
+
+def _print_verdicts(verdicts: list[Verdict]) -> None:
+    if not verdicts:
+        print("No open PRs on the watched repos.")
+        return
+    for v in verdicts:
+        h = v.head
+        where = f"{h.repo}#{h.number} {h.head_sha[:7]} by {h.author}"
+        if v.refusal:
+            print(f"  skip      {where}: {v.refusal}")
+        else:
+            print(f"  {'NEW' if v.new else 'seen':9} {where}: {h.title}")
+
+
+def cmd_poll(cfg: Config, once: bool) -> int:
+    http = new_http_client()
+    app = GitHubApp.from_config(cfg, http)
+    reader = app.client(Role.READER)
+    state = State(cfg.db_path)
+    print(f"Mode: {cfg.mode}. Nothing is written to GitHub in dry-run.")
+    while True:
+        try:
+            verdicts = poll_once(cfg, reader, state)
+            _print_verdicts(verdicts)
+        except RosterUnreadable as e:
+            # FR2: membership unreadable -> do nothing. The alert comes with FR38.
+            log.error("%s; doing nothing this poll", e)
+            if once:
+                return 2
+        except (GitHubError, OSError) as e:
+            log.error("poll failed: %s", e)
+            if once:
+                return 1
+        if once:
+            return 0
+        time.sleep(cfg.poll_interval_seconds)
+
+
+def cmd_check_setup(cfg: Config) -> int:
+    """Check the one-time setup without printing any secret."""
+    problems = 0
+
+    def report(ok: bool, text: str) -> None:
+        nonlocal problems
+        problems += not ok
+        print(f"  {'ok  ' if ok else 'FAIL'} {text}")
+
+    print(f"Secrets in {cfg.secrets_dir}:")
+    for name in SECRET_FILES:
+        try:
+            read_secret(cfg.secrets_dir / name)
+            report(True, f"{name} present, readable by you only")
+        except SecretFileError as e:
+            report(False, str(e))
+
+    http = new_http_client()
+    try:
+        app = GitHubApp.from_config(cfg, http)
+        info = app.app_info()
+        report(True, f"GitHub App {info['name']!r} (ID {info['id']}) authenticates")
+        installation = app.installation_id()
+        report(True, f"installed on {cfg.github.org} (installation {installation})")
+    except (SecretFileError, GitHubError) as e:
+        report(False, f"GitHub App: {e}")
+        return 1
+
+    print("Repos the App can see:")
+    inventory = app.client(Role.INVENTORY)
+    seen = sorted(
+        (r["name"], r["private"])
+        for r in inventory.paginate("/installation/repositories", key="repositories")
+    )
+    for name, private in seen:
+        print(f"    {name}{' (private)' if private else ''}")
+    names = {name for name, _ in seen}
+    for repo in cfg.repos:
+        report(repo.name in names, f"watched repo {repo.name} is covered")
+    alerts = cfg.github.alerts_repo
+    report(alerts in names, f"alerts repo {alerts} is covered")
+
+    print("Scoped tokens:")
+    for role in Role:
+        try:
+            app.token(role)
+            report(True, f"{role} token minted")
+        except GitHubError as e:
+            report(False, f"{role} token: {e}")
+
+    print("Roster:")
+    try:
+        roster = read_roster(
+            app.client(Role.READER), cfg.github.org, cfg.github.roster_team
+        )
+        report(
+            True,
+            f"team {cfg.github.roster_team} readable, {len(roster)} members: "
+            + ", ".join(sorted(roster)),
+        )
+    except (RosterUnreadable, GitHubError) as e:
+        report(False, str(e))
+
+    print("All good." if not problems else f"{problems} problem(s).")
+    return 0 if not problems else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="columba")
+    parser.add_argument("--config", default="config/columba.yaml")
+    sub = parser.add_subparsers(dest="command", required=True)
+    poll = sub.add_parser("poll", help="list the heads Columba would review")
+    poll.add_argument("--once", action="store_true", help="poll once and exit")
+    sub.add_parser("check-setup", help="check the App, secrets and roster")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    cfg = config_mod.load(args.config)
+    if args.command == "poll":
+        return cmd_poll(cfg, args.once)
+    return cmd_check_setup(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
