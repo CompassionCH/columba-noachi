@@ -71,7 +71,10 @@ def test_incomplete_triage_is_final_from_enqueue(state, cfg):
     assert queue.enqueue(HEAD, triage([], cfg)) == job
 
 
-def test_enqueue_supersedes_paused_jobs_and_reactivates_an_unspent_head(state, cfg):
+@pytest.mark.parametrize("repeat_read_failed", [False, True])
+def test_enqueue_supersedes_paused_jobs_and_reactivates_an_unspent_head(
+    state, cfg, repeat_read_failed
+):
     queue = Queue(state)
     result = triage([], cfg)
     first = queue.enqueue(HEAD, result)
@@ -80,7 +83,12 @@ def test_enqueue_supersedes_paused_jobs_and_reactivates_an_unspent_head(state, c
     old = load_job(state, first.id)
     assert (old.state, old.superseded_by) == (JobState.SUPERSEDED, newer.head_sha)
     assert not queue.set_state(old.id, JobState.QUEUED)
-    revived = queue.enqueue(HEAD, result)
+    repeat = (
+        TriageIncomplete("transient file-list failure")
+        if repeat_read_failed
+        else result
+    )
+    revived = queue.enqueue(HEAD, repeat)
     assert revived.id == first.id
     assert revived.state is JobState.QUEUED
     assert revived.superseded_by is None
@@ -664,8 +672,17 @@ def test_same_head_new_base_uses_only_the_new_revision_at_dispatch(
 
 @pytest.mark.parametrize("spent", [False, True])
 @pytest.mark.parametrize("recover", [False, True])
+@pytest.mark.parametrize("repeat_read_failed", [False, True])
 def test_force_push_back_reactivates_a_running_head_after_cleanup(
-    state, cfg, tmp_path, schedulers, monkeypatch, token_latch, spent, recover
+    state,
+    cfg,
+    tmp_path,
+    schedulers,
+    monkeypatch,
+    token_latch,
+    spent,
+    recover,
+    repeat_read_failed,
 ):
     store = Queue(state)
     size = triage([], cfg)
@@ -695,8 +712,17 @@ def test_force_push_back_reactivates_a_running_head_after_cleanup(
         second = store.enqueue(second_head, size)
         superseded.set()
         assert acknowledged.wait(5)
-        store.enqueue(HEAD, size)
-        assert load_job(state, first.id).state == JobState.RUNNING
+        repeat = (
+            TriageIncomplete("transient file-list failure")
+            if repeat_read_failed
+            else size
+        )
+        pending = store.enqueue(HEAD, repeat)
+        assert pending.state == JobState.RUNNING
+        assert (pending.triage, pending.estimate_usd) == (
+            first.triage,
+            first.estimate_usd,
+        )
     finally:
         superseded.set()
         cleanup_finished.set()
@@ -706,7 +732,14 @@ def test_force_push_back_reactivates_a_running_head_after_cleanup(
         monkeypatch.setattr(launcher, "Docker", RecoveryDocker)
         schedulers(lambda *_: pytest.fail("no worker during recovery")).recover()
     result = load_job(state, first.id)
-    assert load_job(state, second.id).state == JobState.SUPERSEDED
+    superseded_job = load_job(state, second.id)
+    assert superseded_job.state == JobState.SUPERSEDED
+    assert (result.superseded_by, superseded_job.superseded_by) != (
+        second.head_sha,
+        first.head_sha,
+    ), "jobs of one PR must never supersede each other"
+    assert superseded_job.superseded_by == first.head_sha
+    assert result.triage == first.triage
     if spent:
         assert (result.state, result.review_id, result.budget_usd) == (
             JobState.PAUSED,
@@ -719,6 +752,7 @@ def test_force_push_back_reactivates_a_running_head_after_cleanup(
             None,
             None,
         )
+        assert store.positions() == {first.id: 1}
 
 
 def test_reactivation_during_approval_requires_a_new_approval_read(
