@@ -146,7 +146,7 @@ class Frozen:
 @dataclass(frozen=True)
 class RunResult:
     review_id: str
-    outcome: str  # ok | invalid_findings | error
+    outcome: str  # ok | invalid_findings | error | stopped
     error: str | None
     exit_code: int | None
     frozen: Frozen | None
@@ -711,8 +711,9 @@ class _Containers:
 class _Ended:
     """How the supervised run ended, before cleanup decides what to keep."""
 
-    kind: str  # exited | timeout | create_failed | start_failed
+    kind: str  # exited | timeout | create_failed | start_failed | stopped
     code: int | None = None
+    reason: str | None = None
 
 
 def run(
@@ -726,6 +727,7 @@ def run(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     poll_seconds: float = 1.0,
+    should_stop: Callable[[], str | None] | None = None,
 ) -> RunResult:
     """Run the review container, remove it, and only then collect what it
     wrote. A container not confirmed gone is a cleanup error: nothing is
@@ -751,7 +753,15 @@ def run(
     containers = _Containers()
     try:
         ended = _supervise(
-            dirs, docker, env, containers, on_progress, clock, sleep, poll_seconds
+            dirs,
+            docker,
+            env,
+            containers,
+            on_progress,
+            clock,
+            sleep,
+            poll_seconds,
+            should_stop,
         )
     except BaseException as e:
         problem = _end(docker, dirs.review_id, containers, sleep)
@@ -766,6 +776,8 @@ def run(
     if ended.kind == "start_failed":
         return result("error", "docker_start_failed")
     frozen = collect(dirs)  # the container is confirmed gone: nothing writes
+    if ended.kind == "stopped":
+        return result("stopped", ended.reason, frozen=frozen)
     if ended.kind == "timeout":
         return result("error", "timeout", None, frozen)
     code = ended.code
@@ -789,9 +801,12 @@ def _supervise(
     clock: Callable[[], float],
     sleep: Callable[[float], None],
     poll_seconds: float,
+    should_stop: Callable[[], str | None] | None,
 ) -> _Ended:
     """Create, start and watch the container. Cleanup is the caller's: it
     finds a container whose id never came back by its review identity."""
+    if should_stop is not None and (reason := should_stop()) is not None:
+        return _Ended("stopped", reason=reason)
     try:
         containers.ids.append(docker.create(container_args(dirs), env))
     except DockerError:
@@ -805,6 +820,9 @@ def _supervise(
     reader = ProgressReader(dirs.out)
     deadline = clock() + dirs.cfg.review.timeout_minutes * 60
     while True:
+        checked_at = clock()
+        if should_stop is not None and (reason := should_stop()) is not None:
+            return _Ended("stopped", reason=reason)
         code = containers.process.poll()
         for step in reader.read_new():
             on_progress(step)
@@ -812,7 +830,10 @@ def _supervise(
             return _Ended("exited", code)
         if clock() >= deadline:
             return _Ended("timeout")
-        sleep(poll_seconds)
+        if should_stop is None:
+            sleep(poll_seconds)
+        else:
+            sleep(max(0.0, min(poll_seconds, 1.0) - (clock() - checked_at)))
 
 
 class _Deferred:
@@ -905,6 +926,7 @@ def launch(
     docker: Any = None,
     model: str | None = None,
     remote_url: str | None = None,
+    should_stop: Callable[[], str | None] | None = None,
     **run_kwargs: Any,
 ) -> RunResult:
     """Prepare, issue this review's credentials, run, and end them all: the
@@ -928,6 +950,7 @@ def launch(
             context7_key=context7_key,
             on_progress=on_progress,
             docker=docker,
+            should_stop=should_stop,
             **run_kwargs,
         )
     except BaseException as e:

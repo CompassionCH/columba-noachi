@@ -1970,3 +1970,28 @@ def test_image_holds_no_file_from_docs_collab_or_var():
         for directory in made:
             directory.rmdir()
         subprocess.run(["docker", "rmi", tag], capture_output=True)
+
+
+def test_stop_is_polled_every_second_during_silence_and_freezes_output(remote, config):
+    dirs = prepare(remote, config)
+    clock = Clock()
+    docker = FakeDocker(
+        steps=[write(dirs, "run.json", {"outcome": "working"}), None, None, None]
+    )
+    tests_at = []
+    reason = "cancelled:PR closed"
+
+    def should_stop():
+        tests_at.append(clock.now)
+        return reason if clock.now >= 2 else None
+
+    result = do_run(dirs, docker, clock, poll_seconds=10, should_stop=should_stop)
+    assert tests_at[-1] == 2
+    assert all(b - a <= 1 for a, b in zip(tests_at, tests_at[1:], strict=False))
+    assert (result.outcome, result.error, result.cleanup) == ("stopped", reason, ())
+    assert result.frozen.files["run.json"].is_file()
+    assert [call[0] for call in docker.calls if call[0] in {"kill", "rm"}] == [
+        "kill",
+        "rm",
+    ]
+    assert not docker.live
