@@ -175,8 +175,6 @@ def cmd_review_local(
     Posts nothing on GitHub. Refused, unreadable or unproven: exit 2 and no
     review credential issued. Otherwise 0 ok, 3 invalid findings, 4 error.
     """
-    import re
-
     from columba.controller import launcher
     from columba.controller.eligibility import PullHead, push_proof, refusal
 
@@ -197,21 +195,29 @@ def cmd_review_local(
     except GitHubError as e:
         print(f"Cannot read the PR: {e}")
         return 1
-    if head.state != "open":
-        return not_reviewed(head.state)
-    reason = refusal(head, repo, roster, cfg.github.bot_allowlist)
+
+    def ineligible(pull: PullHead) -> str | None:
+        if pull.state != "open":
+            return pull.state
+        return refusal(pull, repo, roster, cfg.github.bot_allowlist)
+
+    reason = ineligible(head)
     if reason:
         return not_reviewed(reason)
 
-    # Right before launch: the same head, and its code may run (FR3). E1 has
+    # Right before launch, read the PR again and judge that copy only: the
+    # same head, still eligible, and its branch's code may run (FR3). E1 has
     # no review path that cannot execute PR code, so a failed proof stops.
     try:
-        again = PullHead.from_api(repo.name, reader.get(path))
+        head_sha, head = head.head_sha, PullHead.from_api(repo.name, reader.get(path))
     except GitHubError as e:
         print(f"Cannot read the PR: {e}")
         return 1
-    if again.head_sha != head.head_sha or again.state != "open":
+    if head.head_sha != head_sha:
         return not_reviewed("the PR head moved; run it again")
+    reason = ineligible(head)
+    if reason:
+        return not_reviewed(reason)
     proof = push_proof(reader, head, roster)
     if not proof.ok:
         return not_reviewed(f"no push proof: {proof.reason}")
@@ -231,9 +237,10 @@ def cmd_review_local(
             context7_key = ""
 
     def show(step: str) -> None:
-        # Agent-written text: printable and short, for this terminal only.
-        safe = re.sub(r"[^\w .,:;()/-]", "", step)[:80]
-        print(f"  ... {safe}")
+        # Only a fixed label: the agent's words may quote the PR or a secret.
+        label = launcher.progress_label(step)
+        if label:
+            print(f"  ... {label}")
 
     print(f"Reviewing {repo.name}#{number} at {head.head_sha[:7]} (dry run).")
     try:

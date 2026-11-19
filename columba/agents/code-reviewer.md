@@ -63,5 +63,7 @@ Also return:
 - what you could not review, and why.
 
 Plain text only: no emojis, no `@` mentions, no links, no images. Report
-progress with the `report_progress` tool at each major step, with short step
-names and never file contents. Never wait for a human.
+progress with the `report_progress` tool at each major step, using exactly
+one of these step names: "reading the rules", "reading the diff", "running
+linters", "reviewing <area>". Never put file contents in a step. Never wait
+for a human.

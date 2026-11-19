@@ -192,6 +192,17 @@ class GitHubApp:
         ).json()
         return data["token"]
 
+    def revoke(self, token: str) -> None:
+        """Revoke one installation token, authenticated as that token
+        (DELETE /installation/token). The cached role tokens stay valid."""
+        _check(
+            self._http.request(
+                "DELETE",
+                "/installation/token",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        )
+
     def client(self, role: Role) -> GitHub:
         return GitHub(self._http, lambda: self.token(role))
 

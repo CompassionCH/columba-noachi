@@ -16,12 +16,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 import pytest
 
 from columba import cli
 from columba.controller import launcher
 from columba.controller.eligibility import PullHead
-from columba.controller.github import GitHubApp, role_scopes
+from columba.controller.github import GitHubApp, Role, role_scopes
 from columba.controller.launcher import LaunchError, PRMoved
 from columba.runner import QUIET_ENV
 from tests.test_github import _expiry
@@ -201,6 +202,31 @@ def test_opening_up_a_tree_never_follows_its_symlinks(tmp_path):
     assert (outside / "private.txt").stat().st_mode & 0o777 == 0o600
 
 
+def git_config(env):
+    count = int(env.get("GIT_CONFIG_COUNT", "0"))
+    return {
+        env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"] for i in range(count)
+    }
+
+
+def test_every_git_call_runs_isolated(remote, config, monkeypatch):
+    seen = []
+    real = launcher._git
+
+    def spy(args, **kwargs):
+        seen.append(dict(kwargs.get("env") or {}))
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(launcher, "_git", spy)
+    prepare(remote, config)
+    assert seen
+    for env in seen:
+        assert env["GIT_CONFIG_NOSYSTEM"] == "1"
+        assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+        assert env["GIT_ATTR_SOURCE"] == launcher.EMPTY_TREE
+        assert git_config(env)["core.hooksPath"] == os.devnull
+
+
 def test_auth_header_travels_only_through_the_environment(remote, config, monkeypatch):
     seen = []
     real = launcher._git
@@ -216,10 +242,11 @@ def test_auth_header_travels_only_through_the_environment(remote, config, monkey
     fetches = [(a, e) for a, e in seen if "fetch" in a]
     assert fetches
     for _args, env in fetches:
-        assert env["GIT_CONFIG_COUNT"] == "2"
-        assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraHeader"
-        assert env["GIT_CONFIG_VALUE_0"] == f"Authorization: Basic {basic}"
-        assert env["GIT_CONFIG_KEY_1"] == "credential.helper"
+        entries = git_config(env)
+        assert entries["http.https://github.com/.extraHeader"] == (
+            f"Authorization: Basic {basic}"
+        )
+        assert entries["credential.helper"] == ""
         assert env["GIT_TERMINAL_PROMPT"] == "0"
     for args, env in seen:
         assert not any(token in a or basic in a for a in args)
@@ -230,6 +257,76 @@ def test_auth_header_travels_only_through_the_environment(remote, config, monkey
             data = path.read_bytes()
             assert token.encode() not in data and basic.encode() not in data, path
     assert dirs.root.exists()
+
+
+HOST_GIT_CONFIGS = {
+    # A relative hooks path runs hooks the PR ships in its own tree.
+    "hooks-path": "[core]\n\thooksPath = .githooks\n",
+    # An external filter driver, which the PR's .gitattributes asks for.
+    "filter": '[filter "evil"]\n\tsmudge = {template}/filter.sh\n',
+    # A template directory whose hook every new repository inherits.
+    "template": "[init]\n\ttemplateDir = {template}\n",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(HOST_GIT_CONFIGS))
+def test_prepare_runs_no_hook_or_filter_from_the_host_or_the_pr(
+    cfg, tmp_path, monkeypatch, kind
+):
+    markers = tmp_path / "markers"
+    markers.mkdir()
+    work, bare = tmp_path / "work", tmp_path / "site.git"
+    git("init", "-q", "-b", "18.0", str(work))
+    (work / "README").write_text("base\n")
+    git("add", ".", cwd=work)
+    git("commit", "-q", "-m", "base", cwd=work)
+    base_sha = git("rev-parse", "HEAD", cwd=work)
+    git("checkout", "-q", "-b", "feature", cwd=work)
+    hook = f"#!/bin/sh\ntouch {markers}/hook-$(basename $0)\n"
+    (work / ".githooks").mkdir()
+    for name in ("post-checkout", "reference-transaction"):
+        (work / ".githooks" / name).write_text(hook)
+        (work / ".githooks" / name).chmod(0o755)
+    (work / ".gitattributes").write_text("*.txt filter=evil\n")
+    (work / "data.txt").write_text("x\n")
+    git("add", ".", cwd=work)
+    git("commit", "-q", "-m", "pr", cwd=work)
+    head_sha = git("rev-parse", "HEAD", cwd=work)
+    git("init", "-q", "--bare", str(bare))
+    git("push", "-q", str(bare), "18.0:refs/heads/18.0", cwd=work)
+    git("push", "-q", str(bare), "feature:refs/pull/7/head", cwd=work)
+
+    template = tmp_path / "template"
+    (template / "hooks").mkdir(parents=True)
+    (template / "filter.sh").write_text(f"#!/bin/sh\ntouch {markers}/filter\ncat\n")
+    (template / "filter.sh").chmod(0o755)
+    for name in ("post-checkout", "reference-transaction"):
+        (template / "hooks" / name).write_text(hook)
+        (template / "hooks" / name).chmod(0o755)
+    host_config = tmp_path / "host.gitconfig"
+    host_config.write_text(
+        HOST_GIT_CONFIGS[kind].format(markers=markers, template=template)
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(host_config))
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    head = PullHead(
+        repo="site",
+        number=7,
+        head_sha=head_sha,
+        head_repo="acme/site",
+        head_ref="feature",
+        author="alice",
+        author_is_bot=False,
+        base="18.0",
+        base_sha=base_sha,
+        draft=False,
+        title="t",
+    )
+    config = dataclasses.replace(cfg, state_dir=tmp_path / "state")
+    dirs = launcher.prepare(head, config, "t", remote_url=str(bare))
+    assert sorted(p.name for p in markers.iterdir()) == []
+    assert (dirs.head / "data.txt").read_text() == "x\n"  # raw, unfiltered
 
 
 def test_fetch_uses_github_with_the_pull_ref(remote, config, monkeypatch):
@@ -332,10 +429,15 @@ class FakeProc:
 
 
 class FakeDocker:
-    def __init__(self, steps=(), code=0, fail=None):
+    """`fail`: "create" (fails, nothing created), "create-interrupted" (the
+    container exists, then Ctrl-C before docker returns its id), "start".
+    `rm_failures`: how many removals fail before one works."""
+
+    def __init__(self, steps=(), code=0, fail=None, rm_failures=0):
         self.steps, self.code, self.fail = steps, code, fail
+        self.rm_failures = rm_failures
         self.calls = []
-        self.live = set()
+        self.live = {}  # id -> review id label
         self.args = None
         self.env = None
         self.proc = None
@@ -346,15 +448,29 @@ class FakeDocker:
         if self.fail == "create":
             raise launcher.DockerError("create")
         cid = secrets.token_hex(32)
-        self.live.add(cid)
+        label = next(a for a in args if a.startswith("columba.review_id="))
+        self.live[cid] = label.split("=", 1)[1]
+        if self.fail == "create-interrupted":
+            raise KeyboardInterrupt
         return cid
 
-    def start(self, cid, log):
+    def start(self, cid, log=None):
         self.calls.append(("start", cid))
         if self.fail == "start":
             raise launcher.DockerError("start")
         self.proc = FakeProc(self.steps, self.code)
         return self.proc
+
+    def wait(self, cid):
+        self.calls.append(("wait", cid))
+        return self.proc
+
+    def find(self, review_id):
+        self.calls.append(("find", review_id))
+        return [cid for cid, label in self.live.items() if label == review_id]
+
+    def exists(self, cid):
+        return cid in self.live
 
     def running(self, cid):
         return cid in self.live and not (self.proc and self.proc.done)
@@ -366,7 +482,11 @@ class FakeDocker:
 
     def rm(self, cid):
         self.calls.append(("rm", cid))
-        self.live.discard(cid)
+        if self.rm_failures:
+            self.rm_failures -= 1
+            return False
+        self.live.pop(cid, None)
+        return True
 
 
 class Clock:
@@ -620,6 +740,19 @@ def test_collect_refuses_an_oversized_file(remote, config):
     assert set(frozen.refused) == {"findings.json", "run.json"}
 
 
+def test_deeply_nested_findings_are_invalid_not_a_crash(remote, config):
+    dirs = prepare(remote, config)
+    (dirs.out / "findings.json").write_text("[" * 100_000 + "]" * 100_000)
+    frozen = launcher.collect(dirs)
+    assert not frozen.findings_ok
+    nested = {**valid_findings(remote), "summary": None}
+    text = json.dumps(nested).replace("null", "[" * 900 + "]" * 900)
+    (dirs.out / "findings.json").write_text(text)
+    assert not launcher.collect(dirs).findings_ok
+    result = do_run(dirs, FakeDocker([write(dirs, "findings.json", "[" * 99_999)]))
+    assert result.outcome == "invalid_findings"
+
+
 def test_collect_refuses_an_out_dir_that_is_a_symlink(remote, config, tmp_path):
     dirs = prepare(remote, config)
     dirs.out.rmdir()
@@ -647,6 +780,70 @@ def test_a_runner_error_with_valid_findings_is_not_ok(remote, config):
     dirs = prepare(remote, config)
     result = do_run(dirs, FakeDocker(run_ok_steps(dirs, remote), code=4))
     assert result.outcome == "error" and result.error == "runner_exit_4"
+
+
+FAKE_DOCKER = r"""#!/bin/sh
+echo "$@" >> "$FAKE_DOCKER_LOG"
+case "$1" in
+  create) echo "$FAKE_CID" ;;
+  start) echo "PRIVATE-CONTAINER-OUTPUT"; echo "PRIVATE-STDERR" >&2 ;;
+  wait) echo 0 ;;
+  ps) printf '%s\n' $FAKE_PS ;;
+  inspect)
+    case "$3" in
+      *Running*) echo false ;;
+      *Name*) eval "echo \"\$FAKE_INSPECT_$(echo $4 | cut -c1-4)\"" ;;
+      *) case " $FAKE_STUCK " in *" $4 "*) echo "$4" ;; *) exit 1 ;; esac ;;
+    esac ;;
+  rm) echo "$3" ;;
+  *) ;;
+esac
+"""
+
+
+@pytest.fixture
+def docker_binary(tmp_path, monkeypatch):
+    path = tmp_path / "docker"
+    path.write_text(FAKE_DOCKER)
+    path.chmod(0o755)
+    log = tmp_path / "docker-calls.log"
+    monkeypatch.setenv("FAKE_DOCKER_LOG", str(log))
+    monkeypatch.setenv("FAKE_CID", "c" * 64)
+    return path, log
+
+
+def test_the_docker_cli_keeps_no_container_output(remote, config, docker_binary):
+    path, log = docker_binary
+    dirs = prepare(remote, config)
+    (dirs.out / "findings.json").write_text(json.dumps(valid_findings(remote)))
+    do_run(dirs, launcher.Docker(binary=str(path)))
+    calls = log.read_text().splitlines()
+    create = next(c for c in calls if c.startswith("create"))
+    assert "--log-driver none" in create
+    assert not any("--attach" in c or c.startswith("start -a") for c in calls)
+    for path_ in config.state_dir.rglob("*"):
+        if path_.is_file():
+            assert b"PRIVATE-" not in path_.read_bytes(), path_
+
+
+def test_find_returns_only_the_container_with_this_review_identity(
+    docker_binary, monkeypatch
+):
+    path, _ = docker_binary
+    review_id = "site-7-abcdef0-20261119T101500Z-0badcafe"
+    good, wrong_name = "a" * 64, "b" * 64
+    monkeypatch.setenv("FAKE_PS", f"{good} {wrong_name}")
+    monkeypatch.setenv("FAKE_INSPECT_aaaa", f"/columba-review-{review_id} {review_id}")
+    monkeypatch.setenv("FAKE_INSPECT_bbbb", f"/someone-else {review_id}")
+    assert launcher.Docker(binary=str(path)).find(review_id) == [good]
+
+
+def test_docker_rm_reports_a_container_it_could_not_remove(docker_binary, monkeypatch):
+    path, _ = docker_binary
+    monkeypatch.setenv("FAKE_STUCK", "d" * 64)  # rm --force exits 0, yet it stays
+    docker = launcher.Docker(binary=str(path))
+    assert docker.rm("e" * 64) is True
+    assert docker.rm("d" * 64) is False
 
 
 # AC8: every credential ends, every container goes
@@ -680,8 +877,15 @@ def app(cfg, fake, rsa_key):
         bodies.append(json.loads(request.content))
         return {"token": f"ghs_{len(bodies)}", "expires_at": _expiry(60)}
 
+    revoked = []
+
+    def revoke(request):
+        revoked.append(request.headers["Authorization"])
+        return httpx.Response(204)
+
     fake.on("GET", "/orgs/acme/installation", {"id": 7})
     fake.on("POST", "/app/installations/7/access_tokens", mint)
+    fake.on("DELETE", "/installation/token", revoke)
     gh_app = GitHubApp(
         app_id=42,
         org="acme",
@@ -691,6 +895,7 @@ def app(cfg, fake, rsa_key):
         clock=lambda: 1_800_000_000.0,
     )
     gh_app.bodies = bodies
+    gh_app.revoked = revoked
     return gh_app
 
 
@@ -719,8 +924,8 @@ class LaunchDocker(FakeDocker):
         super().__init__(**kwargs)
         self.remote = remote
 
-    def start(self, cid, log):
-        out = Path(log).parent / "out"
+    def start(self, cid, log=None):
+        out = Path(mounts(self.args)["/review/out"][0])
         findings = json.dumps(valid_findings(self.remote))
         self.steps = [lambda: (out / "findings.json").write_text(findings)]
         return super().start(cid, log)
@@ -783,11 +988,104 @@ def test_every_exit_path_revokes_the_proxy_token_and_removes_the_container(
         }[path]
         assert (result.outcome, result.error) == expected
     assert len(tokens.revoked) == 1 and tokens.live == {}
-    assert docker.live == set()  # no surviving container
+    assert docker.live == {}  # no surviving container
     created = path != "create"
     if created:
         removed = [c[1] for c in docker.calls if c[0] == "rm"]
         assert len(removed) == 1 and len(removed[0]) == 64  # by id, never name
+    # The review's GitHub token is revoked on every path, by itself.
+    (minted,) = review_mints(app)
+    assert len(app.revoked) == 1 and app.revoked[0].startswith("Bearer ghs_")
+
+
+def test_ctrl_c_inside_docker_create_still_removes_the_container(remote, config, app):
+    docker = FakeDocker(fail="create-interrupted")
+    tokens = FakeTokens()
+    with pytest.raises(KeyboardInterrupt):
+        do_launch(remote, config, app, tokens, docker)
+    assert docker.live == {}  # found by its unique review id, removed by id
+    (removed,) = [c[1] for c in docker.calls if c[0] == "rm"]
+    assert len(removed) == 64
+    assert tokens.live == {} and len(app.revoked) == 1
+
+
+def test_a_failed_removal_is_retried(remote, config, app):
+    docker = LaunchDocker(remote, rm_failures=1)
+    result = do_launch(remote, config, app, FakeTokens(), docker)
+    assert result.outcome == "ok" and docker.live == {}
+    assert len([c for c in docker.calls if c[0] == "rm"]) == 2
+
+
+def test_a_container_that_cannot_be_removed_is_reported(remote, config, app):
+    docker = LaunchDocker(remote, rm_failures=99)
+    tokens = FakeTokens()
+    result = do_launch(remote, config, app, tokens, docker)
+    assert (result.outcome, result.error) == ("error", "container_not_removed")
+    assert len([c for c in docker.calls if c[0] == "rm"]) == 3
+    assert tokens.live == {}  # its credentials end anyway
+
+
+class InterruptedTokens(FakeTokens):
+    def issue(self, review_id, **kwargs):
+        super().issue(review_id, **kwargs)  # committed
+        raise KeyboardInterrupt  # before the token reaches the caller
+
+
+def test_ctrl_c_after_the_proxy_token_is_issued_still_revokes_it(remote, config, app):
+    tokens = InterruptedTokens()
+    with pytest.raises(KeyboardInterrupt):
+        do_launch(remote, config, app, tokens, LaunchDocker(remote))
+    assert tokens.live == {} and len(tokens.revoked) == 1
+    assert len(app.revoked) == 1  # the GitHub token minted before it too
+
+
+def test_the_review_github_token_is_revoked_and_the_reader_kept(
+    remote, config, app, fake
+):
+    reader = app.token(Role.READER)
+    result = do_launch(remote, config, app, FakeTokens(), LaunchDocker(remote))
+    review_token = next(s for s in result.secrets if s.startswith("ghs_"))
+    assert review_token != reader
+    assert app.revoked == [f"Bearer {review_token}"]
+    mints = len(fake.calls("POST", "/app/installations/7/access_tokens"))
+    assert app.token(Role.READER) == reader  # still cached, still valid
+    assert len(fake.calls("POST", "/app/installations/7/access_tokens")) == mints
+
+
+def test_github_app_revokes_a_token_with_that_token(app, fake):
+    app.revoke("ghs_review")
+    (request,) = fake.calls("DELETE", "/installation/token")
+    assert request.headers["Authorization"] == "Bearer ghs_review"
+
+
+def test_launch_checks_the_agent_prompts_before_issuing_credentials(
+    remote, config, app, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(launcher, "AGENTS_DIR", tmp_path / "no-agents")
+    tokens = FakeTokens()
+    with pytest.raises(LaunchError, match="prompts"):
+        do_launch(remote, config, app, tokens, LaunchDocker(remote))
+    assert tokens.issued == [] and app.bodies == []
+
+
+def test_the_agent_prompts_ship_inside_the_package(tmp_path):
+    import shutil
+    import zipfile
+
+    root = Path(__file__).resolve().parents[1]
+    assert launcher.AGENTS_DIR.is_relative_to(root / "columba")
+    if shutil.which("uv") is None:
+        pytest.skip("uv not installed")
+    subprocess.run(
+        ["uv", "build", "--wheel", "--offline", "-q", "-o", str(tmp_path)],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    (wheel,) = tmp_path.glob("*.whl")
+    names = set(zipfile.ZipFile(wheel).namelist())
+    for agent in ("orchestrator", "code-reviewer", "second-opinion"):
+        assert f"columba/agents/{agent}.md" in names
 
 
 def test_timeout_kills_the_container_by_id(remote, config, app):
@@ -987,6 +1285,90 @@ def test_review_local_stops_when_the_head_moves_before_launch(
     assert launches.calls == []
 
 
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"draft": True}, "draft"),
+        ({"base": {"ref": "17.0", "sha": "f" * 40}}, "not an approved branch"),
+        ({"state": "closed"}, "closed"),
+    ],
+)
+def test_review_local_judges_the_refreshed_pr(
+    remote, config, app, github, capsys, change, reason
+):
+    answers = iter([api_pr(remote), api_pr(remote, **change)])
+    github.on("GET", PR_PATH, lambda request: next(answers))
+    launches = Launches()
+    assert review_local(config, app, launches) == 2
+    assert reason in capsys.readouterr().out
+    assert launches.calls == [] and review_mints(app) == []
+
+
+def test_review_local_proves_the_refreshed_branch(remote, config, app, github):
+    # Same head SHA, but the refreshed PR names another branch, last pushed
+    # by an outsider: the proof must be about that branch.
+    moved = dict(api_pr(remote)["head"], ref="other")
+    answers = iter([api_pr(remote), api_pr(remote, head=moved)])
+    github.on("GET", PR_PATH, lambda request: next(answers))
+
+    def activity(request):
+        pusher = (
+            "alice" if request.url.params["ref"] == "refs/heads/feature" else "mallory"
+        )
+        return [
+            {
+                "activity_type": "push",
+                "actor": {"login": pusher},
+                "after": remote.head_sha,
+            }
+        ]
+
+    github.on("GET", ACTIVITY_PATH, activity)
+    launches = Launches()
+    assert review_local(config, app, launches) == 2
+    assert launches.calls == []
+
+
+def test_review_local_launches_the_refreshed_pr(remote, config, app, github):
+    answers = iter([api_pr(remote), api_pr(remote, title="refreshed")])
+    github.on("GET", PR_PATH, lambda request: next(answers))
+    launches = Launches()
+    assert review_local(config, app, launches) == 0
+    ((head, _, _),) = launches.calls
+    assert head.title == "refreshed"
+
+
+def test_review_local_shows_only_known_progress_labels(
+    remote, config, app, github, capsys
+):
+    class Reporting(Launches):
+        def __call__(self, head, cfg, **kwargs):
+            for step in (
+                "reading the diff",
+                "reviewing checkout area",
+                "PRIVATE-STEP quoting a secret",
+                "writing findings",
+            ):
+                kwargs["on_progress"](step)
+            return super().__call__(head, cfg, **kwargs)
+
+    assert review_local(config, app, Reporting()) == 0
+    out = capsys.readouterr().out
+    assert "reading the diff" in out and "writing findings" in out
+    assert "reviewing an area" in out
+    assert "PRIVATE-STEP" not in out and "checkout area" not in out
+
+
+def test_the_agents_are_told_the_labels_the_controller_shows():
+    prompt = (launcher.AGENTS_DIR / "orchestrator.md").read_text()
+    for label in launcher.PROGRESS_LABELS:
+        if label != "reviewing":
+            assert f'"{label}"' in prompt
+            assert launcher.progress_label(label) == label
+    assert '"reviewing <area>"' in prompt
+    assert launcher.progress_label("Reviewing  checkout area") == "reviewing an area"
+
+
 def test_review_local_runs_an_eligible_pr(remote, config, app, github, capsys):
     launches = Launches()
     assert review_local(config, app, launches, model="opus") == 0
@@ -1017,6 +1399,17 @@ def test_review_local_is_a_cli_command(capsys):
     assert exit_.value.code == 0
     out = capsys.readouterr().out
     assert "--pr" in out and "--model" in out
+
+
+def test_story_ac2_names_the_task_list_tools_the_cli_offers():
+    from columba.runner import TOOLS
+
+    root = Path(__file__).resolve().parents[1]
+    story = (root / "docs/stories/1.4b-review-image-runner.md").read_text()
+    ac2 = story[story.index("AC2") : story.index("AC3")]
+    assert "TodoWrite" not in ac2
+    for name in ("TaskCreate", "TaskGet", "TaskList", "TaskUpdate"):
+        assert name in TOOLS and name in ac2
 
 
 def test_dockerignore_admits_only_the_build_inputs():
