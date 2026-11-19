@@ -16,8 +16,16 @@ dependencies = [
 [project.scripts]
 columba = "columba.cli:main"
 
+[project.optional-dependencies]
+runner = [
+    "claude-agent-sdk>=0.2.185",
+    "pre-commit>=4",
+    "ruff>=0.17.5",
+]
+
 [dependency-groups]
 dev = [
+    "claude-agent-sdk>=0.2.185",
     "pytest>=9.2.0",
     "ruff>=0.17.5",
 ]
