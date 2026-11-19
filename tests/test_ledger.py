@@ -488,7 +488,7 @@ def test_clean_usage_keeps_valid_counters_and_flags_the_rest():
         "input_tokens": 10,
         "cache_creation": {"ephemeral_5m_input_tokens": 3},
         "server_tool_use": {},
-        "iterations": [{"input_tokens": 1, "output_tokens": 2}],
+        "iterations": [{"input_tokens": 1, "output_tokens": 2}, {}],
     }
     assert ledger.clean_usage({"input_tokens": 1, "output_tokens": 2}) == (
         {"input_tokens": 1, "output_tokens": 2},
@@ -547,3 +547,47 @@ def test_discard_removes_a_pending_row_only(state):
     assert book.discard(done) is False
     ids = [r[0] for r in state.db.execute("SELECT id FROM calls")]
     assert ids == [done]
+
+
+def test_merge_usage_merges_iterations_by_position_and_field():
+    start = {
+        "iterations": [
+            {"model": "claude-opus-5-5", "input_tokens": 10_000, "output_tokens": 1},
+            {"input_tokens": 7, "output_tokens": 1},
+        ]
+    }
+    update = {"iterations": [{"output_tokens": 5}, {}, {"input_tokens": 1}]}
+    assert ledger.merge_usage(start, update) == {
+        "iterations": [
+            {"model": "claude-opus-5-5", "input_tokens": 10_000, "output_tokens": 5},
+            {"input_tokens": 7, "output_tokens": 1},
+            {"input_tokens": 1},
+        ]
+    }
+
+
+def test_clean_usage_keeps_iteration_positions():
+    clean, bad = ledger.clean_usage(
+        {"iterations": ["x", {"input_tokens": 1, "output_tokens": 2}]}
+    )
+    assert bad
+    assert clean["iterations"] == [{}, {"input_tokens": 1, "output_tokens": 2}]
+
+
+def test_measure_drops_only_the_out_of_range_aggregate(prices):
+    half = 2**52 + 1
+    usage = {
+        "iterations": [
+            {"input_tokens": half, "output_tokens": 2500},
+            {"input_tokens": half, "output_tokens": 2500},
+        ]
+    }
+    counts, cost, dropped = ledger.measure("claude-sonnet-5-5", usage, prices)
+    assert dropped is True
+    assert (counts.input_tokens, counts.output_tokens) == (0, 5000)
+    assert cost == pytest.approx(5000 * 10 / M)
+    counts, cost, dropped = ledger.measure("claude-sonnet-5-5", GOOD, prices)
+    assert (dropped, counts.input_tokens, counts.output_tokens) == (False, 3, 4)
+
+
+GOOD = {"input_tokens": 3, "output_tokens": 4}
