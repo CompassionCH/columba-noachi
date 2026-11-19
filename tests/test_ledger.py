@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 
@@ -377,8 +378,9 @@ def test_committed_counts_settled_incomplete_and_in_flight(state):
     book.reserve(d, 0.70)
     elsewhere = book.start_call("r2", "/v1/messages")
     book.reserve(elsewhere, 5.0)
-    assert book.committed_usd("r1") == pytest.approx(0.10 + 0.30 + 0.50 + 0.70)
-    assert book.committed_usd("r1", exclude_call_id=d) == pytest.approx(0.90)
+    # exact: summed as Decimal, never as floats (story 1.5)
+    assert book.committed_usd("r1") == Decimal("1.60")
+    assert book.committed_usd("r1", exclude_call_id=d) == Decimal("0.90")
 
 
 def test_restart_turns_pending_rows_incomplete_at_their_reservation(tmp_path):

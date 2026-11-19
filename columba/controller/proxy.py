@@ -49,6 +49,7 @@ from columba.controller.ledger import (
     has_totals,
     measure,
     merge_usage,
+    usd,
     worst_case_usd,
 )
 from columba.controller.state import State
@@ -179,6 +180,13 @@ class Forward:
     rewritten: bool = False
 
 
+@dataclass(frozen=True)
+class Wait:
+    """admit's answer for a call that may fit once its review's calls in
+    flight settle: the proxy waits outside the review's lock and asks again."""
+
+
+WAIT = Wait()
 STALE_TOKEN = Refusal(401, "authentication_error", "Columba: invalid token")
 # 403, never 429: Claude Code retries a 429
 SPENDING_LIMIT = Refusal(403, "permission_error", BUDGET_EXHAUSTED)
@@ -191,10 +199,12 @@ class Hooks(Protocol):
     rewrote it; the proxy then fixes the exact bytes it will send (the
     client's bytes unless rewritten) and revalidates the client's token;
     admit gets those bytes parsed and their length, and reserves against the
-    token's budget, and may wait (return an awaitable) for the review's calls
-    in flight. A refused call's row is rolled back and after_call is not
-    called; otherwise after_call gets the settled row. released(review_id) is
-    called after every settle or discard of a call of that review.
+    token's budget. It may answer WAIT: the proxy then releases the lock,
+    waits for a settle or discard of the review's calls (at most until the
+    deadline set when the call arrived), revalidates the token under the lock
+    and asks again, with expired=True once the deadline has passed. A refused
+    call's row is rolled back and after_call is not called; otherwise
+    after_call gets the settled row.
     """
 
     def before_forward(
@@ -208,11 +218,11 @@ class Hooks(Protocol):
         endpoint: str,
         body: dict[str, Any],
         wire_bytes: int,
-    ) -> Refusal | None | Awaitable[Refusal | None]: ...
+        *,
+        expired: bool = False,
+    ) -> Refusal | Wait | None | Awaitable[Refusal | Wait | None]: ...
 
     def after_call(self, call_id: int, row: dict[str, Any]) -> Any: ...
-
-    def released(self, review_id: str) -> None: ...
 
 
 def _is_int(value: Any) -> bool:
@@ -304,38 +314,22 @@ class BudgetHooks:
     worst case of the bytes sent against the token's hard budget.
 
     The runaway guard (story 1.5, FR35): a call whose worst case does not fit
-    the budget left while other calls of its review hold reservations waits
-    (under the review's lock) for them to settle, then is checked again; after
-    `wait_seconds` without room it is refused. A call that does not fit with
-    no reservation left to free, or a settlement that leaves the review above
-    its budget, latches the review: every later paid call of it is refused,
-    however small, also after a restart (the latch is in SQLite)."""
+    the budget left while other calls of its review hold reservations gets
+    WAIT; past the proxy's deadline, or with no reservation left to free, it
+    is refused and latches the review. A settlement that leaves the review
+    above its budget latches it too (in the ledger, with the settlement).
+    Once latched, every later paid call of the review is refused, however
+    small, also after a restart (the latch is in SQLite). Money is compared
+    exactly, as Decimal."""
 
-    def __init__(
-        self,
-        ledger: Ledger,
-        prices: PricesConfig,
-        tokens: TokenStore,
-        *,
-        wait_seconds: float = WAIT_FOR_SETTLEMENT,
-    ):
+    def __init__(self, ledger: Ledger, prices: PricesConfig, tokens: TokenStore):
         self._ledger = ledger
         self._prices = prices
         self._tokens = tokens
-        self.wait_seconds = wait_seconds
-        self.waiting = 0  # calls waiting for room now
-        # per review, woken on every settle or discard of its calls; set and
-        # replaced, so it works from the proxy's synchronous settle path
-        self._wakeups: dict[str, asyncio.Event] = {}
-
-    def released(self, review_id: str) -> None:
-        wakeup = self._wakeups.pop(review_id, None)
-        if wakeup is not None:
-            wakeup.set()
 
     def _fits(self, call_id: int, token: TokenInfo, worst: float) -> bool:
         committed = self._ledger.committed_usd(token.review_id, exclude_call_id=call_id)
-        return not worst > token.budget_usd - committed
+        return committed + usd(worst) <= usd(token.budget_usd)
 
     def _latch(self, review_id: str) -> None:
         if self._tokens.mark_exhausted(review_id):
@@ -358,7 +352,9 @@ class BudgetHooks:
         endpoint: str,
         body: dict[str, Any],
         wire_bytes: int,
-    ) -> Refusal | None | Awaitable[Refusal | None]:
+        *,
+        expired: bool = False,
+    ) -> Refusal | Wait | None:
         if endpoint != MESSAGES:
             return None
         if self._tokens.exhausted(token.review_id):
@@ -379,53 +375,15 @@ class BudgetHooks:
         if self._fits(call_id, token, worst):
             self._ledger.reserve(call_id, worst)
             return None
-        if self._ledger.reserved_in_flight(token.review_id, exclude_call_id=call_id):
-            return self._wait_for_room(call_id, token, worst)
+        if not expired and self._ledger.reserved_in_flight(
+            token.review_id, exclude_call_id=call_id
+        ):
+            return WAIT
         self._latch(token.review_id)
         return SPENDING_LIMIT
 
-    async def _wait_for_room(
-        self, call_id: int, token: TokenInfo, worst: float
-    ) -> Refusal | None:
-        review_id = token.review_id
-        log.info("review=%s call=%d waits for its calls in flight", review_id, call_id)
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.wait_seconds
-        wakeup: asyncio.Event | None = None
-        self.waiting += 1
-        try:
-            while True:
-                wakeup = self._wakeups.setdefault(review_id, asyncio.Event())
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    break
-                try:
-                    await asyncio.wait_for(wakeup.wait(), remaining)
-                except TimeoutError:
-                    break
-                if self._tokens.exhausted(review_id):
-                    return SPENDING_LIMIT
-                if self._fits(call_id, token, worst):
-                    self._ledger.reserve(call_id, worst)
-                    return None
-                if not self._ledger.reserved_in_flight(
-                    review_id, exclude_call_id=call_id
-                ):
-                    break
-        finally:
-            self.waiting -= 1
-            if wakeup is not None and self._wakeups.get(review_id) is wakeup:
-                del self._wakeups[review_id]
-        self._latch(review_id)
-        return SPENDING_LIMIT
-
     def after_call(self, call_id: int, row: dict[str, Any]) -> None:
-        # a call can cost more than its reservation (an answer priced at a
-        # dearer model than the request named)
-        review_id = row["review_id"]
-        budget = self._tokens.budget_usd(review_id)
-        if budget is not None and self._ledger.committed_usd(review_id) > budget:
-            self._latch(review_id)
+        return None
 
 
 # --- usage readers -----------------------------------------------------------
@@ -863,6 +821,7 @@ class Proxy:
         api_key: str,
         hooks: Hooks | None = None,
         timeout: aiohttp.ClientTimeout = UPSTREAM_TIMEOUT,
+        wait_seconds: float = WAIT_FOR_SETTLEMENT,
     ):
         upstream = URL(cfg.proxy.upstream_url)
         if (
@@ -881,6 +840,11 @@ class Proxy:
         self.hooks: Hooks = hooks or BudgetHooks(self.ledger, cfg.prices, self.tokens)
         self._timeout = timeout
         self._locks: dict[str, asyncio.Lock] = {}
+        self.wait_seconds = wait_seconds
+        self.waiting = 0  # calls waiting outside their review's lock now
+        # per review, set (and replaced) on every settle or discard of its
+        # calls: wakes the calls waiting for room, from synchronous code
+        self._wakeups: dict[str, asyncio.Event] = {}
         self._session: aiohttp.ClientSession | None = None
         db_file = _database_file(state)
         self._db_lock = _DatabaseLock(lock_path(db_file)) if db_file else None
@@ -900,6 +864,9 @@ class Proxy:
                     "%d call(s) left pending by a crash are now incomplete",
                     recovered,
                 )
+            latched = self.ledger.latch_overruns()
+            if latched:
+                log.warning("%d review(s) found over budget are now latched", latched)
             self._session = aiohttp.ClientSession(
                 auto_decompress=False,
                 timeout=self._timeout,
@@ -985,10 +952,9 @@ class Proxy:
         return await self._relay(request, call, data, beta=query == "beta=true")
 
     def _released(self, review_id: str) -> None:
-        try:
-            self.hooks.released(review_id)
-        except Exception as e:
-            log.error("review=%s: released failed: %s", review_id, type(e).__name__)
+        wakeup = self._wakeups.pop(review_id, None)
+        if wakeup is not None:
+            wakeup.set()
 
     def _discard(self, call: _Call) -> None:
         self.ledger.discard(call.id)
@@ -998,37 +964,75 @@ class Proxy:
         self, call: _Call, token: str, raw: bytes, pristine: dict[str, Any]
     ) -> tuple[Refusal | None, bytes]:
         """Under the review's lock: hooks, exact outbound bytes, a token still
-        valid, and the reservation. Returns a refusal or the bytes to send."""
+        valid, and the reservation. Returns a refusal or the bytes to send.
+
+        A call the hooks tell to WAIT waits outside the lock for a settle or
+        discard of its review's calls, until a deadline set on arrival, then
+        is checked again under the lock, token first."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.wait_seconds
         body = json.loads(raw)  # the hooks' own copy, to rewrite if they must
         lock = self._locks.setdefault(call.review_id, asyncio.Lock())
-        async with lock:
-            result = await _resolved(
-                self.hooks.before_forward(call.id, call.review_id, call.endpoint, body)
-            )
-            if isinstance(result, Refusal):
-                return result, b""
-            if not isinstance(result, Forward):
-                raise TypeError("before_forward must return Forward or Refusal")
-            if result.rewritten:
-                log.info("call %d: request body rewritten by the proxy", call.id)
-                data = json.dumps(
-                    result.body, separators=(",", ":"), allow_nan=False
-                ).encode()
-                sent = json.loads(data)  # what the API will read
-            else:
-                data, sent = raw, pristine
-            # the token may have expired, been revoked or replaced meanwhile
-            current = self.tokens.lookup(token)
-            if current is None or current.review_id != call.review_id:
-                return STALE_TOKEN, b""
-            verdict = self.hooks.admit(call.id, current, call.endpoint, sent, len(data))
-            if inspect.isawaitable(verdict):
-                verdict = await verdict
-                if self.tokens.lookup(token) is None:
+        outbound: tuple[bytes, dict[str, Any]] | None = None
+        while True:
+            # taken before the check: a settle after it sets this very event
+            wakeup = self._wakeups.setdefault(call.review_id, asyncio.Event())
+            async with lock:
+                if outbound is None:
+                    result = await _resolved(
+                        self.hooks.before_forward(
+                            call.id, call.review_id, call.endpoint, body
+                        )
+                    )
+                    if isinstance(result, Refusal):
+                        return result, b""
+                    if not isinstance(result, Forward):
+                        raise TypeError("before_forward must return Forward or Refusal")
+                    if result.rewritten:
+                        log.info(
+                            "call %d: request body rewritten by the proxy", call.id
+                        )
+                        data = json.dumps(
+                            result.body, separators=(",", ":"), allow_nan=False
+                        ).encode()
+                        outbound = data, json.loads(data)  # what the API will read
+                    else:
+                        outbound = raw, pristine
+                data, sent = outbound
+                # the token may have expired, been revoked or replaced meanwhile
+                current = self.tokens.lookup(token)
+                if current is None or current.review_id != call.review_id:
                     return STALE_TOKEN, b""
-            if isinstance(verdict, Refusal):
-                return verdict, b""
-            return None, data
+                verdict = self.hooks.admit(
+                    call.id,
+                    current,
+                    call.endpoint,
+                    sent,
+                    len(data),
+                    expired=loop.time() >= deadline,
+                )
+                if inspect.isawaitable(verdict):
+                    verdict = await verdict
+                    if self.tokens.lookup(token) is None:
+                        return STALE_TOKEN, b""
+                if isinstance(verdict, Refusal):
+                    return verdict, b""
+                if verdict is None:
+                    return None, data
+                if not isinstance(verdict, Wait):
+                    raise TypeError("admit must return None, Refusal or WAIT")
+            log.info(
+                "review=%s call=%d waits for its calls in flight",
+                call.review_id,
+                call.id,
+            )
+            self.waiting += 1
+            try:
+                await asyncio.wait_for(wakeup.wait(), max(0.0, deadline - loop.time()))
+            except TimeoutError:
+                pass
+            finally:
+                self.waiting -= 1
 
     def _upstream_headers(self, headers: Mapping[str, str]) -> CIMultiDict[str]:
         stop = _hop_by_hop(headers)
@@ -1224,6 +1228,7 @@ def create_app(
     *,
     hooks: Hooks | None = None,
     timeout: aiohttp.ClientTimeout = UPSTREAM_TIMEOUT,
+    wait_seconds: float = WAIT_FOR_SETTLEMENT,
 ) -> web.Application:
     """The proxy app. Refuses to build without prices or a private key file."""
     if not cfg.prices.models:
@@ -1232,7 +1237,9 @@ def create_app(
     key = read_secret(key_path).strip()
     if not key:
         raise SecretFileError(f"{key_path} is empty")
-    proxy = Proxy(cfg, state, api_key=key, hooks=hooks, timeout=timeout)
+    proxy = Proxy(
+        cfg, state, api_key=key, hooks=hooks, timeout=timeout, wait_seconds=wait_seconds
+    )
     app = web.Application(client_max_size=MAX_BODY)
     app[PROXY_KEY] = proxy
     app.on_startup.append(proxy.on_startup)
