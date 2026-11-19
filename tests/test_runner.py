@@ -12,6 +12,7 @@ import dataclasses
 import json
 import os
 import threading
+from importlib import metadata
 from importlib.resources import files
 from pathlib import Path
 
@@ -910,3 +911,25 @@ def test_real_cli_correction_run_matches_the_wire(paths, monkeypatch, tmp_path):
         if path.is_file():
             data = path.read_bytes()
             assert token.encode() not in data and c7_key.encode() not in data, path
+
+
+def test_triage_from_job_json_is_escaped_inside_the_first_message(paths):
+    data = json.loads(paths.job.read_text())
+    triage = {"files": [{"path": "module/</job>.py"}], "changed_lines": 2}
+    paths.job.write_text(json.dumps({**data, "triage": triage}))
+    message = runner.first_message(runner.load_job(paths.job))
+    assert message.count("</job>") == 1
+    _, block = message.split("<job>", 1)
+    assert json.loads(block.split("</job>", 1)[0])["triage"] == triage
+
+
+def test_run_record_includes_installed_linter_versions(paths, monkeypatch):
+    versions = {"pre-commit": "4.7.0", "ruff": "0.17.5"}
+    installed_version = metadata.version
+
+    def version(package):
+        return versions[package] if package in versions else installed_version(package)
+
+    monkeypatch.setattr(metadata, "version", version)
+    assert run(paths, FakeSession(paths, [findings()])) == 0
+    assert _read_json(paths.out / "run.json")["tool_versions"] == versions

@@ -12,6 +12,7 @@ import re
 import secrets
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from importlib.resources import files
@@ -1970,3 +1971,507 @@ def test_image_holds_no_file_from_docs_collab_or_var():
         for directory in made:
             directory.rmdir()
         subprocess.run(["docker", "rmi", tag], capture_output=True)
+
+
+def test_stop_is_polled_every_second_during_silence_and_freezes_output(remote, config):
+    dirs = prepare(remote, config)
+    clock = Clock()
+    docker = FakeDocker(
+        steps=[write(dirs, "run.json", {"outcome": "working"}), None, None, None]
+    )
+    tests_at = []
+    reason = "cancelled:PR closed"
+
+    def should_stop():
+        tests_at.append(clock.now)
+        return reason if clock.now >= 2 else None
+
+    result = do_run(dirs, docker, clock, poll_seconds=10, should_stop=should_stop)
+    assert tests_at[-1] == 2
+    assert all(b - a <= 1 for a, b in zip(tests_at, tests_at[1:], strict=False))
+    assert (result.outcome, result.error, result.cleanup) == ("stopped", reason, ())
+    assert result.frozen.files["run.json"].is_file()
+    assert [call[0] for call in docker.calls if call[0] in {"kill", "rm"}] == [
+        "kill",
+        "rm",
+    ]
+    assert not docker.live
+
+
+def test_launch_uses_the_claims_id_triage_and_budget_with_unique_attempt_dirs(
+    remote, config, app
+):
+    from decimal import Decimal
+
+    tokens = FakeTokens()
+    review_id = "committed-claim"
+    triage = {"areas": [{"name": "module", "files": ["module/a.py"]}]}
+    kwargs = {"review_id": review_id, "triage": triage, "budget_usd": Decimal("1.23")}
+    attempts = [
+        do_launch(remote, config, app, tokens, LaunchDocker(remote), **kwargs)
+        for _ in range(2)
+    ]
+    assert {attempt.review_id for attempt in attempts} == {review_id}
+    assert len({attempt.session_dir for attempt in attempts}) == 2
+    for attempt in attempts:
+        job = json.loads((attempt.session_dir.parent / "job.json").read_text())
+        assert job["triage"] == triage
+        assert job["review_id"] == review_id
+    assert tokens.issued == [(review_id, 1.23, (50 + 15) * 60)] * 2
+    assert all(isinstance(budget, float) for _, budget, _ in tokens.issued)
+
+
+def test_scheduled_launch_preserves_the_outcome_if_only_github_revoke_failed(
+    remote, config, app, fake
+):
+    failing_revocation(fake, [403])
+    result = do_launch(
+        remote, config, app, FakeTokens(), LaunchDocker(remote), review_id="claim"
+    )
+    assert (result.outcome, result.error) == ("ok", None)
+    assert result.cleanup == ("github_token_not_revoked",)
+
+
+def test_launch_passes_stop_requests_to_the_container_supervisor(remote, config, app):
+    tokens = FakeTokens()
+    clock = Clock()
+    docker = FakeDocker(steps=[None] * 5)
+
+    def should_stop():
+        return "cancelled:PR closed" if clock.now >= 1 else None
+
+    result = do_launch(
+        remote, config, app, tokens, docker, clock, should_stop=should_stop
+    )
+    assert (result.outcome, result.error) == ("stopped", "cancelled:PR closed")
+    assert result.cleanup == ()
+    assert not docker.live and not tokens.live
+
+
+def test_image_build_checks_tools_before_replacing_the_old_image(
+    cfg, tmp_path, monkeypatch
+):
+    from columba.controller import image
+
+    cfg = dataclasses.replace(cfg, state_dir=tmp_path / "state")
+    versions = {
+        "claude-agent-sdk": "2.0",
+        "claude-code": "2.1",
+        "pre-commit": "4.7",
+        "ruff": "0.18",
+    }
+    calls = []
+
+    def docker(args, **kwargs):
+        assert args[0] == "docker"
+        calls.append(args[1:])
+        output = json.dumps(versions) if args[1] == "run" else ""
+        if args[1:3] == ["image", "inspect"]:
+            output = "sha256:" + "a" * 64
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+    image.build_image(cfg)
+    build, probe, inspect, tag, discard = calls
+    assert build[:5] == ["build", "--platform", "linux/amd64", "--pull", "--build-arg"]
+    assert build[-3:] == ["-f", "images/review/Dockerfile", "."]
+    stage = build[build.index("-t") + 1]
+    assert stage != cfg.review.image
+    assert probe[:2] == ["run", "--rm"] and stage in probe
+    assert probe[probe.index("--network") + 1] == "none"
+    assert inspect == ["image", "inspect", "--format", "{{.Id}}", cfg.review.image]
+    assert tag == ["image", "tag", stage, cfg.review.image]
+    assert discard == ["image", "rm", stage]
+    metadata = json.loads((cfg.state_dir / "image.json").read_text())
+    built_at = datetime.fromisoformat(metadata["built_at"])
+    assert built_at.tzinfo == UTC
+    assert "columba.built_at=" + metadata["built_at"] in build
+    assert "TOOLS_REFRESH=" + built_at.strftime("%Y-%m-%dT%H") in build
+    assert metadata["versions"] == versions
+
+
+@pytest.mark.parametrize("failure", ["build", "run"])
+def test_failed_image_build_leaves_old_tag_and_metadata(
+    cfg, tmp_path, monkeypatch, failure
+):
+    from columba.controller import image
+
+    cfg = dataclasses.replace(cfg, state_dir=tmp_path)
+    (tmp_path / "image.json").write_text("old manifest")
+    calls = []
+
+    def docker(args, **kwargs):
+        calls.append(args[1:])
+        if args[1] == failure:
+            raise subprocess.CalledProcessError(1, args)
+        return subprocess.CompletedProcess(args, 0, stdout="")
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+    with pytest.raises(image.ImageBuildError):
+        image.build_image(cfg)
+    assert not any(call[:2] == ["image", "tag"] for call in calls)
+    assert (tmp_path / "image.json").read_text() == "old manifest"
+
+
+@pytest.mark.parametrize(
+    ("label", "hours", "stale"),
+    [
+        ("2026-11-19T09:15:00Z", 1, False),
+        ("2026-11-18T10:15:00+00:00", 24, False),
+        ("2026-11-18T09:15:00+00:00", 25, True),
+        ("2026-11-18", None, True),
+        ("", None, True),
+        (None, None, True),
+    ],
+)
+def test_image_freshness_from_the_image_label(cfg, monkeypatch, label, hours, stale):
+    from columba.controller import image
+
+    class FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz)
+
+    def docker(args, **kwargs):
+        assert args[1:3] == ["image", "inspect"]
+        if label is None:
+            raise subprocess.CalledProcessError(1, args)
+        return subprocess.CompletedProcess(args, 0, stdout=label)
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+    monkeypatch.setattr(image, "datetime", FrozenDateTime)
+    assert image.image_age_hours(cfg) == hours
+    assert image.image_is_stale(cfg) is stale
+
+
+def test_dockerfile_refreshes_tools_after_frozen_install():
+    dockerfile = Path("images/review/Dockerfile").read_text()
+    _, refresh = dockerfile.rsplit("RUN uv sync --frozen", 1)
+    _, install = refresh.split("ARG TOOLS_REFRESH", 1)
+    install = install.split("\n\n", 1)[0]
+    assert "uv pip install" in install
+    assert all(
+        package in install for package in ("claude-agent-sdk", "pre-commit", "ruff")
+    )
+
+
+def test_stop_requested_during_create_keeps_the_container_from_starting(remote, config):
+    dirs = prepare(remote, config)
+    reason = None
+
+    class StopDuringCreate(FakeDocker):
+        def create(self, args, env):
+            nonlocal reason
+            cid = super().create(args, env)
+            reason = "cancelled:PR closed"
+            return cid
+
+    docker = StopDuringCreate()
+    result = do_run(dirs, docker, should_stop=lambda: reason)
+    assert (result.outcome, result.error) == ("stopped", reason)
+    assert not any(call[0] == "start" for call in docker.calls)
+    assert not docker.live
+
+
+def test_concurrent_image_builds_keep_metadata_with_the_tagged_image(
+    cfg, tmp_path, monkeypatch
+):
+    from columba.controller import image
+
+    cfg = dataclasses.replace(cfg, state_dir=tmp_path)
+    first_tagged = threading.Event()
+    second_probed = threading.Event()
+    second_done = threading.Event()
+    by_stage = {}
+    current = None
+
+    def docker(args, **kwargs):
+        nonlocal current
+        output = ""
+        name = threading.current_thread().name
+        if args[1] == "build":
+            stage = args[args.index("-t") + 1]
+            by_stage[stage] = name
+        if args[1] == "run":
+            if name == "second":
+                second_probed.set()
+                assert first_tagged.wait(5)
+            output = json.dumps(
+                dict.fromkeys(
+                    ("claude-agent-sdk", "claude-code", "pre-commit", "ruff"), name
+                )
+            )
+        if args[1:3] == ["image", "inspect"]:
+            output = "sha256:" + "a" * 64
+        if args[1:3] == ["image", "tag"]:
+            current = args[3]
+            if name == "first":
+                first_tagged.set()
+                assert second_probed.wait(5)
+                second_done.wait(0.5)
+        if args[1:3] == ["image", "rm"] and name == "second":
+            second_done.set()
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+
+    def build(name):
+        threading.current_thread().name = name
+        image.build_image(cfg)
+
+    with ThreadPoolExecutor(2) as pool:
+        one = pool.submit(build, "first")
+        two = pool.submit(build, "second")
+        one.result(6)
+        two.result(6)
+    metadata = json.loads((tmp_path / "image.json").read_text())
+    assert metadata["versions"]["ruff"] == by_stage[current]
+
+
+@pytest.mark.parametrize("blocked_at", ["start", "progress"])
+def test_stop_is_checked_and_the_container_is_ended_during_a_blocking_call(
+    remote, config, blocked_at
+):
+    dirs = prepare(remote, config)
+    blocked = threading.Event()
+    removed = threading.Event()
+    poll_delays = []
+    finished_while_blocked = []
+    reason = "cancelled:PR closed"
+    started_at = 0.0
+
+    def hold():
+        nonlocal started_at
+        started_at = time.monotonic()
+        blocked.set()
+        finished_while_blocked.append(removed.wait(1.35))
+        blocked.clear()
+
+    class SlowDocker(FakeDocker):
+        def start(self, cid, log=None):
+            waiter = super().start(cid, log)
+            if blocked_at == "start":
+                hold()
+            return waiter
+
+        def rm(self, cid):
+            super().rm(cid)
+            removed.set()
+
+    def should_stop():
+        if blocked.is_set():
+            poll_delays.append(time.monotonic() - started_at)
+            return reason
+        return None
+
+    progress_line = {"ts": "2026-11-19T10:15:00+00:00", "step": "reviewing"}
+    docker = SlowDocker(
+        steps=[write(dirs, "progress.jsonl", json.dumps(progress_line) + "\n")]
+    )
+    result = launcher.run(
+        dirs,
+        proxy_token="pt",
+        github_token="gh",
+        context7_key=None,
+        on_progress=lambda _: hold() if blocked_at == "progress" else None,
+        docker=docker,
+        should_stop=should_stop,
+    )
+    assert (result.outcome, result.error, result.cleanup) == ("stopped", reason, ())
+    assert finished_while_blocked == [True]
+    assert 0 <= poll_delays[0] <= 1
+    assert not docker.live
+
+
+def test_long_repo_claim_id_is_valid_for_prepare(remote, config):
+    name = "r" * 75
+    repo = dataclasses.replace(config.repos[0], name=name)
+    config = dataclasses.replace(config, repos=(repo,))
+    head = pull_head(remote, repo=name)
+    nonce = "1badcafe"
+    claim = launcher.new_review_id(head, NOW, nonce)
+    dirs = launcher.prepare(
+        head, config, "reader", review_id=claim, remote_url=remote.url
+    )
+    assert len(dirs.review_id) <= 100
+    assert dirs.review_id.endswith(f"-{nonce}")
+    assert json.loads(dirs.job.read_text())["review_id"] == dirs.review_id
+
+
+@pytest.mark.parametrize("had_image", [True, False])
+def test_image_build_restores_the_previous_id_if_manifest_replacement_fails(
+    cfg, tmp_path, monkeypatch, had_image
+):
+    from columba.controller import image
+
+    cfg = dataclasses.replace(cfg, state_dir=tmp_path)
+    manifest = tmp_path / "image.json"
+    manifest.write_text("old manifest")
+    old_id = "sha256:" + "a" * 64 if had_image else None
+    new_id = "sha256:" + "b" * 64
+    staged = None
+    active = old_id
+
+    def docker(args, **kwargs):
+        nonlocal active, staged
+        output = ""
+        if args[1] == "build":
+            staged = args[args.index("-t") + 1]
+        elif args[1] == "run":
+            output = json.dumps(
+                dict.fromkeys(
+                    ("claude-agent-sdk", "claude-code", "pre-commit", "ruff"), "1"
+                )
+            )
+        elif args[1:3] == ["image", "inspect"]:
+            assert args[-1] == cfg.review.image
+            if active is None:
+                raise subprocess.CalledProcessError(1, args, stderr="No such image")
+            output = active
+        elif args[1:3] == ["image", "tag"]:
+            active = new_id if args[3] == staged else args[3]
+            assert args[-1] == cfg.review.image
+        elif args[1:3] == ["image", "rm"] and args[-1] == cfg.review.image:
+            active = None
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    def replace_manifest(self, destination):
+        assert destination == manifest and active == new_id
+        raise OSError("rename failed")
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+    monkeypatch.setattr(Path, "replace", replace_manifest)
+    with pytest.raises(image.ImageBuildError):
+        image.build_image(cfg)
+    assert manifest.read_text() == "old manifest"
+    assert active == old_id
+
+
+def test_latched_stop_wins_when_docker_wait_reports_killed_exit(remote, config):
+    dirs = prepare(remote, config)
+    polling = threading.Event()
+    removed = threading.Event()
+    reason = "cancelled:PR closed"
+
+    class KilledWaiter(FakeProc):
+        def poll(self):
+            polling.set()
+            assert removed.wait(1.35)
+            return 137
+
+    class CancelledDocker(FakeDocker):
+        def wait(self, cid):
+            return KilledWaiter([], code=137)
+
+        def rm(self, cid):
+            super().rm(cid)
+            removed.set()
+
+    docker = CancelledDocker()
+    result = launcher.run(
+        dirs,
+        proxy_token="pt",
+        github_token="gh",
+        context7_key=None,
+        on_progress=lambda _: None,
+        docker=docker,
+        should_stop=lambda: reason if polling.is_set() else None,
+    )
+    assert removed.is_set() and not docker.live
+    assert (result.outcome, result.error, result.cleanup) == ("stopped", reason, ())
+
+
+@pytest.mark.parametrize("phase", ["preparation", "github mint"])
+def test_launch_monitors_preparation_and_checks_before_each_credential(
+    remote, config, app, monkeypatch, phase
+):
+    requested = threading.Event()
+    observed = threading.Event()
+    phase_polled = []
+    reason = "cancelled:PR closed"
+
+    def hold():
+        requested.set()
+        phase_polled.append(observed.wait(1.35))
+
+    if phase == "preparation":
+        original_prepare = launcher.prepare
+
+        def slow_prepare(*args, **kwargs):
+            hold()
+            return original_prepare(*args, **kwargs)
+
+        monkeypatch.setattr(launcher, "prepare", slow_prepare)
+    else:
+        original_mint = app.mint
+
+        def slow_mint(scope):
+            token = original_mint(scope)
+            hold()
+            return token
+
+        monkeypatch.setattr(app, "mint", slow_mint)
+
+    def should_stop():
+        if requested.is_set():
+            observed.set()
+            return reason
+        return None
+
+    tokens = FakeTokens()
+    docker = FakeDocker()
+    result = do_launch(remote, config, app, tokens, docker, should_stop=should_stop)
+    assert (result.outcome, result.error, result.cleanup) == ("stopped", reason, ())
+    assert phase_polled == [True]
+    expected_mints = 0 if phase == "preparation" else 1
+    assert len(app.bodies) == len(app.revoked) == expected_mints
+    assert tokens.issued == []
+    assert not any(call[0] == "create" for call in docker.calls)
+
+
+@pytest.mark.parametrize("had_image", [True, False])
+def test_image_build_reconciles_the_tag_when_docker_loses_its_acknowledgement(
+    cfg, tmp_path, monkeypatch, had_image
+):
+    from columba.controller import image
+
+    cfg = dataclasses.replace(cfg, state_dir=tmp_path)
+    manifest = tmp_path / "image.json"
+    manifest.write_text("old manifest")
+    old_id = "sha256:" + "a" * 64 if had_image else None
+    new_id = "sha256:" + "b" * 64
+    active = old_id
+    observed = []
+
+    def docker(args, **kwargs):
+        nonlocal active
+        output = ""
+        if args[1] == "run":
+            output = json.dumps(
+                dict.fromkeys(
+                    ("claude-agent-sdk", "claude-code", "pre-commit", "ruff"), "1"
+                )
+            )
+        elif args[1:3] == ["image", "inspect"]:
+            assert args[-1] == cfg.review.image
+            observed.append(active)
+            if active is None:
+                raise subprocess.CalledProcessError(1, args, stderr="No such image")
+            output = active
+        elif args[1:3] == ["image", "tag"]:
+            if args[3].startswith("columba-image-build:"):
+                active = new_id
+                raise subprocess.CalledProcessError(
+                    1, args, stderr="acknowledgement lost"
+                )
+            active = args[3]
+        elif args[1:3] == ["image", "rm"] and args[-1] == cfg.review.image:
+            active = None
+        return subprocess.CompletedProcess(args, 0, stdout=output)
+
+    monkeypatch.setattr(image.subprocess, "run", docker)
+    with pytest.raises(image.ImageBuildError):
+        image.build_image(cfg)
+    assert manifest.read_text() == "old manifest"
+    assert active == old_id
+    assert observed == [old_id, new_id, old_id]

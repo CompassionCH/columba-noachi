@@ -428,6 +428,41 @@ def cmd_review_local(
     return {"ok": 0, "invalid_findings": 3}.get(result.outcome, 4)
 
 
+def cmd_queue(cfg: Config) -> int:
+    from contextlib import closing
+
+    from columba.controller.jobs import UNFINISHED_STATES, load_jobs
+    from columba.controller.queue import Queue
+
+    state = State(cfg.db_path)
+    with closing(state.db), state.db:
+        state.db.execute("BEGIN")
+        jobs = load_jobs(state, UNFINISHED_STATES)
+        positions = Queue(state).positions()
+    print("STATE PR HEAD ESTIMATE BUDGET POSITION/REASON")
+    for job in jobs:
+        pr = f"{cfg.github.org}/{job.repo}#{job.pr}"
+        budget = "-" if job.budget_usd is None else f"${job.budget_usd:.2f}"
+        detail = positions.get(job.id) or job.reason or job.stop_reason or "-"
+        print(
+            f"{job.state} {pr} {job.head_sha[:7]} ${job.estimate_usd:.2f} "
+            f"{budget} {detail}"
+        )
+    return 0
+
+
+def cmd_image_build(cfg: Config) -> int:
+    from columba.controller.image import ImageBuildError, build_image
+
+    try:
+        build_image(cfg)
+    except ImageBuildError as error:
+        log.error("%s", error)
+        return 1
+    print(f"Built {cfg.review.image}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="columba")
     parser.add_argument("--config", default="config/columba.yaml")
@@ -448,6 +483,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     review.add_argument("--pr", type=int, required=True, help="PR number")
     review.add_argument("--model", help="model alias (default: review.model)")
+    sub.add_parser("queue", help="show unfinished review jobs")
+    sub.add_parser(
+        "image-build", help="build the review image and record tool versions"
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -464,6 +503,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_publish_test(cfg, args)
     if args.command == "review-local":
         return cmd_review_local(cfg, args.pr, args.model)
+    if args.command == "queue":
+        return cmd_queue(cfg)
+    if args.command == "image-build":
+        return cmd_image_build(cfg)
     return cmd_check_setup(cfg)
 
 

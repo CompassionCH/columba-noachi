@@ -89,11 +89,13 @@ def load_job(state: State, job_id: int) -> Job | None:
 def load_jobs(state: State, states: frozenset[JobState] | None = None) -> list[Job]:
     """Jobs in enqueue order, optionally only those in `states`."""
     if states is None:
-        rows = state.db.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+        rows = state.db.execute(
+            "SELECT * FROM jobs ORDER BY enqueued_at, id"
+        ).fetchall()
     else:
         marks = ",".join("?" * len(states))
         rows = state.db.execute(
-            f"SELECT * FROM jobs WHERE state IN ({marks}) ORDER BY id",
+            f"SELECT * FROM jobs WHERE state IN ({marks}) ORDER BY enqueued_at, id",
             tuple(str(s) for s in states),
         ).fetchall()
     return [Job.from_row(r) for r in rows]
