@@ -20,11 +20,12 @@ import os
 import re
 import sqlite3
 import tempfile
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
+from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
@@ -54,17 +55,22 @@ def _cents_down(amount: Decimal) -> Decimal:
 
 
 def _counted(estimate: Decimal) -> Decimal:
-    """An estimate as admission counts it: at the six places SQLite keeps
-    (float noise ignored), at least a cent, rounded up to the cent, so a
-    budget rounded down to the cent is never below the estimate."""
-    stored = estimate.quantize(MICRO, rounding=ROUND_HALF_UP)
-    return max(stored, CENT).quantize(CENT, rounding=ROUND_CEILING)
+    """An estimate as admission counts it: as stored (six places, so float
+    noise is ignored), at least a cent."""
+    return max(estimate.quantize(MICRO, rounding=ROUND_HALF_UP), CENT)
 
 
 def _show(amount: Decimal) -> str:
     if not amount.is_finite():
         return str(amount)
     return str(amount.quantize(CENT, rounding=ROUND_HALF_UP))
+
+
+def _show_exact(amount: Decimal) -> str:
+    """At least the cents, and every further digit the amount has."""
+    if not amount.is_finite() or amount == amount.quantize(CENT):
+        return _show(amount)
+    return format(amount.normalize(), "f")
 
 
 def _percent(ratio: float) -> str:
@@ -113,25 +119,21 @@ class MonthPosition:
         return replace(self, grants=self.grants + amount, room=self.room - amount)
 
 
-# One statement, so one consistent snapshot even outside a transaction.
-# A running review's grant is its budget minus what its calls already hold
-# (settled, incomplete and pending, any month), so nothing counts twice. A
-# running job without a budget falls back to its token's budget.
+# One statement, so one consistent snapshot even outside a transaction. It
+# returns the money rows themselves: they are summed in Decimal, one by one
+# (float sums drift off the cent). The calls: this month's, every pending one,
+# and every call of a running review (its grant is its budget minus what its
+# calls hold, any month, so nothing counts twice). A running job without a
+# budget falls back to its token's budget.
 _POSITION = """
-SELECT 0,
-    COALESCE(SUM(CASE WHEN state = 'settled' AND started_at >= ?1
-        AND started_at < ?2 THEN cost_usd END), 0),
-    COALESCE(SUM(CASE WHEN state = 'incomplete' AND started_at >= ?1
-        AND started_at < ?2 THEN cost_usd END), 0),
-    COALESCE(SUM(CASE WHEN state = 'pending' THEN reserved_usd END), 0)
-FROM calls
+SELECT 'call', c.review_id, c.state,
+    c.started_at >= ?1 AND c.started_at < ?2, c.cost_usd, c.reserved_usd
+FROM calls AS c
+WHERE (c.started_at >= ?1 AND c.started_at < ?2) OR c.state = 'pending'
+    OR c.review_id IN (SELECT review_id FROM jobs WHERE state = 'running')
 UNION ALL
-SELECT 1,
-    COALESCE(j.budget_usd, (SELECT t.budget_usd FROM proxy_tokens AS t
-        WHERE t.review_id = j.review_id), 0),
-    (SELECT COALESCE(SUM(CASE c.state WHEN 'pending' THEN c.reserved_usd
-        ELSE c.cost_usd END), 0) FROM calls AS c WHERE c.review_id = j.review_id),
-    0
+SELECT 'job', j.review_id, NULL, NULL, j.budget_usd,
+    (SELECT t.budget_usd FROM proxy_tokens AS t WHERE t.review_id = j.review_id)
 FROM jobs AS j WHERE j.state = 'running'
 """
 
@@ -142,12 +144,33 @@ def month_position(
     """Settled and incomplete by the call's start month (UTC), pending
     reservations of any month, and running jobs' unused grants."""
     start, end = month_bounds(now)
-    settled = incomplete = pending = grants = ZERO
-    for part, first, second, third in conn.execute(_POSITION, (start, end)):
-        if part == 0:
-            settled, incomplete, pending = usd(first), usd(second), usd(third)
+    settled = incomplete = pending = ZERO
+    held: dict[str, Decimal] = defaultdict(Decimal)
+    budgets: list[tuple[str | None, Decimal]] = []
+    for kind, review_id, state, this_month, first, second in conn.execute(
+        _POSITION, (start, end)
+    ):
+        if kind == "job":
+            budget = first if first is not None else second
+            budgets.append((review_id, usd(budget if budget is not None else 0)))
+            continue
+        if state == "pending":
+            amount = usd(second)
+            pending += amount
         else:
-            grants += max(ZERO, usd(first) - usd(second))
+            amount = usd(first)
+            if this_month and state == "settled":
+                settled += amount
+            elif this_month:
+                incomplete += amount
+        held[review_id] += amount
+    grants = sum(
+        (
+            max(ZERO, budget - held.get(review_id, ZERO))
+            for review_id, budget in budgets
+        ),
+        ZERO,
+    )
     cap = usd(cfg.spend.monthly_cap_usd)
     exposure = settled + incomplete + pending + grants
     return MonthPosition(
@@ -187,28 +210,43 @@ def decide(
     estimate = usd(job.estimate_usd)
     if estimate.is_nan():
         return Decision(DecisionKind.WAIT_FUNDS, "the estimate is not a number")
-    shown = _show(_counted(estimate)) if estimate.is_finite() else str(estimate)
+    if not estimate.is_finite():
+        shown = str(estimate)
+    else:
+        estimate = _counted(estimate)
+        shown = _show_exact(estimate)
     if estimate > usd(spend.gate_ratio) * cap and not approved:
         return Decision(
             DecisionKind.WAIT_OK,
             f"estimated {shown} USD, above {_percent(spend.gate_ratio)}% of the"
             " monthly cap: waits for /columba go <sha>",
         )
+    no_room = Decision(
+        DecisionKind.WAIT_FUNDS,
+        f"estimated {shown} USD: no room for it under"
+        f" {_percent(spend.admit_ratio)}% of this month's cap",
+    )
     limit = position.room - CENT
-    if not estimate.is_finite() or _counted(estimate) >= limit:
+    if not estimate.is_finite() or estimate >= limit:
+        return no_room
+    runaway = usd(spend.runaway_factor) * estimate
+    if _cents_down(runaway) < estimate:
         return Decision(
             DecisionKind.WAIT_FUNDS,
-            f"estimated {shown} USD: no room for it under"
-            f" {_percent(spend.admit_ratio)}% of this month's cap",
+            f"estimated {shown} USD: its runaway budget,"
+            f" {format(usd(spend.runaway_factor).normalize(), 'f')}x the estimate,"
+            " rounds down to the cent below the estimate",
         )
-    counted = _counted(estimate)
-    budget = _cents_down(min(usd(spend.runaway_factor) * counted, limit))
-    return Decision(DecisionKind.ADMIT, None, budget)
+    grant = _cents_down(min(runaway, limit))
+    if grant < estimate:  # the room's last cent cannot cover it
+        return no_room
+    return Decision(DecisionKind.ADMIT, None, grant)
 
 
 def pause_reason(job: Job, cfg: Config) -> PauseReason:
     """Why the runaway guard stopped this job's review: its grant was limited
-    by the month's room (FUNDS) or was the full runaway budget (RUNAWAY)."""
+    by the month's room (FUNDS) or was the full runaway budget (RUNAWAY),
+    computed as decide() grants it."""
     estimate = usd(job.estimate_usd)
     if job.budget_usd is None or not estimate.is_finite():
         return PauseReason.RUNAWAY
@@ -417,14 +455,19 @@ def month_spend(conn: sqlite3.Connection, now: datetime) -> MonthSpend:
     """Settled and incomplete cost of the calls started in `now`'s UTC month,
     and how many reviews made them."""
     start, end = month_bounds(now)
-    settled, incomplete, reviews = conn.execute(
-        "SELECT COALESCE(SUM(CASE WHEN state = 'settled' THEN cost_usd END), 0),"
-        " COALESCE(SUM(CASE WHEN state = 'incomplete' THEN cost_usd END), 0),"
-        " COUNT(DISTINCT review_id) FROM calls"
+    settled = incomplete = ZERO
+    reviews: set[str] = set()
+    for review_id, state, cost in conn.execute(
+        "SELECT review_id, state, cost_usd FROM calls"
         " WHERE started_at >= ? AND started_at < ?",
         (start, end),
-    ).fetchone()
-    return MonthSpend(start[:7], usd(settled), usd(incomplete), int(reviews))
+    ):
+        reviews.add(review_id)
+        if state == "settled":
+            settled += usd(cost)
+        elif state == "incomplete":
+            incomplete += usd(cost)
+    return MonthSpend(start[:7], settled, incomplete, len(reviews))
 
 
 def spend_alert_text(cfg: Config, spent: MonthSpend) -> Alert:
@@ -741,7 +784,7 @@ def describe(conn: sqlite3.Connection, cfg: Config, now: datetime) -> list[str]:
 
 def _estimate(job: Job) -> str:
     estimate = usd(job.estimate_usd)
-    return _show(_counted(estimate)) if estimate.is_finite() else str(estimate)
+    return _show_exact(_counted(estimate)) if estimate.is_finite() else str(estimate)
 
 
 def _alert_state(conn: sqlite3.Connection, cfg: Config, now: datetime) -> str:
