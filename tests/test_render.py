@@ -131,4 +131,18 @@ def test_both_review_forms_keep_every_must_fix_inside_request_budget(inline, cou
     for i in range(count):
         assert f"Must {i:03} " in review["body"]
         assert f"file-{i:03}/" in review["body"]
+    assert review["body"].count(":42") == count
     assert "shortened" in review["body"]
+
+
+def test_inline_finding_count_is_bounded():
+    findings = [
+        finding(title=f"Finding {number}", line=number) for number in range(1, 52)
+    ]
+    diff = Diff({"checkout.py": (range(1, 52),)}, "")
+
+    review = render_review(result(*findings), diff)
+
+    assert len(review["comments"]) == 50
+    assert "Finding 51" in review["body"]
+    assert review["body"].count("see the inline comment") == 50
