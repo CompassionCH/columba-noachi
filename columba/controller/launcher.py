@@ -40,6 +40,7 @@ import httpx
 from columba.config import Config
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubError
+from columba.controller.jobs import Job
 from columba.schemas import SchemaError, validate_findings
 
 log = logging.getLogger(__name__)
@@ -176,9 +177,10 @@ class TokenMinter(Protocol):
 # --- prepare ---------------------------------------------------------------
 
 
-def new_review_id(head: PullHead, now: datetime, nonce: str) -> str:
+def new_review_id(head: PullHead | Job, now: datetime, nonce: str) -> str:
     stamp = now.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
-    return f"{head.repo}-{head.number}-{head.head_sha[:7]}-{stamp}-{nonce}"
+    number = head.number if isinstance(head, PullHead) else head.pr
+    return f"{head.repo}-{number}-{head.head_sha[:7]}-{stamp}-{nonce}"
 
 
 def prepare(

@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
-from collections.abc import Iterator
-from contextlib import contextmanager
+import logging
+import secrets
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+from threading import Lock, Thread
+from typing import Protocol, Self, TextIO
 
+from columba.config import Config
+from columba.controller import launcher
 from columba.controller.eligibility import PullHead
 from columba.controller.jobs import (
     UNFINISHED_STATES,
@@ -18,6 +29,13 @@ from columba.controller.jobs import (
 from columba.controller.ledger import TokenStore
 from columba.controller.state import State
 from columba.controller.triage import Triage, TriageIncomplete
+
+log = logging.getLogger(__name__)
+_WAIT_STATES = {
+    "WAIT_FUNDS": JobState.WAITING_FUNDS,
+    "WAIT_OK": JobState.WAITING_OK,
+}
+_DISPATCHABLE = frozenset({JobState.QUEUED, *_WAIT_STATES.values()})
 
 
 def _stamp(now: datetime | None = None) -> str:
@@ -177,3 +195,178 @@ class Queue:
         self.state.db.execute(
             f"UPDATE jobs SET {assignments} WHERE id = ?", (*fields.values(), job.id)
         )
+
+
+class Position(Protocol):
+    def reserve(self, amount: Decimal) -> Self: ...
+
+
+class Decision(Protocol):
+    kind: str
+    reason: str | None
+    budget_usd: Decimal | None
+
+
+class Decide(Protocol):
+    def __call__(
+        self, job: Job, position: Position, cfg: Config, *, approved: bool
+    ) -> Decision: ...
+
+
+@dataclass(frozen=True)
+class TickResult:
+    claimed: list[Job]
+    waits: list[tuple[Job, JobState, str | None]]
+
+
+class Scheduler:
+    def __init__(
+        self,
+        state_path: Path | str,
+        cfg: Config,
+        *,
+        approval: Callable[[Job], bool],
+        month_position: Callable[[sqlite3.Connection, Config, datetime], Position],
+        decide: Decide,
+        start: Callable[[Job, Callable[[], str | None]], launcher.RunResult],
+    ):
+        self.state_path = state_path
+        self.cfg = cfg
+        self.approval = approval
+        self.month_position = month_position
+        self.decide = decide
+        self.start = start
+        self._guard = Lock()
+        self._lock_file: TextIO | None = None
+        self._closed = False
+        self._workers: dict[int, Thread] = {}
+
+    def _lock_scheduler(self) -> None:
+        """Caller holds the guard. Keep the process lease until close()."""
+        if self._closed:
+            raise RuntimeError("scheduler is closed")
+        if self._lock_file is None:
+            self.cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            file = (self.cfg.state_dir / "scheduler.lock").open("a")
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException:
+                file.close()
+                raise
+            self._lock_file = file
+
+    def close(self) -> None:
+        with self._guard:
+            self._closed = True
+            workers = list(self._workers.values())
+        for worker in workers:
+            worker.join()
+        with self._guard:
+            if self._lock_file is not None:
+                self._lock_file.close()
+                self._lock_file = None
+
+    def tick(self) -> TickResult:
+        with self._guard:
+            self._lock_scheduler()
+            state = State(self.state_path)
+        with closing(state.db):
+            approvals = []
+            for job in load_jobs(state, _DISPATCHABLE):
+                try:
+                    approved = self.approval(job)
+                except Exception:
+                    approved = False
+                approvals.append((job, approved))
+
+            with self._guard:
+                self._lock_scheduler()
+                result = self._claim(Queue(state), approvals)
+                for job in result.claimed:
+                    try:
+                        worker = Thread(target=self._work, args=(job,))
+                        self._workers[job.id] = worker
+                        worker.start()
+                    except Exception:
+                        self._workers.pop(job.id, None)
+                        log.warning("could not start review worker for job %d", job.id)
+                        self._finish(Queue(state), job, thread_failed=True)
+            return result
+
+    def _claim(self, queue: Queue, approvals: list[tuple[Job, bool]]) -> TickResult:
+        state = queue.state
+        result = TickResult([], [])
+        with _write(state):
+            now = datetime.now(UTC)
+            position = self.month_position(state.db, self.cfg, now)
+            running = state.db.execute(
+                "SELECT count(*) FROM jobs WHERE state = ?", (JobState.RUNNING,)
+            ).fetchone()[0]
+            for snapshot, approved in approvals:
+                job = load_job(state, snapshot.id)
+                if job is None or job != snapshot:
+                    continue
+                decision = self.decide(job, position, self.cfg, approved=approved)
+                if decision.kind in _WAIT_STATES:
+                    wait = _WAIT_STATES[decision.kind]
+                    if (job.state, job.reason) != (wait, decision.reason):
+                        queue._set_state(job, wait, decision.reason)
+                    result.waits.append((job, wait, decision.reason))
+                elif decision.kind != "ADMIT" or decision.budget_usd is None:
+                    raise ValueError("invalid admission decision")
+                elif running < self.cfg.concurrency:
+                    review_id = launcher.new_review_id(job, now, secrets.token_hex(4))
+                    queue._set_state(
+                        job,
+                        JobState.RUNNING,
+                        review_id=review_id,
+                        budget_usd=float(round(decision.budget_usd, 6)),
+                        started_at=_stamp(now),
+                    )
+                    claimed = load_job(state, job.id)
+                    assert claimed is not None
+                    result.claimed.append(claimed)
+                    running += 1
+                    position = position.reserve(decision.budget_usd)
+                elif job.state != JobState.QUEUED or job.reason is not None:
+                    queue._set_state(job, JobState.QUEUED)
+        return result
+
+    def _work(self, job: Job) -> None:
+        try:
+            state = State(self.state_path)
+            with closing(state.db):
+                queue = Queue(state)
+                try:
+                    result = self.start(job, lambda: queue.stop_requested(job.id))
+                except Exception:
+                    log.error("review worker failed for job %d", job.id)
+                    result = None
+                self._finish(queue, job, result)
+        finally:
+            with self._guard:
+                self._workers.pop(job.id, None)
+
+    def _finish(
+        self,
+        queue: Queue,
+        claim: Job,
+        result: launcher.RunResult | None = None,
+        *,
+        thread_failed: bool = False,
+    ) -> None:
+        with _write(queue.state):
+            job = load_job(queue.state, claim.id)
+            if (
+                job is None
+                or job.state != JobState.RUNNING
+                or job.review_id != claim.review_id
+            ):
+                return
+            if thread_failed:
+                queue._requeue(job)
+            elif result is None or result.cleanup:
+                queue._set_state(job, JobState.RUNNING, "cleanup unresolved")
+            else:
+                state = JobState.DONE if result.outcome == "ok" else JobState.FAILED
+                queue._set_state(job, state, result.error)

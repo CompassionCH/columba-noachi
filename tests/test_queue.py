@@ -1,11 +1,17 @@
-from contextlib import closing
-from dataclasses import replace
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, replace
+from decimal import Decimal
+from threading import Barrier, Event
 
 import pytest
 
+from columba.controller import launcher
+from columba.controller import queue as queue_module
 from columba.controller.jobs import JobState, load_job
 from columba.controller.ledger import TokenStore
-from columba.controller.queue import Queue
+from columba.controller.queue import Queue, Scheduler
 from columba.controller.state import State
 from columba.controller.triage import TriageIncomplete, triage
 from tests.test_triage import HEAD
@@ -111,3 +117,194 @@ def test_state_expectation_and_close_only_the_specified_repo(state, cfg):
     closed = load_job(state, second.id)
     assert (closed.state, closed.reason) == (JobState.CANCELLED, "PR closed")
     assert load_job(state, other.id) == other
+
+
+@dataclass(frozen=True)
+class MonthPosition:
+    settled: Decimal = Decimal("0")
+    incomplete: Decimal = Decimal("0")
+    pending: Decimal = Decimal("0")
+    grants: Decimal = Decimal("0")
+    cap: Decimal = Decimal("200")
+    room: Decimal = Decimal("190")
+
+    def reserve(self, amount):
+        return replace(self, grants=self.grants + amount, room=self.room - amount)
+
+
+@dataclass(frozen=True)
+class Decision:
+    kind: str
+    reason: str | None
+    budget_usd: Decimal | None
+
+
+def month_position(conn, cfg, now):
+    assert conn.in_transaction
+    return MonthPosition(room=Decimal(str(cfg.spend.monthly_cap_usd)) * Decimal("0.95"))
+
+
+def decide(job, position, cfg, *, approved):
+    if not approved:
+        return Decision("WAIT_OK", "needs approval", None)
+    if position.room < Decimal("2"):
+        return Decision("WAIT_FUNDS", "monthly limit", None)
+    return Decision("ADMIT", None, Decimal("2"))
+
+
+@pytest.fixture
+def schedulers(cfg, tmp_path, state):
+    cfg = replace(cfg, concurrency=2, state_dir=tmp_path)
+    file = tmp_path / "state.sqlite3"
+    with ExitStack() as stack:
+
+        def make(start, *, approval=lambda job: True, money=month_position):
+            scheduler = Scheduler(
+                file,
+                cfg,
+                approval=approval,
+                month_position=money,
+                decide=decide,
+                start=start,
+            )
+            stack.callback(scheduler.close)
+            return scheduler
+
+        yield make
+
+
+def settled(job, tmp_path, *, outcome="ok", error=None, cleanup=()):
+    return launcher.RunResult(job.review_id, outcome, error, 0, None, tmp_path, cleanup)
+
+
+def eventually(get, predicate):
+    deadline = time.monotonic() + 5
+    while True:
+        value = get()
+        if predicate(value):
+            return value
+        assert time.monotonic() < deadline, value
+        time.sleep(0.01)
+
+
+def test_scheduler_runs_two_and_starts_the_third_when_a_slot_frees(
+    state, cfg, tmp_path, schedulers
+):
+    queue = Queue(state)
+    jobs = [queue.enqueue(replace(HEAD, number=n), triage([], cfg)) for n in (1, 2, 3)]
+    first, second, third = [job.id for job in jobs]
+    entered = {j.id: Event() for j in jobs}
+    release = {j.id: Event() for j in jobs}
+
+    def start(job, should_stop):
+        with closing(State(tmp_path / "state.sqlite3").db) as conn:
+            row = conn.execute("SELECT state FROM jobs WHERE id = ?", (job.id,))
+            assert row.fetchone()[0] == "running"
+        assert should_stop() is None
+        entered[job.id].set()
+        assert release[job.id].wait(5)
+        return settled(job, tmp_path)
+
+    scheduler = schedulers(start)
+    try:
+        assert [job.id for job in scheduler.tick().claimed] == [first, second]
+        assert entered[first].wait(5) and entered[second].wait(5)
+        assert queue.positions() == {third: 1}
+        assert not scheduler.tick().claimed
+        release[first].set()
+        eventually(
+            lambda: load_job(state, first), lambda job: job.state == JobState.DONE
+        )
+        assert [job.id for job in scheduler.tick().claimed] == [third]
+        assert entered[third].wait(5)
+    finally:
+        for event in release.values():
+            event.set()
+
+
+def test_approval_and_funds_waits_do_not_take_slots(state, cfg, tmp_path, schedulers):
+    queue = Queue(state)
+    jobs = [queue.enqueue(replace(HEAD, number=n), triage([], cfg)) for n in (1, 2, 3)]
+
+    def approval(job):
+        if job.id == jobs[0].id:
+            raise OSError("GitHub unavailable")
+        return True
+
+    def one_grant(conn, cfg, now):
+        return replace(month_position(conn, cfg, now), room=Decimal("2"))
+
+    scheduler = schedulers(
+        lambda job, should_stop: settled(job, tmp_path),
+        approval=approval,
+        money=one_grant,
+    )
+    result = scheduler.tick()
+    assert [job.id for job in result.claimed] == [jobs[1].id]
+    assert [(job.id, state, reason) for job, state, reason in result.waits] == [
+        (jobs[0].id, JobState.WAITING_OK, "needs approval"),
+        (jobs[2].id, JobState.WAITING_FUNDS, "monthly limit"),
+    ]
+
+
+def test_a_thread_that_fails_to_start_releases_its_claim(
+    state, cfg, schedulers, monkeypatch
+):
+    job = Queue(state).enqueue(HEAD, triage([], cfg))
+
+    class BrokenThread:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("threads unavailable")
+
+    monkeypatch.setattr(queue_module, "Thread", BrokenThread)
+    schedulers(lambda *_: pytest.fail("worker did not start")).tick()
+    reset = load_job(state, job.id)
+    assert (reset.state, reset.review_id, reset.budget_usd) == (
+        JobState.QUEUED,
+        None,
+        None,
+    )
+
+
+def test_concurrent_ticks_recheck_committed_claims(state, cfg, tmp_path, schedulers):
+    queue = Queue(state)
+    jobs = [queue.enqueue(replace(HEAD, number=n), triage([], cfg)) for n in (1, 2, 3)]
+    approvals = Barrier(2, timeout=5)
+    release = Event()
+
+    def approval(job):
+        approvals.wait()
+        return True
+
+    def start(job, should_stop):
+        assert release.wait(5)
+        return settled(job, tmp_path)
+
+    scheduler = schedulers(start, approval=approval)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            ticks = [pool.submit(scheduler.tick) for _ in range(2)]
+            claimed = [job for tick in ticks for job in tick.result(6).claimed]
+        assert [job.id for job in claimed] == [jobs[0].id, jobs[1].id]
+        assert queue.positions() == {jobs[2].id: 1}
+    finally:
+        release.set()
+
+
+def test_superseded_during_approval_is_skipped(state, cfg, tmp_path, schedulers):
+    store = Queue(state)
+    original = store.enqueue(HEAD, triage([], cfg))
+    new_head = replace(HEAD, head_sha="d" * 40)
+
+    def approval(job):
+        store.enqueue(new_head, triage([], cfg))
+        return True
+
+    scheduler = schedulers(
+        lambda *_: pytest.fail("stale worker launched"), approval=approval
+    )
+    assert not scheduler.tick().claimed
+    assert load_job(state, original.id).state == JobState.SUPERSEDED
