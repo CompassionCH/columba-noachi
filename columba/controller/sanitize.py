@@ -7,7 +7,7 @@ from html import escape
 
 ZERO_WIDTH = "\u200b"
 MARKER = re.compile(r"<!--\s*columba:.*?(?:-->|$)", re.DOTALL)
-REFERENCE = re.compile(r"^[ \t]*\[(?:\\.|[^\\\]\n])+\]:[^\n]*", re.MULTILINE)
+REFERENCE = re.compile(r"^[ \t]*\[((?:\\.|[^\\\]\n])+)\]:[^\n]*", re.MULTILINE)
 SHORTCODE = re.compile(r"(?<=:)(?=[a-zA-Z0-9_+-]+:)")
 BACKTICKS = re.compile(r"`+")
 TOKENS = re.compile(r"(?:https?://|www\.)[^\s<>`]+|`+", re.IGNORECASE)
@@ -16,7 +16,7 @@ BLOCK = re.compile(r"^(?:([#=+\-])|([0-9]{1,9})([.)])(?= ))")
 
 # Unicode 18.0 Extended_Pictographic, plus emoji sequence components.
 EMOJI = re.compile(
-    r"[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2194-\u2199\u21a9-\u21aa"
+    r"(?:[\u00a9\u00ae\u203c\u2049\u2122\u2139\u2194-\u2199\u21a9-\u21aa"
     r"\u231a-\u231b\u2328\u23cf\u23e9-\u23f3\u23f8-\u23fa\u24c2\u25aa-\u25ab"
     r"\u25b6\u25c0\u25fb-\u25fe\u2600-\u2604\u260e\u2611\u2614-\u2615\u2618"
     r"\u261d\u2620\u2622-\u2623\u2626\u262a\u262e-\u262f\u2638-\u263a\u2640"
@@ -49,8 +49,9 @@ EMOJI = re.compile(
     r"\U0001f8c2-\U0001f8cf\U0001f8d9-\U0001f8ff\U0001f90c-\U0001f93a"
     r"\U0001f93c-\U0001f945\U0001f947-\U0001f9ff\U0001fa58-\U0001fa5f"
     r"\U0001fa6e-\U0001faff\U0001fc00-\U0001fffd"
-    r"\U0001f3fb-\U0001f3ff\U000e0020-\U000e007f][\ufe0e\ufe0f\u200d]*"
-    r"|[\U0001f1e6-\U0001f1ff]{2}|[#*0-9]\ufe0f?\u20e3|\ufe0f"
+    r"\U0001f3fb-\U0001f3ff\U000e0020-\U000e007f]"
+    r"|[\U0001f1e6-\U0001f1ff]{2}|[#*0-9]\ufe0f?\u20e3)[\ufe0e\ufe0f\u200d]*"
+    r"|\ufe0f"
 )
 INVALID_TEXT = re.compile(r"[\x00\ud800-\udfff]")
 
@@ -72,8 +73,26 @@ def _bracket_pairs(text: str) -> dict[int, int]:
     return pairs
 
 
+def _closing_fences(text: str) -> dict[int, re.Match[str]]:
+    closings = {}
+    seen = {}
+    for fence in reversed(list(BACKTICKS.finditer(text))):
+        size = len(fence[0])
+        if size in seen:
+            closings[fence.start()] = seen[size]
+        seen[size] = fence
+    return closings
+
+
+def _reference_key(label: str) -> str:
+    return " ".join(label.split()).casefold()
+
+
 def _link_labels(text: str) -> str:
+    references = {_reference_key(match[1]) for match in REFERENCE.finditer(text)}
+    text = REFERENCE.sub("", text)
     pairs = _bracket_pairs(text)
+    code_ends = _closing_fences(text)
     skip = {}
     output = []
     index = 0
@@ -81,6 +100,10 @@ def _link_labels(text: str) -> str:
         char = text[index]
         if index in skip:
             index = skip[index]
+            continue
+        if fence := code_ends.get(index):
+            output.append(text[index : fence.end()])
+            index = fence.end()
             continue
         if char == "\\" and index + 1 < len(text):
             output.append(text[index : index + 2])
@@ -92,7 +115,10 @@ def _link_labels(text: str) -> str:
         if closing is not None:
             suffix = closing + 1
             destination = pairs.get(suffix)
-            if image or destination is not None:
+            shortcut = (
+                references and _reference_key(text[opening + 1 : closing]) in references
+            )
+            if image or destination is not None or shortcut:
                 skip[closing] = destination + 1 if destination is not None else suffix
                 index = opening + 1
                 continue
@@ -101,11 +127,11 @@ def _link_labels(text: str) -> str:
     return "".join(output)
 
 
-def plain_text(text: str) -> str:
+def plain_text(text: str, *, strip_links: bool = True) -> str:
     """Remove markup and non-text elements before Markdown escaping."""
     text = MARKER.sub("", text)
-    if "[" in text:
-        text = _link_labels(REFERENCE.sub("", text))
+    if strip_links and "[" in text:
+        text = _link_labels(text)
     text = MARKER.sub("", EMOJI.sub("", text))
     text = INVALID_TEXT.sub("\ufffd", text)
     return " ".join(text.splitlines())
@@ -131,7 +157,7 @@ def _code(text: str, *, table: bool) -> str:
 
 
 def code_span(text: str, *, table: bool = False) -> str:
-    return _code(_neutralize(plain_text(text)), table=table)
+    return _code(_neutralize(plain_text(text, strip_links=False)), table=table)
 
 
 def _literal(text: str) -> str:
@@ -140,19 +166,16 @@ def _literal(text: str) -> str:
 
 def sanitize(text: str, *, block: bool = False, table: bool = False) -> str:
     text = _neutralize(plain_text(text)).strip()
-    next_fence = {}
-    seen = {}
-    for fence in reversed(list(BACKTICKS.finditer(text))):
-        size = len(fence[0])
-        if size in seen:
-            next_fence[fence.start()] = seen[size]
-        seen[size] = fence
+    next_fence = _closing_fences(text)
     output = []
     index = 0
     for match in TOKENS.finditer(text):
         if match.start() < index:
             continue
-        output.append(_literal(text[index : match.start()]))
+        if match.start() > index:
+            output.append(_literal(text[index : match.start()]))
+        elif output and output[-1].endswith("`"):
+            output.append(ZERO_WIDTH)
         closing = next_fence.get(match.start())
         if closing is not None:
             content = text[match.end() : closing.start()]

@@ -7,9 +7,12 @@ from columba.controller.guard import Hit, scan
     ("kind", "value"),
     [
         ("email", "someone@private.test"),
+        ("email", "someone@private.xn--80asehdb"),
+        ("email", '"first last"@private.test'),
         ("iban", "CH93 0076 2011 6238 5295 7"),
         ("iban", "GB82WEST12345698765432"),
         ("phone", "+41 (79) 123-45.67"),
+        ("phone", "+41 [79] 123-45.67"),
         ("phone", "079 123 45 67"),
         ("phone", "0791234567"),
     ],
