@@ -192,3 +192,14 @@ class State:
                 " updated_at = excluded.updated_at",
                 (repo, pr, head_sha, kind, status, github_id, timestamp, timestamp),
             )
+
+    def discard_pending_post(
+        self, repo: str, pr: int, head_sha: str, kind: str
+    ) -> None:
+        """Release a reservation created under the lock before any create attempt."""
+        with self.db:
+            self.db.execute(
+                "DELETE FROM posts WHERE repo = ? AND pr = ? AND head_sha = ?"
+                " AND kind = ? AND state = 'pending'",
+                (repo, pr, head_sha, kind),
+            )

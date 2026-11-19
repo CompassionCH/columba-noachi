@@ -195,6 +195,7 @@ class _CheckState:
 class _Reconciliation:
     item: Payload | None = None
     pending: bool = False
+    reserved_here: bool = False
 
 
 class Publisher:
@@ -335,7 +336,8 @@ class Publisher:
     ) -> _Reconciliation:
         key = _key(head)
         row = self._state.get_post(*key, kind)
-        if row is None and reserve:
+        reserved_here = row is None and reserve
+        if reserved_here:
             self._state.save_post(*key, kind, None, self._now())
 
         try:
@@ -354,7 +356,8 @@ class Publisher:
             self._state.save_post(*key, kind, existing["id"], self._now())
             return _Reconciliation(item=existing)
         return _Reconciliation(
-            pending=row is not None and self._recent_attempt(row["updated_at"])
+            pending=row is not None and self._recent_attempt(row["updated_at"]),
+            reserved_here=reserved_here,
         )
 
     def _recent_attempt(self, timestamp: str) -> bool:
@@ -385,11 +388,19 @@ class Publisher:
         existing = self._reconcile(head, kind, reserve=True)
         if existing.item is not None or existing.pending:
             return existing.item, False
+        attempted = False
 
         def mark_attempt() -> None:
+            nonlocal attempted
             self._state.save_post(*key, kind, None, self._now())
+            attempted = True
 
-        item = create(mark_attempt)
+        try:
+            item = create(mark_attempt)
+        except _TargetChanged:
+            if existing.reserved_here and not attempted:
+                self._state.discard_pending_post(*key, kind)
+            raise
         self._state.save_post(*key, kind, item["id"], self._now())
         return item, True
 
@@ -783,7 +794,8 @@ class Publisher:
     def finish(
         self, head: PullHead, verdict: Verdict | None, reason: Reason | None
     ) -> Outcome | None:
-        return self.finalize(head, verdict, reason)
+        with self._locked():
+            return self._recheck_pending(head, self._finalize(head, verdict, reason))
 
     def finalize(
         self,
@@ -794,11 +806,11 @@ class Publisher:
         status: Status | None = None,
         review_url: str | None = None,
     ) -> Outcome | None:
+        """Return PENDING until the final actions are confirmed."""
         with self._locked():
-            outcome = self._finalize(
+            return self._finalize(
                 head, verdict, reason, status=status, review_url=review_url
             )
-            return self._recheck_pending(head, outcome)
 
     @staticmethod
     def _clear_progress(slot: _Progress) -> None:

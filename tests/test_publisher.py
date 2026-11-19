@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -718,7 +719,7 @@ def test_invalid_results_and_http_errors_keep_values_out_of_logs(setup, fake, ca
 
 
 def test_rate_limit_retry_rechecks_the_target_before_sending_again(setup, fake):
-    _, _, remote = setup
+    cfg, _, remote = setup
     pub = publisher(setup)
     head = PullHead.from_api("site", pr_data())
     pub.start(head, 1)
@@ -731,6 +732,9 @@ def test_rate_limit_retry_rechecks_the_target_before_sending_again(setup, fake):
     assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.SUPERSEDED
     assert len(fake.calls("POST", REVIEWS)) == 1
     assert "The base branch moved" in remote.comments[1][0]["body"]
+    state = State(cfg.db_path)
+    with closing(state.db):
+        assert state.get_post("site", 1, SHA, "review")["state"] == "pending"
 
 
 @pytest.fixture
@@ -953,6 +957,47 @@ def test_cli_finishes_when_the_pr_changes(
     assert remote.checks[0]["output"]["title"] == check_title
     assert remote.checks[0]["conclusion"] == "neutral"
     assert comment in remote.comments[1][0]["body"]
+
+
+@pytest.mark.parametrize(
+    ("changed", "reason", "comment"),
+    [
+        ({"state": "closed"}, Reason.PR_CLOSED, "Columba is reviewing"),
+        ({"sha": "c" * 40}, Reason.SUPERSEDED, "A newer commit"),
+        ({"base": "c" * 40}, Reason.SUPERSEDED, "The base branch moved"),
+    ],
+)
+@pytest.mark.parametrize("lookup_fails", [False, True])
+def test_cli_confirms_neutral_if_target_changes_before_first_review_post(
+    setup, fake, publish_test, changed, reason, comment, lookup_fails
+):
+    cfg, _, remote = setup
+
+    def move_target_on_final_listing(request):
+        if fake.calls("GET", FILES):
+            fake.on("GET", PR, pr_data(**changed))
+            if lookup_fails:
+                check_path = f"{CHECKS}/{remote.checks[0]['id']}"
+                fake.on("GET", check_path, 503)
+        return []
+
+    fake.on("GET", REVIEWS, move_target_on_final_listing)
+    code = publish_test("sample")
+    assert not fake.calls("POST", REVIEWS)
+    assert code == (3 if lookup_fails else 0)
+    check = remote.checks[0]
+    assert check["status"] == ("queued" if lookup_fails else "completed")
+    state = State(cfg.db_path)
+    with closing(state.db):
+        assert state.get_post("site", 1, SHA, "review") is None
+    assert remote.comments[1][0]["body"].startswith(comment)
+    if lookup_fails:
+        fake.on("GET", f"{CHECKS}/{check['id']}", check)
+        head = PullHead.from_api("site", pr_data())
+        assert publisher(setup).finalize(head, None, reason) is None
+    assert check["status"] == "completed"
+    assert check["conclusion"] == "neutral"
+    assert check["output"]["title"] == f"No verdict: {reason}"
 
 
 def test_cli_does_not_echo_github_error_or_finalize_pending_review(

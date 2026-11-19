@@ -263,7 +263,7 @@ def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
                             if outcome == Outcome.SUPERSEDED
                             else Reason.PR_CLOSED
                         )
-                        outcome = publisher.finish(head, None, reason) or outcome
+                        outcome = publisher.finalize(head, None, reason) or outcome
                     case Outcome.INVALID:
                         publisher.finalize(
                             head, None, Reason.INVALID_RESULT, status=Status.FAILED
