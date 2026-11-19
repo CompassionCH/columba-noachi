@@ -1,5 +1,9 @@
+from types import SimpleNamespace
+
+import httpx
 import pytest
 
+from columba import cli
 from columba.controller.eligibility import RosterUnreadable
 from columba.controller.github import GitHub
 from columba.controller.poller import poll_once
@@ -102,3 +106,33 @@ def test_successful_poll_is_recorded(cfg, fake, reader, state):
     fake.on("GET", "/repos/acme/site/pulls", [])
     poll_once(cfg, reader, state)
     assert state.last_successful_poll() is not None
+
+
+@pytest.mark.parametrize(
+    "body_kind", ["invalid JSON", "JSON string", "invalid message"]
+)
+def test_malformed_github_error_body_never_reaches_the_poll_record_or_logs(
+    cfg, fake, reader, state, monkeypatch, caplog, body_kind
+):
+    roster(fake, "alice")
+    path = "/repos/acme/site/pulls"
+    marker = "synthetic-private-marker"
+    bodies = {
+        "invalid JSON": {"content": f"bad json {marker}"},
+        "JSON string": {"json": marker},
+        "invalid message": {"json": {"message": {"value": marker}}},
+    }
+    fake.on("GET", path, lambda request: httpx.Response(503, **bodies[body_kind]))
+    monkeypatch.setattr(
+        cli.GitHubApp,
+        "from_config",
+        lambda *_: SimpleNamespace(client=lambda _: reader),
+    )
+    monkeypatch.setattr(cli, "State", lambda _: state)
+
+    assert cli.cmd_poll(cfg, once=True) == 1
+    record = state.db.execute("SELECT ok, error FROM polls").fetchone()
+    diagnostic = f"GitHub GET {path} -> 503"
+    assert tuple(record) == (0, diagnostic)
+    assert diagnostic in caplog.text
+    assert marker not in caplog.text
