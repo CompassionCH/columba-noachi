@@ -357,6 +357,17 @@ from the code) (spec r3 Q1).
 
 ## Decisions Log
 
+- 2026-11-19 — (Build) **FR32 reserves a review's whole budget, not only its
+  estimate.** A review's proxy token may spend up to `runaway_factor` × its
+  estimate (FR35), so admission reserves that whole budget, capped by the
+  room left under the admission ratio; the running reviews can then never
+  spend past 95% of the cap together. With one review at a time on the
+  dedicated machine it costs no throughput (Noé). Revisit if it holds
+  reviews back once concurrency rises.
+- 2026-11-19 — (Build) **FR33/FR38 alerts stay a local file during E1–E5.**
+  Until go-live (E6) Columba writes to GitHub only on Noé's test PRs, so the
+  75% alert goes to `<state_dir>/alerts/`; the issue version is built and
+  tested, and is switched on at go-live (Noé).
 - 2026-11-19 — (Build) The FR2 roster is the visible team **Compassion Odoo
   Contributors** (`compassion-odoo-contributors`), not the secret `employees`
   team (Noé). The App reads it with its Members permission.
