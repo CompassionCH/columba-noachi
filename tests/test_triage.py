@@ -128,3 +128,55 @@ def test_fetch_triage_verifies_both_revisions_and_the_complete_list(
         requests = fake.requests
         assert requests[0].url.path == requests[-1].url.path == PR
         assert len(fake.calls("GET", PR)) == 2
+
+
+@pytest.mark.parametrize("scenario", ["overlap", "malformed error"])
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_fetch_triage_retries_overlapping_pages_and_non_object_http_errors(
+    fake, cfg, scenario, retry_succeeds
+):
+    fake.on(
+        "GET",
+        PR,
+        {
+            "changed_files": 101,
+            "head": {"sha": HEAD.head_sha},
+            "base": {"sha": HEAD.base_sha},
+        },
+    )
+    requests = []
+
+    def page(request):
+        page_number = int(request.url.params.get("page", "1"))
+        requests.append(page_number)
+        if page_number == 1:
+            url = request.url.copy_merge_params({"page": 2})
+            return httpx.Response(
+                200,
+                json=[file(i) for i in range(100)],
+                headers={"Link": f'<{url}>; rel="next"'},
+            )
+
+        if retry_succeeds and requests.count(2) == 2:
+            return httpx.Response(200, json=[file(100)])
+        if scenario == "malformed error":
+            return httpx.Response(503, json="temporarily unavailable")
+        return httpx.Response(200, json=[file(99)])
+
+    def file(index):
+        return {
+            "filename": f"site/{index}.py",
+            "status": "added",
+            "additions": 1,
+            "deletions": 0,
+        }
+
+    fake.on("GET", PR + "/files", page)
+    with fake.http() as http:
+        reader = GitHub(http, lambda: "test-token")
+        if retry_succeeds:
+            assert fetch_triage(reader, cfg, HEAD).changed_lines == 101
+        else:
+            with pytest.raises(TriageIncomplete):
+                fetch_triage(reader, cfg, HEAD)
+    assert requests == [1, 2, 1, 2]

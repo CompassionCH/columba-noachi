@@ -124,6 +124,9 @@ def fetch_triage(reader: GitHub, cfg: Config, head: PullHead) -> Triage:
             if exact_count() != expected or len(files) != expected:
                 reason = "changed file count did not match the PR"
                 continue
+            if len({file["filename"] for file in files}) != expected:
+                reason = "changed file pages contained overlapping paths"
+                continue
             return triage(files, cfg)
         except (GitHubError, httpx.HTTPError):
             reason = "could not read the PR or its changed files"
