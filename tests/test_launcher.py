@@ -185,6 +185,22 @@ def test_the_reviewer_uid_can_write_head_out_session_and_read_base(remote, confi
     assert dirs.root.stat().st_mode & 0o077 == 0
 
 
+def test_opening_up_a_tree_never_follows_its_symlinks(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    (outside / "private.txt").write_text("host file")
+    (outside / "private.txt").chmod(0o600)
+    tree = tmp_path / "head"
+    tree.mkdir()
+    (tree / "code.py").write_text("x = 1\n")
+    os.symlink(outside, tree / "linked-dir")
+    os.symlink(outside / "private.txt", tree / "linked-file")
+    launcher._chmod_tree(tree, dir_bits=0o777, file_bits=0o666)
+    assert (tree / "code.py").stat().st_mode & 0o777 == 0o666 | 0o644
+    assert outside.stat().st_mode & 0o777 == 0o700
+    assert (outside / "private.txt").stat().st_mode & 0o777 == 0o600
+
+
 def test_auth_header_travels_only_through_the_environment(remote, config, monkeypatch):
     seen = []
     real = launcher._git
@@ -615,6 +631,18 @@ def test_collect_refuses_an_out_dir_that_is_a_symlink(remote, config, tmp_path):
     assert not frozen.findings_ok
 
 
+def test_a_runner_error_without_findings_is_an_error(remote, config):
+    dirs = prepare(remote, config)
+    result = do_run(dirs, FakeDocker([write(dirs, "run.json", {})], code=4))
+    assert (result.outcome, result.error) == ("error", "runner_exit_4")
+
+
+def test_runner_invalid_findings_exit_is_invalid(remote, config):
+    dirs = prepare(remote, config)
+    result = do_run(dirs, FakeDocker([], code=3))
+    assert (result.outcome, result.error) == ("invalid_findings", "findings_invalid")
+
+
 def test_a_runner_error_with_valid_findings_is_not_ok(remote, config):
     dirs = prepare(remote, config)
     result = do_run(dirs, FakeDocker(run_ok_steps(dirs, remote), code=4))
@@ -1020,11 +1048,16 @@ def fake_anthropic(host="127.0.0.1"):
     seen = []
 
     async def handler(request):
-        await request.read()
+        body = await request.read()
+        try:
+            model = json.loads(body).get("model")
+        except ValueError:
+            model = None
         seen.append(
             {
                 "method": request.method,
                 "path": request.path,
+                "model": model,
                 "authorization": request.headers.get("Authorization", ""),
                 "x_api_key": "x-api-key" in request.headers,
             }
@@ -1083,7 +1116,9 @@ def test_container_smoke_reaches_the_proxy_with_the_token(remote, config):
     assert record["error"] == "api_status_400"
     assert record["session_id"]
     assert record["claude_code_version"]
-    assert result.outcome == "invalid_findings"  # no findings were written
+    # Background calls use the configured background model, also via the proxy.
+    assert {r["model"] for r in messages} <= {"claude-sonnet-5-5", "claude-haiku-5-5"}
+    assert (result.outcome, result.error) == ("error", "runner_exit_4")
     left = subprocess.run(
         [
             "docker",
@@ -1096,3 +1131,35 @@ def test_container_smoke_reaches_the_proxy_with_the_token(remote, config):
         text=True,
     )
     assert left.stdout.strip() == ""  # the container is gone
+
+
+@pytest.mark.skipif(
+    os.environ.get("COLUMBA_DOCKER_SMOKE") != "1",
+    reason="set COLUMBA_DOCKER_SMOKE=1 to build the real image",
+)
+def test_image_holds_no_file_from_docs_collab_or_var():
+    root = Path(__file__).resolve().parents[1]
+    name = f"dockerignore-probe-{secrets.token_hex(4)}"
+    tag = f"columba-review:{name}"
+    probes = [root / "var" / name, root / "docs" / "_collab" / name]
+    made = [p.parent for p in probes if not p.parent.exists()]
+    try:
+        for probe in probes:
+            probe.parent.mkdir(parents=True, exist_ok=True)
+            probe.write_text("must not reach the image\n")
+        build = ["docker", "build", "--platform", "linux/amd64", "-q", "-t", tag]
+        build += ["-f", "images/review/Dockerfile", "."]
+        subprocess.run(build, cwd=root, check=True, capture_output=True)
+        found = subprocess.run(
+            ["docker", "run", "--rm", "--user", "0", tag]
+            + ["find", "/", "-xdev", "-name", name],
+            capture_output=True,
+            text=True,
+        )
+        assert found.returncode == 0 and found.stdout.strip() == ""
+    finally:
+        for probe in probes:
+            probe.unlink(missing_ok=True)
+        for directory in made:
+            directory.rmdir()
+        subprocess.run(["docker", "rmi", tag], capture_output=True)

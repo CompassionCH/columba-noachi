@@ -53,6 +53,7 @@ LIMITS = {
     "run.json": 64 * 1024,
     "progress.jsonl": 2 * 1024 * 1024,
 }
+EXIT_INVALID_FINDINGS = 3  # the runner's exit codes: 0 ok, 3 invalid, 4 error
 PROGRESS_LINE_MAX = 1024
 PROGRESS_MAX_LINES = 10_000
 
@@ -165,7 +166,11 @@ def prepare(
     nonce: str | None = None,
 ) -> ReviewDirs:
     """Lay out <state_dir>/reviews/<review_id>/ for one launch attempt."""
-    if head.base not in cfg.repo(head.repo).base_branches:
+    try:
+        repo = cfg.repo(head.repo)
+    except KeyError:
+        raise LaunchError(f"{head.repo} is not a watched repo") from None
+    if head.base not in repo.base_branches:
         raise LaunchError(f"base {head.base} is not an approved branch")
     review_id = new_review_id(
         head, now or datetime.now(UTC), nonce or secrets.token_hex(4)
@@ -326,12 +331,21 @@ def _grant_reviewer(dirs: ReviewDirs) -> None:
 
 
 def _chmod_tree(tree: Path, *, dir_bits: int, file_bits: int) -> None:
-    for path in [tree, *tree.rglob("*")]:
-        if path.is_symlink():
-            continue
-        mode = path.stat().st_mode
-        bits = dir_bits if stat.S_ISDIR(mode) else file_bits
-        path.chmod(stat.S_IMODE(mode) | bits)
+    """Add bits inside `tree` only: a PR may commit symlinks pointing out of
+    it, so links are never followed or changed."""
+    for top, _dirs, files in os.walk(tree, followlinks=False):
+        _add_bits(top, dir_bits)
+        for name in files:
+            _add_bits(os.path.join(top, name), file_bits)
+
+
+def _add_bits(path: str, bits: int) -> None:
+    mode = os.lstat(path).st_mode
+    if stat.S_ISLNK(mode):
+        return
+    if not stat.S_ISDIR(mode):
+        bits &= 0o666
+    os.chmod(path, stat.S_IMODE(mode) | bits)
 
 
 # --- run -------------------------------------------------------------------
@@ -513,11 +527,13 @@ def run(
             _end(docker, container_id, process)  # before collect: no more writes
             return result("error", "timeout", None, collect(dirs))
         frozen = collect(dirs)
-        if not frozen.findings_ok:
+        # ok needs both the frozen check and a clean exit; the runner's exit
+        # code can only make a result worse, never good.
+        if frozen.findings_ok and code == 0:
+            return result("ok", None, code, frozen)
+        if code in (0, EXIT_INVALID_FINDINGS):
             return result("invalid_findings", "findings_invalid", code, frozen)
-        if code != 0:
-            return result("error", f"runner_exit_{code}", code, frozen)
-        return result("ok", None, code, frozen)
+        return result("error", f"runner_exit_{code}", code, frozen)
     finally:
         if container_id is not None and not ended:
             _end(docker, container_id, process)
