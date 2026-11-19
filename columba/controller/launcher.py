@@ -26,12 +26,14 @@ import secrets
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -153,7 +155,8 @@ class RunResult:
     session_dir: Path
     # What could not be confirmed ended: container_not_removed,
     # container_state_unknown, proxy_token_not_revoked,
-    # github_token_not_revoked. Any of them makes the outcome an error.
+    # github_token_not_revoked. A scheduled review preserves its outcome
+    # when only the read-only GitHub token's revocation failed.
     cleanup: tuple[str, ...] = ()
     # Every secret issued to this review, for the publisher's credential
     # check. Never logged or stored.
@@ -192,21 +195,29 @@ def prepare(
     remote_url: str | None = None,
     now: datetime | None = None,
     nonce: str | None = None,
+    review_id: str | None = None,
+    triage: dict[str, Any] | None = None,
 ) -> ReviewDirs:
-    """Lay out <state_dir>/reviews/<review_id>/ for one launch attempt."""
+    """Lay out a private directory for one launch attempt."""
     try:
         repo = cfg.repo(head.repo)
     except KeyError:
         raise LaunchError(f"{head.repo} is not a watched repo") from None
     if head.base not in repo.base_branches:
         raise LaunchError(f"base {head.base} is not an approved branch")
-    review_id = new_review_id(
-        head, now or datetime.now(UTC), nonce or secrets.token_hex(4)
-    )
     state = cfg.state_dir.resolve()
-    root = state / "reviews" / review_id
-    root.parent.mkdir(parents=True, exist_ok=True)
-    root.mkdir(mode=0o700)  # fails if it exists: one directory per launch
+    reviews = state / "reviews"
+    reviews.mkdir(parents=True, exist_ok=True)
+    if review_id is None:
+        review_id = new_review_id(
+            head, now or datetime.now(UTC), nonce or secrets.token_hex(4)
+        )
+        root = reviews / review_id
+        root.mkdir(mode=0o700)  # fails if it exists: one directory per launch
+    else:
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,100}", review_id) is None:
+            raise LaunchError("invalid review id")
+        root = Path(tempfile.mkdtemp(prefix=f"{review_id}-", dir=reviews))
     dirs = ReviewDirs(review_id, root, head, cfg)
 
     url = remote_url or f"https://github.com/{cfg.github.org}/{head.repo}.git"
@@ -236,6 +247,8 @@ def prepare(
         "phase": "A",
         "plugin_dirs": plugin_dirs,
     }
+    if triage is not None:
+        job["triage"] = triage
     dirs.job.write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
     _grant_reviewer(dirs)
     return dirs
@@ -931,22 +944,37 @@ def launch(
     docker: Any = None,
     model: str | None = None,
     remote_url: str | None = None,
+    review_id: str | None = None,
+    triage: dict[str, Any] | None = None,
+    budget_usd: Decimal | float | None = None,
     should_stop: Callable[[], str | None] | None = None,
     **run_kwargs: Any,
 ) -> RunResult:
     """Prepare, issue this review's credentials, run, and end them all: the
-    proxy token and the review's GitHub token are revoked on every path, and
-    a revocation that cannot be confirmed makes the result an error."""
+    proxy token and the review's GitHub token are revoked on every path.
+    A claim uses the scheduler's review id, triage, and grant."""
     check_timeout(cfg)
     check_agents()
-    dirs = prepare(head, cfg, reader_token, model=model, remote_url=remote_url)
+    dirs = prepare(
+        head,
+        cfg,
+        reader_token,
+        model=model,
+        remote_url=remote_url,
+        review_id=review_id,
+        triage=triage,
+    )
     sleep = run_kwargs.get("sleep", time.sleep)
     github_token: str | None = None
     try:
         github_token = app.mint(review_scope(cfg))
         ttl = (cfg.review.timeout_minutes + PROXY_TTL_MARGIN_MINUTES) * 60
         proxy_token = tokens.issue(
-            dirs.review_id, budget_usd=cfg.review.budget_usd, ttl_seconds=ttl
+            dirs.review_id,
+            budget_usd=float(
+                cfg.review.budget_usd if budget_usd is None else budget_usd
+            ),
+            ttl_seconds=ttl,
         )
         result = run(
             dirs,
@@ -979,6 +1007,8 @@ def launch(
         raise interrupt
     if not problems:
         return result
+    if review_id is not None and cleanup == ("github_token_not_revoked",):
+        return dataclasses.replace(result, cleanup=cleanup)
     return dataclasses.replace(
         result, outcome="error", error=cleanup[0], cleanup=cleanup
     )
