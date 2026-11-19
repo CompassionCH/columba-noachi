@@ -195,6 +195,14 @@ def make_cfg(tmp_path: Path, upstream_url: str, *, prices: bool = True):
     return config.parse(raw, secrets_dir=str(secrets))
 
 
+def user(content: list[dict]) -> dict[str, Any]:
+    return {"role": "user", "content": content}
+
+
+def image(kind: str, **source: Any) -> dict[str, Any]:
+    return {"type": kind, "source": source}
+
+
 def msg(**fields: Any) -> dict[str, Any]:
     return {
         "model": "claude-sonnet-5-5",
@@ -326,6 +334,23 @@ async def test_token_from_x_api_key_and_conflicting_headers(env):
         msg(tools=[{"type": "code_execution_20250825", "name": "code_execution"}]),
         msg(tools=[{"type": "web_search_20250305", "name": "ws", "max_uses": "3"}]),
         msg(tools={"type": "web_search_20250305"}),
+        msg(tools=[{"type": "web_fetch_20250910", "name": "web_fetch"}]),
+        msg(messages=[user([image("image", type="url", url="https://x/a.png")])]),
+        msg(messages=[user([image("document", type="file", file_id="file_1")])]),
+        msg(messages=[user([image("document", type="url", url="https://x/a.pdf")])]),
+        msg(
+            messages=[
+                user(
+                    [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": [image("image", type="file", file_id="f")],
+                        }
+                    ]
+                )
+            ]
+        ),
         msg(max_tokens="1000"),
         msg(max_tokens=True),
         msg(max_tokens=1000.0),
@@ -357,8 +382,12 @@ async def test_bodies_that_are_not_one_plain_json_object_are_refused(env, raw):
     assert env.upstream.seen == []
 
 
-async def test_allowed_speed_and_geo_pass(env):
+async def test_allowed_speed_geo_and_inline_images_pass(env):
     resp = await env.post(env.token(), msg(speed="standard", inference_geo="global"))
+    assert resp.status == 200
+    inline = image("image", type="base64", media_type="image/png", data="iVBORw0=")
+    text_doc = image("document", type="text", media_type="text/plain", data="x")
+    resp = await env.post(env.token(), msg(messages=[user([inline, text_doc])]))
     assert resp.status == 200
 
 
@@ -371,7 +400,8 @@ async def test_web_search_max_uses_is_capped_and_the_rewrite_logged(env, caplog)
         {"name": "Read", "input_schema": {"type": "object"}},
     ]
     body = msg(tools=tools, system=SENTINEL)
-    resp = await env.post(env.token(), body)
+    # 12 searches: ~2.5 USD worst case, above the default 2 USD budget
+    resp = await env.post(env.token(budget=5.0), body)
     assert resp.status == 200
     sent = json.loads(env.upstream.seen[0].body)
     assert [t.get("max_uses") for t in sent["tools"]] == [5, 5, 2, None]
@@ -509,6 +539,8 @@ async def test_upstream_redirects_are_relayed_not_followed(env):
     assert resp.status == 307
     assert resp.headers["Location"] == "/elsewhere"
     assert [s.path_qs for s in env.upstream.seen] == ["/v1/messages"]
+    (row,) = env.rows()
+    assert (row["state"], row["http_status"], row["cost_usd"]) == ("settled", 307, 0)
 
 
 # --- AC4: auth swap and headers ----------------------------------------------
@@ -642,6 +674,8 @@ async def test_error_event_after_200_makes_the_call_incomplete(env):
     (row,) = env.rows()
     assert row["state"] == "incomplete"
     assert row["input_tokens"] == 100  # the usage seen so far is kept
+    # at least its reservation (here the usage seen costs more)
+    assert row["cost_usd"] >= row["reserved_usd"] > 0
 
 
 async def test_garbled_usage_makes_the_call_incomplete(env):
@@ -650,7 +684,21 @@ async def test_garbled_usage_makes_the_call_incomplete(env):
     env.upstream.respond = chunks(parts)
     resp = await env.post(env.token(), msg(stream=True))
     await resp.read()
-    assert env.rows()[0]["state"] == "incomplete"
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert row["cost_usd"] == pytest.approx(row["reserved_usd"])
+
+
+async def test_a_200_json_answer_without_usage_keeps_its_reservation(env):
+    async def respond(request, body):
+        return web.json_response({"type": "message", "model": "claude-sonnet-5-5"})
+
+    env.upstream.respond = respond
+    resp = await env.post(env.token())
+    assert resp.status == 200
+    (row,) = env.rows()
+    assert (row["state"], row["http_status"]) == ("incomplete", 200)
+    assert row["cost_usd"] == pytest.approx(row["reserved_usd"])
 
 
 async def test_json_answer_is_relayed_unchanged_and_priced_by_its_model(env):
@@ -680,12 +728,13 @@ async def test_json_answer_is_relayed_unchanged_and_priced_by_its_model(env):
     assert row["cost_usd"] == pytest.approx((1000 * 1 + 100 * 5) / 1e6)
 
 
-async def test_upstream_errors_are_relayed_unchanged(env):
-    error = b'{"type":"error","error":{"type":"overloaded_error","message":"Over"}}'
+@pytest.mark.parametrize("status", [400, 401, 403, 413, 429, 500, 529])
+async def test_upstream_errors_are_relayed_unchanged_and_cost_nothing(env, status):
+    error = b'{"type":"error","error":{"type":"api_error","message":"No"}}'
 
     async def respond(request, body):
         return web.Response(
-            status=529,
+            status=status,
             body=error,
             content_type="application/json",
             headers={"request-id": "req_e"},
@@ -693,12 +742,14 @@ async def test_upstream_errors_are_relayed_unchanged(env):
 
     env.upstream.respond = respond
     resp = await env.post(env.token())
-    assert resp.status == 529
+    assert resp.status == status
     assert await resp.read() == error
+    assert resp.headers["request-id"] == "req_e"
     (row,) = env.rows()
-    # no usage: incomplete, and the reservation stays spent
-    assert (row["state"], row["http_status"]) == ("incomplete", 529)
-    assert row["cost_usd"] == pytest.approx(row["reserved_usd"])
+    # an error answer processed no tokens: settled at 0, reservation released
+    assert (row["state"], row["http_status"]) == ("settled", status)
+    assert (row["cost_usd"], row["request_id"]) == (0, "req_e")
+    assert row["reserved_usd"] > 0
 
 
 async def test_count_tokens_is_settled_free(env):

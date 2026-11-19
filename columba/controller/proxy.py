@@ -127,6 +127,8 @@ def unbounded(body: dict[str, Any]) -> str | None:
             return f"{key} is not allowed"
     if not _is_int(body.get("max_tokens")):
         return "max_tokens must be an integer"
+    if _external_source(body):
+        return "image and document sources must be inline, not url or file"
     tools = body.get("tools")
     if tools is None:
         return None
@@ -138,6 +140,8 @@ def unbounded(body: dict[str, Any]) -> str | None:
             continue
         if kind.startswith(("advisor", "code_execution")):
             return "advisor and code execution tools are not allowed"
+        if kind.startswith("web_fetch"):
+            return "server-side web fetch is not allowed"
         if (
             kind.startswith("web_search")
             and "max_uses" in tool
@@ -145,6 +149,27 @@ def unbounded(body: dict[str, Any]) -> str | None:
         ):
             return "web search max_uses must be an integer"
     return None
+
+
+def _external_source(body: dict[str, Any]) -> bool:
+    """An image or document block, anywhere in the messages or system prompt,
+    whose content the API fetches (url) or loads (file): its size is not in
+    the body, so the proxy cannot bound it."""
+    stack: list[Any] = [body.get("messages"), body.get("system")]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            source = node.get("source")
+            if (
+                node.get("type") in ("image", "document")
+                and isinstance(source, dict)
+                and source.get("type") in ("url", "file")
+            ):
+                return True
+            stack.extend(node.values())
+    return False
 
 
 def cap_web_search(body: dict[str, Any]) -> int:
@@ -631,6 +656,10 @@ class Proxy:
         relayed: bool,
     ) -> None:
         outcome = reader.outcome() if reader is not None else _NOTHING
+        if status is not None and not 200 <= status < 300:
+            # an error answer (or redirect) processed no tokens
+            self._settle(call, "settled", status, request_id, Usage(), 0.0)
+            return
         if call.endpoint == COUNT_TOKENS:
             state = "settled" if relayed else "incomplete"
             self._settle(call, state, status, request_id, Usage(), 0.0)
