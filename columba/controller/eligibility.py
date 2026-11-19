@@ -23,6 +23,8 @@ class PullHead:
     repo: str
     number: int
     head_sha: str
+    head_repo: str | None  # owner/name where the branch lives; None if deleted
+    head_ref: str
     author: str
     author_is_bot: bool
     base: str
@@ -31,16 +33,27 @@ class PullHead:
 
     @classmethod
     def from_api(cls, repo: str, pr: dict[str, Any]) -> PullHead:
+        head = pr["head"]
         return cls(
             repo=repo,
             number=int(pr["number"]),
-            head_sha=pr["head"]["sha"],
+            head_sha=head["sha"],
+            head_repo=(head.get("repo") or {}).get("full_name"),
+            head_ref=head["ref"],
             author=pr["user"]["login"],
             author_is_bot=pr["user"].get("type") == "Bot",
             base=pr["base"]["ref"],
             draft=bool(pr.get("draft")),
             title=pr.get("title", ""),
         )
+
+
+@dataclass(frozen=True)
+class PushProof:
+    """Whether the head's code may run (FR3), and why in plain words."""
+
+    ok: bool
+    reason: str
 
 
 def read_roster(gh: GitHub, org: str, team: str) -> frozenset[str]:
@@ -74,3 +87,38 @@ def refusal(
     if author not in roster:
         return f"author {head.author} is not in the roster"
     return None
+
+
+# Activity types that move a branch to a new commit.
+PUSH_TYPES = frozenset({"push", "force_push", "branch_creation"})
+
+
+def push_proof(gh: GitHub, head: PullHead, roster: frozenset[str]) -> PushProof:
+    """FR3: the latest push of this branch is this head, by a roster member.
+
+    Read from the head repo's activity, force-pushes included. Anything that
+    can't be read or doesn't match fails closed: the review then runs code
+    review only. A fork outside the App's installation reads as unreadable,
+    and a push by a bot, allowlisted or not, is not a roster member's push.
+    Checked again before the runner starts and before publishing.
+    """
+    if head.head_repo is None:
+        return PushProof(False, "the head repository no longer exists")
+    try:
+        activities = gh.get(
+            f"/repos/{head.head_repo}/activity",
+            {"ref": f"refs/heads/{head.head_ref}", "per_page": 30},
+        )
+    except GitHubError as e:
+        return PushProof(False, f"push history unreadable ({e.status})")
+    latest = next((a for a in activities if a["activity_type"] in PUSH_TYPES), None)
+    if latest is None:
+        return PushProof(False, "no push found for this branch")
+    if latest["after"] != head.head_sha:
+        return PushProof(False, "the latest push is not this head")
+    pusher = (latest.get("actor") or {}).get("login")
+    if not pusher:
+        return PushProof(False, "the pusher is unknown")
+    if pusher.lower() not in roster:
+        return PushProof(False, f"pushed by {pusher}, who is not in the roster")
+    return PushProof(True, f"pushed by {pusher}")

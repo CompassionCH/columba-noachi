@@ -39,6 +39,10 @@ def _print_verdicts(verdicts: list[Verdict]) -> None:
             print(f"  skip      {where}: {v.refusal}")
         else:
             print(f"  {'NEW' if v.new else 'seen':9} {where}: {h.title}")
+            if v.proof and v.proof.ok:
+                print(f"            E2E allowed, {v.proof.reason}")
+            elif v.proof:
+                print(f"            code review only: {v.proof.reason}")
 
 
 def cmd_poll(cfg: Config, once: bool) -> int:

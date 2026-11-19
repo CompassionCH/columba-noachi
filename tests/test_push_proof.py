@@ -1,0 +1,122 @@
+import pytest
+
+from columba.controller.eligibility import PullHead, push_proof
+from columba.controller.github import GitHub
+from columba.controller.poller import poll_once
+from columba.controller.state import State
+from tests.test_poller import pr, roster
+
+HEAD = "h" * 40
+ROSTER = frozenset({"alice", "bob"})
+ACTIVITY = "/repos/acme/site/activity"
+
+
+def activity(kind, actor, after, before="0" * 40):
+    return {
+        "activity_type": kind,
+        "actor": {"login": actor} if actor else None,
+        "after": after,
+        "before": before,
+    }
+
+
+def head(**changes):
+    fields = dict(
+        repo="site",
+        number=1,
+        head_sha=HEAD,
+        head_repo="acme/site",
+        head_ref="feature",
+        author="alice",
+        author_is_bot=False,
+        base="18.0",
+        draft=False,
+        title="t",
+    )
+    return PullHead(**(fields | changes))
+
+
+@pytest.fixture
+def gh(fake):
+    return GitHub(fake.http(), lambda: "tok")
+
+
+def test_push_by_a_roster_member_allows_e2e(fake, gh):
+    fake.on("GET", ACTIVITY, [activity("push", "Bob", HEAD)])
+    proof = push_proof(gh, head(), ROSTER)
+    assert proof.ok and proof.reason == "pushed by Bob"
+    (request,) = fake.calls("GET", ACTIVITY)
+    assert request.url.params["ref"] == "refs/heads/feature"
+
+
+def test_branch_creation_counts_as_a_push(fake, gh):
+    fake.on("GET", ACTIVITY, [activity("branch_creation", "alice", HEAD)])
+    assert push_proof(gh, head(), ROSTER).ok
+
+
+def test_head_force_pushed_by_a_non_employee_blocks_e2e(fake, gh):
+    # An outsider force-pushes onto an employee's branch: the author is in
+    # the roster, but the code that would run is the outsider's.
+    fake.on(
+        "GET",
+        ACTIVITY,
+        [activity("force_push", "mallory", HEAD), activity("push", "alice", "a" * 40)],
+    )
+    proof = push_proof(gh, head(), ROSTER)
+    assert not proof.ok
+    assert proof.reason == "pushed by mallory, who is not in the roster"
+
+
+def test_a_bot_push_is_not_a_roster_push(fake, gh):
+    fake.on("GET", ACTIVITY, [activity("push", "helper-bot[bot]", HEAD)])
+    assert not push_proof(gh, head(), ROSTER).ok
+
+
+def test_latest_push_must_be_this_head(fake, gh):
+    fake.on("GET", ACTIVITY, [activity("push", "alice", "n" * 40)])
+    proof = push_proof(gh, head(), ROSTER)
+    assert not proof.ok and proof.reason == "the latest push is not this head"
+
+
+def test_non_push_activity_is_skipped(fake, gh):
+    fake.on(
+        "GET",
+        ACTIVITY,
+        [activity("pr_merge", "mallory", "m" * 40), activity("push", "alice", HEAD)],
+    )
+    assert push_proof(gh, head(), ROSTER).ok
+
+
+@pytest.mark.parametrize(
+    ("activities", "reason"),
+    [
+        ([], "no push found for this branch"),
+        ([activity("push", None, HEAD)], "the pusher is unknown"),
+    ],
+)
+def test_missing_evidence_fails_closed(fake, gh, activities, reason):
+    fake.on("GET", ACTIVITY, activities)
+    proof = push_proof(gh, head(), ROSTER)
+    assert not proof.ok and proof.reason == reason
+
+
+def test_unreadable_history_fails_closed(fake, gh):
+    # e.g. a fork outside the App's installation
+    proof = push_proof(gh, head(head_repo="mallory/site"), ROSTER)
+    assert not proof.ok and proof.reason == "push history unreadable (404)"
+
+
+def test_deleted_head_repo_fails_closed(fake, gh):
+    proof = push_proof(gh, head(head_repo=None), ROSTER)
+    assert not proof.ok
+    assert not fake.requests
+
+
+def test_poll_checks_push_proof_for_eligible_heads_only(cfg, fake, gh):
+    roster(fake, "alice")
+    fake.on("GET", "/repos/acme/site/pulls", [pr(1, "alice"), pr(2, "mallory")])
+    fake.on("GET", ACTIVITY, [activity("push", "alice", f"{1:040d}")])
+    verdicts = {v.head.number: v for v in poll_once(cfg, gh, State(":memory:"))}
+    assert verdicts[1].proof.ok
+    assert verdicts[2].proof is None
+    assert len(fake.calls("GET", ACTIVITY)) == 1
