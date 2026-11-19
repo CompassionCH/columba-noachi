@@ -166,7 +166,7 @@ def cmd_proxy(cfg: Config) -> int:
 
     try:
         proxy.serve(cfg)
-    except (SecretFileError, ValueError) as e:
+    except (SecretFileError, ValueError, proxy.ProxyLockError) as e:
         log.error("proxy not started: %s", e)
         return 1
     return 0

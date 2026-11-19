@@ -7,6 +7,7 @@ import gzip
 import json
 import logging
 import socket
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -220,6 +221,10 @@ class Env:
     upstream: Upstream
 
     @property
+    def proxy(self) -> proxy.Proxy:
+        return self.client.server.app[proxy.PROXY_KEY]
+
+    @property
     def tokens(self) -> TokenStore:
         return TokenStore(self.state)
 
@@ -362,8 +367,8 @@ async def test_bodies_the_proxy_cannot_bound_are_refused(env, body):
     assert resp.status == 400
     assert await error_of(resp) == "invalid_request_error"
     assert env.upstream.seen == []
-    (row,) = env.rows()
-    assert (row["state"], row["http_status"], row["cost_usd"]) == ("settled", 400, 0)
+    # nothing was forwarded: the provisional row is rolled back
+    assert env.rows() == []
 
 
 @pytest.mark.parametrize(
@@ -440,7 +445,7 @@ async def test_budget_fits_one_call_but_not_two_concurrent_ones(env):
     await third.read()
     assert len(env.upstream.seen) == 2
     states = [(r["state"], r["http_status"]) for r in env.rows()]
-    assert states == [("settled", 200), ("settled", 403), ("settled", 200)]
+    assert states == [("settled", 200), ("settled", 200)]
 
 
 async def test_the_reservation_is_the_worst_case(env):
@@ -450,15 +455,8 @@ async def test_the_reservation_is_the_worst_case(env):
     task = asyncio.create_task(env.post(env.token(), body))
     await until(lambda: len(env.upstream.seen) == 1)
     (row,) = env.rows()
-    expected = worst_case_usd(
-        "claude-sonnet-5-5",
-        body_bytes=len(json.dumps(body, separators=(",", ":")).encode()),
-        max_tokens=20_000,
-        web_search_uses=0,
-        prices=env.cfg.prices,
-    )
     assert row["state"] == "pending"
-    assert row["reserved_usd"] == pytest.approx(expected)
+    assert row["reserved_usd"] == pytest.approx(sent_worst(env, max_tokens=20_000))
     gate.set()
     await (await task).read()
 
@@ -1005,3 +1003,425 @@ def test_cli_spend_with_no_calls(tmp_path, capsys):
     path, _ = _config_file(tmp_path)
     assert cli.main(["--config", str(path), "spend"]) == 0
     assert "no calls" in capsys.readouterr().out
+
+
+# --- gate review round 1 -------------------------------------------------------
+
+
+def sent_worst(env: Env, *, max_tokens: int, uses: int = 0) -> float:
+    return worst_case_usd(
+        "claude-sonnet-5-5",
+        body_bytes=len(env.upstream.seen[0].body),
+        max_tokens=max_tokens,
+        web_search_uses=uses,
+        prices=env.cfg.prices,
+    )
+
+
+async def test_the_reservation_prices_the_exact_bytes_sent(env):
+    gate = asyncio.Event()
+    env.upstream.respond = chunks(stream(), gate=gate)
+    body = msg(stream=True, system="é" * 500)
+    raw = json.dumps(body, indent=4, ensure_ascii=False).encode()
+    task = asyncio.create_task(env.post(env.token(), raw))
+    await until(lambda: len(env.upstream.seen) == 1)
+    assert env.upstream.seen[0].body == raw
+    (row,) = env.rows()
+    assert row["reserved_usd"] == pytest.approx(sent_worst(env, max_tokens=1000))
+    gate.set()
+    await (await task).read()
+
+
+async def test_a_rewritten_body_is_priced_at_its_sent_bytes(env):
+    gate = asyncio.Event()
+    env.upstream.respond = chunks(stream(), gate=gate)
+    tools = [{"type": "web_search_20250305", "name": "web_search"}]
+    body = msg(stream=True, system="é" * 2000, tools=tools)
+    task = asyncio.create_task(env.post(env.token(budget=5.0), body))
+    await until(lambda: len(env.upstream.seen) == 1)
+    assert json.loads(env.upstream.seen[0].body)["tools"][0]["max_uses"] == 5
+    (row,) = env.rows()
+    expected = sent_worst(env, max_tokens=1000, uses=5)
+    assert row["reserved_usd"] == pytest.approx(expected)
+    gate.set()
+    await (await task).read()
+
+
+@pytest.mark.parametrize("change", ["revoke", "expire", "replace"])
+async def test_a_token_gone_stale_during_the_upload_is_refused(env, change):
+    token = env.token("r1")
+    looked_up = asyncio.Event()
+    real_lookup = env.proxy.tokens.lookup
+
+    def spy(value):
+        looked_up.set()
+        return real_lookup(value)
+
+    env.proxy.tokens.lookup = spy
+    release = asyncio.Event()
+    raw = json.dumps(msg()).encode()
+
+    async def upload():
+        yield raw[:10]
+        await release.wait()
+        yield raw[10:]
+
+    task = asyncio.create_task(
+        env.client.post(
+            "/v1/messages",
+            data=upload(),
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    )
+    await asyncio.wait_for(looked_up.wait(), 5)
+    if change == "revoke":
+        env.tokens.revoke("r1")
+    elif change == "expire":
+        env.state.db.execute(
+            "UPDATE proxy_tokens SET expires_at = '2020-01-01T00:00:00+00:00'"
+        )
+    else:
+        env.token("r1", budget=50.0)
+    release.set()
+    resp = await task
+    assert resp.status == 401
+    assert await error_of(resp) == "authentication_error"
+    assert env.upstream.seen == []
+    assert env.rows() == []
+
+
+def answer_with(usage: dict) -> Responder:
+    async def respond(request, body):
+        message = {**json_message(), "usage": usage}
+        return web.json_response(message, headers={"request-id": "req_u"})
+
+    return respond
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {},
+        {"input_tokens": None, "output_tokens": 5},
+        {"output_tokens": 5},
+        {"input_tokens": 5},
+        {"iterations": [{"input_tokens": 5}], "input_tokens": 5, "output_tokens": 1},
+    ],
+)
+async def test_an_answer_without_input_and_output_counts_keeps_its_reservation(
+    env, usage
+):
+    env.upstream.respond = answer_with(usage)
+    resp = await env.post(env.token())
+    assert resp.status == 200
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert row["cost_usd"] >= row["reserved_usd"] > 0
+
+
+async def test_a_stream_without_input_count_keeps_its_reservation(env):
+    env.upstream.respond = chunks(stream(start={"output_tokens": 1}))
+    resp = await env.post(env.token(), msg(stream=True))
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert row["cost_usd"] >= row["reserved_usd"] > 0
+
+
+async def test_a_partial_cache_update_keeps_the_other_writes(env):
+    start = {
+        "input_tokens": 10,
+        "output_tokens": 1,
+        "cache_creation_input_tokens": 30,
+        "cache_creation": {
+            "ephemeral_5m_input_tokens": 0,
+            "ephemeral_1h_input_tokens": 30,
+        },
+    }
+    deltas = ({"output_tokens": 5, "cache_creation": {"ephemeral_5m_input_tokens": 0}},)
+    env.upstream.respond = chunks(stream(start=start, deltas=deltas))
+    resp = await env.post(env.token(), msg(stream=True))
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "settled"
+    assert (row["cache_write_5m_tokens"], row["cache_write_1h_tokens"]) == (0, 30)
+
+
+async def test_a_malformed_final_counter_keeps_the_known_ones(env):
+    start = {"input_tokens": 10_000, "output_tokens": 1}
+    deltas = ({"output_tokens": 5}, {"output_tokens": "x", "input_tokens": -1})
+    env.upstream.respond = chunks(stream(start=start, deltas=deltas))
+    resp = await env.post(env.token(), msg(stream=True))
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert (row["input_tokens"], row["output_tokens"]) == (10_000, 5)
+    observed = (10_000 * 2 + 5 * 10) / 1e6
+    assert row["cost_usd"] == pytest.approx(max(observed, row["reserved_usd"]))
+    assert row["cost_usd"] == pytest.approx(observed)
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"input_tokens": 2**63, "output_tokens": 5},
+        {
+            "input_tokens": 1,
+            "output_tokens": 1,
+            "iterations": [
+                {"input_tokens": 2**52 + 1, "output_tokens": 1},
+                {"input_tokens": 2**52 + 1, "output_tokens": 1},
+            ],
+        },
+    ],
+)
+async def test_counts_out_of_range_finish_the_call_conservatively(env, usage):
+    env.upstream.respond = answer_with(usage)
+    resp = await env.post(env.token())
+    assert resp.status == 200
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert row["cost_usd"] >= row["reserved_usd"] > 0
+
+
+async def test_a_second_proxy_on_the_same_database_refuses_to_start(
+    tmp_path, upstream, aiohttp_server, aiohttp_client
+):
+    env = await start(tmp_path, upstream, aiohttp_server, aiohttp_client)
+    gate = asyncio.Event()
+    upstream.respond = chunks(stream(), gate=gate)
+    task = asyncio.create_task(env.post(env.token(), msg(stream=True)))
+    await until(lambda: len(upstream.seen) == 1)
+    with pytest.raises(proxy.ProxyLockError):
+        await start(tmp_path, upstream, aiohttp_server, aiohttp_client)
+    assert env.rows()[0]["state"] == "pending"
+    gate.set()
+    await (await task).read()
+    assert env.rows()[0]["state"] == "settled"
+
+
+async def test_the_database_lock_is_released_at_shutdown(
+    tmp_path, upstream, aiohttp_server, aiohttp_client
+):
+    env = await start(tmp_path, upstream, aiohttp_server, aiohttp_client)
+    await env.client.close()
+    again = await start(tmp_path, upstream, aiohttp_server, aiohttp_client)
+    assert (await again.post(again.token())).status == 200
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nX-MARK\x01: y\r\n\r\n",
+        b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nMARK no colon\r\n\r\n",
+        b"POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: z-MARK\r\n\r\n",
+    ],
+)
+async def test_http_protocol_errors_log_no_request_bytes(env, caplog, raw):
+    caplog.set_level(logging.DEBUG)
+    reader, writer = await asyncio.open_connection(
+        env.client.server.host, env.client.server.port
+    )
+    writer.write(raw.replace(b"MARK", SENTINEL.encode()))
+    await writer.drain()
+    await asyncio.wait_for(reader.read(), 5)
+    writer.close()
+    assert any(r.name == "columba.proxy.http" for r in caplog.records)
+    # caplog.text is the formatted output, exception text included
+    assert SENTINEL not in caplog.text
+
+
+async def test_every_content_coding_is_checked(env):
+    headers = CIMultiDict(
+        [
+            ("Authorization", f"Bearer {env.token()}"),
+            ("Content-Encoding", "identity"),
+            ("Content-Encoding", "gzip"),
+        ]
+    )
+    resp = await env.client.post(
+        "/v1/messages", data=json.dumps(msg()), headers=headers
+    )
+    assert resp.status == 415
+    headers = CIMultiDict(
+        [
+            ("Authorization", f"Bearer {env.token()}"),
+            ("Content-Encoding", "identity, br"),
+        ]
+    )
+    resp = await env.client.post(
+        "/v1/messages", data=json.dumps(msg()), headers=headers
+    )
+    assert resp.status == 415
+    assert env.upstream.seen == []
+
+
+async def test_connection_nominated_headers_stop_at_each_hop(env):
+    async def respond(request, body):
+        return web.json_response(
+            json_message(),
+            headers={"Connection": "X-Hop-Up", "X-Hop-Up": "1", "X-Kept": "1"},
+        )
+
+    env.upstream.respond = respond
+    resp = await env.post(
+        env.token(),
+        headers={
+            "Connection": "keep-alive, anthropic-beta, X-Claude-Code-Hop",
+            "anthropic-beta": BETAS,
+            "x-claude-code-hop": "1",
+            "x-claude-code-session-id": "s1",
+        },
+    )
+    assert resp.status == 200
+    (seen,) = env.upstream.seen
+    assert "anthropic-beta" not in seen.headers
+    assert "x-claude-code-hop" not in seen.headers
+    assert seen.headers["x-claude-code-session-id"] == "s1"
+    assert "X-Hop-Up" not in resp.headers
+    assert resp.headers["X-Kept"] == "1"
+
+
+def encoded(parts: list[bytes], coding: str) -> bytes:
+    data = b"".join(parts)
+    if coding == "gzip":
+        return gzip.compress(data)
+    return zlib.compress(data)
+
+
+@pytest.mark.parametrize("coding", ["gzip", "deflate"])
+async def test_a_compressed_json_answer_is_metered(env, coding):
+    body = encoded([json.dumps(json_message()).encode()], coding)
+
+    async def respond(request, _):
+        return web.Response(
+            body=body,
+            headers={"Content-Type": "application/json", "Content-Encoding": coding},
+        )
+
+    env.upstream.respond = respond
+    resp = await env.post(env.token())
+    assert await resp.json() == json_message()
+    (row,) = env.rows()
+    assert row["state"] == "settled"
+    assert (row["input_tokens"], row["output_tokens"]) == (10, 5)
+
+
+async def test_a_compressed_stream_is_metered(env):
+    data = encoded(stream(), "gzip")
+    pieces = [data[i : i + 50] for i in range(0, len(data), 50)]
+    env.upstream.respond = chunks(pieces, **{"Content-Encoding": "gzip"})
+    resp = await env.post(env.token(), msg(stream=True))
+    assert await resp.read() == b"".join(stream())
+    (row,) = env.rows()
+    assert row["state"] == "settled"
+    assert row["output_tokens"] == 50
+
+
+async def test_an_unknown_answer_coding_keeps_the_reservation(env):
+    async def respond(request, _):
+        return web.Response(
+            body=b"\x00\x01opaque",
+            headers={"Content-Type": "application/json", "Content-Encoding": "br"},
+        )
+
+    env.upstream.respond = respond
+    async with aiohttp.ClientSession(auto_decompress=False) as raw_client:
+        resp = await raw_client.post(
+            env.client.make_url("/v1/messages"),
+            data=json.dumps(msg()),
+            headers={"Authorization": f"Bearer {env.token()}"},
+        )
+        assert resp.status == 200
+        assert await resp.read() == b"\x00\x01opaque"
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+
+
+async def test_a_json_answer_above_16_mib_is_metered(env):
+    message = json_message(input_tokens=7, output_tokens=3)
+    message["content"] = [{"type": "text", "text": "x" * (17 * 1024 * 1024)}]
+    message["stop_reason"] = "max_tokens"
+    body = json.dumps(message).encode()
+
+    async def respond(request, _):
+        return web.Response(body=body, content_type="application/json")
+
+    env.upstream.respond = respond
+    resp = await env.post(env.token())
+    assert len(await resp.read()) == len(body)
+    (row,) = env.rows()
+    assert row["state"] == "settled"
+    assert (row["input_tokens"], row["output_tokens"]) == (7, 3)
+
+
+async def test_count_tokens_failures_are_free_with_their_status(
+    tmp_path, upstream, aiohttp_server, aiohttp_client
+):
+    env = await start(
+        tmp_path,
+        upstream,
+        aiohttp_server,
+        aiohttp_client,
+        timeout=aiohttp.ClientTimeout(total=None, connect=1, sock_read=0.2),
+    )
+
+    async def slow(request, body):
+        await asyncio.sleep(2)
+        return web.json_response({"input_tokens": 1})
+
+    env.upstream.respond = slow
+    resp = await env.post(env.token(), {"messages": []}, path=proxy.COUNT_TOKENS)
+    assert resp.status == 504
+    (row,) = env.rows()
+    assert (row["state"], row["http_status"], row["cost_usd"]) == ("settled", 504, 0)
+
+
+def test_cli_proxy_refuses_to_start_while_another_holds_the_database(tmp_path):
+    import fcntl
+    import os
+
+    from columba import cli
+
+    path, cfg = _config_file(tmp_path)
+    book = Ledger(State(cfg.db_path))
+    live = book.start_call("r1", proxy.MESSAGES)
+    book.reserve(live, 0.5)
+    fd = os.open(proxy.lock_path(cfg.db_path), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        code = cli.main(["--config", str(path), "proxy"])
+    finally:
+        os.close(fd)
+    assert code == 1
+    # the running proxy's live call was left alone
+    assert book.row(live)["state"] == "pending"
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 7, 64, 10**9])
+def test_top_level_members_survive_any_chunking(size):
+    doc = {
+        "id": 'm\\"1',
+        "type": "message",
+        "content": [{"text": 'a "quoted" \\ {not: a, key} ]', "usage": "decoy"}],
+        "us\\u0061ge": "escaped name",
+        "model": "claude-x",
+        "usage": {"input_tokens": 3, "nested": {"a": [1, {"b": "}"}]}},
+        "z": [1, 2],
+    }
+    raw = b" \n" + json.dumps(doc, indent=1).encode()
+    scan = proxy._TopLevelMembers(frozenset({"type", "model", "usage"}))
+    for i in range(0, len(raw), size):
+        scan.feed(raw[i : i + size])
+    assert scan.closed and not scan.failed
+    got = {k: json.loads(v) for k, v in scan.members.items()}
+    assert got == {"type": "message", "model": "claude-x", "usage": doc["usage"]}
+
+
+@pytest.mark.parametrize("raw", [b"[1]", b'{"usage": {"a": 1}', b'"x"'])
+def test_top_level_members_of_a_non_object_or_cut_answer(raw):
+    scan = proxy._TopLevelMembers(frozenset({"usage"}))
+    scan.feed(raw)
+    assert scan.failed or not scan.closed
