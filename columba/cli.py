@@ -232,7 +232,8 @@ def cmd_review_local(
 
     def show(step: str) -> None:
         # Agent-written text: printable and short, for this terminal only.
-        print(f"  ... {re.sub(r'[^\w .,:;()/-]', '', step)[:80]}")
+        safe = re.sub(r"[^\w .,:;()/-]", "", step)[:80]
+        print(f"  ... {safe}")
 
     print(f"Reviewing {repo.name}#{number} at {head.head_sha[:7]} (dry run).")
     try:
