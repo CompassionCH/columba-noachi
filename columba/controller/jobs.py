@@ -1,0 +1,90 @@
+"""A review job: one PR head waiting for, running, or done with a review.
+
+Shared by the queue (story 1.4c), the money rules (story 1.5) and the
+controller loop. The table is migration 5 in `state.py`; this module only
+names its rows. The queue owns the transitions.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+from columba.controller.state import State
+
+
+class JobState(StrEnum):
+    QUEUED = "queued"  # admitted by nobody yet, or admitted and waiting for a slot
+    WAITING_FUNDS = "waiting_funds"  # FR32: the monthly cap has no room for it
+    WAITING_OK = "waiting_ok"  # FR34: above the gate, needs `/columba go <sha>`
+    RUNNING = "running"
+    DONE = "done"  # a result was published (or held) for this head
+    SUPERSEDED = "superseded"  # FR11: a newer head of the PR replaced it
+    CANCELLED = "cancelled"  # FR40: the PR was merged or closed
+    FAILED = "failed"  # could not finish; the reason says why
+    PAUSED = "paused"  # FR35: the runaway guard stopped it (resume: story 3.2)
+
+
+# States in which a job still waits for or holds a review slot.
+OPEN_STATES = frozenset(
+    {JobState.QUEUED, JobState.WAITING_FUNDS, JobState.WAITING_OK, JobState.RUNNING}
+)
+
+
+@dataclass(frozen=True)
+class Job:
+    id: int
+    repo: str  # short name, as in the config (e.g. compassion-website)
+    pr: int
+    head_sha: str
+    base_sha: str
+    author: str
+    state: JobState
+    reason: str | None
+    estimate_usd: float
+    changed_lines: int
+    triage: dict[str, Any]
+    review_id: str | None
+    enqueued_at: str
+    started_at: str | None
+    finished_at: str | None
+
+    @classmethod
+    def from_row(cls, row: Any) -> Job:
+        return cls(
+            id=int(row["id"]),
+            repo=row["repo"],
+            pr=int(row["pr"]),
+            head_sha=row["head_sha"],
+            base_sha=row["base_sha"],
+            author=row["author"],
+            state=JobState(row["state"]),
+            reason=row["reason"],
+            estimate_usd=float(row["estimate_usd"]),
+            changed_lines=int(row["changed_lines"]),
+            triage=json.loads(row["triage_json"]),
+            review_id=row["review_id"],
+            enqueued_at=row["enqueued_at"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+        )
+
+
+def load_job(state: State, job_id: int) -> Job | None:
+    row = state.db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    return Job.from_row(row) if row else None
+
+
+def load_jobs(state: State, states: frozenset[JobState] | None = None) -> list[Job]:
+    """Jobs in enqueue order, optionally only those in `states`."""
+    if states is None:
+        rows = state.db.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+    else:
+        marks = ",".join("?" * len(states))
+        rows = state.db.execute(
+            f"SELECT * FROM jobs WHERE state IN ({marks}) ORDER BY id",
+            tuple(str(s) for s in states),
+        ).fetchall()
+    return [Job.from_row(r) for r in rows]

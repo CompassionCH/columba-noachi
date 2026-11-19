@@ -11,9 +11,9 @@ rest of E1 into buildable pieces.
 | [1.3 Publisher](1.3-publisher.md) | Done (9179484) | 1.1, 1.2 |
 | [1.4a Metering proxy](1.4a-metering-proxy.md) | Done (809c00b) | 1.1 |
 | [1.4b Review image and runner](1.4b-review-image-runner.md) | Done (804143c) | 1.1, 1.2, 1.4a |
-| 1.4c Triage, queue, image rebuild | Written after wave 1 | 1.3, 1.4b |
-| 1.5 Spend: monthly admission, 75% alert, 20% gate, runaway guard (per-call reservation is in 1.4a) | Written after wave 1 | 1.4a |
-| E1 acceptance: the controller loop on a test PR | After wave 2 | all |
+| [1.4c Triage and queue](1.4c-triage-queue.md) | Ready | 1.4b |
+| [1.5 Money rules](1.5-money-rules.md): admission, 75% alert, 20% gate, runaway guard | Ready | 1.4a |
+| 1.6 Controller loop and E1 acceptance on a test PR | After wave 2 | all |
 
 ```
 1.1 ─ 1.2 ─┬─ 1.3 ──────────────┐
