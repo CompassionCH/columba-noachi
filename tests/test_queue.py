@@ -1,3 +1,4 @@
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
@@ -7,6 +8,7 @@ from threading import Barrier, Event
 
 import pytest
 
+from columba import cli
 from columba.controller import launcher
 from columba.controller import queue as queue_module
 from columba.controller.jobs import JobState, load_job
@@ -14,6 +16,7 @@ from columba.controller.ledger import Ledger, TokenStore
 from columba.controller.queue import Queue, Scheduler
 from columba.controller.state import State
 from columba.controller.triage import TriageIncomplete, triage
+from tests.conftest import BASE_CONFIG
 from tests.test_triage import HEAD
 
 
@@ -491,3 +494,49 @@ def test_scheduler_lock_is_held_after_recovery(schedulers, monkeypatch):
         second.recover()
     first.close()
     second.recover()
+
+
+def test_queue_cli_shows_only_unfinished_jobs_with_position_or_reason(
+    cfg, tmp_path, capsys
+):
+    config_path = tmp_path / "columba.yaml"
+    config_path.write_text(json.dumps({**BASE_CONFIG, "state_dir": str(tmp_path)}))
+    db = State(tmp_path / "columba.sqlite3")
+    with closing(db.db):
+        queue = Queue(db)
+        size = triage([], cfg)
+        queue.enqueue(HEAD, size)
+        waiting = queue.enqueue(replace(HEAD, number=13), size)
+        queue.set_state(waiting.id, JobState.WAITING_OK, "needs approval")
+        running = queue.enqueue(replace(HEAD, number=14), size)
+        queue.set_state(running.id, JobState.RUNNING)
+        with db.db:
+            db.db.execute("UPDATE jobs SET budget_usd = 2 WHERE id = ?", (running.id,))
+        queue.enqueue(replace(HEAD, number=15), TriageIncomplete("triage failed"))
+
+    assert cli.main(["--config", str(config_path), "queue"]) == 0
+    output = capsys.readouterr().out
+    assert "queued acme/site#12 aaaaaaa $0.50 - 1" in output
+    assert "waiting_ok acme/site#13 aaaaaaa $0.50 - needs approval" in output
+    assert "running acme/site#14 aaaaaaa $0.50 $2.00 -" in output
+    assert "acme/site#15" not in output
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_image_build_cli_reports_success_or_build_failure(
+    cfg, monkeypatch, fails, capsys, caplog
+):
+    from columba.controller import image
+
+    def build(actual):
+        assert actual == cfg
+        if fails:
+            raise image.ImageBuildError("docker build failed")
+
+    monkeypatch.setattr(cli.config_mod, "load", lambda path: cfg)
+    monkeypatch.setattr(image, "build_image", build)
+    assert cli.main(["image-build"]) == int(fails)
+    if fails:
+        assert "docker build failed" in caplog.text
+    else:
+        assert cfg.review.image in capsys.readouterr().out
