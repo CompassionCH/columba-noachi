@@ -1,0 +1,370 @@
+"""Controller-owned templates for started comments and COMMENT reviews."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Collection, Iterable
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+from columba.controller.diff import Diff
+from columba.controller.sanitize import code_span, sanitize
+
+REVIEW_EVENT = "COMMENT"
+REQUEST_LIMIT = 60_000
+INLINE_LIMIT = 50
+SHA = re.compile(r"[0-9a-fA-F]{40}")
+REVIEW_URL = re.compile(r"https://github\.com/[A-Za-z0-9._/#%+?=-]+")
+
+LEVELS = (
+    ("must_fix", "Must fix", "Must fix"),
+    ("should_fix", "Should fix", "Should fix"),
+    ("suggestion", "Suggestions", "Suggestion"),
+)
+
+
+class Verdict(StrEnum):
+    CHANGES_REQUESTED = "changes_requested"
+    NO_BLOCKING_ISSUES = "no_blocking_issues"
+
+
+class Reason(StrEnum):
+    RESULT_HELD = "result held"
+    PR_CLOSED = "PR closed"
+    INVALID_RESULT = "invalid result"
+    COVERAGE_INCOMPLETE = "coverage incomplete"
+    REQUIRED_CHECKS_INCOMPLETE = "required checks incomplete"
+    HEAD_REPO_MISSING = "the head repository no longer exists"
+    PUSH_HISTORY_UNREADABLE = "push history unreadable"
+    NO_PUSH = "no push found for this branch"
+    HEAD_MISMATCH = "the latest push is not this head"
+    UNKNOWN_PUSHER = "the pusher is unknown"
+    PUSHER_NOT_IN_ROSTER = "the pusher is not in the roster"
+
+
+class Status(StrEnum):
+    QUEUED = "queued"
+    RUNNING = "running"
+    WAITING_FUNDS = "waiting_funds"
+    WAITING_OK = "waiting_ok"
+    E2E_BLOCKED = "e2e_blocked"
+    SUPERSEDED = "superseded"
+    BASE_CHANGED = "base_changed"
+    HELD = "held"
+    DONE = "done"
+    FAILED = "failed"
+
+
+FINAL_STATUSES = frozenset(
+    {Status.SUPERSEDED, Status.BASE_CHANGED, Status.HELD, Status.DONE, Status.FAILED}
+)
+
+
+def verdict(findings: dict[str, Any], blockers: Collection[object]) -> Verdict | None:
+    if any(item["level"] == "must_fix" for item in findings["findings"]):
+        return Verdict.CHANGES_REQUESTED
+    if blockers or any(area["status"] != "reviewed" for area in findings["coverage"]):
+        return None
+    return Verdict.NO_BLOCKING_ISSUES
+
+
+def verdict_reason(blockers: Collection[object]) -> Reason:
+    return Reason.REQUIRED_CHECKS_INCOMPLETE if blockers else Reason.COVERAGE_INCOMPLETE
+
+
+def verdict_title(result: Verdict | None, reason: Reason | None = None) -> str:
+    match result:
+        case Verdict.CHANGES_REQUESTED:
+            return "Changes requested"
+        case Verdict.NO_BLOCKING_ISSUES:
+            return "No blocking issues"
+        case None if reason is not None:
+            return f"No verdict: {Reason(reason)}"
+        case _:
+            raise ValueError("a verdict or a controller reason is required")
+
+
+def started_marker(sha: str) -> str:
+    return f"<!-- columba:started head={sha} -->"
+
+
+def review_marker(sha: str) -> str:
+    return f"<!-- columba:head={sha} -->"
+
+
+def started_body(
+    sha: str,
+    status: Status,
+    *,
+    gate_ratio: float,
+    position: int | None = None,
+    reason: Reason | None = None,
+    new_sha: str | None = None,
+    verdict: Verdict | None = None,
+    review_url: str | None = None,
+) -> str:
+    short = f"`{sha[:7]}`"
+    match Status(status):
+        case Status.QUEUED:
+            if type(position) is not int or position < 1:
+                raise ValueError("queue position must be a positive integer")
+            body = (
+                f"Columba started reviewing {short}. "
+                f"Waiting in the queue (position {position})."
+            )
+        case Status.RUNNING:
+            body = (
+                f"Columba is reviewing {short}. "
+                "The Columba review check shows the current step."
+            )
+        case Status.WAITING_FUNDS:
+            body = (
+                f"Columba is waiting for budget to review {short}. "
+                "It resumes on its own."
+            )
+        case Status.WAITING_OK:
+            percentage = f"{gate_ratio:.4%}".removesuffix("%").rstrip("0").rstrip(".")
+            body = (
+                f"The review of {short} is estimated above {percentage}% "
+                "of the monthly budget, so it waits for Noé's OK: "
+                f"a comment `/columba go {sha}` on this PR."
+            )
+        case Status.E2E_BLOCKED:
+            body = (
+                f"E2E tests are blocked for {short}: {Reason(reason)}. "
+                "The code review goes on."
+            )
+        case Status.SUPERSEDED:
+            if not isinstance(new_sha, str) or not SHA.fullmatch(new_sha):
+                raise ValueError("the new head must be a 40-character hex SHA")
+            body = (
+                f"A newer commit `{new_sha[:7]}` replaced {short}; this review stopped."
+            )
+        case Status.BASE_CHANGED:
+            body = (
+                f"The base branch moved since {short} was queued; this review stopped."
+            )
+        case Status.HELD:
+            body = (
+                f"Columba did not publish its result for {short}: "
+                "it contained personal data."
+            )
+        case Status.DONE:
+            label = verdict_title(verdict, reason)
+            body = (
+                f"Columba finished reviewing {short}: {label[:1].lower()}{label[1:]}."
+            )
+            if review_url is not None:
+                if not isinstance(review_url, str) or not REVIEW_URL.fullmatch(
+                    review_url
+                ):
+                    raise ValueError("a GitHub review URL is required")
+                body += f" The review: {review_url}"
+        case Status.FAILED:
+            body = f"Columba could not finish reviewing {short}."
+    return f"{body}\n\n{started_marker(sha)}"
+
+
+def _wire_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+
+
+def _fit(value: str, limit: int | None, render: Callable[[str], str] = sanitize) -> str:
+    full = render(value)
+    if limit is None or _wire_size(full) - 2 <= limit:
+        return full
+    best = render("…")
+    low, high = 0, len(value) - 1
+    while low <= high:
+        middle = (low + high) // 2
+        candidate = render(value[:middle].rstrip() + "…")
+        if _wire_size(candidate) - 2 <= limit:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best
+
+
+def _location(item: dict[str, Any], limit: int | None) -> str:
+    path = item.get("path")
+    if not path:
+        return "PR"
+    line = item.get("line")
+    start = item.get("start_line")
+    suffix = f":{line}" if line else ""
+    if start and line and start != line:
+        suffix = f":{start}-{line}"
+    return _fit(path + suffix, limit, code_span)
+
+
+def _details(item: dict[str, Any], limit: int | None, indent: str) -> list[str]:
+    return [
+        f"{indent}{label}: {_fit(item[key], limit)}"
+        for key, label in (("what", "What"), ("why", "Why"), ("fix", "How to fix"))
+    ]
+
+
+def _coverage_row(area: dict[str, Any]) -> str:
+    files = area.get("files", [])
+    listed = [
+        _fit(file, 100, lambda value: code_span(value, table=True))
+        for file in files[:8]
+    ]
+    if len(files) > len(listed):
+        listed.append(f"{len(files) - len(listed)} more files")
+    note = _fit(area.get("note", ""), 240)
+    contents = ", ".join(listed)
+    if note:
+        contents += (" — " if contents else "") + note
+    return f"| {_fit(area['area'], 120)} | {area['status']} | {contents} |"
+
+
+def _optional(
+    title: str,
+    items: list[dict[str, Any]],
+    row: Callable[[dict[str, Any]], str],
+    *,
+    header: Iterable[str] = (),
+) -> list[str]:
+    if not items:
+        return []
+    rows = ["", f"### {title}", *header]
+    remaining = 2400
+    for index, item in enumerate(items):
+        line = row(item)
+        remaining -= _wire_size(line)
+        if remaining < 0:
+            rows.extend(("", f"{len(items) - index} entries omitted."))
+            break
+        rows.append(line)
+    return rows
+
+
+@dataclass(frozen=True)
+class _Limits:
+    location: int | None
+    detail: int | None
+    inline: int
+    suggestions: bool = True
+    should_details: bool = True
+
+
+def _assemble(
+    findings: dict[str, Any],
+    diff: Diff,
+    common: list[str],
+    optional: list[str],
+    limits: _Limits,
+) -> dict[str, Any]:
+    lines = common.copy()
+    comments = []
+    omitted_suggestions = omitted_should_details = omitted_must_details = 0
+    for level, section, label in LEVELS:
+        items = [item for item in findings["findings"] if item["level"] == level]
+        if not items:
+            continue
+        if level == "suggestion" and not limits.suggestions:
+            omitted_suggestions = len(items)
+            continue
+        lines.extend(("", f"### {section} ({len(items)})"))
+        for index, item in enumerate(items, 1):
+            title = _fit(item["title"], limits.location)
+            heading = f"{index}. **{title}** ({_location(item, limits.location)}"
+            detail = limits.detail != 0 and (
+                level != "should_fix" or limits.should_details
+            )
+            path, line, start = item["path"], item.get("line"), item.get("start_line")
+            if (
+                detail
+                and len(comments) < limits.inline
+                and diff.commentable(path, line, start)
+            ):
+                body = "\n".join(
+                    [f"**{label}: {title}**", "", *_details(item, limits.detail, "")]
+                )
+                comment = {"path": path, "line": line, "side": "RIGHT", "body": body}
+                if start is not None and start != line:
+                    comment.update(start_line=start, start_side="RIGHT")
+                comments.append(comment)
+                lines.append(heading + ", see the inline comment)")
+            else:
+                lines.append(heading + ")")
+                if detail:
+                    lines.extend(_details(item, limits.detail, "   "))
+                elif level == "should_fix":
+                    omitted_should_details += 1
+                else:
+                    omitted_must_details += 1
+    if limits.detail is not None:
+        lines.extend(("", "Details shortened to fit GitHub's size limit."))
+    for count, label in (
+        (omitted_suggestions, "suggestions"),
+        (omitted_should_details, "should-fix details"),
+        (omitted_must_details, "must-fix details"),
+    ):
+        if count:
+            lines.append(f"- {count} {label} omitted.")
+    lines.extend(optional)
+    sha = findings["head_sha"]
+    payload = {"event": REVIEW_EVENT, "commit_id": sha, "body": "\n".join(lines)}
+    if comments:
+        payload["comments"] = comments
+    return payload
+
+
+def render_review(
+    findings: dict[str, Any],
+    diff: Diff,
+    *,
+    blockers: Collection[object] = (),
+    inline: bool = True,
+) -> dict[str, Any]:
+    sha = findings["head_sha"]
+    label = verdict_title(verdict(findings, blockers), verdict_reason(blockers))
+    summary = _fit(findings["summary"], 3000, lambda value: sanitize(value, block=True))
+    common = [f"**Columba review of `{sha[:7]}`: {label}**", "", summary]
+    optional = [
+        *_optional(
+            "Human needed",
+            findings.get("human_needed", []),
+            lambda item: "- " + _fit(item["reason"], 500),
+        ),
+        *_optional(
+            "Questions",
+            findings.get("questions", []),
+            lambda item: f"- {_location(item, 120)}: {_fit(item['question'], 500)}",
+        ),
+        *_optional(
+            "Coverage",
+            findings["coverage"],
+            _coverage_row,
+            header=("| Area | Status | Files |", "|---|---|---|"),
+        ),
+        "",
+        "### E2E",
+        "Not part of this review yet.",
+        "",
+        "Columba is an AI reviewer. "
+        "Its findings are advice; a human approves the merge.",
+        review_marker(sha),
+    ]
+
+    inline_limit = INLINE_LIMIT if inline else 0
+    for limits in (
+        _Limits(None, None, inline_limit),
+        _Limits(120, 600, inline_limit),
+        _Limits(120, 160, inline_limit),
+        _Limits(120, 80, inline_limit, suggestions=False),
+        _Limits(120, 80, inline_limit, suggestions=False, should_details=False),
+        _Limits(120, 50, inline_limit // 2, suggestions=False, should_details=False),
+        _Limits(120, 20, inline_limit // 5, suggestions=False, should_details=False),
+        _Limits(120, 0, 0, suggestions=False, should_details=False),
+    ):
+        payload = _assemble(findings, diff, common, optional, limits)
+        if _wire_size(payload) < REQUEST_LIMIT:
+            return payload
+    # At most 100 rows, each with two 120-character fields, plus fixed sections.
+    raise ValueError("review exceeds the publication size limit")
