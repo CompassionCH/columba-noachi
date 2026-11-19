@@ -32,6 +32,8 @@ log = logging.getLogger("columba.ledger")
 
 # A text token never spans less than one byte, and no model takes more.
 MAX_INPUT_TOKENS = 1_000_000
+# Input a server-side web search may add to each later round (its results).
+SEARCH_RESULT_TOKENS = 50_000
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 _DATED_RE = re.compile(r"^(.+)-\d{8}$")
 _LOGGABLE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,100}$")
@@ -288,21 +290,25 @@ def worst_case_usd(
 ) -> float:
     """The most a /v1/messages call can cost (design §5).
 
-    The body's UTF-8 length bounds its input tokens; each server-side search
-    bills the input again, at the 1-hour cache-write rate (the dearest input).
+    The body's UTF-8 length bounds its input tokens. Each server-side search
+    bills the input again, plus up to SEARCH_RESULT_TOKENS of results; all
+    input at the 1-hour cache-write rate (the dearest input). The long-context
+    tier applies when the largest round's input (body + all results) passes
+    its threshold.
     """
     bound = min(max(0, body_bytes), MAX_INPUT_TOKENS)
     uses = max(0, web_search_uses)
     out = max(0, max_tokens)
+    results = SEARCH_RESULT_TOKENS * uses
     price = resolve_price(model, prices)
     if price is not None:
-        rates = [_rates(price, bound)]
+        rates = [_rates(price, bound + results)]
     else:
-        rates = [_rates(p, bound) for p in prices.models.values()]
+        rates = [_rates(p, bound + results) for p in prices.models.values()]
     write_1h = max(r.cache_write_1h for r in rates)
     output = max(r.output for r in rates)
     return (
-        bound * write_1h * (1 + uses) / 1_000_000
+        (bound * (1 + uses) + results) * write_1h / 1_000_000
         + out * output / 1_000_000
         + uses * prices.web_search_per_1k / 1000
     )

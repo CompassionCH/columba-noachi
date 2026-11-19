@@ -242,7 +242,24 @@ def test_worst_case_bills_the_input_again_per_search(prices):
         web_search_uses=5,
         prices=prices,
     )
-    assert got == pytest.approx((10_000 * 4 * 6 + 2000 * 10) / M + 5 * 10 / 1000)
+    # each round bills the body again plus up to 50,000 tokens of results
+    input_tokens = 10_000 * 6 + 50_000 * 5
+    assert got == pytest.approx((input_tokens * 4 + 2000 * 10) / M + 5 * 10 / 1000)
+
+
+def test_search_results_count_toward_the_long_context_tier(prices):
+    def worst(uses):
+        return ledger.worst_case_usd(
+            "claude-haiku-5-5",
+            body_bytes=10_000,
+            max_tokens=0,
+            web_search_uses=uses,
+            prices=prices,
+        )
+
+    # 10,000 + 50,000 stays under the 100,000 threshold; 10,000 + 100,000 not
+    assert worst(1) == pytest.approx((10_000 * 2 + 50_000) * 0.20 / M + 0.01)
+    assert worst(2) == pytest.approx((10_000 * 3 + 100_000) * 1 / M + 0.02)
 
 
 def test_worst_case_long_context_tier_and_byte_cap(prices):
