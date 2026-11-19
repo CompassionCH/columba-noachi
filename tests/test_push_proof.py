@@ -30,6 +30,7 @@ def head(**changes):
         author="alice",
         author_is_bot=False,
         base="18.0",
+        base_sha="f" * 40,
         draft=False,
         title="t",
     )

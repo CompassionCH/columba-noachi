@@ -16,7 +16,7 @@ def pr(number, author, *, sha=None, base="18.0", draft=False, bot=False):
             "ref": f"branch-{number}",
             "repo": {"full_name": "acme/site"},
         },
-        "base": {"ref": base},
+        "base": {"ref": base, "sha": "f" * 40},
         "user": {"login": author, "type": "Bot" if bot else "User"},
     }
 
