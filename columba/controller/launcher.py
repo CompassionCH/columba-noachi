@@ -15,7 +15,6 @@ frozen/ (never mounted) and checked there.
 from __future__ import annotations
 
 import base64
-import contextlib
 import dataclasses
 import errno
 import fcntl
@@ -814,41 +813,66 @@ def _supervise(
         sleep(poll_seconds)
 
 
+class _Deferred:
+    """Ctrl-C during cleanup: remember it, let every cleanup attempt run,
+    then raise it. Other errors of a cleanup step count as a failed step."""
+
+    def __init__(self) -> None:
+        self.interrupt: KeyboardInterrupt | None = None
+
+    def call(self, action: Callable[..., Any], *args: Any, default: Any = None) -> Any:
+        try:
+            return action(*args)
+        except KeyboardInterrupt as e:
+            self.interrupt = self.interrupt or e
+        except Exception:  # noqa: BLE001 - the caller confirms the state
+            pass
+        return default
+
+
 def _end(
     docker: Any, review_id: str, containers: _Containers, sleep: Callable[[float], None]
 ) -> str | None:
-    """End every container of this review: kill, remove, and confirm by a
-    daemon answer that each is gone and that none with this review identity
-    is left. Retried; returns None when confirmed, else the cleanup code."""
+    """End every container of this review: look it up by its verified
+    identity, then kill and remove each known or newly found one and confirm
+    by id that it is gone. Retried; returns None once a lookup answered and
+    every container is confirmed gone, else the cleanup code. A Ctrl-C waits
+    until all attempts ran, then is raised with what stayed unresolved."""
+    deferred = _Deferred()
+    resolved = False
     for attempt in range(CLEANUP_ATTEMPTS):
         if attempt:
-            sleep(CLEANUP_PAUSE_SECONDS)
+            deferred.call(sleep, CLEANUP_PAUSE_SECONDS)
+        found = deferred.call(docker.find, review_id)
+        if found is not None:
+            containers.ids.extend(c for c in found if c not in containers.ids)
         for container_id in list(containers.ids):
-            state = docker.state(container_id)
+            state = deferred.call(docker.state, container_id, default=UNKNOWN)
             if state == RUNNING:
-                with contextlib.suppress(Exception):
-                    docker.kill(container_id)
+                deferred.call(docker.kill, container_id)
             if state != GONE:
-                with contextlib.suppress(Exception):
-                    docker.rm(container_id)
-                state = docker.state(container_id)
+                deferred.call(docker.rm, container_id)
+                state = deferred.call(docker.state, container_id, default=UNKNOWN)
             containers.states[container_id] = state
             if state == GONE:
                 containers.ids.remove(container_id)
-        found = docker.find(review_id)
-        if found is None:
-            containers.states[""] = UNKNOWN  # discovery could not answer
-            continue
-        containers.states.pop("", None)
-        containers.ids.extend(c for c in found if c not in containers.ids)
-        if not containers.ids:
-            _stop_waiter(containers.process)
-            return None
-    _stop_waiter(containers.process)
-    left = [containers.states.get(c, UNKNOWN) for c in containers.ids]
-    if any(state in (RUNNING, STOPPED) for state in left):
-        return "container_not_removed"
-    return "container_state_unknown"
+        if found is not None and not containers.ids:
+            resolved = True
+            break
+    deferred.call(_stop_waiter, containers.process)
+    code = None
+    if not resolved:
+        left = [containers.states.get(c, UNKNOWN) for c in containers.ids]
+        code = (
+            "container_not_removed"
+            if any(state in (RUNNING, STOPPED) for state in left)
+            else "container_state_unknown"
+        )
+    if deferred.interrupt is not None:
+        if code:
+            _report_unresolved(deferred.interrupt, review_id, (code,))
+        raise deferred.interrupt
+    return code
 
 
 def _stop_waiter(process: Any) -> None:
@@ -905,14 +929,26 @@ def launch(
             **run_kwargs,
         )
     except BaseException as e:
-        problems = _revoke_all(app, tokens, dirs.review_id, github_token, sleep)
+        problems, interrupt = _revoke_all(
+            app, tokens, dirs.review_id, github_token, sleep
+        )
+        # A Ctrl-C during revocation wins over another error: stop.
+        raised = (
+            e if interrupt is None or isinstance(e, KeyboardInterrupt) else interrupt
+        )
         if problems:
-            _report_unresolved(e, dirs.review_id, problems)
-        raise
-    problems = _revoke_all(app, tokens, dirs.review_id, github_token, sleep)
+            _report_unresolved(raised, dirs.review_id, problems)
+        if raised is e:
+            raise
+        raise raised from e
+    problems, interrupt = _revoke_all(app, tokens, dirs.review_id, github_token, sleep)
+    cleanup = result.cleanup + problems
+    if interrupt is not None:
+        if cleanup:
+            _report_unresolved(interrupt, dirs.review_id, cleanup)
+        raise interrupt
     if not problems:
         return result
-    cleanup = result.cleanup + problems
     return dataclasses.replace(
         result, outcome="error", error=cleanup[0], cleanup=cleanup
     )
@@ -924,44 +960,54 @@ def _revoke_all(
     review_id: str,
     github_token: str | None,
     sleep: Callable[[float], None],
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], KeyboardInterrupt | None]:
+    """Revoke both credentials, each with all its attempts even if Ctrl-C
+    comes meanwhile: returns what stayed unrevoked and the deferred Ctrl-C."""
+    deferred = _Deferred()
     problems = []
-    if not _retried(lambda: tokens.revoke(review_id), sleep):
+
+    def proxy() -> str:
+        tokens.revoke(review_id)
+        return "done"
+
+    if not _until_done(proxy, sleep, deferred):
         problems.append("proxy_token_not_revoked")
-    if github_token is not None and not _revoke_github(app, github_token, sleep):
+    if github_token is not None and not _until_done(
+        lambda: _github_revocation(app, github_token), sleep, deferred
+    ):
         problems.append("github_token_not_revoked")
-    return tuple(problems)
+    return tuple(problems), deferred.interrupt
 
 
-def _retried(action: Callable[[], None], sleep: Callable[[float], None]) -> bool:
+def _until_done(
+    action: Callable[[], str], sleep: Callable[[float], None], deferred: _Deferred
+) -> bool:
+    """Up to CLEANUP_ATTEMPTS tries of an action answering done, retry or
+    failed; an exception is a retry, a Ctrl-C is deferred."""
     for attempt in range(CLEANUP_ATTEMPTS):
         if attempt:
-            sleep(CLEANUP_PAUSE_SECONDS)
-        try:
-            action()
-        except Exception:  # noqa: BLE001 - retried, then reported
-            continue
-        return True
-    return False
-
-
-def _revoke_github(app: Any, token: str, sleep: Callable[[float], None]) -> bool:
-    """True once GitHub confirms the token no longer works."""
-    for attempt in range(CLEANUP_ATTEMPTS):
-        if attempt:
-            sleep(CLEANUP_PAUSE_SECONDS)
-        try:
-            app.revoke(token)
-        except GitHubError as e:
-            if e.status == 401:
-                return True  # already invalid: it cannot be used
-            if e.status in (408, 429) or e.status >= 500:
-                continue  # transient
+            deferred.call(sleep, CLEANUP_PAUSE_SECONDS)
+        verdict = deferred.call(action, default="retry")
+        if verdict == "done":
+            return True
+        if verdict == "failed":
             return False
-        except httpx.HTTPError:
-            continue
-        return True
     return False
+
+
+def _github_revocation(app: Any, token: str) -> str:
+    """done once GitHub confirms the token no longer works."""
+    try:
+        app.revoke(token)
+    except GitHubError as e:
+        if e.status == 401:
+            return "done"  # already invalid: it cannot be used
+        if e.status in (408, 429) or e.status >= 500:
+            return "retry"  # transient
+        return "failed"
+    except httpx.HTTPError:
+        return "retry"
+    return "done"
 
 
 # --- reading what the container wrote --------------------------------------

@@ -1275,6 +1275,66 @@ def test_discovery_is_retried_until_it_answers(remote, config, app):
     assert not getattr(raised.value, "__notes__", [])
 
 
+def test_a_container_found_on_the_last_lookup_is_removed(remote, config, app):
+    # Creation interrupted; only the last lookup reaches the daemon.
+    attempts = launcher.CLEANUP_ATTEMPTS
+    docker = FakeDocker(fail="create-interrupted", find_down=attempts - 1)
+    with pytest.raises(KeyboardInterrupt) as raised:
+        do_launch(remote, config, app, FakeTokens(), docker)
+    assert len([c for c in docker.calls if c[0] == "find"]) == attempts
+    assert docker.live == {}  # removed by id, confirmed gone
+    removed = [c[1] for c in docker.calls if c[0] == "rm"]
+    assert len(removed) == 1 and len(removed[0]) == 64
+    assert not getattr(raised.value, "__notes__", [])
+
+
+class InterruptOnPause(Clock):
+    """A Ctrl-C during the first cleanup pause."""
+
+    def __init__(self):
+        super().__init__()
+        self.interrupted = False
+
+    def sleep(self, seconds):
+        if seconds == launcher.CLEANUP_PAUSE_SECONDS and not self.interrupted:
+            self.interrupted = True
+            raise KeyboardInterrupt
+        super().sleep(seconds)
+
+
+def test_ctrl_c_in_the_proxy_revocation_pause_still_revokes_both(remote, config, app):
+    tokens = FlakyTokens(1)  # the first revocation fails, then the pause
+    clock = InterruptOnPause()
+    with pytest.raises(KeyboardInterrupt) as raised:
+        do_launch(remote, config, app, tokens, LaunchDocker(remote), clock=clock)
+    assert clock.interrupted
+    assert tokens.live == {} and len(tokens.revoked) == 1  # retried, revoked
+    assert len(app.revoked) == 1  # GitHub revocation still ran
+    assert not getattr(raised.value, "__notes__", [])
+
+
+def test_ctrl_c_in_the_revocation_pause_reports_what_stayed_unresolved(
+    remote, config, app
+):
+    tokens = FlakyTokens(99)
+    clock = InterruptOnPause()
+    with pytest.raises(KeyboardInterrupt) as raised:
+        do_launch(remote, config, app, tokens, LaunchDocker(remote), clock=clock)
+    assert len(app.revoked) == 1
+    assert "proxy_token_not_revoked" in " ".join(raised.value.__notes__)
+
+
+def test_ctrl_c_in_the_container_cleanup_pause_still_removes_it(remote, config, app):
+    docker = LaunchDocker(remote, rm_failures=1)  # first removal fails
+    tokens = FakeTokens()
+    clock = InterruptOnPause()
+    with pytest.raises(KeyboardInterrupt):
+        do_launch(remote, config, app, tokens, docker, clock=clock)
+    assert clock.interrupted
+    assert docker.live == {}
+    assert tokens.live == {} and len(app.revoked) == 1
+
+
 def failing_revocation(fake, answers):
     replies = iter(answers)
     seen = []
