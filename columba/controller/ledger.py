@@ -245,9 +245,19 @@ def _priced(model: str | None, u: Usage, prices: PricesConfig) -> float:
     # FR45: an unknown model costs what the most expensive known one would
     if str(model) not in _unknown_models_logged:
         _unknown_models_logged.add(str(model))
-        shown = model if model and _LOGGABLE_MODEL_RE.match(model) else "<malformed>"
+        if not model:
+            shown = "<none>"
+        elif _LOGGABLE_MODEL_RE.match(model):
+            shown = model
+        else:
+            shown = "<malformed>"
         log.warning("unknown model %s: priced as the most expensive one", shown)
     return max((_token_cost(p, u) for p in prices.models.values()), default=0.0)
+
+
+def _model_of(iteration: dict[str, Any]) -> str | None:
+    model = iteration.get("model")
+    return model if isinstance(model, str) and model else None
 
 
 def cost_usd(model: str | None, usage: dict[str, Any], prices: PricesConfig) -> float:
@@ -261,8 +271,7 @@ def cost_usd(model: str | None, usage: dict[str, Any], prices: PricesConfig) -> 
     iterations = _iterations(usage)
     if iterations:
         tokens = sum(
-            _priced(it.get("model") or model, Usage._one(it), prices)
-            for it in iterations
+            _priced(_model_of(it) or model, Usage._one(it), prices) for it in iterations
         )
     else:
         tokens = _priced(model, Usage._one(usage), prices)

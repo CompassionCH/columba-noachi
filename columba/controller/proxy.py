@@ -22,7 +22,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -387,7 +387,6 @@ class _Call:
     id: int
     review_id: str
     endpoint: str
-    request_model: str | None
     started: float
 
 
@@ -520,7 +519,6 @@ class Proxy:
             ),
             review_id=info.review_id,
             endpoint=path,
-            request_model=model if isinstance(model, str) else None,
             started=time.monotonic(),
         )
         try:
@@ -563,7 +561,7 @@ class Proxy:
         if beta:
             url = url.with_query("beta=true")
         headers = self._upstream_headers(request.headers)
-        skip = {"User-Agent", "Content-Type"} - set(headers)
+        skip = [h for h in ("User-Agent", "Content-Type") if h not in headers]
         reader: SseUsage | JsonUsage | None = None
         response: web.StreamResponse | None = None
         status: int | None = None
@@ -638,7 +636,9 @@ class Proxy:
             self._settle(call, state, status, request_id, Usage(), 0.0)
             return
         usage, cost, parsed = Usage(), 0.0, outcome.usage is not None
-        model = outcome.model or call.request_model
+        # price by the response's model; without one, as an unknown model
+        # (the request's model is the client's word, and never logged)
+        model = outcome.model
         if outcome.usage is not None:
             try:
                 usage = Usage.from_api(outcome.usage)
@@ -736,11 +736,11 @@ def create_app(
     return app
 
 
-def serve(cfg: Config, *, print_: Callable[[str], None] = print) -> None:
+def serve(cfg: Config) -> None:
     """Run the proxy until interrupted."""
     app = create_app(cfg, State(cfg.db_path))
     host, port = cfg.proxy.listen_host, cfg.proxy.listen_port
-    print_(f"Metering proxy on http://{host}:{port}")
+    log.info("metering proxy on http://%s:%d", host, port)
     web.run_app(
         app,
         host=host,

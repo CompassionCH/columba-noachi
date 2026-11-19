@@ -20,7 +20,7 @@ from multidict import CIMultiDict
 from columba import config
 from columba.controller import proxy
 from columba.controller.github import SecretFileError
-from columba.controller.ledger import Ledger, TokenStore, worst_case_usd
+from columba.controller.ledger import Ledger, TokenStore, Usage, worst_case_usd
 from columba.controller.state import State
 
 FAKE_KEY = "sk-ant-fake-REALKEY-0123456789abcdef"
@@ -781,6 +781,18 @@ async def test_no_secret_or_payload_reaches_the_logs(env, caplog):
             assert secret not in text
 
 
+async def test_a_client_model_never_reaches_the_logs(env, caplog):
+    caplog.set_level(logging.DEBUG)
+    # usage without message_start: no response model to price by
+    parts = [sse("message_delta", {"type": "message_delta", "usage": START_USAGE})]
+    env.upstream.respond = chunks(parts)
+    resp = await env.post(env.token(), msg(model=SENTINEL, stream=True))
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert SENTINEL not in caplog.text
+
+
 async def test_unreachable_upstream_is_a_502_without_the_key_in_logs(
     tmp_path, aiohttp_server, aiohttp_client, caplog
 ):
@@ -863,3 +875,82 @@ async def test_upstream_read_timeout(
         await resp.read()
     await until(lambda: env.rows()[1]["state"] != "pending")
     assert env.rows()[1]["state"] == "incomplete"
+
+
+# --- AC10: CLI ---------------------------------------------------------------
+
+
+def _config_file(tmp_path: Path, upstream_url: str = "https://api.anthropic.com"):
+    cfg = make_cfg(tmp_path, upstream_url)
+    raw = yaml.safe_load(Path("config/columba.yaml").read_text())
+    raw["state_dir"] = str(cfg.state_dir)
+    path = tmp_path / "columba.yaml"
+    path.write_text(yaml.safe_dump(raw))
+    return path, cfg
+
+
+def test_cli_proxy_serves_with_the_config(tmp_path, monkeypatch):
+    from columba import cli
+
+    path, cfg = _config_file(tmp_path)
+    monkeypatch.setenv("COLUMBA_SECRETS_DIR", str(cfg.secrets_dir))
+    served = []
+    monkeypatch.setattr(proxy, "serve", lambda c: served.append(c))
+    assert cli.main(["--config", str(path), "proxy"]) == 0
+    (got,) = served
+    assert (got.proxy.listen_host, got.proxy.listen_port) == ("127.0.0.1", 8788)
+    assert got.secrets_dir == cfg.secrets_dir
+
+
+def test_cli_proxy_refusing_to_start_is_an_error(tmp_path, monkeypatch, capsys):
+    from columba import cli
+
+    path, cfg = _config_file(tmp_path)
+    monkeypatch.setenv("COLUMBA_SECRETS_DIR", str(cfg.secrets_dir))
+    (cfg.secrets_dir / "anthropic.key").chmod(0o644)
+    assert cli.main(["--config", str(path), "proxy"]) == 1
+    assert FAKE_KEY not in capsys.readouterr().out
+
+
+def test_cli_spend_shows_settled_and_incomplete_apart(tmp_path, capsys):
+    from columba import cli
+
+    path, cfg = _config_file(tmp_path)
+    book = Ledger(State(cfg.db_path))
+    a = book.start_call("acme/site#7@abc1234", proxy.MESSAGES)
+    book.settle(
+        a,
+        state="settled",
+        http_status=200,
+        model="claude-sonnet-5-5",
+        request_id="req_1",
+        usage=Usage(),
+        cost_usd=0.125,
+    )
+    b = book.start_call("acme/site#7@abc1234", proxy.MESSAGES)
+    book.reserve(b, 0.5)
+    book.recover_pending()
+    c = book.start_call("acme/site#8@def5678", proxy.MESSAGES)
+    book.settle(
+        c,
+        state="settled",
+        http_status=200,
+        model="claude-sonnet-5-5",
+        request_id="req_2",
+        usage=Usage(),
+        cost_usd=0.25,
+    )
+    assert cli.main(["--config", str(path), "spend"]) == 0
+    out = capsys.readouterr().out
+    lines = {line.split()[0]: line.split()[1:] for line in out.splitlines()[2:]}
+    assert lines["acme/site#7@abc1234"] == ["2", "0.1250", "0.5000"]
+    assert lines["acme/site#8@def5678"] == ["1", "0.2500", "0.0000"]
+    assert lines["total"] == ["3", "0.3750", "0.5000"]
+
+
+def test_cli_spend_with_no_calls(tmp_path, capsys):
+    from columba import cli
+
+    path, _ = _config_file(tmp_path)
+    assert cli.main(["--config", str(path), "spend"]) == 0
+    assert "no calls" in capsys.readouterr().out
