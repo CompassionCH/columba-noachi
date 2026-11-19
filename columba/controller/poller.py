@@ -2,7 +2,9 @@
 
 Eligibility is judged again on every poll, so a draft that becomes ready, or
 an author added to the roster, is picked up. Only eligible heads are stored;
-a head already stored is not new again.
+a head already stored is not new again. Each eligible head also gets its push
+proof (FR3), which decides whether its code may run or it gets code review
+only.
 """
 
 from __future__ import annotations
@@ -10,7 +12,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from columba.config import Config
-from columba.controller.eligibility import PullHead, read_roster, refusal
+from columba.controller.eligibility import (
+    PullHead,
+    PushProof,
+    push_proof,
+    read_roster,
+    refusal,
+)
 from columba.controller.github import GitHub
 from columba.controller.state import State
 
@@ -20,6 +28,7 @@ class Verdict:
     head: PullHead
     refusal: str | None  # None: eligible
     new: bool  # eligible and never seen before
+    proof: PushProof | None = None  # eligible heads only
 
 
 def poll_once(cfg: Config, reader: GitHub, state: State) -> list[Verdict]:
@@ -34,10 +43,14 @@ def poll_once(cfg: Config, reader: GitHub, state: State) -> list[Verdict]:
             for pr in pulls:
                 head = PullHead.from_api(repo.name, pr)
                 reason = refusal(head, repo, roster, cfg.github.bot_allowlist)
-                new = reason is None and state.record_head(
+                if reason:
+                    verdicts.append(Verdict(head, reason, new=False))
+                    continue
+                new = state.record_head(
                     head.repo, head.number, head.head_sha, head.author
                 )
-                verdicts.append(Verdict(head, reason, new))
+                proof = push_proof(reader, head, roster)
+                verdicts.append(Verdict(head, None, new, proof))
     except Exception as e:
         state.finish_poll(poll_id, ok=False, error=str(e))
         raise

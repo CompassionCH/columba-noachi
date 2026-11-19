@@ -11,7 +11,11 @@ def pr(number, author, *, sha=None, base="18.0", draft=False, bot=False):
         "number": number,
         "title": f"PR {number}",
         "draft": draft,
-        "head": {"sha": sha or f"{number:040d}"},
+        "head": {
+            "sha": sha or f"{number:040d}",
+            "ref": f"branch-{number}",
+            "repo": {"full_name": "acme/site"},
+        },
         "base": {"ref": base},
         "user": {"login": author, "type": "Bot" if bot else "User"},
     }
