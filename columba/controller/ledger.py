@@ -1,0 +1,449 @@
+"""The metering proxy's books (story 1.4a, ADR 0002): per-review tokens, call
+rows, prices and month totals.
+
+Tokens are stored as SHA-256 only, expire, and carry a hard per-review budget.
+Every forwarded call gets a row written 'pending' before it leaves and settled
+exactly once: 'settled' with its real cost, or 'incomplete' when its usage is
+unknown; an incomplete call costs at least its reservation (money assumed
+spent).
+
+SQLite runs on the proxy's event loop thread through the one State connection
+of the process: every write is a single short statement, so it never blocks
+the loop for long and needs no thread.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import math
+import re
+import secrets
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, fields
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from columba.config import LongContextPrice, ModelPrice, PricesConfig
+from columba.controller.state import State
+
+log = logging.getLogger("columba.ledger")
+
+# A text token never spans less than one byte, and no model takes more.
+MAX_INPUT_TOKENS = 1_000_000
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+_DATED_RE = re.compile(r"^(.+)-\d{8}$")
+_LOGGABLE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,100}$")
+_unknown_models_logged: set[str] = set()
+
+Clock = Callable[[], float]
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, UTC).isoformat(timespec="seconds")
+
+
+def _hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+# --- tokens --------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TokenInfo:
+    review_id: str
+    budget_usd: float
+    expires_at: datetime
+
+
+class TokenStore:
+    """One proxy token per review. Issuing again replaces the old token."""
+
+    def __init__(self, state: State, *, clock: Clock = time.time):
+        self._db = state.db
+        self._clock = clock
+
+    def issue(self, review_id: str, *, budget_usd: float, ttl_seconds: float) -> str:
+        if (
+            isinstance(budget_usd, bool)
+            or not isinstance(budget_usd, int | float)
+            or not math.isfinite(budget_usd)
+            or budget_usd <= 0
+        ):
+            raise ValueError("budget_usd must be a finite positive number")
+        if isinstance(ttl_seconds, bool) or not ttl_seconds > 0:
+            raise ValueError("ttl_seconds must be positive")
+        token = secrets.token_urlsafe(32)
+        now = self._clock()
+        with self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO proxy_tokens"
+                " (review_id, token_hash, issued_at, expires_at, revoked_at,"
+                "  budget_usd) VALUES (?, ?, ?, ?, NULL, ?)",
+                (
+                    review_id,
+                    _hash(token),
+                    _iso(now),
+                    _iso(now + ttl_seconds),
+                    float(budget_usd),
+                ),
+            )
+        return token
+
+    def revoke(self, review_id: str) -> None:
+        with self._db:
+            self._db.execute(
+                "UPDATE proxy_tokens SET revoked_at = ?"
+                " WHERE review_id = ? AND revoked_at IS NULL",
+                (_iso(self._clock()), review_id),
+            )
+
+    def lookup(self, token: str) -> TokenInfo | None:
+        """The token's review, or None when unknown, revoked or expired."""
+        if not token:
+            return None
+        row = self._db.execute(
+            "SELECT review_id, expires_at, revoked_at, budget_usd"
+            " FROM proxy_tokens WHERE token_hash = ?",
+            (_hash(token),),
+        ).fetchone()
+        if row is None or row["revoked_at"] is not None:
+            return None
+        expires_at = datetime.fromisoformat(row["expires_at"])
+        if datetime.fromtimestamp(self._clock(), UTC) >= expires_at:
+            return None
+        return TokenInfo(row["review_id"], row["budget_usd"], expires_at)
+
+    def budget_usd(self, review_id: str) -> float | None:
+        row = self._db.execute(
+            "SELECT budget_usd FROM proxy_tokens WHERE review_id = ?", (review_id,)
+        ).fetchone()
+        return None if row is None else row[0]
+
+
+# --- usage and prices ------------------------------------------------------------
+
+
+def _count(value: Any) -> int:
+    """A token count from the API: absent or null is 0, anything odd is an error."""
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("malformed usage count")
+    return value
+
+
+def _mapping(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("malformed usage object")
+    return value
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Billed token counts of one call, as the ledger columns hold them."""
+
+    input_tokens: int = 0
+    cache_write_5m_tokens: int = 0
+    cache_write_1h_tokens: int = 0
+    cache_read_tokens: int = 0
+    output_tokens: int = 0
+    web_search_requests: int = 0
+
+    @classmethod
+    def _one(cls, usage: dict[str, Any]) -> Usage:
+        writes = _count(usage.get("cache_creation_input_tokens"))
+        split = usage.get("cache_creation")
+        if split is None:
+            w5, w1 = writes, 0
+        else:
+            split = _mapping(split)
+            w5 = _count(split.get("ephemeral_5m_input_tokens"))
+            w1 = _count(split.get("ephemeral_1h_input_tokens"))
+            # writes the split does not explain count as 5-minute writes
+            w5 += max(0, writes - w5 - w1)
+        return cls(
+            input_tokens=_count(usage.get("input_tokens")),
+            cache_write_5m_tokens=w5,
+            cache_write_1h_tokens=w1,
+            cache_read_tokens=_count(usage.get("cache_read_input_tokens")),
+            output_tokens=_count(usage.get("output_tokens")),
+        )
+
+    @classmethod
+    def from_api(cls, usage: dict[str, Any]) -> Usage:
+        """Counts of an API `usage` object; with iterations, their sum.
+
+        Raises ValueError on a malformed object.
+        """
+        usage = _mapping(usage)
+        searches = _count(
+            _mapping(usage.get("server_tool_use")).get("web_search_requests")
+        )
+        parts = [cls._one(it) for it in _iterations(usage)] or [cls._one(usage)]
+        total = {f.name: sum(getattr(p, f.name) for p in parts) for f in fields(cls)}
+        total["web_search_requests"] = searches
+        return cls(**total)
+
+    @property
+    def context_tokens(self) -> int:
+        return (
+            self.input_tokens
+            + self.cache_write_5m_tokens
+            + self.cache_write_1h_tokens
+            + self.cache_read_tokens
+        )
+
+
+def _iterations(usage: dict[str, Any]) -> list[dict[str, Any]]:
+    iterations = usage.get("iterations")
+    if iterations is None:
+        return []
+    if not isinstance(iterations, list):
+        raise ValueError("malformed usage iterations")
+    return [_mapping(it) for it in iterations]
+
+
+def resolve_price(model: str | None, prices: PricesConfig) -> ModelPrice | None:
+    """The table entry of a model id: exact, or entry + '-YYYYMMDD'."""
+    if not model:
+        return None
+    if model in prices.models:
+        return prices.models[model]
+    dated = _DATED_RE.match(model)
+    if dated and dated.group(1) in prices.models:
+        return prices.models[dated.group(1)]
+    return None
+
+
+def _rates(price: ModelPrice, context_tokens: int) -> ModelPrice | LongContextPrice:
+    tier = price.long_context
+    if tier is not None and context_tokens > tier.above_tokens:
+        return tier
+    return price
+
+
+def _token_cost(price: ModelPrice, u: Usage) -> float:
+    r = _rates(price, u.context_tokens)
+    return (
+        u.input_tokens * r.input
+        + u.cache_write_5m_tokens * r.cache_write_5m
+        + u.cache_write_1h_tokens * r.cache_write_1h
+        + u.cache_read_tokens * r.cache_read
+        + u.output_tokens * r.output
+    ) / 1_000_000
+
+
+def _priced(model: str | None, u: Usage, prices: PricesConfig) -> float:
+    price = resolve_price(model, prices)
+    if price is not None:
+        return _token_cost(price, u)
+    # FR45: an unknown model costs what the most expensive known one would
+    if str(model) not in _unknown_models_logged:
+        _unknown_models_logged.add(str(model))
+        shown = model if model and _LOGGABLE_MODEL_RE.match(model) else "<malformed>"
+        log.warning("unknown model %s: priced as the most expensive one", shown)
+    return max((_token_cost(p, u) for p in prices.models.values()), default=0.0)
+
+
+def cost_usd(model: str | None, usage: dict[str, Any], prices: PricesConfig) -> float:
+    """USD cost of an API `usage` object answered by `model`.
+
+    Iterations are priced each at its own model (the response's when it has
+    none) and summed; web searches are counted from the top level.
+    """
+    usage = _mapping(usage)
+    searches = Usage.from_api(usage).web_search_requests
+    iterations = _iterations(usage)
+    if iterations:
+        tokens = sum(
+            _priced(it.get("model") or model, Usage._one(it), prices)
+            for it in iterations
+        )
+    else:
+        tokens = _priced(model, Usage._one(usage), prices)
+    return tokens + searches * prices.web_search_per_1k / 1000
+
+
+def worst_case_usd(
+    model: str | None,
+    *,
+    body_bytes: int,
+    max_tokens: int,
+    web_search_uses: int,
+    prices: PricesConfig,
+) -> float:
+    """The most a /v1/messages call can cost (design §5).
+
+    The body's UTF-8 length bounds its input tokens; each server-side search
+    bills the input again, at the 1-hour cache-write rate (the dearest input).
+    """
+    bound = min(max(0, body_bytes), MAX_INPUT_TOKENS)
+    uses = max(0, web_search_uses)
+    out = max(0, max_tokens)
+    price = resolve_price(model, prices)
+    if price is not None:
+        rates = [_rates(price, bound)]
+    else:
+        rates = [_rates(p, bound) for p in prices.models.values()]
+    write_1h = max(r.cache_write_1h for r in rates)
+    output = max(r.output for r in rates)
+    return (
+        bound * write_1h * (1 + uses) / 1_000_000
+        + out * output / 1_000_000
+        + uses * prices.web_search_per_1k / 1000
+    )
+
+
+# --- call rows ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReviewSpend:
+    review_id: str
+    calls: int
+    settled_usd: float
+    incomplete_usd: float
+
+
+@dataclass(frozen=True)
+class MonthTotals:
+    month: str
+    reviews: list[ReviewSpend]
+
+    @property
+    def settled_usd(self) -> float:
+        return sum(r.settled_usd for r in self.reviews)
+
+    @property
+    def incomplete_usd(self) -> float:
+        return sum(r.incomplete_usd for r in self.reviews)
+
+
+def _well_formed_id(value: str | None) -> str | None:
+    return value if value is not None and _ID_RE.fullmatch(value) else None
+
+
+class Ledger:
+    def __init__(self, state: State, *, clock: Clock = time.time):
+        self._db = state.db
+        self._clock = clock
+
+    def start_call(
+        self,
+        review_id: str,
+        endpoint: str,
+        *,
+        model: str | None = None,
+        session_id: str | None = None,
+        agent_id: str | None = None,
+    ) -> int:
+        """Insert the 'pending' row of a call before it is forwarded."""
+        with self._db:
+            cursor = self._db.execute(
+                "INSERT INTO calls (review_id, endpoint, state, model, session_id,"
+                " agent_id, started_at) VALUES (?, ?, 'pending', ?, ?, ?, ?)",
+                (
+                    review_id,
+                    endpoint,
+                    model,
+                    _well_formed_id(session_id),
+                    _well_formed_id(agent_id),
+                    _iso(self._clock()),
+                ),
+            )
+        return int(cursor.lastrowid)
+
+    def reserve(self, call_id: int, usd: float) -> None:
+        with self._db:
+            self._db.execute(
+                "UPDATE calls SET reserved_usd = ? WHERE id = ? AND state = 'pending'",
+                (usd, call_id),
+            )
+
+    def committed_usd(self, review_id: str, *, exclude_call_id: int | None = None):
+        """Settled + incomplete cost + reservations of in-flight calls."""
+        row = self._db.execute(
+            "SELECT COALESCE(SUM(CASE state WHEN 'pending' THEN reserved_usd"
+            " ELSE cost_usd END), 0) FROM calls WHERE review_id = ? AND id IS NOT ?",
+            (review_id, exclude_call_id),
+        ).fetchone()
+        return float(row[0])
+
+    def settle(
+        self,
+        call_id: int,
+        *,
+        state: str,
+        http_status: int | None,
+        model: str | None,
+        request_id: str | None,
+        usage: Usage,
+        cost_usd: float,
+    ) -> bool:
+        """Settle a pending row once. An incomplete call costs at least its
+        reservation. False if the row was already settled."""
+        if state not in ("settled", "incomplete"):
+            raise ValueError(state)
+        cost = "MAX(reserved_usd, ?)" if state == "incomplete" else "?"
+        with self._db:
+            cursor = self._db.execute(
+                "UPDATE calls SET state = ?, finished_at = ?, http_status = ?,"
+                " model = COALESCE(?, model), request_id = ?, input_tokens = ?,"
+                " cache_write_5m_tokens = ?, cache_write_1h_tokens = ?,"
+                " cache_read_tokens = ?, output_tokens = ?, web_search_requests = ?,"
+                f" cost_usd = {cost} WHERE id = ? AND state = 'pending'",
+                (
+                    state,
+                    _iso(self._clock()),
+                    http_status,
+                    model,
+                    request_id,
+                    usage.input_tokens,
+                    usage.cache_write_5m_tokens,
+                    usage.cache_write_1h_tokens,
+                    usage.cache_read_tokens,
+                    usage.output_tokens,
+                    usage.web_search_requests,
+                    cost_usd,
+                    call_id,
+                ),
+            )
+        return cursor.rowcount == 1
+
+    def row(self, call_id: int) -> dict[str, Any]:
+        row = self._db.execute("SELECT * FROM calls WHERE id = ?", (call_id,))
+        return dict(row.fetchone())
+
+    def recover_pending(self) -> int:
+        """At startup: rows a crash left 'pending' become 'incomplete' at their
+        reservation. Returns how many."""
+        with self._db:
+            cursor = self._db.execute(
+                "UPDATE calls SET state = 'incomplete', cost_usd = reserved_usd,"
+                " finished_at = ? WHERE state = 'pending'",
+                (_iso(self._clock()),),
+            )
+        return cursor.rowcount
+
+    def month_totals(self) -> MonthTotals:
+        """Spend of the current UTC calendar month, per review."""
+        now = datetime.fromtimestamp(self._clock(), UTC)
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        end = (start + timedelta(days=32)).replace(day=1)
+        rows = self._db.execute(
+            "SELECT review_id, COUNT(*) AS calls,"
+            " COALESCE(SUM(CASE state WHEN 'settled' THEN cost_usd END), 0),"
+            " COALESCE(SUM(CASE state WHEN 'incomplete' THEN cost_usd END), 0)"
+            " FROM calls WHERE started_at >= ? AND started_at < ?"
+            " GROUP BY review_id ORDER BY MIN(started_at)",
+            (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
+        ).fetchall()
+        return MonthTotals(
+            month=start.strftime("%Y-%m"),
+            reviews=[ReviewSpend(r[0], r[1], r[2], r[3]) for r in rows],
+        )
