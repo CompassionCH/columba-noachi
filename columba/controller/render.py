@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
@@ -46,12 +47,33 @@ class Reason(StrEnum):
     PUSHER_NOT_IN_ROSTER = "the pusher is not in the roster"
 
 
+class PauseReason(StrEnum):
+    """Why the runaway guard stopped a review (FR35, story 1.5)."""
+
+    FUNDS = "funds"  # its grant was limited by the month's room
+    RUNAWAY = "runaway"  # its grant was the full runaway factor
+
+
+PAUSE_TEXT = {
+    PauseReason.FUNDS: (
+        "its next model call could have gone past the room left in this month's budget"
+    ),
+    PauseReason.RUNAWAY: "its next model call could have taken it past {factor}× "
+    "its estimate",
+}
+
+
+def _short_number(value: float) -> str:
+    return f"{value:.4f}".rstrip("0").rstrip(".")
+
+
 class Status(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
     WAITING_FUNDS = "waiting_funds"
     WAITING_OK = "waiting_ok"
     E2E_BLOCKED = "e2e_blocked"
+    PAUSED = "paused"  # FR35; resumable (story 3.2), so not final
     SUPERSEDED = "superseded"
     BASE_CHANGED = "base_changed"
     HELD = "held"
@@ -113,6 +135,8 @@ def started_body(
     new_sha: str | None = None,
     verdict: Verdict | None = None,
     review_url: str | None = None,
+    pause: PauseReason | None = None,
+    runaway_factor: float | None = None,
 ) -> str:
     short = f"`{sha[:7]}`"
     match Status(status):
@@ -144,6 +168,21 @@ def started_body(
             body = (
                 f"E2E tests are blocked for {short}: {Reason(reason)}. "
                 "The code review goes on."
+            )
+        case Status.PAUSED:
+            why = PAUSE_TEXT[PauseReason(pause)]
+            if pause == PauseReason.RUNAWAY:
+                # the config's own rule: a finite number, at least 1
+                if (
+                    isinstance(runaway_factor, bool)
+                    or not isinstance(runaway_factor, int | float)
+                    or not math.isfinite(runaway_factor)
+                    or runaway_factor < 1
+                ):
+                    raise ValueError("the runaway factor must be a finite number >= 1")
+                why = why.format(factor=_short_number(runaway_factor))
+            body = (
+                f"Columba paused its review of {short}: {why}. The work so far is kept."
             )
         case Status.SUPERSEDED:
             if not isinstance(new_sha, str) or not SHA.fullmatch(new_sha):

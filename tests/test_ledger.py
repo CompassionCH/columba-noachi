@@ -6,6 +6,7 @@ import hashlib
 import logging
 import math
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import pytest
 
@@ -88,6 +89,26 @@ def test_issuing_again_replaces_the_old_token(state):
     assert tokens.budget_usd("r1") == 3.0
 
 
+def test_exhausted_is_a_latch_stamped_once(state):
+    """Story 1.5 AC5: the runaway latch outlives revocation and restarts."""
+    clock = Clock()
+    tokens = TokenStore(state, clock=clock)
+    tokens.issue("r1", budget_usd=1.0, ttl_seconds=60)
+    assert tokens.exhausted("r1") is False
+    assert tokens.exhausted("unknown") is False
+    assert tokens.mark_exhausted("unknown") is False
+    assert tokens.mark_exhausted("r1") is True
+    stamp = state.db.execute("SELECT exhausted_at FROM proxy_tokens").fetchone()[0]
+    assert stamp is not None
+    clock.now += 10
+    assert tokens.mark_exhausted("r1") is False
+    tokens.revoke("r1")
+    clock.now += 3600
+    again = state.db.execute("SELECT exhausted_at FROM proxy_tokens").fetchone()[0]
+    assert again == stamp
+    assert TokenStore(state).exhausted("r1") is True
+
+
 @pytest.mark.parametrize("budget", [0, -1, math.inf, math.nan, True, "2"])
 def test_issue_refuses_a_budget_that_is_not_finite_positive(state, budget):
     with pytest.raises(ValueError):
@@ -111,7 +132,9 @@ def test_basic_cost_with_web_search(prices):
         "server_tool_use": {"web_search_requests": 3},
     }
     expected = (1000 * 2 + 500 * 10 + 2000 * 0.10) / M + 3 * 10 / 1000
-    assert cost_usd("claude-sonnet-5-5", usage, prices) == pytest.approx(expected)
+    assert float(cost_usd("claude-sonnet-5-5", usage, prices)) == pytest.approx(
+        float(expected)
+    )
 
 
 def test_cache_write_split_5m_and_1h(prices):
@@ -125,14 +148,14 @@ def test_cache_write_split_5m_and_1h(prices):
         },
     }
     expected = (1000 * 2.50 + 2000 * 4) / M
-    assert cost_usd("claude-sonnet-5-5", usage, prices) == pytest.approx(expected)
+    assert float(cost_usd("claude-sonnet-5-5", usage, prices)) == pytest.approx(
+        float(expected)
+    )
 
 
 def test_cache_writes_without_split_count_as_5m(prices):
     usage = {"cache_creation_input_tokens": 3000}
-    assert cost_usd("claude-sonnet-5-5", usage, prices) == pytest.approx(
-        3000 * 2.50 / M
-    )
+    assert cost_usd("claude-sonnet-5-5", usage, prices) == Decimal("0.0075")
 
 
 def test_long_context_boundary_prices_the_whole_request(prices):
@@ -143,10 +166,12 @@ def test_long_context_boundary_prices_the_whole_request(prices):
         "output_tokens": 1000,
     }
     base = (40_000 * 0.10 + 10_000 * 0.125 + 50_000 * 0.01 + 1000 * 0.50) / M
-    assert cost_usd("claude-haiku-5-5", at, prices) == pytest.approx(base)
+    assert float(cost_usd("claude-haiku-5-5", at, prices)) == pytest.approx(float(base))
     above = {**at, "input_tokens": 40_001}
     tier = (40_001 * 0.50 + 10_000 * 0.625 + 50_000 * 0.05 + 1000 * 2.50) / M
-    assert cost_usd("claude-haiku-5-5", above, prices) == pytest.approx(tier)
+    assert float(cost_usd("claude-haiku-5-5", above, prices)) == pytest.approx(
+        float(tier)
+    )
 
 
 def test_dated_model_id_matches_its_entry(prices):
@@ -174,12 +199,18 @@ def test_unknown_sibling_is_priced_at_the_highest_known_cost(prices, caplog):
     }
     highest = max(cost_usd(m, usage, prices) for m in prices.models)
     caplog.set_level(logging.WARNING, logger="columba")
-    assert cost_usd("claude-sonnet-5-6", usage, prices) == pytest.approx(highest)
-    assert cost_usd("claude-sonnet-5-6", usage, prices) == pytest.approx(highest)
+    assert float(cost_usd("claude-sonnet-5-6", usage, prices)) == pytest.approx(
+        float(highest)
+    )
+    assert float(cost_usd("claude-sonnet-5-6", usage, prices)) == pytest.approx(
+        float(highest)
+    )
     warnings = [r for r in caplog.records if "claude-sonnet-5-6" in r.getMessage()]
     assert len(warnings) == 1
     # fable-5 has the most expensive cache reads: it wins here, not fable-5-1
-    assert highest == pytest.approx(cost_usd("claude-fable-5", usage, prices))
+    assert float(highest) == pytest.approx(
+        float(cost_usd("claude-fable-5", usage, prices))
+    )
 
 
 def test_iterations_are_priced_each_at_its_own_model(prices):
@@ -193,7 +224,9 @@ def test_iterations_are_priced_each_at_its_own_model(prices):
         ],
     }
     expected = (1000 * 4 + 200 * 20) / M + (3000 * 2 + 400 * 10) / M + 1 * 10 / 1000
-    assert cost_usd("claude-sonnet-5-5", usage, prices) == pytest.approx(expected)
+    assert float(cost_usd("claude-sonnet-5-5", usage, prices)) == pytest.approx(
+        float(expected)
+    )
     counts = Usage.from_api(usage)
     assert (counts.input_tokens, counts.output_tokens) == (4000, 600)
     assert counts.web_search_requests == 1
@@ -201,7 +234,9 @@ def test_iterations_are_priced_each_at_its_own_model(prices):
 
 def test_iteration_without_model_uses_the_response_model(prices):
     usage = {"iterations": [{"input_tokens": 1000}, {"input_tokens": 2000}]}
-    assert cost_usd("claude-opus-5-5", usage, prices) == pytest.approx(3000 * 4 / M)
+    assert float(cost_usd("claude-opus-5-5", usage, prices)) == pytest.approx(
+        float(3000 * 4 / M)
+    )
 
 
 @pytest.mark.parametrize(
@@ -231,7 +266,7 @@ def test_worst_case_known_model(prices):
         web_search_uses=0,
         prices=prices,
     )
-    assert got == pytest.approx((10_000 * 4 + 2000 * 10) / M)
+    assert float(got) == pytest.approx(float((10_000 * 4 + 2000 * 10) / M))
 
 
 def test_worst_case_bills_the_input_again_per_search(prices):
@@ -244,7 +279,9 @@ def test_worst_case_bills_the_input_again_per_search(prices):
     )
     # each round bills the body again plus up to 50,000 tokens of results
     input_tokens = 10_000 * 6 + 50_000 * 5
-    assert got == pytest.approx((input_tokens * 4 + 2000 * 10) / M + 5 * 10 / 1000)
+    assert float(got) == pytest.approx(
+        float((input_tokens * 4 + 2000 * 10) / M + 5 * 10 / 1000)
+    )
 
 
 def test_search_results_count_toward_the_long_context_tier(prices):
@@ -258,8 +295,12 @@ def test_search_results_count_toward_the_long_context_tier(prices):
         )
 
     # 10,000 + 50,000 stays under the 100,000 threshold; 10,000 + 100,000 not
-    assert worst(1) == pytest.approx((10_000 * 2 + 50_000) * 0.20 / M + 0.01)
-    assert worst(2) == pytest.approx((10_000 * 3 + 100_000) * 1 / M + 0.02)
+    assert float(worst(1)) == pytest.approx(
+        float((10_000 * 2 + 50_000) * 0.20 / M + 0.01)
+    )
+    assert float(worst(2)) == pytest.approx(
+        float((10_000 * 3 + 100_000) * 1 / M + 0.02)
+    )
 
 
 def test_worst_case_long_context_tier_and_byte_cap(prices):
@@ -270,7 +311,7 @@ def test_worst_case_long_context_tier_and_byte_cap(prices):
         web_search_uses=0,
         prices=prices,
     )
-    assert got == pytest.approx((1_000_000 * 1 + 1000 * 2.50) / M)
+    assert float(got) == pytest.approx(float((1_000_000 * 1 + 1000 * 2.50) / M))
     small = ledger.worst_case_usd(
         "claude-haiku-5-5-20261001",
         body_bytes=100_000,
@@ -278,14 +319,14 @@ def test_worst_case_long_context_tier_and_byte_cap(prices):
         web_search_uses=0,
         prices=prices,
     )
-    assert small == pytest.approx((100_000 * 0.20 + 1000 * 0.50) / M)
+    assert float(small) == pytest.approx(float((100_000 * 0.20 + 1000 * 0.50) / M))
 
 
 def test_worst_case_unknown_model_uses_the_highest_rates(prices):
     got = ledger.worst_case_usd(
         "gpt-oops", body_bytes=1000, max_tokens=1000, web_search_uses=0, prices=prices
     )
-    assert got == pytest.approx((1000 * 20 + 1000 * 50) / M)
+    assert float(got) == pytest.approx(float((1000 * 20 + 1000 * 50) / M))
 
 
 # --- AC6: call rows ----------------------------------------------------------
@@ -357,8 +398,9 @@ def test_committed_counts_settled_incomplete_and_in_flight(state):
     book.reserve(d, 0.70)
     elsewhere = book.start_call("r2", "/v1/messages")
     book.reserve(elsewhere, 5.0)
-    assert book.committed_usd("r1") == pytest.approx(0.10 + 0.30 + 0.50 + 0.70)
-    assert book.committed_usd("r1", exclude_call_id=d) == pytest.approx(0.90)
+    # exact: summed as Decimal, never as floats (story 1.5)
+    assert book.committed_usd("r1") == Decimal("1.60")
+    assert book.committed_usd("r1", exclude_call_id=d) == Decimal("0.90")
 
 
 def test_restart_turns_pending_rows_incomplete_at_their_reservation(tmp_path):
@@ -405,7 +447,9 @@ def test_month_totals_split_settled_and_incomplete(state):
 
 def test_iteration_with_a_non_string_model_uses_the_response_model(prices):
     usage = {"iterations": [{"model": 7, "input_tokens": 1000}]}
-    assert cost_usd("claude-opus-5-5", usage, prices) == pytest.approx(1000 * 4 / M)
+    assert float(cost_usd("claude-opus-5-5", usage, prices)) == pytest.approx(
+        float(1000 * 4 / M)
+    )
 
 
 # --- gate review round 1 -------------------------------------------------------
@@ -418,7 +462,7 @@ def test_a_dated_id_needs_exactly_eight_ascii_digits(prices, model):
     usage = {"input_tokens": 1000, "output_tokens": 100}
     assert ledger.resolve_price(model, prices) is None
     highest = max(cost_usd(m, usage, prices) for m in prices.models)
-    assert cost_usd(model, usage, prices) == pytest.approx(highest)
+    assert float(cost_usd(model, usage, prices)) == pytest.approx(float(highest))
 
 
 def test_expiry_keeps_sub_second_precision(state):
@@ -585,9 +629,64 @@ def test_measure_drops_only_the_out_of_range_aggregate(prices):
     counts, cost, dropped = ledger.measure("claude-sonnet-5-5", usage, prices)
     assert dropped is True
     assert (counts.input_tokens, counts.output_tokens) == (0, 5000)
-    assert cost == pytest.approx(5000 * 10 / M)
+    assert float(cost) == pytest.approx(float(5000 * 10 / M))
     counts, cost, dropped = ledger.measure("claude-sonnet-5-5", GOOD, prices)
     assert (dropped, counts.input_tokens, counts.output_tokens) == (False, 3, 4)
 
 
 GOOD = {"input_tokens": 3, "output_tokens": 4}
+
+
+# --- story 1.5 gate r2: money in Decimal from the first operation -------------
+
+
+def test_the_worst_case_is_exact(prices):
+    """Gate r2: 98 bytes and 159 output tokens on Sonnet priced at
+    0.0019820000000000003 as floats."""
+    worst = ledger.worst_case_usd(
+        "claude-sonnet-5-5",
+        body_bytes=98,
+        max_tokens=159,
+        web_search_uses=0,
+        prices=prices,
+    )
+    assert isinstance(worst, Decimal)
+    assert worst == Decimal("0.001982")
+
+
+def two_iterations() -> dict:
+    """Sonnet 4 output tokens (0.00004) + Haiku 300 output tokens (0.00015)."""
+    return {
+        "iterations": [
+            {"model": "claude-sonnet-5-5", "input_tokens": 0, "output_tokens": 4},
+            {"model": "claude-haiku-5-5", "input_tokens": 0, "output_tokens": 300},
+        ],
+        "input_tokens": 0,
+        "output_tokens": 0,
+    }
+
+
+def test_iteration_costs_sum_exactly(prices):
+    """Gate r2: as floats they summed to 0.00018999999999999998."""
+    _, cost, _ = ledger.measure("claude-sonnet-5-5", two_iterations(), prices)
+    assert isinstance(cost, Decimal)
+    assert cost == Decimal("0.00019")
+    assert cost_usd("claude-sonnet-5-5", two_iterations(), prices) == cost
+
+
+def test_money_becomes_real_only_at_the_sqlite_boundary(state):
+    book = Ledger(state)
+    call = book.start_call("r1", "/v1/messages")
+    book.reserve(call, Decimal("0.0000011"))  # a reservation rounds up
+    assert book.row(call)["reserved_usd"] == 0.000002
+    book.settle(
+        call,
+        state="settled",
+        http_status=200,
+        model=None,
+        request_id=None,
+        usage=Usage(),
+        cost_usd=Decimal("0.0019820000"),
+    )
+    assert book.row(call)["cost_usd"] == 0.001982
+    assert book.committed_usd("r1") == Decimal("0.001982")

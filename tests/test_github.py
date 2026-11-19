@@ -134,3 +134,54 @@ def test_secret_file_must_be_private(tmp_path):
     assert read_secret(secret) == "x"
     with pytest.raises(SecretFileError, match="missing"):
         read_secret(tmp_path / "absent.key")
+
+
+# --- story 1.5 gate r1: response shapes ----------------------------------------
+
+
+def _client(fake):
+    from columba.controller.github import GitHub
+
+    return GitHub(fake.http(), lambda: "tok", sleep=lambda s: None)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b'["not", "an", "object"]', b'{"message": ["x"]}', b"null", b"<html>bad"],
+)
+def test_error_bodies_of_any_shape_are_github_errors(fake, body):
+    fake.on("POST", "/graphql", lambda r: httpx.Response(502, content=body))
+    fake.on("GET", "/thing", lambda r: httpx.Response(404, content=body))
+    with pytest.raises(GitHubError) as raised:
+        _client(fake).post("/graphql", {"query": "{}"})
+    assert raised.value.status == 502
+    with pytest.raises(GitHubError):
+        _client(fake).get("/thing")
+
+
+@pytest.mark.parametrize(
+    ("page", "key"),
+    [
+        ({"items": [1]}, None),  # an object where a list belongs
+        ("text", None),
+        (42, None),
+        ({"repositories": {"a": 1}}, "repositories"),
+        ([1, 2], "repositories"),
+    ],
+)
+def test_every_page_must_be_a_list(fake, page, key):
+    fake.on("GET", "/list", page)
+    with pytest.raises(GitHubError):
+        list(_client(fake).paginate("/list", key=key))
+
+
+def test_a_bad_later_page_fails_the_whole_listing(fake):
+    def pages(request):
+        if request.url.params.get("page") == "2":
+            return {"not": "a list"}
+        link = '<https://api.github.com/list?page=2>; rel="next"'
+        return httpx.Response(200, json=[1], headers={"link": link})
+
+    fake.on("GET", "/list", pages)
+    with pytest.raises(GitHubError):
+        list(_client(fake).paginate("/list"))
