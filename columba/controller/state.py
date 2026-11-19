@@ -83,6 +83,11 @@ MIGRATIONS = [
     CREATE INDEX calls_review ON calls (review_id);
     CREATE INDEX calls_started ON calls (started_at);
     """,
+    # 4: the worst-case cost reserved before a call is forwarded (design §5).
+    # An 'incomplete' call keeps costing its reservation.
+    """
+    ALTER TABLE calls ADD COLUMN reserved_usd REAL NOT NULL DEFAULT 0;
+    """,
 ]
 
 
