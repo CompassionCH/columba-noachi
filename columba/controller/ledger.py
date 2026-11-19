@@ -35,7 +35,11 @@ MAX_INPUT_TOKENS = 1_000_000
 # Input a server-side web search may add to each later round (its results).
 SEARCH_RESULT_TOKENS = 50_000
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
-_DATED_RE = re.compile(r"^(.+)-\d{8}$")
+# entry + "-YYYYMMDD", matched whole: eight ASCII digits, nothing after
+_DATED_RE = re.compile(r"(.+)-[0-9]{8}")
+# A larger count is malformed; any sum of a few stays inside SQLite's INTEGER.
+MAX_COUNT = 2**53
+_SQLITE_MAX = 2**63 - 1
 _LOGGABLE_MODEL_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,100}$")
 _unknown_models_logged: set[str] = set()
 
@@ -44,6 +48,10 @@ Clock = Callable[[], float]
 
 def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, UTC).isoformat(timespec="seconds")
+
+
+def _iso_precise(ts: float) -> str:
+    return datetime.fromtimestamp(ts, UTC).isoformat(timespec="microseconds")
 
 
 def _hash(token: str) -> str:
@@ -87,8 +95,8 @@ class TokenStore:
                 (
                     review_id,
                     _hash(token),
-                    _iso(now),
-                    _iso(now + ttl_seconds),
+                    _iso_precise(now),
+                    _iso_precise(now + ttl_seconds),
                     float(budget_usd),
                 ),
             )
@@ -132,9 +140,105 @@ def _count(value: Any) -> int:
     """A token count from the API: absent or null is 0, anything odd is an error."""
     if value is None:
         return 0
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    if not _valid_count(value):
         raise ValueError("malformed usage count")
     return value
+
+
+def _valid_count(value: Any) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= MAX_COUNT
+    )
+
+
+_COUNTERS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
+_NESTED = {
+    "cache_creation": ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"),
+    "server_tool_use": ("web_search_requests", "web_fetch_requests"),
+}
+
+
+def _clean_counters(raw: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    clean: dict[str, Any] = {}
+    bad = False
+    for key in _COUNTERS:
+        value = raw.get(key)
+        if value is None:
+            continue
+        if _valid_count(value):
+            clean[key] = value
+        else:
+            bad = True
+    for key, subkeys in _NESTED.items():
+        value = raw.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, dict):
+            bad = True
+            continue
+        nested = {}
+        for sub in subkeys:
+            count = value.get(sub)
+            if count is None:
+                continue
+            if _valid_count(count):
+                nested[sub] = count
+            else:
+                bad = True
+        clean[key] = nested
+    return clean, bad
+
+
+def clean_usage(raw: Any) -> tuple[dict[str, Any], bool]:
+    """The valid counters of an API usage object, and whether anything in it
+    was malformed. A malformed counter is dropped, never trusted; null and
+    absent counters are just absent."""
+    if not isinstance(raw, dict):
+        return {}, True
+    clean, bad = _clean_counters(raw)
+    iterations = raw.get("iterations")
+    if iterations is not None:
+        if not isinstance(iterations, list):
+            return clean, True
+        kept = []
+        for iteration in iterations:
+            if not isinstance(iteration, dict):
+                bad = True
+                continue
+            counters, wrong = _clean_counters(iteration)
+            bad |= wrong
+            model = iteration.get("model")
+            if isinstance(model, str) and model:
+                counters["model"] = model
+            kept.append(counters)
+        clean["iterations"] = kept
+    return clean, bad
+
+
+def merge_usage(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
+    """Cumulative usage: the update's fields win; nested objects merge by field,
+    so a partial update keeps the counters it does not mention."""
+    merged = dict(base)
+    for key, value in update.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = {**merged[key], **value}
+        else:
+            merged[key] = value
+    return merged
+
+
+def has_totals(usage: dict[str, Any]) -> bool:
+    """Whether a clean usage object states its input and output counts (in
+    every iteration, when it has iterations)."""
+    parts = usage.get("iterations") or [usage]
+    return all("input_tokens" in p and "output_tokens" in p for p in parts)
 
 
 def _mapping(value: Any) -> dict[str, Any]:
@@ -189,6 +293,8 @@ class Usage:
         parts = [cls._one(it) for it in _iterations(usage)] or [cls._one(usage)]
         total = {f.name: sum(getattr(p, f.name) for p in parts) for f in fields(cls)}
         total["web_search_requests"] = searches
+        if any(count > MAX_COUNT for count in total.values()):
+            raise ValueError("usage count out of range")
         return cls(**total)
 
     @property
@@ -216,7 +322,7 @@ def resolve_price(model: str | None, prices: PricesConfig) -> ModelPrice | None:
         return None
     if model in prices.models:
         return prices.models[model]
-    dated = _DATED_RE.match(model)
+    dated = _DATED_RE.fullmatch(model)
     if dated and dated.group(1) in prices.models:
         return prices.models[dated.group(1)]
     return None
@@ -401,9 +507,15 @@ class Ledger:
         cost_usd: float,
     ) -> bool:
         """Settle a pending row once. An incomplete call costs at least its
-        reservation. False if the row was already settled."""
+        reservation. False if the row was already settled. Raises ValueError,
+        touching nothing, on a value the row cannot hold."""
         if state not in ("settled", "incomplete"):
             raise ValueError(state)
+        counts = [getattr(usage, f.name) for f in fields(usage)]
+        if not all(0 <= c <= _SQLITE_MAX for c in counts):
+            raise ValueError("usage count out of range")
+        if not math.isfinite(cost_usd) or cost_usd < 0:
+            raise ValueError("cost must be finite")
         cost = "MAX(reserved_usd, ?)" if state == "incomplete" else "?"
         with self._db:
             cursor = self._db.execute(
@@ -427,6 +539,14 @@ class Ledger:
                     cost_usd,
                     call_id,
                 ),
+            )
+        return cursor.rowcount == 1
+
+    def discard(self, call_id: int) -> bool:
+        """Remove the row of a call refused before it was forwarded."""
+        with self._db:
+            cursor = self._db.execute(
+                "DELETE FROM calls WHERE id = ? AND state = 'pending'", (call_id,)
             )
         return cursor.rowcount == 1
 
