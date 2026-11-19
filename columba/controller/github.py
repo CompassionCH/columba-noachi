@@ -179,6 +179,19 @@ class GitHubApp:
         self._tokens[role] = _Token(data["token"], expires_at)
         return data["token"]
 
+    def mint(self, scope: dict[str, Any]) -> str:
+        """A new installation token with exactly this scope, never cached.
+
+        For a review container's read-only token (story 1.4b): each review
+        gets its own, and no other caller can be handed it.
+        """
+        data = self._as_app(
+            "POST",
+            f"/app/installations/{self.installation_id()}/access_tokens",
+            json=scope,
+        ).json()
+        return data["token"]
+
     def client(self, role: Role) -> GitHub:
         return GitHub(self._http, lambda: self.token(role))
 

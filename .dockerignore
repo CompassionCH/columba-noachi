@@ -1,0 +1,8 @@
+# Allowlist: the review image is built from these files only (story 1.4b).
+# Everything else (docs/, var/, tests/, agents/, secrets) stays out.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!columba/
+**/__pycache__
