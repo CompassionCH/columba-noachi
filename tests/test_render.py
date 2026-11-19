@@ -218,8 +218,17 @@ def test_paused_says_why_the_runaway_guard_stopped_the_review():
         {"pause": PauseReason.RUNAWAY, "runaway_factor": 0.5},
         {"pause": PauseReason.RUNAWAY, "runaway_factor": True},
         {"pause": PauseReason.RUNAWAY, "runaway_factor": float("nan")},
+        {"pause": PauseReason.RUNAWAY, "runaway_factor": float("inf")},
     ],
 )
 def test_paused_needs_a_known_reason_and_factor(details):
     with pytest.raises(ValueError):
         started_body(SHA, Status.PAUSED, gate_ratio=0.2, **details)
+
+
+def test_paused_accepts_every_factor_the_config_accepts():
+    """Gate r1: the config allows any finite factor >= 1; 1000 was refused."""
+    body = started_body(
+        SHA, Status.PAUSED, gate_ratio=0.2, pause="runaway", runaway_factor=1000
+    )
+    assert "past 1000× its estimate" in body
