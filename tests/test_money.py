@@ -360,18 +360,25 @@ def test_an_estimate_below_a_cent_counts_as_a_cent(cfg):
         assert decision == Decision(DecisionKind.ADMIT, None, D("0.03"))
 
 
-def test_a_sub_cent_estimate_never_gets_a_budget_below_it(cfg):
-    # 0.50 base + 0.002 per line gives sub-cent estimates
-    estimate = 0.502
+def test_a_sub_cent_estimate_gets_the_floored_grant_that_covers_it(cfg):
+    """Gate r1: the factor and the funds comparison use the stored estimate;
+    only the final grant is floored, and it must cover the estimate."""
+    estimate = 0.502  # 0.50 base + 0.002 per line gives sub-cent estimates
     roomy = decide(job_of(estimate), position_at(cfg, "0"), cfg, approved=False)
-    assert roomy.budget_usd == D("1.53")
+    assert roomy.budget_usd == D("1.50")  # 3 x 0.502 = 1.506, not 1.53
+    room_052 = position_at(cfg, "189.48")
+    assert room_052.room == D("0.52")
+    assert decide(job_of(estimate), room_052, cfg, approved=False) == Decision(
+        DecisionKind.ADMIT, None, D("0.51")
+    )
     tight = position_at(cfg, "189.4875")  # room - 0.01 = 0.5025
     decision = decide(job_of(estimate), tight, cfg, approved=False)
-    # 0.50 would be under the estimate: the estimate counts as 0.51
+    assert decision.kind == DecisionKind.WAIT_FUNDS  # 0.50 would not cover it
+    # a factor of 1 floors any sub-cent estimate below itself: never admitted
+    one = with_spend(cfg, runaway_factor=1.0)
+    decision = decide(job_of(estimate), position_at(one, "0"), one, approved=False)
     assert decision.kind == DecisionKind.WAIT_FUNDS
-    enough = position_at(cfg, "189.4775")  # room - 0.01 = 0.5125
-    decision = decide(job_of(estimate), enough, cfg, approved=False)
-    assert decision == Decision(DecisionKind.ADMIT, None, D("0.51"))
+    assert "runaway" in decision.reason
 
 
 def test_no_room_waits_for_funds(cfg):
@@ -396,11 +403,55 @@ def test_admitted_grants_always_fit_and_cover_the_estimate(cfg):
         budget = decision.budget_usd
         assert budget == budget.quantize(D("0.01"))
         assert budget >= D(str(estimate))
+        counted = max(D(str(estimate)), D("0.01"))
+        assert budget <= D(str(c.spend.runaway_factor)) * counted
         assert position.exposure + budget < D(str(c.spend.admit_ratio)) * D(str(cap))
 
 
 def test_decision_values_name_their_kind():
     assert [k.value for k in DecisionKind] == ["ADMIT", "WAIT_FUNDS", "WAIT_OK"]
+
+
+def exact_spend(state: State) -> None:
+    """Gate r1: 100.10 + 49.80 settled sum to 149.89999999999998 as floats;
+    with 0.10 incomplete that was below 150."""
+    book = Ledger(state, clock=at(NOW))
+    settled(book, "r1", 100.10)
+    settled(book, "r2", 49.80)
+    book.settle(
+        pending(book, "r3", 0.10),
+        state="incomplete",
+        http_status=None,
+        model=None,
+        request_id=None,
+        usage=Usage(),
+        cost_usd=0,
+    )
+
+
+def test_the_month_position_sums_exact_money(cfg, state):
+    exact_spend(state)
+    position = month_position(state.db, cfg, NOW)
+    assert position.exposure == D("150")
+    assert position.room == D("40")
+
+
+def test_the_funds_boundary_is_exact(cfg, state):
+    exact_spend(state)
+    position = month_position(state.db, cfg, NOW)
+    assert decide(job_of(39.99), position, cfg, approved=False).kind == (
+        DecisionKind.WAIT_FUNDS
+    )
+    assert decide(job_of(39.98), position, cfg, approved=False) == Decision(
+        DecisionKind.ADMIT, None, D("39.99")
+    )
+
+
+def test_the_alert_threshold_is_exact(cfg, state):
+    exact_spend(state)
+    assert spend_alert(state, cfg, now=NOW, sink=LocalAlertSink(cfg, state)) == [
+        ("2026-11", AlertOutcome.RAISED)
+    ]
 
 
 # --- AC3: gate approval ------------------------------------------------------
@@ -967,7 +1018,7 @@ def test_pause_reason_tells_funds_from_runaway(cfg):
     # the budget decide() grants, round trip through SQLite REAL included
     for exposure, estimates, expected in (
         ("0", (0.502, 0.333, 0.0, 10.0), PauseReason.RUNAWAY),
-        ("189", (0.502, 0.333), PauseReason.FUNDS),  # room 1: limited to 0.99
+        ("189", (0.502, 0.4), PauseReason.FUNDS),  # room 1: limited to 0.99
     ):
         for estimate in estimates:
             granted = decide(
