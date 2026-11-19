@@ -112,8 +112,8 @@ class Queue:
         ended = job.state in {JobState.SUPERSEDED, JobState.CANCELLED}
         new_base = head.base_sha != job.base_sha
         verified = bool(job.triage) and _INCOMPLETE_REASON not in job.triage
-        if incomplete and not new_base and (verified or ended):
-            return
+        # A failed repeat read leaves verified triage usable for this base.
+        # The current head still needs its lifecycle transition.
         fields = {}
         if new_base or not verified:
             if incomplete:
@@ -148,7 +148,7 @@ class Queue:
                     stop_reason=job.stop_reason or f"superseded:{job.head_sha}",
                     **fields,
                 )
-        elif incomplete:
+        elif incomplete and fields:
             self._set_state(job, JobState.FAILED, triage.reason, **fields)
         elif ended or fields:
             self._reactivate(job, **fields)
