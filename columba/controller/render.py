@@ -68,6 +68,22 @@ PAUSE_TEXT = {
 }
 
 
+def pause_text(pause: PauseReason | str | None, runaway_factor: float | None) -> str:
+    """Why a review is paused, in the controller's words (no model text)."""
+    why = PAUSE_TEXT[PauseReason(pause)]
+    if pause == PauseReason.RUNAWAY:
+        # the config's own rule: a finite number, at least 1
+        if (
+            isinstance(runaway_factor, bool)
+            or not isinstance(runaway_factor, int | float)
+            or not math.isfinite(runaway_factor)
+            or runaway_factor < 1
+        ):
+            raise ValueError("the runaway factor must be a finite number >= 1")
+        why = why.format(factor=_short_number(runaway_factor))
+    return why
+
+
 def _short_number(value: float) -> str:
     return f"{value:.4f}".rstrip("0").rstrip(".")
 
@@ -177,17 +193,7 @@ def started_body(
                 "The code review goes on."
             )
         case Status.PAUSED:
-            why = PAUSE_TEXT[PauseReason(pause)]
-            if pause == PauseReason.RUNAWAY:
-                # the config's own rule: a finite number, at least 1
-                if (
-                    isinstance(runaway_factor, bool)
-                    or not isinstance(runaway_factor, int | float)
-                    or not math.isfinite(runaway_factor)
-                    or runaway_factor < 1
-                ):
-                    raise ValueError("the runaway factor must be a finite number >= 1")
-                why = why.format(factor=_short_number(runaway_factor))
+            why = pause_text(pause, runaway_factor)
             body = (
                 f"Columba paused its review of {short}: {why}. The work so far is kept."
             )
