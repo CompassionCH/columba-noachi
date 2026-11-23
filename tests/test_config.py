@@ -15,6 +15,7 @@ def test_repo_config_loads():
     assert cfg.repo("compassion-website").live_prs == (456,)
     assert cfg.github.roster_team == "compassion-odoo-contributors"
     assert cfg.spend.monthly_cap_usd == 200
+    assert cfg.review.effort == "high"
 
 
 def test_unknown_key_is_an_error():
@@ -42,6 +43,7 @@ def test_new_sections_have_safe_defaults():
     assert cfg.repo("site").live_prs == ()
     assert cfg.proxy.listen_host == "127.0.0.1"
     assert cfg.review.budget_usd > 0
+    assert cfg.review.effort == "high"
     assert "example.com" in cfg.guard.allowed_email_domains
 
 
@@ -56,6 +58,13 @@ def test_unknown_review_key_is_an_error():
     data = copy.deepcopy(BASE_CONFIG)
     data["review"] = {"imgae": "x"}
     with pytest.raises(config.ConfigError, match="imgae"):
+        config.parse(data)
+
+
+@pytest.mark.parametrize("effort", ["highest", None, 3, ["high"]])
+def test_invalid_review_effort_is_a_config_error(effort):
+    data = {**BASE_CONFIG, "review": {"effort": effort}}
+    with pytest.raises(config.ConfigError, match=r"review\.effort"):
         config.parse(data)
 
 
