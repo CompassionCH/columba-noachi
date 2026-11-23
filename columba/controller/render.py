@@ -9,6 +9,7 @@ from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
+from itertools import chain
 from typing import Any
 
 from columba.controller.diff import Diff
@@ -294,6 +295,36 @@ def _coverage_row(area: dict[str, Any]) -> str:
     return f"| {_fit(area['area'], 120, table_text)} | {area['status']} | {contents} |"
 
 
+def _human_review(findings: dict[str, Any], no_verdict: Reason | None) -> list[str]:
+    heading = "**Human review needed before merge:**"
+    reasons = findings.get("human_needed", [])
+    questions = findings.get("questions", [])
+    total = len(reasons) + len(questions)
+    extra = f"Columba could not reach a verdict: {no_verdict}" if no_verdict else ""
+    rows = chain(
+        (_fit(item["reason"], 500) for item in reasons),
+        (
+            f"{_location(item, 120)}: {_fit(item['question'], 500)}"
+            for item in questions
+        ),
+    )
+    lines = []
+    remaining = 2400 - _wire_size(extra)
+    for index, reason in enumerate(rows):
+        remaining -= _wire_size(reason)
+        if remaining < 0:
+            lines.append(f"{total - index} more reasons omitted.")
+            break
+        lines.append(reason)
+    if extra:
+        lines.append(extra)
+    if not lines:
+        return []
+    if len(lines) == 1:
+        return [f"{heading} {lines[0]}", ""]
+    return [heading, *(f"- {reason}" for reason in lines), ""]
+
+
 def _optional(
     title: str,
     items: list[dict[str, Any]],
@@ -395,20 +426,17 @@ def render_review(
     inline: bool = True,
 ) -> dict[str, Any]:
     sha = findings["head_sha"]
-    label = verdict_title(verdict(findings, blockers), verdict_reason(blockers))
+    result = verdict(findings, blockers)
+    reason = verdict_reason(blockers) if result is None else None
+    label = verdict_title(result, reason)
     summary = _fit(findings["summary"], 3000, lambda value: sanitize(value, block=True))
-    common = [f"**Columba review of `{sha[:7]}`: {label}**", "", summary]
+    common = [
+        f"**Columba review of `{sha[:7]}`: {label}**",
+        "",
+        *_human_review(findings, reason),
+        summary,
+    ]
     optional = [
-        *_optional(
-            "Human needed",
-            findings.get("human_needed", []),
-            lambda item: "- " + _fit(item["reason"], 500),
-        ),
-        *_optional(
-            "Questions",
-            findings.get("questions", []),
-            lambda item: f"- {_location(item, 120)}: {_fit(item['question'], 500)}",
-        ),
         *_optional(
             "Coverage",
             findings["coverage"],
@@ -419,8 +447,6 @@ def render_review(
         "### E2E",
         "Not part of this review yet.",
         "",
-        "Columba is an AI reviewer. "
-        "Its findings are advice; a human approves the merge.",
         review_marker(sha),
     ]
 

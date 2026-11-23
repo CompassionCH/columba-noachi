@@ -64,6 +64,60 @@ def test_neutral_headline_gives_a_fixed_reason():
     )
 
 
+@pytest.mark.parametrize(
+    ("extra", "blockers", "human_needed"),
+    [
+        ({}, (), ""),
+        (
+            {"human_needed": [{"reason": "Confirm the routing policy."}]},
+            (),
+            "**Human review needed before merge:** Confirm the routing policy.\n\n",
+        ),
+        (
+            {
+                "human_needed": [
+                    {"reason": "Confirm the routing policy."},
+                    {"reason": "Review the public flow."},
+                ],
+                "questions": [
+                    {"path": "checkout.py", "line": 42, "question": "Who owns it?"},
+                ],
+            },
+            ("missing",),
+            "**Human review needed before merge:**\n"
+            "- Confirm the routing policy.\n"
+            "- Review the public flow.\n"
+            "- `checkout.py:42`: Who owns it?\n"
+            "- Columba could not reach a verdict: required checks incomplete\n\n",
+        ),
+        (
+            {
+                "questions": [
+                    {"path": "checkout.py", "line": 42, "question": "Who owns it?"}
+                ]
+            },
+            (),
+            "**Human review needed before merge:** `checkout.py:42`: Who owns it?\n\n",
+        ),
+        (
+            {"status": "partial"},
+            (),
+            "**Human review needed before merge:** "
+            "Columba could not reach a verdict: coverage incomplete\n\n",
+        ),
+    ],
+)
+def test_human_review_reasons_go_between_the_verdict_and_summary(
+    extra, blockers, human_needed
+):
+    review = render_review(result(**extra), Diff({}, ""), blockers=blockers)
+    _, body = review["body"].split("\n\n", 1)
+    assert body.startswith(human_needed + "Summary")
+    assert body.count("Human review needed before merge:") == bool(human_needed)
+    assert "### Questions" not in body
+    assert "a human approves the merge" not in body
+
+
 def test_final_markdown_uses_controller_structure_and_only_the_real_marker():
     path = "render```name.py"
     data = result(
