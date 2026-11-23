@@ -2108,3 +2108,122 @@ def test_non_finite_numbers_make_an_answer_incomplete(constant):
     parts = stream()
     assert sse_outcome(parts).complete is True
     assert sse_outcome([*parts[:-1], event, parts[-1]]).complete is False
+
+
+# --- story 1.6: the proxy served on a thread of `columba run` ------------------
+
+
+def _threaded_cfg(tmp_path, upstream_url):
+    from dataclasses import replace
+
+    cfg = make_cfg(tmp_path, upstream_url)
+    return replace(cfg, proxy=replace(cfg.proxy, listen_port=0))
+
+
+def _rows(cfg) -> list[dict]:
+    state = State(cfg.db_path)
+    try:
+        return [dict(r) for r in state.db.execute("SELECT * FROM calls ORDER BY id")]
+    finally:
+        state.db.close()
+
+
+def _token(cfg, review="r1") -> str:
+    state = State(cfg.db_path)
+    try:
+        return TokenStore(state).issue(review, budget_usd=2.0, ttl_seconds=3600)
+    finally:
+        state.db.close()
+
+
+async def _post_threaded(session, port, token, body=None):
+    return await session.post(
+        f"http://127.0.0.1:{port}/v1/messages?beta=true",
+        data=json.dumps(body or msg()).encode(),
+        headers={
+            "content-type": "application/json",
+            "anthropic-version": "2023-06-01",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+
+
+async def test_threaded_proxy_serves_on_an_ephemeral_port_and_stops(tmp_path, upstream):
+    cfg = _threaded_cfg(tmp_path, upstream.url)
+    served = proxy.ProxyThread(cfg)
+    await asyncio.to_thread(served.start)
+    try:
+        assert served.port > 0 and served.thread.daemon
+        async with aiohttp.ClientSession() as session:
+            resp = await _post_threaded(session, served.port, _token(cfg))
+            assert resp.status == 200
+            await resp.read()
+    finally:
+        await asyncio.to_thread(served.stop)
+    assert not served.thread.is_alive()
+    with socket.socket() as probe:
+        assert probe.connect_ex(("127.0.0.1", served.port)) != 0
+    again = proxy.ProxyThread(cfg)  # the database lock was released
+    await asyncio.to_thread(again.start)
+    await asyncio.to_thread(again.stop)
+
+
+def test_threaded_proxy_refuses_a_held_lock_and_writes_nothing(tmp_path):
+    cfg = _threaded_cfg(tmp_path, "https://api.anthropic.com")
+    first = proxy.ProxyThread(cfg)
+    first.start()
+    try:
+        state = State(cfg.db_path)
+        with state.db:
+            state.db.execute(
+                "INSERT INTO calls (review_id, endpoint, state, started_at,"
+                " reserved_usd) VALUES ('r', '/v1/messages', 'pending', 'x', 1)"
+            )
+        state.db.close()
+        second = proxy.ProxyThread(cfg)
+        with pytest.raises(proxy.ProxyLockError):
+            second.start()
+        assert not second.thread.is_alive()
+        assert [r["state"] for r in _rows(cfg)] == ["pending"]  # not recovered
+    finally:
+        first.stop()
+
+
+async def test_threaded_proxy_cancels_upstream_when_the_client_leaves(
+    tmp_path, upstream
+):
+    cancelled = asyncio.Event()
+
+    async def hang(request, body):
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        await resp.write(stream()[0])
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return resp
+
+    upstream.respond = hang
+    cfg = _threaded_cfg(tmp_path, upstream.url)
+    served = proxy.ProxyThread(cfg)
+    await asyncio.to_thread(served.start)
+    try:
+        async with aiohttp.ClientSession() as session:
+            resp = await _post_threaded(
+                session, served.port, _token(cfg), msg(stream=True)
+            )
+            await resp.content.readuntil(b"\n\n")
+            resp.close()
+            await asyncio.wait_for(cancelled.wait(), 5)
+            await until(lambda: _rows(cfg)[0]["state"] != "pending")
+            (row,) = _rows(cfg)
+            assert row["state"] == "incomplete"
+            assert row["input_tokens"] == 100
+            upstream.respond = default_respond
+            other = await _post_threaded(session, served.port, _token(cfg, "r2"))
+            assert other.status == 200
+            await other.read()
+    finally:
+        await asyncio.to_thread(served.stop)

@@ -26,9 +26,11 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 import zlib
 from collections.abc import Awaitable, Iterator, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
 from pathlib import Path
@@ -1248,6 +1250,81 @@ def create_app(
     app.on_cleanup.append(proxy.on_cleanup)
     app.router.add_route("*", "/{tail:.*}", proxy.handle)
     return app
+
+
+class ProxyThread:
+    """The proxy served on a background thread with its own asyncio loop
+    (story 1.6: `columba run` is one process). The same app and server
+    settings as serve(), no signal handling on that thread, and the proxy's
+    State opened there (SQLite runs on the event loop thread). A daemon
+    thread: the proxy stops when the process stops."""
+
+    def __init__(self, cfg: Config, **app_kwargs: Any) -> None:
+        self.cfg = cfg
+        self.port = 0
+        self._app_kwargs = app_kwargs
+        self._ready = threading.Event()
+        self._error: BaseException | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stopping: asyncio.Event | None = None
+        self.thread = threading.Thread(
+            target=self._main, name="columba-proxy", daemon=True
+        )
+
+    def start(self, timeout: float = 60.0) -> None:
+        """Serve, or raise what kept the proxy from starting
+        (ProxyLockError, SecretFileError, ValueError, OSError)."""
+        self.thread.start()
+        if not self._ready.wait(timeout):
+            raise RuntimeError("the metering proxy did not start in time")
+        if self._error is not None:
+            self.thread.join()
+            raise self._error
+
+    def stop(self) -> None:
+        loop, stopping = self._loop, self._stopping
+        if loop is not None and stopping is not None and self.thread.is_alive():
+            with suppress(RuntimeError):  # the loop already closed
+                loop.call_soon_threadsafe(stopping.set)
+        if self.thread.is_alive():
+            self.thread.join()
+
+    def _main(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(self._serve())
+        except BaseException as e:  # never leave start() waiting
+            if not self._ready.is_set():
+                self._error = e
+                self._ready.set()
+            else:
+                log.error("metering proxy stopped: %s", type(e).__name__)
+        finally:
+            loop.close()
+
+    async def _serve(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._stopping = asyncio.Event()
+        state = State(self.cfg.db_path)
+        try:
+            app = create_app(self.cfg, state, **self._app_kwargs)
+            runner = web.AppRunner(
+                app, handle_signals=False, handler_cancellation=True, **SERVER_KWARGS
+            )
+            await runner.setup()  # the app's startup: lock, recovery, latches
+            try:
+                host = self.cfg.proxy.listen_host
+                site = web.TCPSite(runner, host, self.cfg.proxy.listen_port)
+                await site.start()
+                self.port = runner.addresses[0][1]
+                log.info("metering proxy on http://%s:%d", host, self.port)
+                self._ready.set()
+                await self._stopping.wait()
+            finally:
+                await runner.cleanup()
+        finally:
+            state.db.close()
 
 
 def serve(cfg: Config) -> None:
