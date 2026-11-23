@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "head_sha": "eadbdb14338e59ac28be2391a17cb87e701cfbcd",
+  "summary": "The change lets a public website form set the responsible user of a new crm.claim through an assign_to request parameter. The parameter comes from an anonymous visitor and is applied without validation, so any visitor can assign requests to any user id, and a non-numeric value raises an error. The title marks this as a test PR that must not be merged.",
+  "findings": [
+    {
+      "level": "must_fix",
+      "title": "Anonymous visitors can choose the responsible user of a request",
+      "path": "website_crm_request/models/crm_claim.py",
+      "start_line": 14,
+      "line": 17,
+      "what": "values['user_id'] is overwritten with int(request.params['assign_to']), a value controlled by the public form submitter. No check that the id exists, is an internal user, belongs to a team, or is allowed to be assigned. The existing default right above (user_id False so OdooBot does not become responsible) is overridden.",
+      "why": "Public input is trusted. Anyone can post assign_to with any res.users id (including admin or an inactive/portal/another-company user), spam a specific person with notifications and claims, or bypass the intended routing. The form runs as OdooBot with elevated rights, so the write is not restricted by access rules. In multi-company setups the user may not belong to the claim's company. This affects both instances (Switzerland-Poland and Nordic) if the module is installed there; which is unknown.",
+      "fix": "Do not accept a raw id from the request. Configure the assignee server side (a field on the form snippet stored as a trusted setting, a website/company setting, or an assignment rule), or accept a signed/whitelisted token or xml id mapped to an allowed set of users. If kept, validate with self.env['res.users'].sudo().browse(id).exists() and share=False, active, and company membership, and ignore invalid values.",
+      "area": "website_crm_request"
+    },
+    {
+      "level": "should_fix",
+      "title": "Non-numeric assign_to raises ValueError",
+      "path": "website_crm_request/models/crm_claim.py",
+      "line": 16,
+      "what": "int(assign_to) is called on unvalidated text.",
+      "why": "A value such as 'abc' raises ValueError and the public form returns a server error, losing the submitted request.",
+      "fix": "Parse defensively (try/except ValueError, or str.isdigit()) and ignore invalid values, ideally as part of the whitelist check.",
+      "area": "website_crm_request"
+    },
+    {
+      "level": "suggestion",
+      "title": "No test for the new behaviour",
+      "path": "website_crm_request/models/crm_claim.py",
+      "line": 17,
+      "what": "No test covers assign_to being valid, missing, invalid or unauthorized.",
+      "why": "The assignment path is security-relevant and easily regressed.",
+      "fix": "Add a TransactionCase/HttpCase test for the form filter covering allowed, disallowed and malformed values.",
+      "area": "website_crm_request"
+    }
+  ],
+  "coverage": [
+    {
+      "area": "website_crm_request",
+      "files": [
+        "website_crm_request/models/crm_claim.py"
+      ],
+      "status": "reviewed",
+      "note": "Linters not run; four-line change reviewed by reading. Callers of website_form_input_filter and form templates were not traced beyond the module."
+    }
+  ],
+  "human_needed": [
+    {
+      "reason": "The change alters how public website requests are routed and assigned, a business rule for a public flow. A maintainer should confirm the intended assignment policy. The PR title also says do not merge."
+    }
+  ],
+  "questions": [
+    {
+      "path": "website_crm_request/models/crm_claim.py",
+      "line": 17,
+      "question": "Which users may legitimately be pre-assigned from a public form, and who is meant to set assign_to (a fixed form configuration or the visitor)?"
+    }
+  ]
+}

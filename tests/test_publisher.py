@@ -550,14 +550,18 @@ def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
             "start_line": 42,
             "start_side": "RIGHT",
             "body": (
-                "**Must fix: Unvalidated amount**\n\nWhat: What happened\n"
-                "Why: Why it matters\nHow to fix: Validate the amount"
+                "**Must fix: Unvalidated amount**\n\nWhat happened "
+                "Why it matters\n\n**Fix:** Validate the amount"
             ),
         }
     ]
-    assert "see the inline comment" in attempts[0]["body"]
+    assert (
+        "- **Must fix** · Unvalidated amount (`checkout.py:42-43`)"
+        in attempts[0]["body"]
+    )
+    assert "What happened" not in attempts[0]["body"]
     assert not attempts[1].get("comments")
-    assert "How to fix: Validate the amount" in attempts[1]["body"]
+    assert "**Fix:** Validate the amount" in attempts[1]["body"]
     assert pub.review_url(head) == URL
 
 
