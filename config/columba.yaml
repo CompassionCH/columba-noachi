@@ -40,7 +40,11 @@ spend:
   gate_ratio: 0.20 # a review estimated above this waits for /columba go (FR34)
   runaway_factor: 3 # FR35: a review's token budget is this times its estimate
   # Estimate = base + per changed line (FR15); recalibrated after the replay.
-  estimate_base_usd: 0.50
+  # The base covers the proxy's per-call worst case (request bytes at the
+  # 1-hour cache-write price plus 32k output tokens): with 0.50 a Sonnet
+  # review's 3x budget latched after its first call (E1 acceptance,
+  # 2026-11-23).
+  estimate_base_usd: 1.50
   estimate_per_line_usd: 0.002
 
 # Identifier guard (ADR 0006): an e-mail, phone or IBAN not in the PR's diff
