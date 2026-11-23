@@ -785,19 +785,19 @@ class _Worker:
             version = None
 
         rows = self.state.db.execute(
-            "SELECT model, state, cost_usd FROM calls WHERE review_id = ? ORDER BY id",
+            "SELECT model, state, cost_usd, reserved_usd FROM calls"
+            " WHERE review_id = ? ORDER BY id",
             (self.review_id,),
         )
         total = Decimal(0)
-        incomplete = False
+        unsettled = False
         models = {}
-        for model, status, cost in rows:
+        for model, status, cost, reserved in rows:
             if model and model != self.cfg.review.background_model:
                 models[model] = None
-            if status in ("settled", "incomplete"):
-                # The ledger already retains the reservation in an incomplete row.
-                total += usd(cost)
-                incomplete |= status == "incomplete"
+            # Incomplete rows already retain the reservation in cost_usd.
+            total += usd(reserved if status == "pending" else cost)
+            unsettled |= status != "settled"
         # The ledger can contain request-side model IDs. Only publish IDs safe
         # to display and use the usual guard on them before formatting.
         labels = [
@@ -806,7 +806,7 @@ class _Worker:
             if _MODEL_ID.fullmatch(model)
             and not scan({"model": model}, diff_text="", secrets=result.secrets)
         ]
-        if incomplete:
+        if unsettled:
             cost = f"at most {total.quantize(_CENT, rounding=ROUND_CEILING)} $"
         elif 0 < total < _CENT:
             cost = "under 0.01 $"
