@@ -360,12 +360,70 @@ def cmd_review_local(
     Posts nothing on GitHub. Refused, unreadable or unproven: exit 2 and no
     review credential issued. Otherwise 0 ok, 3 invalid findings, 4 error.
     """
-    from columba.controller import launcher
-    from columba.controller.eligibility import PullHead, push_proof, refusal
+    from columba.controller import money
+    from columba.controller.queue import Scheduler
 
-    repo = cfg.repos[0]
     app = app or GitHubApp.from_config(cfg, new_http_client())
     reader = app.client(Role.READER)
+    run: dict = {}
+
+    # Every paid entry point is bounded (story 1.5): the head joins the queue
+    # (the same supersession), and the scheduler claims it by its own rules
+    # (gate, approval, room, slot, stop) and runs it here, in the foreground.
+    scheduler = Scheduler(
+        cfg.db_path,
+        cfg,
+        approval=lambda queued: money.approval_is_current(reader, cfg, queued),
+        month_position=money.month_position,
+        decide=money.decide,
+        start=lambda claim, should_stop: run["start"](claim, should_stop),
+    )
+    try:
+        try:
+            # the lease first, before anything writes (story 1.6)
+            scheduler.acquire()
+        except BlockingIOError:
+            print("Not reviewed: the scheduler is in use (the controller runs)")
+            return 2
+        return _review_local(
+            cfg,
+            number,
+            model,
+            app=app,
+            reader=reader,
+            scheduler=scheduler,
+            run=run,
+            tokens=tokens,
+            launch_fn=launch_fn,
+            context7_key=context7_key,
+        )
+    finally:
+        scheduler.close()
+
+
+def _review_local(
+    cfg: Config,
+    number: int,
+    model: str | None,
+    *,
+    app,
+    reader,
+    scheduler,
+    run: dict,
+    tokens,
+    launch_fn,
+    context7_key: str | None,
+) -> int:
+    from decimal import Decimal
+
+    from columba.controller import launcher
+    from columba.controller.eligibility import PullHead, recheck, refusal
+    from columba.controller.jobs import JobState, load_job
+    from columba.controller.ledger import TokenStore
+    from columba.controller.queue import ClaimTokens, Queue
+    from columba.controller.triage import TriageIncomplete, fetch_triage
+
+    repo = cfg.repos[0]
     path = f"/repos/{cfg.github.org}/{repo.name}/pulls/{number}"
 
     def not_reviewed(reason: str) -> int:
@@ -381,31 +439,28 @@ def cmd_review_local(
         print(f"Cannot read the PR: {e}")
         return 1
 
-    def ineligible(pull: PullHead) -> str | None:
-        if pull.state != "open":
-            return pull.state
-        return refusal(pull, repo, roster, cfg.github.bot_allowlist)
-
-    reason = ineligible(head)
+    if head.state != "open":
+        return not_reviewed(head.state)
+    reason = refusal(head, repo, roster, cfg.github.bot_allowlist)
     if reason:
         return not_reviewed(reason)
 
     # Right before launch, read the PR again and judge that copy only: the
     # same head, still eligible, and its branch's code may run (FR3). E1 has
     # no review path that cannot execute PR code, so a failed proof stops.
-    try:
-        head_sha, head = head.head_sha, PullHead.from_api(repo.name, reader.get(path))
-    except GitHubError as e:
-        print(f"Cannot read the PR: {e}")
-        return 1
-    if head.head_sha != head_sha:
-        return not_reviewed("the PR head moved; run it again")
-    reason = ineligible(head)
-    if reason:
-        return not_reviewed(reason)
-    proof = push_proof(reader, head, roster)
-    if not proof.ok:
-        return not_reviewed(f"no push proof: {proof.reason}")
+    fresh = recheck(reader, cfg, repo, number, head_sha=head.head_sha, roster=roster)
+    match fresh.kind:
+        case "unreadable":
+            print(f"Cannot read the PR: {fresh.problem}")
+            return 1
+        case "moved":
+            return not_reviewed("the PR head moved; run it again")
+        case "no_proof":
+            return not_reviewed(f"no push proof: {fresh.problem}")
+        case "closed" | "refused":
+            return not_reviewed(fresh.problem or fresh.kind)
+    assert fresh.head is not None
+    head = fresh.head
 
     state = State(cfg.db_path)
     if context7_key is None:
@@ -420,17 +475,6 @@ def cmd_review_local(
         label = launcher.progress_label(step)
         if label:
             print(f"  ... {label}")
-
-    # Every paid entry point is bounded (story 1.5): the head joins the queue
-    # (the same supersession), and the scheduler claims it by its own rules
-    # (gate, approval, room, slot, stop) and runs it here, in the foreground.
-    from decimal import Decimal
-
-    from columba.controller import money
-    from columba.controller.jobs import JobState, load_job
-    from columba.controller.ledger import TokenStore
-    from columba.controller.queue import ClaimTokens, Queue, Scheduler
-    from columba.controller.triage import TriageIncomplete, fetch_triage
 
     try:
         found: object = fetch_triage(reader, cfg, head)
@@ -461,29 +505,19 @@ def cmd_review_local(
         finally:
             worker.db.close()
 
-    scheduler = Scheduler(
-        cfg.db_path,
-        cfg,
-        approval=lambda queued: money.approval_is_current(reader, cfg, queued),
-        month_position=money.month_position,
-        decide=money.decide,
-        start=start,
-    )
+    run["start"] = start
     try:
-        try:
-            # holding the scheduler's lease: any running claim has no live
-            # owner, so it is recovered first, as the controller would
-            scheduler.recover()
-            ran = scheduler.run_one(job.id)
-        except BlockingIOError:
-            return not_reviewed("the scheduler is in use (the controller runs)")
-        except launcher.PRMoved as e:
-            return not_reviewed(str(e))
-        except launcher.LaunchError as e:
-            print(f"Cannot launch: {e}")
-            return 1
-    finally:
-        scheduler.close()
+        # holding the scheduler's lease: any running claim has no live
+        # owner, so it is recovered first, as the controller would
+        scheduler.recover()
+        ran = scheduler.run_one(job.id)
+    except BlockingIOError:
+        return not_reviewed("the scheduler is in use (the controller runs)")
+    except launcher.PRMoved as e:
+        return not_reviewed(str(e))
+    except launcher.LaunchError as e:
+        print(f"Cannot launch: {e}")
+        return 1
     if ran.claim is None:
         if ran.state in (JobState.DONE, JobState.FAILED):
             return not_reviewed(f"this head is already {ran.state}")
