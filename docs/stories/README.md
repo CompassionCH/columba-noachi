@@ -12,8 +12,8 @@ rest of E1 into buildable pieces.
 | [1.4a Metering proxy](1.4a-metering-proxy.md) | Done (809c00b) | 1.1 |
 | [1.4b Review image and runner](1.4b-review-image-runner.md) | Done (804143c) | 1.1, 1.2, 1.4a |
 | [1.4c Triage and queue](1.4c-triage-queue.md) | Done (c606c62) | 1.4b |
-| [1.5 Money rules](1.5-money-rules.md): admission, 75% alert, 20% gate, runaway guard | Done (this merge) | 1.4a, 1.4c |
-| 1.6 Controller loop and E1 acceptance on a test PR | After wave 2 | all |
+| [1.5 Money rules](1.5-money-rules.md): admission, 75% alert, 20% gate, runaway guard | Done (b24a98c) | 1.4a, 1.4c |
+| [1.6 Controller loop](1.6-controller-loop.md) and E1 acceptance on compassion-website#456 | Ready | all |
 
 ```
 1.1 ─ 1.2 ─┬─ 1.3 ──────────────┐

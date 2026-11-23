@@ -286,7 +286,8 @@ No infrastructure details in this repo (see AGENTS.md)._
 ## Epic list
 
 Build order. Nothing is live on real PRs before E6 (r4 Q1): until then
-Columba runs in dry-run mode on real PRs and live only on Noé's test PRs. A
+Columba reviews only Noé's listed test PRs, live (Decisions Log
+2026-11-23; real PRs are no longer dry-run reviewed). A
 real browser result arrives in E2, before the code review is complete.
 If time runs short, cut first: the draft tour tests (FR28), then the
 per-instance module inventory (FR21; reviews still flag shared-module impact
@@ -357,6 +358,12 @@ from the code) (spec r3 Q1).
 
 ## Decisions Log
 
+- 2026-11-23 — (Build) **Until go-live (E6) only the listed test PRs are
+  reviewed.** The controller loop enqueues only heads of PRs in a repo's
+  `live_prs`; real PRs get no dry-run review, so no money is spent on them
+  before E6 (Noé). This replaces "dry-run mode on real PRs" in the Epic
+  list. E6 lifts it together with the write restriction; the 3-PR replay
+  (6.1) is its own path.
 - 2026-11-19 — (Build) **FR32 reserves a review's whole budget, not only its
   estimate.** A review's proxy token may spend up to `runaway_factor` × its
   estimate (FR35), so admission reserves that whole budget, capped by the
