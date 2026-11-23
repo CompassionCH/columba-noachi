@@ -1092,6 +1092,21 @@ async def test_json_answer_is_relayed_unchanged_and_priced_by_its_model(env):
     assert row["cost_usd"] == pytest.approx((1000 * 1 + 100 * 5) / 1e6)
 
 
+async def test_success_without_a_provider_model_leaves_the_ledger_model_empty(env):
+    answer = json_message(input_tokens=1000, output_tokens=100)
+    del answer["model"]
+
+    async def respond(request, body):
+        return web.json_response(answer)
+
+    env.upstream.respond = respond
+    response = await env.post(env.token(), msg(model="claude-opus-5-5"))
+    assert await response.json() == answer
+    (row,) = env.rows()
+    assert row["state"] == "settled"
+    assert row["model"] is None
+
+
 @pytest.mark.parametrize("status", [400, 401, 403, 413, 429, 500, 529])
 async def test_upstream_errors_are_relayed_unchanged_and_cost_nothing(env, status):
     error = b'{"type":"error","error":{"type":"api_error","message":"No"}}'
@@ -1113,6 +1128,7 @@ async def test_upstream_errors_are_relayed_unchanged_and_cost_nothing(env, statu
     # an error answer processed no tokens: settled at 0, reservation released
     assert (row["state"], row["http_status"]) == ("settled", status)
     assert (row["cost_usd"], row["request_id"]) == (0, "req_e")
+    assert row["model"] is None
     assert row["reserved_usd"] > 0
 
 
@@ -1126,6 +1142,7 @@ async def test_count_tokens_is_settled_free(env):
     assert await resp.json() == {"input_tokens": 42}
     (row,) = env.rows()
     assert (row["state"], row["cost_usd"], row["reserved_usd"]) == ("settled", 0, 0)
+    assert row["model"] is None
 
 
 # --- AC6: rows that survive a crash ------------------------------------------

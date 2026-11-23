@@ -793,13 +793,16 @@ class _Worker:
         unsettled = False
         models = {}
         for model, status, cost, reserved in rows:
-            if model and model != self.cfg.review.background_model:
+            if (
+                status == "settled"
+                and model
+                and model != self.cfg.review.background_model
+            ):
                 models[model] = None
             # Incomplete rows already retain the reservation in cost_usd.
             total += usd(reserved if status == "pending" else cost)
             unsettled |= status != "settled"
-        # The ledger can contain request-side model IDs. Only publish IDs safe
-        # to display and use the usual guard on them before formatting.
+        # Apply the publication guard to the provider's labels before formatting.
         labels = [
             model
             for model in models

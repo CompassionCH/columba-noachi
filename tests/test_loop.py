@@ -1046,14 +1046,14 @@ def test_published_review_credits_its_metered_calls_and_recorded_run(
             rows = [("another-review", "other", "settled", 10)]
             rows.extend((launch["review_id"], *call) for call in calls)
             for review_id, model, status, amount in rows:
-                call = ledger.start_call(review_id, "/v1/messages", model=model)
+                call = ledger.start_call(review_id, "/v1/messages")
                 if status == "incomplete":
                     ledger.reserve(call, amount)
                 ledger.settle(
                     call,
                     state=status,
                     http_status=200,
-                    model=None,
+                    model=model,
                     request_id=None,
                     usage=Usage(),
                     cost_usd=amount if status == "settled" else 0,
@@ -1074,6 +1074,43 @@ def test_published_review_credits_its_metered_calls_and_recorded_run(
     ]
 
 
+@pytest.mark.parametrize("confirmed", [True, False], ids=["confirmed", "fallback"])
+def test_done_by_credits_only_models_confirmed_by_a_settled_response(h, confirmed):
+    h.world.add(1)
+
+    def record_calls(launch):
+        state = State(h.cfg.db_path)
+        with closing(state.db):
+            ledger = Ledger(state)
+            calls = [
+                ("opus", None, 400, "settled", 0),
+                ("unconfirmed-model", None, 200, "settled", 0),
+                ("opus", "claude-opus-5-5", 200, "incomplete", 0.01),
+            ]
+            if confirmed:
+                calls.insert(0, ("sonnet", "claude-sonnet-5-5", 200, "settled", 0.08))
+            for requested, provider_model, http_status, call_state, cost in calls:
+                call = ledger.start_call(
+                    launch["review_id"], "/v1/messages", model=requested
+                )
+                ledger.settle(
+                    call,
+                    state=call_state,
+                    http_status=http_status,
+                    model=provider_model,
+                    request_id=None,
+                    usage=Usage(),
+                    cost_usd=cost,
+                )
+
+    h.launches.during = record_calls
+    assert h.controller().run(once=True) == 0
+
+    (review,) = h.world.reviews[1]
+    expected = "Claude Sonnet 5.5" if confirmed else "sonnet"
+    assert review["body"].splitlines()[-2].startswith(f"Done by: {expected} · ")
+
+
 def test_done_by_includes_a_reservation_still_pending_at_publication(h):
     h.world.add(1)
     pending = []
@@ -1082,14 +1119,18 @@ def test_done_by_includes_a_reservation_still_pending_at_publication(h):
         state = State(h.cfg.db_path)
         with closing(state.db):
             ledger = Ledger(state)
-            call = ledger.start_call(launch["review_id"], "/v1/messages")
+            call = ledger.start_call(
+                launch["review_id"], "/v1/messages", model="unconfirmed-model"
+            )
             ledger.reserve(call, 0.12)
             pending.append(call)
 
     h.launches.during = reserve_call
     assert h.controller().run(once=True) == 0
     (review,) = h.world.reviews[1]
-    assert review["body"].splitlines()[-2].endswith(" · at most 0.12 $")
+    assert review["body"].splitlines()[-2] == (
+        "Done by: sonnet · high effort · Claude Code · at most 0.12 $"
+    )
 
     state = State(h.cfg.db_path)
     with closing(state.db):
