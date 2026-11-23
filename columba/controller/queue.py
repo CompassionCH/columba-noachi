@@ -15,12 +15,13 @@ from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from threading import Lock, Thread, current_thread
-from typing import Protocol, Self, TextIO
+from typing import Any, Protocol, Self, TextIO
 
 from columba.config import Config
 from columba.controller import launcher
 from columba.controller.eligibility import PullHead
 from columba.controller.jobs import (
+    OPEN_STATES,
     UNFINISHED_STATES,
     Job,
     JobState,
@@ -98,6 +99,14 @@ class Queue:
                         now if incomplete else None,
                     ),
                 ).lastrowid
+                _log_transition(
+                    job_id,
+                    head.repo,
+                    head.number,
+                    head.head_sha,
+                    JobState.FAILED if incomplete else JobState.QUEUED,
+                    triage.reason if incomplete else None,
+                )
             else:
                 job = Job.from_row(row)
                 job_id = job.id
@@ -198,6 +207,35 @@ class Queue:
                 if job.pr not in open_prs:
                     self._stop(job, JobState.CANCELLED, "PR closed")
 
+    def cancel_pr(self, repo: str, pr: int, reason: str) -> None:
+        """End the PR's unfinished jobs: closed, refused or not listed. A
+        running one is asked to stop; its worker applies the stop."""
+        with _write(self.state):
+            for job in self._unfinished(repo, pr):
+                if job.stop_reason != f"{JobState.CANCELLED}:{reason}":
+                    self._stop(job, JobState.CANCELLED, reason)
+
+    def supersede_pr(self, repo: str, pr: int, head_sha: str) -> None:
+        """FR11 without an enqueue: the PR's current head replaces the
+        unfinished work on its older heads, even when no job is made for it."""
+        with _write(self.state):
+            for job in self._unfinished(repo, pr):
+                if job.head_sha != head_sha and job.stop_reason != (
+                    f"{JobState.SUPERSEDED}:{head_sha}"
+                ):
+                    self._stop(job, JobState.SUPERSEDED, head_sha)
+
+    def mark_published(self, job_id: int, reason: str = "published") -> bool:
+        """Publication reconciliation: the App's review (or a held result)
+        exists for this ended or paused job's head, so the job is done. A
+        live claim is left to its worker."""
+        with _write(self.state):
+            job = load_job(self.state, job_id)
+            if job is None or job.state in (JobState.DONE, *OPEN_STATES):
+                return False
+            self._set_state(job, JobState.DONE, reason)
+            return True
+
     def stop_requested(self, job_id: int) -> str | None:
         row = self.state.db.execute(
             "SELECT stop_reason FROM jobs WHERE id = ?", (job_id,)
@@ -221,6 +259,14 @@ class Queue:
             self.state.db.execute(
                 "UPDATE jobs SET stop_reason = ?, superseded_by = NULL WHERE id = ?",
                 (f"{state}:{detail}", job.id),
+            )
+            log.info(
+                "job %d %s#%d %s: stop requested (%s)",
+                job.id,
+                job.repo,
+                job.pr,
+                job.head_sha[:7],
+                state,
             )
         elif state == JobState.SUPERSEDED:
             self._set_state(job, state, "newer head", superseded_by=detail)
@@ -323,6 +369,17 @@ class Queue:
         self.state.db.execute(
             f"UPDATE jobs SET {assignments} WHERE id = ?", (*fields.values(), job.id)
         )
+        if (state, reason) != (job.state, job.reason):
+            _log_transition(job.id, job.repo, job.pr, job.head_sha, state, reason)
+
+
+def _log_transition(
+    job_id: int, repo: str, pr: int, sha: str, state: JobState, reason: str | None
+) -> None:
+    """One line per transition. Reasons are controller-written: never a
+    secret, never model text."""
+    suffix = f" ({reason})" if reason else ""
+    log.info("job %d %s#%d %s -> %s%s", job_id, repo, pr, sha[:7], state, suffix)
 
 
 class ClaimLost(launcher.LaunchError):
@@ -396,6 +453,18 @@ NO_SLOT = "no free review slot"
 
 
 @dataclass(frozen=True)
+class Ending:
+    """How the controller's worker ended a claim (story 1.6), instead of a
+    bare RunResult. `result` is the launcher's result; None when nothing was
+    launched (no credential issued), which frees the slot at once."""
+
+    state: JobState
+    reason: str | None = None
+    result: launcher.RunResult | None = None
+    superseded_by: str | None = None
+
+
+@dataclass(frozen=True)
 class RunNow:
     """What Scheduler.run_one did: the claim it ran and its result, or the
     job's state and why it was not claimed."""
@@ -415,7 +484,10 @@ class Scheduler:
         approval: Callable[[Job], bool],
         month_position: Callable[[sqlite3.Connection, Config, datetime], Position],
         decide: Decide,
-        start: Callable[[Job, Callable[[], str | None]], launcher.RunResult],
+        start: Callable[[Job, Callable[[], str | None]], launcher.RunResult | Ending],
+        claimable: Callable[[Job], bool] | None = None,
+        shutting_down: Callable[[], bool] | None = None,
+        record_approval: Callable[[State, Any], object] | None = None,
     ):
         self.state_path = state_path
         self.cfg = cfg
@@ -423,6 +495,13 @@ class Scheduler:
         self.month_position = month_position
         self.decide = decide
         self.start = start
+        # which jobs tick() may claim at all (story 1.6: listed PRs only)
+        self.claimable = claimable or (lambda job: True)
+        # D7: once true, nothing new is claimed or dispatched
+        self.shutting_down = shutting_down or (lambda: False)
+        # the audit row of a gate approval a claim relied on (FR34), written
+        # in the claim's own transaction
+        self.record_approval = record_approval
         self._guard = Lock()
         self._lock_file: TextIO | None = None
         self._closed = False
@@ -441,6 +520,24 @@ class Scheduler:
                 file.close()
                 raise
             self._lock_file = file
+
+    def acquire(self) -> None:
+        """Take the process lease now. BlockingIOError: another holds it."""
+        with self._guard:
+            self._lock_scheduler()
+
+    def active(self) -> int:
+        """How many review workers run in this process."""
+        with self._guard:
+            return len(self._workers)
+
+    def wait(self) -> None:
+        """Wait for the workers running now, without closing."""
+        with self._guard:
+            workers = list(self._workers.values())
+        for worker in workers:
+            if worker is not current_thread():
+                worker.join()
 
     def close(self) -> None:
         with self._guard:
@@ -504,6 +601,8 @@ class Scheduler:
         with closing(state.db):
             approvals = []
             for job in load_jobs(state, _DISPATCHABLE):
+                if not self.claimable(job):
+                    continue
                 try:
                     approved = self.approval(job)
                 except Exception:
@@ -512,9 +611,17 @@ class Scheduler:
 
             with self._guard:
                 self._lock_scheduler()
+                if self.shutting_down():  # it came during the approval reads
+                    return TickResult([], [])
                 result = self._claim(Queue(state), approvals)
+                started = []
                 for job in result.claimed:
                     assert job.review_id is not None
+                    if self.shutting_down():
+                        # claimed, not dispatched: nothing was issued
+                        self._finish(Queue(state), job, thread_failed=True)
+                        continue
+                    started.append(job)
                     try:
                         worker = Thread(target=self._work, args=(job,))
                         self._workers[job.review_id] = worker
@@ -523,7 +630,7 @@ class Scheduler:
                         self._workers.pop(job.review_id, None)
                         log.warning("could not start review worker for job %d", job.id)
                         self._finish(Queue(state), job, thread_failed=True)
-            return result
+            return TickResult(started, result.waits)
 
     def _claim(self, queue: Queue, approvals: list[tuple[Job, bool]]) -> TickResult:
         state = queue.state
@@ -556,6 +663,10 @@ class Scheduler:
                 elif kind != "ADMIT" or decision.budget_usd is None:
                     raise ValueError("invalid admission decision")
                 elif running < self.cfg.concurrency:
+                    if self.record_approval is not None and self._relied_on(
+                        job, position, approved
+                    ):
+                        self.record_approval(state, approved)
                     review_id = launcher.new_review_id(job, now, secrets.token_hex(4))
                     queue._set_state(
                         job,
@@ -572,6 +683,13 @@ class Scheduler:
                 elif job.state != JobState.QUEUED or job.reason is not None:
                     queue._set_state(job, JobState.QUEUED)
         return result
+
+    def _relied_on(self, job: Job, position: Position, approved: object) -> bool:
+        """Whether this admission needed the gate approval it was given."""
+        if not approved or isinstance(approved, bool):
+            return False
+        kind = self.decide(job, position, self.cfg, approved=False).kind
+        return (kind.name if isinstance(kind, Enum) else kind) == "WAIT_OK"
 
     def run_one(self, job_id: int) -> RunNow:
         """`columba review-local`: claim this one job now, by the normal rules
@@ -608,7 +726,9 @@ class Scheduler:
                 return RunNow(None, None, current, "its job changed meanwhile")
         return RunNow(claim, self._work(claim, foreground=True))
 
-    def _work(self, job: Job, *, foreground: bool = False) -> launcher.RunResult | None:
+    def _work(
+        self, job: Job, *, foreground: bool = False
+    ) -> launcher.RunResult | Ending | None:
         assert job.review_id is not None
         try:
             state = State(self.state_path)
@@ -616,13 +736,23 @@ class Scheduler:
                 queue = Queue(state)
                 try:
                     result = self.start(job, lambda: self._read_stop(job.id))
-                except Exception:
-                    if foreground:
+                except Exception as error:
+                    if isinstance(error, launcher.LaunchError) and (
+                        error.before_issuance
+                    ):
+                        # nothing was issued: no cleanup to wait for (AC7)
+                        self._finish_unlaunched(queue, job, error)
+                    else:
                         # cleanup unconfirmed: the claim stays for recovery
                         self._finish(queue, job, None)
+                    if foreground:
                         raise
-                    log.error("review worker failed for job %d", job.id)
-                    result = None
+                    log.error(
+                        "review worker failed for job %d (%s)",
+                        job.id,
+                        type(error).__name__,
+                    )
+                    return None
                 except BaseException:  # Ctrl-C in the foreground: same rule
                     self._finish(queue, job, None)
                     raise
@@ -637,33 +767,67 @@ class Scheduler:
         with closing(state.db):
             return Queue(state).stop_requested(job_id)
 
+    def _finish_unlaunched(
+        self, queue: Queue, claim: Job, error: launcher.LaunchError
+    ) -> None:
+        with _write(queue.state):
+            job = queue._current_claim(claim)
+            if job is None or queue._finish_stop(job):
+                return
+            if isinstance(error, launcher.PRMoved):
+                queue._requeue(job)
+            else:
+                queue._set_state(job, JobState.FAILED, str(error))
+
     def _finish(
         self,
         queue: Queue,
         claim: Job,
-        result: launcher.RunResult | None = None,
+        result: launcher.RunResult | Ending | None = None,
         *,
         thread_failed: bool = False,
     ) -> None:
+        ending = result if isinstance(result, Ending) else None
+        run = ending.result if ending is not None else result
         with _write(queue.state):
             job = queue._current_claim(claim)
             if job is None:
                 return
             warning = None
-            if result is not None and "github_token_not_revoked" in result.cleanup:
+            if run is not None and "github_token_not_revoked" in run.cleanup:
                 warning = "github token expires on its own"
                 log.warning("job %d: %s", job.id, warning)
-            if not thread_failed and (
-                result is None or _UNRESOLVED.intersection(result.cleanup)
+            if ending is not None and run is None:
+                # nothing launched, nothing issued: the slot frees at once
+                if queue._finish_stop(job):
+                    return
+                if ending.state == JobState.QUEUED:
+                    queue._requeue(job, ending.reason)
+                else:
+                    queue._set_state(job, ending.state, ending.reason)
+            elif not thread_failed and (
+                run is None or _UNRESOLVED.intersection(run.cleanup)
             ):
                 queue._set_state(job, JobState.RUNNING, "cleanup unresolved")
+            elif ending is not None and ending.state == JobState.DONE:
+                # published or held: what the PR shows, whatever came since
+                queue._set_state(
+                    job, JobState.DONE, _with_warning(ending.reason, warning)
+                )
             elif queue._finish_stop(job, warning):
                 return
             elif thread_failed:
                 queue._requeue(job)
-            elif result is not None:
-                state = JobState.DONE if result.outcome == "ok" else JobState.FAILED
-                queue._set_state(job, state, _with_warning(result.error, warning))
+            elif ending is not None:
+                queue._set_state(
+                    job,
+                    ending.state,
+                    _with_warning(ending.reason, warning),
+                    superseded_by=ending.superseded_by,
+                )
+            elif run is not None:
+                state = JobState.DONE if run.outcome == "ok" else JobState.FAILED
+                queue._set_state(job, state, _with_warning(run.error, warning))
 
 
 def _with_warning(reason: str | None, warning: str | None) -> str | None:

@@ -8,10 +8,15 @@ push proof before running PR code (FR3) comes on top of this.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
+
+import httpx
 
 from columba.config import RepoConfig
 from columba.controller.github import GitHub, GitHubError
+
+if TYPE_CHECKING:
+    from columba.config import Config
 
 
 class RosterUnreadable(RuntimeError):
@@ -58,6 +63,10 @@ class PushProof:
 
     ok: bool
     reason: str
+    # The history could not be read for a reason that may pass (a server
+    # error, a rate limit, a lost connection): no completed check, so the
+    # caller retries instead of judging the head unproven.
+    retryable: bool = False
 
 
 def read_roster(gh: GitHub, org: str, team: str) -> frozenset[str]:
@@ -93,6 +102,14 @@ def refusal(
     return None
 
 
+def _transient(error: GitHubError) -> bool:
+    """A server error, a timeout or a rate limit may pass; a refusal (a fork
+    outside the installation, a missing repo) is a completed answer."""
+    if error.status in (408, 429) or error.status >= 500:
+        return True
+    return error.status == 403 and "rate limit" in str(error).lower()
+
+
 # Activity types that move a branch to a new commit.
 PUSH_TYPES = frozenset({"push", "force_push", "branch_creation"})
 
@@ -114,7 +131,9 @@ def push_proof(gh: GitHub, head: PullHead, roster: frozenset[str]) -> PushProof:
             {"ref": f"refs/heads/{head.head_ref}", "per_page": 30},
         )
     except GitHubError as e:
-        return PushProof(False, f"push history unreadable ({e.status})")
+        return PushProof(False, f"push history unreadable ({e.status})", _transient(e))
+    except httpx.HTTPError:
+        return PushProof(False, "push history unreadable (connection)", True)
     latest = next((a for a in activities if a["activity_type"] in PUSH_TYPES), None)
     if latest is None:
         return PushProof(False, "no push found for this branch")
@@ -126,3 +145,57 @@ def push_proof(gh: GitHub, head: PullHead, roster: frozenset[str]) -> PushProof:
     if pusher.lower() not in roster:
         return PushProof(False, f"pushed by {pusher}, who is not in the roster")
     return PushProof(True, f"pushed by {pusher}")
+
+
+@dataclass(frozen=True)
+class Recheck:
+    """The PR read again right before PR code runs or a result is published
+    (FR3), judged on that copy only. `head` is the fresh copy when it read."""
+
+    kind: Literal["ok", "unreadable", "moved", "closed", "refused", "no_proof"]
+    problem: str | None = None
+    head: PullHead | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.kind == "ok"
+
+
+def recheck(
+    reader: GitHub,
+    cfg: Config,
+    repo: RepoConfig,
+    number: int,
+    *,
+    head_sha: str,
+    base_sha: str | None = None,
+    roster: frozenset[str] | None = None,
+) -> Recheck:
+    """Read the PR again: the same head (and base, when given), still open
+    and eligible, and its latest push proven (FR3). The roster is read
+    again unless given. Shared by `review-local` and the controller."""
+    path = f"/repos/{cfg.github.org}/{repo.name}/pulls/{number}"
+    try:
+        head = PullHead.from_api(repo.name, reader.get(path))
+    except (GitHubError, httpx.HTTPError) as e:
+        return Recheck("unreadable", str(e) or type(e).__name__)
+    if head.state != "open":
+        return Recheck("closed", head.state, head)
+    if head.head_sha != head_sha:
+        return Recheck("moved", "the PR head moved", head)
+    if base_sha is not None and head.base_sha != base_sha:
+        return Recheck("moved", "the PR base moved", head)
+    if roster is None:
+        try:
+            roster = read_roster(reader, cfg.github.org, cfg.github.roster_team)
+        except (RosterUnreadable, httpx.HTTPError) as e:
+            return Recheck("unreadable", str(e) or type(e).__name__, head)
+    reason = refusal(head, repo, roster, cfg.github.bot_allowlist)
+    if reason:
+        return Recheck("refused", reason, head)
+    proof = push_proof(reader, head, roster)
+    if proof.retryable:
+        return Recheck("unreadable", proof.reason, head)
+    if not proof.ok:
+        return Recheck("no_proof", proof.reason, head)
+    return Recheck("ok", None, head)

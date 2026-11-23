@@ -1,0 +1,1643 @@
+"""Story 1.6: the controller loop, against a fake GitHub and a fake launcher.
+No Docker, no network, never GitHub or Anthropic."""
+
+from __future__ import annotations
+
+import json
+import logging
+import signal
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+
+import httpx
+import pytest
+
+from columba import cli
+from columba.config import ProxyConfig, RepoConfig
+from columba.controller import launcher, proxy
+from columba.controller.jobs import JobState, load_jobs
+from columba.controller.ledger import TokenStore
+from columba.controller.loop import NO_POLL, Controller, Poll, listed
+from columba.controller.publisher import Publisher
+from columba.controller.queue import Queue, Scheduler
+from columba.controller.state import State
+from columba.controller.triage import triage
+from tests.test_proxy import FAKE_KEY
+from tests.test_publisher import make_app
+from tests.test_render import finding, result
+
+SHA = "a" * 40
+NEW = "c" * 40
+BASE = "b" * 40
+REPO = "/repos/acme/site"
+URL = "https://github.com/acme/site/pull/{n}#pullrequestreview-{id}"
+BOT = {"login": "columba[bot]", "type": "Bot"}
+
+
+class Killed(BaseException):
+    """A simulated kill: escapes every `except Exception`."""
+
+
+# --- the fake GitHub -------------------------------------------------------------
+
+
+class World:
+    """PRs, roster, push activity and the App's objects, kept across restarts."""
+
+    def __init__(self, fake):
+        self.fake = fake
+        self.prs: dict[int, dict] = {}
+        self.pusher: dict[int, str | None] = {}
+        self.comments: dict[int, list] = {}
+        self.reviews: dict[int, list] = {}
+        self.checks: list[dict] = []
+        self.created = 100
+        self.fail_review_posts = 0
+        self.fail_activity = 0
+        self.unreachable_activity: set[int] = set()
+        fake.on("GET", "/app", {"id": 42, "slug": "columba"})
+        fake.on("GET", "/orgs/acme/installation", {"id": 7})
+        fake.on(
+            "POST",
+            "/app/installations/7/access_tokens",
+            {"token": "fake", "expires_at": "2099-01-01T00:00:00Z"},
+        )
+        fake.on("GET", "/orgs/acme/teams/staff/members", [{"login": "person"}])
+        fake.on("GET", f"{REPO}/pulls", lambda r: self.open_prs())
+        fake.on("GET", f"{REPO}/activity", self.activity)
+        fake.on(
+            "POST",
+            f"{REPO}/check-runs",
+            lambda r: self.create(r, self.checks, f"{REPO}/check-runs", app=True),
+        )
+
+    def open_prs(self):
+        return [pr for pr in self.prs.values() if pr["state"] == "open"]
+
+    def add(self, n: int, sha: str = SHA, **fields) -> None:
+        self.comments.setdefault(n, [])
+        self.reviews.setdefault(n, [])
+        self.pusher.setdefault(n, "person")
+        self.prs[n] = {
+            "number": n,
+            "title": f"PR {n}",
+            "state": "open",
+            "draft": False,
+            "user": {"login": "person", "type": "User"},
+            "head": {
+                "sha": sha,
+                "ref": f"branch-{n}",
+                "repo": {"full_name": "acme/site"},
+            },
+            "base": {"sha": BASE, "ref": "18.0"},
+            "changed_files": 1,
+            **fields,
+        }
+        base = f"{REPO}/pulls/{n}"
+        issue = f"{REPO}/issues/{n}/comments"
+        self.fake.on("GET", base, lambda r: self.prs[n])
+        self.fake.on(
+            "GET",
+            f"{base}/files",
+            [
+                {
+                    "filename": "a.py",
+                    "status": "modified",
+                    "additions": 3,
+                    "deletions": 0,
+                }
+            ],
+        )
+        self.fake.on("GET", issue, lambda r: list(self.comments[n]))
+        self.fake.on("GET", f"{base}/reviews", lambda r: list(self.reviews[n]))
+        self.fake.on(
+            "POST",
+            issue,
+            lambda r: self.create(r, self.comments[n], f"{REPO}/issues/comments"),
+        )
+        self.fake.on("POST", f"{base}/reviews", lambda r: self.post_review(r, n))
+        self.watch_sha(sha)
+
+    def move(self, n: int, sha: str) -> None:
+        self.prs[n]["head"]["sha"] = sha
+        self.watch_sha(sha)
+
+    def watch_sha(self, sha: str) -> None:
+        def listing(request):
+            wanted = [c for c in self.checks if c["head_sha"] == sha]
+            return {"check_runs": wanted}
+
+        self.fake.on("GET", f"{REPO}/commits/{sha}/check-runs", listing)
+
+    def activity(self, request):
+        n = int(request.url.params["ref"].removeprefix("refs/heads/branch-"))
+        if n in self.unreachable_activity:
+            raise httpx.ConnectError("connection refused")
+        if self.fail_activity:
+            self.fail_activity -= 1
+            return httpx.Response(503, json={"message": "unavailable"})
+        ref = request.url.params["ref"].removeprefix("refs/heads/branch-")
+        n = int(ref)
+        pusher = self.pusher.get(n)
+        if pusher is None:
+            return []
+        return [
+            {
+                "activity_type": "push",
+                "after": self.prs[n]["head"]["sha"],
+                "actor": {"login": pusher},
+            }
+        ]
+
+    def post_review(self, request, n):
+        if self.fail_review_posts:
+            self.fail_review_posts -= 1
+            return httpx.Response(502, json={"message": "bad gateway"})
+        url = URL.format(n=n, id=self.created + 1)
+        return self.create(
+            request,
+            self.reviews[n],
+            f"{REPO}/pulls/{n}/reviews",
+            state="COMMENTED",
+            html_url=url,
+        )
+
+    def create(self, request, collection, patch_base, *, app=False, **extra):
+        self.created += 1
+        item = {"id": self.created, **json.loads(request.content), **extra}
+        item["user" if not app else "app"] = BOT if not app else {"id": 42}
+        collection.append(item)
+
+        def update(request):
+            item.update(json.loads(request.content))
+            return item
+
+        self.fake.on("PATCH", f"{patch_base}/{self.created}", update)
+        self.fake.on("GET", f"{patch_base}/{self.created}", lambda r: item)
+        return item
+
+    def writes(self) -> list[httpx.Request]:
+        return [
+            r
+            for r in self.fake.requests
+            if r.method in ("POST", "PATCH") and r.url.path.startswith(REPO)
+        ]
+
+    def body(self, n: int) -> str:
+        (comment,) = self.comments[n]
+        return comment["body"]
+
+    def check(self, sha: str = SHA) -> dict:
+        (check,) = [c for c in self.checks if c["head_sha"] == sha]
+        return check
+
+
+# --- the fake launcher -----------------------------------------------------------
+
+
+class Launches:
+    """A fake `launcher.launch`: issues the claim's proxy token as the real one
+    does, optionally spends, latches or blocks, and returns a frozen result."""
+
+    def __init__(self, tmp_path, *, outcome="ok", findings=None, cleanup=()):
+        self.tmp_path = tmp_path
+        self.outcome = outcome
+        self.findings = findings
+        self.cleanup = cleanup
+        self.calls: list[dict] = []
+        self.entered = threading.Event()
+        self.release: threading.Event | None = None
+        self.during = None  # called inside the run, with the claim's kwargs
+        self.spend = False
+        self.latch = False
+        self.lock = threading.Lock()
+        self.running = 0
+        self.most = 0
+
+    def __call__(self, head, cfg, **kw):
+        with self.lock:
+            self.calls.append({"head": head, **kw})
+            self.running += 1
+            self.most = max(self.most, self.running)
+        try:
+            review_id = kw["review_id"]
+            kw["tokens"].issue(
+                review_id, budget_usd=float(kw["budget_usd"]), ttl_seconds=600
+            )
+            kw["on_progress"]("Reading the diff")
+            kw["on_progress"]("raw agent words about a secret")
+            state = State(cfg.db_path)
+            with closing(state.db):
+                if self.spend or self.latch:
+                    with state.db:
+                        state.db.execute(
+                            "INSERT INTO calls (review_id, endpoint, state,"
+                            " started_at, cost_usd) VALUES (?, '/v1/messages',"
+                            " 'settled', ?, 0.1)",
+                            (review_id, datetime.now(UTC).isoformat()),
+                        )
+                if self.latch:
+                    TokenStore(state).mark_exhausted(review_id)
+            self.entered.set()
+            if self.release is not None:
+                assert self.release.wait(10)
+            if self.during is not None:
+                self.during(kw)
+            frozen_dir = self.tmp_path / "frozen" / review_id
+            frozen_dir.mkdir(parents=True)
+            path = frozen_dir / "findings.json"
+            data = self.findings or result(finding())
+            path.write_text(json.dumps({**data, "head_sha": head.head_sha}))
+            frozen = launcher.Frozen(frozen_dir, {"findings.json": path}, {}, ())
+            kw["tokens"].revoke(review_id)
+            stopped = kw["should_stop"]()
+            outcome = "stopped" if stopped and self.outcome == "ok" else self.outcome
+            return launcher.RunResult(
+                review_id,
+                outcome,
+                stopped if outcome == "stopped" else None,
+                0,
+                frozen,
+                self.tmp_path / "session",
+                self.cleanup,
+                secrets=("sekret-proxy-token",),
+            )
+        finally:
+            with self.lock:
+                self.running -= 1
+
+
+class FakeProxy:
+    started = 0
+
+    def __init__(self, cfg):
+        pass
+
+    def start(self):
+        FakeProxy.started += 1
+
+    def stop(self):
+        pass
+
+
+class NoContainers:
+    def find(self, review_id):
+        return []
+
+    def state(self, cid):
+        return launcher.GONE
+
+
+class Clock:
+    """Monotonic time for the worker's retries and the publisher's window."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def utc(self):
+        return datetime.fromtimestamp(1_800_000_000 + self.now, UTC)
+
+
+# --- fixtures -----------------------------------------------------------------------
+
+
+@pytest.fixture
+def world(fake, monkeypatch):
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    return World(fake)
+
+
+@pytest.fixture
+def base_cfg(cfg, tmp_path):
+    return replace(
+        cfg,
+        mode="live",
+        state_dir=tmp_path / "state",
+        repos=(RepoConfig("site", ("18.0",), live_prs=(1, 2, 3)),),
+    )
+
+
+class Harness:
+    def __init__(self, cfg, fake, rsa_key, tmp_path, world):
+        self.cfg = cfg
+        self.app = make_app(cfg, fake, rsa_key)
+        self.tmp_path = tmp_path
+        self.world = world
+        self.clock = Clock()
+        self.launches = Launches(tmp_path)
+        self.stale = lambda cfg: False
+        self.built: list = []
+
+    def controller(self, **kwargs) -> Controller:
+        kwargs.setdefault("launch", self.launches)
+        kwargs.setdefault("proxy_factory", FakeProxy)
+        return Controller(
+            self.cfg,
+            self.app,
+            image_is_stale=lambda cfg: self.stale(cfg),
+            build_image=lambda cfg: self.built.append(cfg),
+            publisher_factory=lambda state: Publisher(
+                self.cfg, self.app, state, now=self.clock.utc
+            ),
+            monotonic=self.clock.monotonic,
+            sleep=self.clock.sleep,
+            **kwargs,
+        )
+
+    def started(self, **kwargs) -> Controller:
+        controller = self.controller(**kwargs)
+        assert controller.start()
+        return controller
+
+    def jobs(self):
+        state = State(self.cfg.db_path)
+        with closing(state.db):
+            return load_jobs(state)
+
+    def job(self, pr, sha=SHA):
+        (job,) = [j for j in self.jobs() if (j.pr, j.head_sha) == (pr, sha)]
+        return job
+
+
+@pytest.fixture
+def h(base_cfg, fake, rsa_key, tmp_path, world):
+    return Harness(base_cfg, fake, rsa_key, tmp_path, world)
+
+
+def cycle(controller: Controller) -> Poll:
+    """One iteration, then wait for the reviews it started and show what
+    they became, as `run --once` does."""
+    poll = controller.iteration()
+    controller.scheduler.wait()
+    controller.reconcile()
+    controller.display(poll)
+    return poll
+
+
+# --- D5: the one go-live rule -------------------------------------------------------
+
+
+def test_only_listed_prs_are_live(base_cfg):
+    assert listed(base_cfg, "site", 1)
+    assert not listed(base_cfg, "site", 9)
+    assert not listed(base_cfg, "elsewhere", 1)
+
+
+# --- AC1: command and process ---------------------------------------------------------
+
+
+def test_run_once_reviews_a_listed_pr_end_to_end(h, caplog):
+    caplog.set_level(logging.INFO)
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    job = h.job(1)
+    assert job.state == JobState.DONE
+    (review,) = h.world.reviews[1]
+    assert review["event"] == "COMMENT" and review["commit_id"] == SHA
+    body = h.world.body(1)
+    assert body.startswith("Columba finished reviewing `aaaaaaa`: changes requested.")
+    assert review["html_url"] in body
+    check = h.world.check()
+    assert (check["status"], check["conclusion"]) == ("completed", "failure")
+    lines = [r.getMessage() for r in caplog.records if " -> " in r.getMessage()]
+    assert lines == [
+        f"job {job.id} site#1 aaaaaaa -> queued",
+        f"job {job.id} site#1 aaaaaaa -> running",
+        f"job {job.id} site#1 aaaaaaa -> done",
+    ]
+    assert "sekret" not in caplog.text and "raw agent words" not in caplog.text
+    # only the fixed progress label reached the check, never the raw step
+    assert check["output"]["title"] != "raw agent words about a secret"
+
+
+def test_run_once_returns_only_after_its_reviews_ended(h):
+    h.world.add(1)
+    h.launches.release = threading.Event()
+    threading.Timer(0.3, h.launches.release.set).start()
+    began = time.monotonic()
+    assert h.controller().run(once=True) == 0
+    assert time.monotonic() - began >= 0.3
+    assert h.job(1).state == JobState.DONE
+
+
+def real_proxy(h, tmp_path):
+    """A config the real metering proxy starts with: a key file, prices and
+    an ephemeral port."""
+    from tests.test_proxy import make_cfg
+
+    secrets = tmp_path / "secrets"
+    secrets.mkdir(exist_ok=True)
+    (secrets / "anthropic.key").write_text(FAKE_KEY)
+    (secrets / "anthropic.key").chmod(0o600)
+    (tmp_path / "p").mkdir(exist_ok=True)
+    prices = make_cfg(tmp_path / "p", "https://api.anthropic.com").prices
+    h.cfg = replace(
+        h.cfg, secrets_dir=secrets, prices=prices, proxy=ProxyConfig(listen_port=0)
+    )
+
+
+def test_the_proxy_thread_serves_on_an_ephemeral_port_and_stops_at_exit(h, tmp_path):
+    real_proxy(h, tmp_path)
+    served = []
+
+    def factory(cfg):
+        served.append(proxy.ProxyThread(cfg))
+        return served[-1]
+
+    controller = h.controller(proxy_factory=factory)
+    assert controller.start()
+    try:
+        (thread,) = served
+        assert thread.port > 0 and thread.thread.is_alive()
+        response = httpx.post(f"http://127.0.0.1:{thread.port}/v1/messages")
+        assert response.status_code == 401  # the proxy answers: no token
+    finally:
+        controller.close()
+    assert not thread.thread.is_alive()
+
+
+def _calls(cfg):
+    state = State(cfg.db_path)
+    with closing(state.db):
+        return [tuple(r) for r in state.db.execute("SELECT id, state FROM calls")]
+
+
+def test_a_held_scheduler_lease_exits_non_zero_having_written_nothing(h):
+    h.world.add(1)
+    holder = Scheduler(
+        h.cfg.db_path,
+        h.cfg,
+        approval=lambda job: True,
+        month_position=lambda *a: None,
+        decide=lambda *a, **k: None,
+        start=lambda *a: None,
+    )
+    holder.acquire()
+    FakeProxy.started = 0
+    try:
+        assert h.controller().run(once=True) == 1
+    finally:
+        holder.close()
+    assert FakeProxy.started == 0
+    assert not h.cfg.db_path.exists()
+    assert h.world.writes() == []
+
+
+def test_a_held_proxy_lock_exits_non_zero_having_written_nothing(h, tmp_path):
+    h.world.add(1)
+    state = State(h.cfg.db_path)
+    with state.db:
+        state.db.execute(
+            "INSERT INTO calls (review_id, endpoint, state, started_at,"
+            " reserved_usd) VALUES ('r', '/v1/messages', 'pending', 'x', 1)"
+        )
+    real_proxy(h, tmp_path)
+    lock = proxy._DatabaseLock(proxy.lock_path(h.cfg.db_path))
+    lock.acquire()  # another proxy serves this database
+    try:
+        assert h.controller(proxy_factory=proxy.ProxyThread).run(once=True) == 1
+    finally:
+        lock.release()
+        state.db.close()
+    assert h.jobs() == []
+    assert _calls(h.cfg) == [(1, "pending")]
+    assert h.world.writes() == []
+    # the lease was released: a later start works
+    assert h.controller().run(once=True) == 0
+
+
+def test_cli_run_once_and_the_first_signal_stops_gracefully(base_cfg):
+    class Fake:
+        def __init__(self):
+            self.stopping = threading.Event()
+
+        def request_stop(self):
+            self.stopping.set()
+
+        def run(self, *, once):
+            assert once
+            signal.raise_signal(signal.SIGINT)  # handled, not KeyboardInterrupt
+            assert self.stopping.is_set()
+            return 0
+
+    previous = signal.getsignal(signal.SIGINT)
+    assert cli.cmd_run(base_cfg, True, controller=Fake()) == 0
+    assert signal.getsignal(signal.SIGINT) is previous
+
+
+def test_cli_parses_run(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(cli, "cmd_run", lambda cfg, once: seen.append(once) or 0)
+    monkeypatch.setattr(cli.config_mod, "load", lambda path: None)
+    assert cli.main(["run", "--once"]) == 0
+    assert cli.main(["run"]) == 0
+    assert seen == [True, False]
+
+
+def test_shutdown_lets_the_running_review_publish(h):
+    h.world.add(1)
+    h.launches.release = threading.Event()
+    controller = h.controller()
+
+    def stop_soon():
+        assert h.launches.entered.wait(5)
+        controller.request_stop()
+        h.launches.release.set()
+
+    threading.Thread(target=stop_soon).start()
+    h.cfg = replace(h.cfg, poll_interval_seconds=0)
+    assert controller.run() == 0
+    assert h.job(1).state == JobState.DONE
+    assert len(h.world.reviews[1]) == 1
+
+
+# --- AC2: poll to queue -------------------------------------------------------------
+
+
+def test_an_eligible_proven_listed_head_is_queued(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        poll = c.poll()
+        assert (h.job(1).state, h.job(1).estimate_usd) == (JobState.QUEUED, 0.51)
+        assert poll.creatable == {("site", 1, SHA)}
+    finally:
+        c.close()
+
+
+def test_no_push_proof_no_job(h):
+    h.world.add(1)
+    h.world.pusher[1] = "mallory"
+    c = h.started()
+    try:
+        poll = c.poll()
+        assert h.jobs() == [] and poll.creatable == frozenset()
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"draft": True}, "draft"),
+        ({"user": {"login": "mallory", "type": "User"}}, "not in the roster"),
+        ({"state": "closed"}, "PR closed"),
+    ],
+)
+def test_refused_or_closed_prs_have_their_jobs_cancelled(h, change, reason):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        h.world.prs[1].update(change)
+        c.poll()
+        job = h.job(1)
+        assert job.state == JobState.CANCELLED and reason in job.reason
+    finally:
+        c.close()
+
+
+def test_a_new_head_without_proof_supersedes_the_older_job(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        h.world.move(1, NEW)
+        h.world.pusher[1] = None
+        c.poll()
+        old = h.job(1)
+        assert (old.state, old.superseded_by) == (JobState.SUPERSEDED, NEW)
+        assert len(h.jobs()) == 1
+    finally:
+        c.close()
+
+
+def test_a_failed_poll_changes_no_job_but_the_other_steps_run(h, fake):
+    h.world.add(1)
+    h.world.add(2)
+    c = h.started()
+    try:
+        c.poll()
+        h.world.prs[2]["state"] = "closed"
+        h.world.add(3)
+        fake.on("GET", "/orgs/acme/teams/staff/members", 500)
+        ran = []
+        c.scheduler.tick = lambda: ran.append("tick")
+        c.display = lambda poll: ran.append(("display", poll.ok))
+        c.alert = lambda: ran.append("alert")
+        c.refresh_image = lambda: ran.append("image")
+        c.iteration()
+        assert ran == ["image", "tick", ("display", False), "alert"]
+        assert [(j.pr, j.state) for j in h.jobs()] == [
+            (1, JobState.QUEUED),
+            (2, JobState.QUEUED),
+        ]
+    finally:
+        c.close()
+
+
+def test_an_unlisted_pr_gets_no_job_and_an_old_one_is_cancelled(h, fake):
+    h.world.add(1)
+    h.world.add(9)
+    state = State(h.cfg.db_path)
+    with closing(state.db):
+        from columba.controller.eligibility import PullHead
+
+        head = PullHead.from_api("site", h.world.prs[9])
+        Queue(state).enqueue(head, triage([], h.cfg))  # an earlier review-local
+    c = h.started()
+    try:
+        # never claimed, even when the poll fails and cannot cancel it
+        fake.on("GET", "/orgs/acme/teams/staff/members", 500)
+        cycle(c)
+        assert h.job(9).state == JobState.QUEUED
+        assert h.launches.calls == []
+        fake.on("GET", "/orgs/acme/teams/staff/members", [{"login": "person"}])
+        c.poll()
+        unlisted = h.job(9)
+        assert (unlisted.state, unlisted.reason) == (
+            JobState.CANCELLED,
+            "not listed before go-live",
+        )
+        assert [j.pr for j in h.jobs()] == [9, 1]
+        assert h.world.comments[9] == []
+    finally:
+        c.close()
+
+
+def test_an_incomplete_triage_is_queued_failed(h, fake):
+    h.world.add(1)
+    fake.on("GET", f"{REPO}/pulls/1/files", 500)
+    c = h.started()
+    try:
+        c.poll()
+        job = h.job(1)
+        assert job.state == JobState.FAILED and "could not read" in job.reason
+    finally:
+        c.close()
+
+
+# --- AC3: the worker ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("change", "state", "reason"),
+    [
+        ({"head": "moved"}, JobState.QUEUED, "the PR head moved"),
+        ({"state": "closed"}, JobState.CANCELLED, "PR closed"),
+        ({"draft": True}, JobState.CANCELLED, "draft"),
+        ({"pusher": "mallory"}, JobState.CANCELLED, "no push proof"),
+        ({"unreadable": True}, JobState.QUEUED, "GitHub unreadable"),
+    ],
+)
+def test_the_pre_launch_recheck_issues_nothing(h, fake, change, state, reason):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        if change.get("head"):
+            h.world.prs[1]["head"] = {**h.world.prs[1]["head"], "sha": NEW}
+        elif "pusher" in change:
+            h.world.pusher[1] = change["pusher"]
+        elif change.get("unreadable"):
+            fake.on("GET", f"{REPO}/pulls/1", 502)
+        else:
+            h.world.prs[1].update(change)
+        c.scheduler.tick()
+        c.scheduler.wait()
+        job = h.job(1)
+        assert job.state == state and reason in job.reason
+        assert (job.review_id, job.budget_usd) == (None, None) or (
+            job.state == JobState.CANCELLED
+        )
+        assert h.launches.calls == []
+        assert c.scheduler.active() == 0
+    finally:
+        c.close()
+
+
+def test_odd_github_data_before_launch_requeues_and_frees_the_slot(h, fake):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        fake.on("GET", f"{REPO}/pulls/1", {"number": 1})  # no head, no base
+        c.scheduler.tick()
+        c.scheduler.wait()
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.QUEUED, "pre-launch check failed")
+        assert h.launches.calls == [] and c.scheduler.active() == 0
+    finally:
+        c.close()
+
+
+def test_a_github_failure_while_starting_requeues(h, fake):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        fake.on("POST", f"{REPO}/issues/1/comments", 500)
+        c.scheduler.tick()
+        c.scheduler.wait()
+        job = h.job(1)
+        assert (job.state, job.review_id) == (JobState.QUEUED, None)
+        assert h.launches.calls == []
+    finally:
+        c.close()
+
+
+def test_the_launch_gets_the_claim_and_only_fixed_labels(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        cycle(c)
+        (call,) = h.launches.calls
+        job = h.job(1)
+        assert call["review_id"] == job.review_id
+        assert float(call["budget_usd"]) == job.budget_usd == 1.53
+        assert call["triage"]["changed_lines"] == 3
+        assert call["should_stop"]() is None
+        state = State(h.cfg.db_path)
+        with closing(state.db):
+            assert TokenStore(state).budget_usd(job.review_id) == 1.53
+    finally:
+        c.close()
+
+
+def test_a_latched_review_with_outcome_ok_pauses_and_publishes_nothing(h):
+    h.world.add(1)
+    h.launches.latch = True
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert job.state == JobState.PAUSED
+        assert h.world.reviews[1] == []
+        assert "its next model call could have taken it past 3×" in h.world.body(1)
+        cycle(c)  # no second budget
+        assert len(h.launches.calls) == 1 and h.job(1).state == JobState.PAUSED
+    finally:
+        c.close()
+
+
+def test_unresolved_cleanup_with_outcome_ok_publishes_nothing(h):
+    h.world.add(1)
+    h.launches.cleanup = ("container_not_removed",)
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.RUNNING, "cleanup unresolved")
+        assert h.world.reviews[1] == []
+        cycle(c)
+        assert len(h.launches.calls) == 1
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "title"),
+    [
+        ("error", "No verdict: review failed"),
+        ("invalid_findings", "No verdict: invalid result"),
+    ],
+)
+def test_a_failed_run_ends_failed_and_neutral(h, outcome, title):
+    h.world.add(1)
+    h.launches.outcome = outcome
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.FAILED
+        assert h.world.reviews[1] == []
+        check = h.world.check()
+        assert (check["conclusion"], check["output"]["title"]) == ("neutral", title)
+        assert h.world.body(1).startswith("Columba could not finish reviewing")
+    finally:
+        c.close()
+
+
+def test_a_newer_head_during_the_run_supersedes_it(h):
+    h.world.add(1)
+    c = h.started()
+    h.launches.during = lambda kw: (h.world.move(1, NEW), c.poll())
+    try:
+        cycle(c)
+        old = h.job(1)
+        assert (old.state, old.superseded_by) == (JobState.SUPERSEDED, NEW)
+        assert h.world.reviews[1] == []
+        c.display(NO_POLL)
+        assert h.world.comments[1][0]["body"].startswith(
+            "A newer commit `ccccccc` replaced `aaaaaaa`"
+        )
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize(
+    ("change", "state", "shown"),
+    [
+        ("pusher", JobState.FAILED, "no push proof"),
+        ("head", JobState.SUPERSEDED, "newer head"),
+        ("closed", JobState.CANCELLED, "PR closed"),
+    ],
+)
+def test_the_pre_publication_recheck_publishes_nothing(h, change, state, shown):
+    h.world.add(1)
+
+    def during(kw):
+        if change == "pusher":
+            h.world.pusher[1] = "mallory"
+        elif change == "head":
+            h.world.move(1, NEW)
+        else:
+            h.world.prs[1]["state"] = "closed"
+
+    h.launches.during = during
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert job.state == state and shown in job.reason
+        assert h.world.reviews[1] == []
+    finally:
+        c.close()
+
+
+def test_a_publication_that_fails_then_succeeds_in_the_window(h):
+    h.world.add(1)
+    h.world.fail_review_posts = 1  # uncertain: the publisher waits its window
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert len(h.world.reviews[1]) == 1
+        assert 10 * 60 <= h.clock.now <= 15 * 60
+        assert h.world.body(1).startswith("Columba finished reviewing")
+    finally:
+        c.close()
+
+
+def test_a_publication_out_of_window_fails_then_reconciles(h, fake):
+    h.world.add(1)
+    h.world.fail_review_posts = 100
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.FAILED, "publication failed")
+        assert h.clock.now <= 15 * 60
+        assert c.scheduler.active() == 0
+        # the review shows up later (GitHub had created it): done, finalized
+        h.world.reviews[1].append(
+            {
+                "id": 999,
+                "user": BOT,
+                "state": "COMMENTED",
+                "commit_id": SHA,
+                "body": f"x\n<!-- columba:head={SHA} -->",
+                "html_url": URL.format(n=1, id=999),
+            }
+        )
+        fake.on("GET", f"{REPO}/pulls/1/reviews/999", h.world.reviews[1][0])
+        c.iteration()
+        assert h.job(1).state == JobState.DONE
+        assert URL.format(n=1, id=999) in h.world.body(1)
+        assert h.world.check()["conclusion"] == "failure"
+    finally:
+        c.close()
+
+
+def test_a_publication_that_never_happened_ends_failed_once_certain(h):
+    h.world.add(1)
+    h.world.fail_review_posts = 100
+    c = h.started()
+    try:
+        cycle(c)
+        assert "Columba is reviewing" in h.world.body(1)  # the create is in doubt
+        h.clock.now += 11 * 60  # the publisher's window for a create in doubt
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.FAILED, "publication failed")
+        assert h.world.body(1).startswith("Columba could not finish reviewing")
+        check = h.world.check()
+        assert check["output"]["title"] == "No verdict: publication failed"
+        assert len(h.launches.calls) == 1
+    finally:
+        c.close()
+
+
+def test_a_held_result_ends_done_and_held(h):
+    h.world.add(1)
+    h.launches.findings = result(finding(what="Mail person@private.test"))
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert h.world.reviews[1] == []
+        assert h.world.body(1).startswith("Columba did not publish its result")
+    finally:
+        c.close()
+
+
+def test_dry_run_publishes_a_listed_pr_to_local_files(h):
+    h.cfg = replace(h.cfg, mode="dry-run")
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    assert h.job(1).state == JobState.DONE
+    directory = h.cfg.state_dir / "dry-run" / "site" / "1" / SHA
+    assert (directory / "review.json").is_file()
+    assert (directory / "started.md").read_text().startswith("Columba finished")
+    assert h.world.writes() == []
+
+
+def test_a_launch_error_before_issuance_frees_the_slot(h):
+    h.world.add(1)
+
+    def broken(head, cfg, **kw):
+        error = launcher.LaunchError("git fetch failed")
+        error.before_issuance = True
+        raise error
+
+    c = h.started(launch=broken)
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.FAILED, "git fetch failed")
+        assert c.scheduler.active() == 0
+    finally:
+        c.close()
+
+
+# --- AC4: the durable status display ----------------------------------------------
+
+
+def set_job(h, pr, **fields):
+    state = State(h.cfg.db_path)
+    with closing(state.db), state.db:
+        names = ", ".join(f"{k} = ?" for k in fields)
+        state.db.execute(
+            f"UPDATE jobs SET {names} WHERE pr = ?", (*fields.values(), pr)
+        )
+
+
+@pytest.mark.parametrize(
+    ("fields", "text", "check_title"),
+    [
+        ({}, "Waiting in the queue (position 1)", "Queued"),
+        ({"state": "waiting_funds"}, "waiting for budget", "Waiting for budget"),
+        ({"state": "waiting_ok"}, "waits for Noé's OK", "Waiting for approval"),
+        (
+            {"state": "paused", "review_id": "r-1", "budget_usd": 1.5},
+            "the review was interrupted",
+            "Paused",
+        ),
+    ],
+)
+def test_a_comment_is_created_directly_in_the_jobs_state(h, fields, text, check_title):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        if fields:
+            set_job(h, 1, **fields)
+        poll = Poll(True, {}, frozenset({("site", 1, SHA)}))
+        c.display(poll)
+        assert text in h.world.body(1)
+        assert h.world.check()["output"]["title"] == check_title
+    finally:
+        c.close()
+
+
+def test_nothing_is_created_without_this_iterations_proof(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        c.display(NO_POLL)
+        assert h.world.comments[1] == [] and h.world.checks == []
+    finally:
+        c.close()
+
+
+def shown(h, c, pr=1):
+    c.reconcile()  # as in every iteration: reconciliation, then display
+    c.display(NO_POLL)
+    return h.world.comments[pr][0]["body"]
+
+
+def test_every_state_is_shown_and_a_missed_transition_is_corrected(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        c.display(Poll(True, {}, frozenset({("site", 1, SHA)})))
+        assert "position 1" in shown(h, c)
+        set_job(h, 1, state="waiting_funds")  # a transition without a display
+        assert "waiting for budget" in shown(h, c)
+        set_job(h, 1, state="waiting_ok")
+        assert "waits for Noé's OK" in shown(h, c)
+        set_job(h, 1, state="running")
+        assert "Columba is reviewing" in shown(h, c)
+        set_job(h, 1, state="paused", review_id="r-1", budget_usd=1.53)
+        assert "interrupted" in shown(h, c)
+        state = State(h.cfg.db_path)
+        with closing(state.db):
+            TokenStore(state).issue("r-1", budget_usd=1.53, ttl_seconds=60)
+            TokenStore(state).mark_exhausted("r-1")
+        assert "taken it past 3×" in shown(h, c)
+        set_job(h, 1, state="failed", reason="docker_start_failed")
+        assert shown(h, c).startswith("Columba could not finish reviewing")
+        assert h.world.check()["output"]["title"] == "No verdict: review failed"
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize(
+    ("fields", "text"),
+    [
+        ({"state": "superseded", "superseded_by": NEW}, "A newer commit `ccccccc`"),
+        ({"state": "superseded", "superseded_by": None}, "The base branch moved"),
+        (
+            {"state": "cancelled", "reason": "PR closed"},
+            "stopped reviewing `aaaaaaa`: PR",
+        ),
+        ({"state": "cancelled", "reason": "draft"}, "no longer eligible"),
+    ],
+)
+def test_an_ended_job_shows_its_end_once(h, fields, text):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        c.display(Poll(True, {}, frozenset({("site", 1, SHA)})))
+        set_job(h, 1, **fields)
+        assert text in shown(h, c)
+        assert h.world.check()["status"] == "completed"
+        before = len(h.world.fake.requests)
+        c.display(NO_POLL)  # final: no GitHub read at all
+        assert len(h.world.fake.requests) == before
+    finally:
+        c.close()
+
+
+def test_iterations_without_change_write_nothing(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        set_job(h, 1, state="waiting_funds", reason="no room")
+        c.display(Poll(True, {}, frozenset({("site", 1, SHA)})))
+        writes = len(h.world.writes())
+        for _ in range(3):
+            c.display(NO_POLL)
+        assert len(h.world.writes()) == writes
+    finally:
+        c.close()
+
+
+def test_a_position_change_updates_comment_and_check(h):
+    h.world.add(1)
+    h.world.add(2, sha="d" * 40)
+    c = h.started()
+    try:
+        c.poll()
+        c.display(Poll(True, {}, frozenset({("site", 1, SHA), ("site", 2, "d" * 40)})))
+        assert "position 2" in h.world.body(2)
+        set_job(h, 1, state="waiting_funds")
+        c.display(NO_POLL)
+        assert "position 1" in h.world.body(2)
+        assert h.world.check("d" * 40)["output"]["summary"] == (
+            "Position 1 in the queue."
+        )
+    finally:
+        c.close()
+
+
+# --- AC5: restart safety ------------------------------------------------------------
+
+# simulated kills end their worker thread with an exception, by design
+kills = pytest.mark.filterwarnings(
+    "ignore::pytest.PytestUnhandledThreadExceptionWarning"
+)
+
+
+def restart(h, c):
+    c.close()
+    return h.started()
+
+
+def objects(h, pr=1):
+    return (len(h.world.comments[pr]), len(h.world.checks), len(h.world.reviews[pr]))
+
+
+@kills
+def test_killed_during_the_run_after_a_call_pauses_interrupted(h):
+    h.world.add(1)
+    h.launches.spend = True
+
+    def kill(kw):
+        raise Killed
+
+    h.launches.during = kill
+    c = h.started()
+    cycle(c)
+    assert h.job(1).state == JobState.RUNNING
+    c = restart(h, c)
+    try:
+        job = h.job(1)
+        assert (job.state, job.reason) == (
+            JobState.PAUSED,
+            "interrupted after spending",
+        )
+        assert "the review was interrupted" in h.world.body(1)
+        h.launches.during = None
+        cycle(c)
+        cycle(c)
+        assert len(h.launches.calls) == 1  # no second budget
+        assert objects(h) == (1, 1, 0)
+    finally:
+        c.close()
+
+
+@kills
+def test_killed_before_any_spend_runs_again_with_one_of_each(h):
+    h.world.add(1)
+
+    def kill(kw):
+        raise Killed
+
+    h.launches.during = kill
+    c = h.started()
+    cycle(c)
+    h.launches.during = None
+    c = restart(h, c)
+    try:
+        assert h.job(1).state == JobState.QUEUED
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert objects(h) == (1, 1, 1)
+    finally:
+        c.close()
+
+
+@kills
+def test_killed_after_the_review_was_posted_ends_done_after_restart(h, monkeypatch):
+    h.world.add(1)
+    h.launches.spend = True
+    real = Scheduler._finish
+
+    def killed(self, queue, claim, result=None, **kw):
+        raise Killed
+
+    monkeypatch.setattr(Scheduler, "_finish", killed)
+    # the kill lands before finalization too
+    monkeypatch.setattr(
+        Publisher, "finalize", lambda self, *a, **k: (_ for _ in ()).throw(Killed())
+    )
+    c = h.started()
+    cycle(c)
+    assert h.job(1).state == JobState.RUNNING
+    assert len(h.world.reviews[1]) == 1
+    monkeypatch.setattr(Scheduler, "_finish", real)
+    monkeypatch.undo()
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    c = restart(h, c)
+    try:
+        job = h.job(1)
+        assert job.state == JobState.DONE
+        body = h.world.body(1)
+        assert body.startswith(
+            "Columba finished reviewing `aaaaaaa`: changes requested"
+        )
+        assert h.world.reviews[1][0]["html_url"] in body
+        assert h.world.check()["conclusion"] == "failure"
+        cycle(c)
+        assert objects(h) == (1, 1, 1)
+        assert len(h.launches.calls) == 1
+    finally:
+        c.close()
+
+
+@kills
+def test_an_uncertain_review_create_waits_for_a_later_iteration(h, monkeypatch):
+    h.world.add(1)
+    h.launches.spend = True
+    h.world.fail_review_posts = 1
+
+    def killed_while_waiting(self, *a, **k):
+        raise Killed  # killed during the worker's retry wait
+
+    c = h.started()
+    monkeypatch.setattr(h.clock, "sleep", killed_while_waiting)
+    c.sleep = h.clock.sleep
+    cycle(c)
+    monkeypatch.undo()
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    c = restart(h, c)
+    try:
+        assert h.job(1).state == JobState.PAUSED  # create uncertain: wait
+        assert h.world.reviews[1] == []
+        h.world.reviews[1].append(
+            {
+                "id": 555,
+                "user": BOT,
+                "state": "COMMENTED",
+                "commit_id": SHA,
+                "body": f"x\n<!-- columba:head={SHA} -->",
+                "html_url": URL.format(n=1, id=555),
+            }
+        )
+        h.world.fake.on("GET", f"{REPO}/pulls/1/reviews/555", h.world.reviews[1][0])
+        cycle(c)  # a later iteration, no restart
+        assert h.job(1).state == JobState.DONE
+        assert h.world.body(1).startswith("Columba finished reviewing")
+        assert len(h.world.reviews[1]) == 1
+    finally:
+        c.close()
+
+
+@kills
+def test_a_held_record_found_after_a_restart_ends_held(h, monkeypatch):
+    h.world.add(1)
+    h.launches.spend = True
+    h.launches.findings = result(finding(what="Mail person@private.test"))
+    monkeypatch.setattr(
+        Publisher, "_finalize", lambda self, *a, **k: (_ for _ in ()).throw(Killed())
+    )
+    c = h.started()
+    cycle(c)
+    monkeypatch.undo()
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    c = restart(h, c)
+    try:
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.DONE, "result held")
+        assert h.world.body(1).startswith("Columba did not publish its result")
+        assert h.world.reviews[1] == []
+    finally:
+        c.close()
+
+
+# --- AC6: concurrency -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_reviews_run_side_by_side_up_to_the_concurrency(h, concurrency):
+    h.cfg = replace(h.cfg, concurrency=concurrency)
+    for n, sha in ((1, SHA), (2, "d" * 40), (3, "e" * 40)):
+        h.world.add(n, sha=sha)
+    h.launches.release = threading.Event()
+    c = h.started()
+    try:
+        c.iteration()
+        deadline = time.monotonic() + 5
+        while len(h.launches.calls) < concurrency and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.1)
+        assert len(h.launches.calls) == concurrency
+        waiting = 3 - concurrency
+        assert f"(position {waiting})" in h.world.body(3)
+        h.launches.release.set()
+        c.scheduler.wait()
+        for _ in range(3):
+            cycle(c)
+        assert [j.state for j in h.jobs()] == [JobState.DONE] * 3
+        assert h.launches.most == concurrency
+    finally:
+        h.launches.release.set()
+        c.close()
+
+
+# --- D3.2: the image ------------------------------------------------------------------
+
+
+def test_a_stale_image_is_rebuilt_when_idle_and_a_failure_waits_an_hour(h):
+    c = h.started()
+    try:
+        h.stale = lambda cfg: True
+        c.iteration()
+        assert len(h.built) == 1
+
+        def broken(cfg):
+            raise OSError("docker gone")
+
+        c.build_image = broken
+        c.iteration()
+        c.build_image = lambda cfg: h.built.append(cfg)
+        c.iteration()
+        assert len(h.built) == 1  # not before an hour
+        h.clock.now += 3601
+        c.iteration()
+        assert len(h.built) == 2
+    finally:
+        c.close()
+
+
+def test_the_spend_alert_runs_every_iteration_even_with_an_empty_queue(h):
+    state = State(h.cfg.db_path)
+    with closing(state.db), state.db:
+        state.db.execute(
+            "INSERT INTO calls (review_id, endpoint, state, started_at, cost_usd)"
+            " VALUES ('r', '/v1/messages', 'settled', ?, 190)",
+            (datetime.now(UTC).isoformat(),),
+        )
+    c = h.started()
+    try:
+        c.iteration()
+        alerts = list((h.cfg.state_dir / "alerts").rglob("*"))
+        assert alerts, "the 75% alert went to the local file"
+    finally:
+        c.close()
+
+
+def test_the_worker_keeps_no_connection_across_threads(h):
+    """Gate: sqlite3 connections never cross threads (D6)."""
+    h.world.add(1)
+    h.launches.during = lambda kw: [kw["should_stop"]() for _ in range(3)]
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+    except sqlite3.ProgrammingError:  # pragma: no cover
+        pytest.fail("a connection crossed threads")
+    finally:
+        c.close()
+
+
+def test_readme_documents_the_controller():
+    text = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    section = text.split("## Run the controller", 1)[1].split("\n## ", 1)[0]
+    for needle in ("columba run", "--once", "live_prs", "SIGTERM", "dry-run", "alerts"):
+        assert needle in section, needle
+
+
+# --- gate 1.6 r1 -----------------------------------------------------------------
+
+
+def test_gate_4_a_transient_proof_read_before_launch_requeues(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        h.world.fail_activity = 1
+        c.scheduler.tick()
+        c.scheduler.wait()
+        job = h.job(1)
+        assert (job.state, job.review_id) == (JobState.QUEUED, None)
+        assert h.launches.calls == []
+    finally:
+        c.close()
+
+
+def test_gate_4_a_transient_proof_read_after_a_spent_launch_is_retried(h):
+    h.world.add(1)
+    h.launches.spend = True
+    h.launches.during = lambda kw: setattr(h.world, "fail_activity", 1)
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert len(h.world.reviews[1]) == 1
+        assert h.clock.now > 0  # it waited, then proved the head again
+    finally:
+        c.close()
+
+
+def test_gate_4_a_retried_proof_must_still_hold(h):
+    h.world.add(1)
+    h.launches.spend = True
+
+    def during(kw):
+        h.world.fail_activity = 1
+        h.world.pusher[1] = "mallory"  # the next, completed check fails
+
+    h.launches.during = during
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert job.state == JobState.FAILED and "mallory" in job.reason
+        assert h.world.reviews[1] == []
+    finally:
+        c.close()
+
+
+def test_gate_6_a_sigterm_during_the_approval_read_starts_no_review(h, fake):
+    h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("Noe",)))
+    h.world.add(1)
+    signalled = []
+
+    def comments(request):
+        if not signalled:  # the scheduler's approval read comes first
+            signalled.append(True)
+            signal.raise_signal(signal.SIGTERM)  # through cmd_run's handler
+        return list(h.world.comments[1])
+
+    fake.on("GET", f"{REPO}/issues/1/comments", comments)
+    assert cli.cmd_run(h.cfg, True, controller=h.controller()) == 0
+    assert signalled and h.launches.calls == []
+    job = h.job(1)
+    assert (job.state, job.review_id) == (JobState.QUEUED, None)
+
+
+def test_gate_8_the_check_follows_the_job_state(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        c.display(Poll(True, {}, frozenset({("site", 1, SHA)})))
+        assert h.world.check()["output"]["title"] == "Queued"
+
+        def title():
+            c.display(NO_POLL)
+            return h.world.check()["status"], h.world.check()["output"]["title"]
+
+        set_job(h, 1, state="waiting_funds")
+        assert title() == ("queued", "Waiting for budget")
+        set_job(h, 1, state="waiting_ok")
+        assert title() == ("queued", "Waiting for approval")
+        set_job(h, 1, state="running", review_id="r-1", budget_usd=1.53)
+        assert title() == ("in_progress", "Running")
+        # the worker's live progress step on the check
+        h.world.check()["output"] = {"title": "reviewing an area", "summary": "x"}
+        writes = len(h.world.writes())
+        assert title() == ("in_progress", "reviewing an area")  # kept
+        assert len(h.world.writes()) == writes
+        set_job(h, 1, state="paused")
+        assert title() == ("queued", "Paused")
+        assert "interrupted" in h.world.check()["output"]["summary"]
+    finally:
+        c.close()
+
+
+def _visible_review(h, n=1, review_id=999):
+    review = {
+        "id": review_id,
+        "user": BOT,
+        "state": "COMMENTED",
+        "commit_id": SHA,
+        "body": f"x\n<!-- columba:head={SHA} -->",
+        "html_url": URL.format(n=n, id=review_id),
+    }
+    h.world.reviews[n].append(review)
+    h.world.fake.on("GET", f"{REPO}/pulls/{n}/reviews/{review_id}", review)
+
+
+@kills
+def test_gate_1_a_crash_after_finalization_still_ends_done(h, monkeypatch):
+    h.world.add(1)
+    h.launches.spend = True
+
+    def killed(self, *a, **k):
+        raise Killed
+
+    monkeypatch.setattr(Scheduler, "_finish", killed)
+    c = h.started()
+    cycle(c)
+    monkeypatch.undo()
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    assert h.job(1).state == JobState.RUNNING
+    assert h.world.body(1).startswith("Columba finished reviewing")  # final
+    c = restart(h, c)
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert objects(h) == (1, 1, 1)
+    finally:
+        c.close()
+
+
+@kills
+def test_gate_2_a_read_error_at_startup_keeps_the_reconciliation(h, fake, monkeypatch):
+    h.world.add(1)
+    h.launches.spend = True
+    monkeypatch.setattr(
+        Publisher, "finalize", lambda self, *a, **k: (_ for _ in ()).throw(Killed())
+    )
+    c = h.started()
+    cycle(c)
+    monkeypatch.undo()
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    assert len(h.world.reviews[1]) == 1
+    c.close()
+    fake.on("GET", f"{REPO}/pulls/1", 503)  # the startup read fails
+    c = h.started()
+    try:
+        assert h.job(1).state == JobState.PAUSED
+        fake.on("GET", f"{REPO}/pulls/1", lambda r: h.world.prs[1])
+        cycle(c)
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert h.world.body(1).startswith("Columba finished reviewing")
+        assert objects(h) == (1, 1, 1)
+    finally:
+        c.close()
+
+
+def test_gate_3_a_held_result_never_shows_a_verdict(h, monkeypatch):
+    h.world.add(1)
+    h.launches.findings = result(finding(what="Mail person@private.test"))
+    real = Publisher._save_check_state
+    failed = []
+
+    def flaky(self, head, state):
+        if self.held_record(head) and not failed:
+            failed.append(True)
+            raise OSError("disk hiccup")
+        return real(self, head, state)
+
+    monkeypatch.setattr(Publisher, "_save_check_state", flaky)
+    c = h.started()
+    try:
+        cycle(c)
+        assert failed
+        assert h.job(1).state == JobState.DONE
+        assert h.world.reviews[1] == []
+        assert h.world.body(1).startswith("Columba did not publish its result")
+        check = h.world.check()
+        assert (check["conclusion"], check["output"]["title"]) == (
+            "neutral",
+            "No verdict: result held",
+        )
+    finally:
+        c.close()
+
+
+def test_gate_5_a_cleanup_warning_does_not_stop_the_reconciliation(h):
+    h.world.add(1)
+    h.world.fail_review_posts = 100
+    h.launches.cleanup = ("github_token_not_revoked",)
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert job.state == JobState.FAILED
+        assert job.reason.startswith("publication failed")
+        assert "github token expires on its own" in job.reason
+        _visible_review(h)
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert URL.format(n=1, id=999) in h.world.body(1)
+    finally:
+        c.close()
+
+
+def test_gate_3_a_hold_waits_for_a_review_create_in_doubt(h):
+    h.world.add(1)
+    h.world.fail_review_posts = 100
+    c = h.started()
+    try:
+        cycle(c)  # the window ends with the last create still in doubt
+        head = c._head(h.job(1), NO_POLL, {})
+        c.publisher._store_findings(head, result(finding()), live=True, held=True)
+        cycle(c)
+        assert h.job(1).state == JobState.FAILED  # in doubt: not decided yet
+        assert "Columba is reviewing" in h.world.body(1)
+        h.clock.now += 11 * 60  # the doubt ends: no review
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.DONE, "result held")
+        assert h.world.body(1).startswith("Columba did not publish its result")
+        assert h.world.check()["conclusion"] == "neutral"
+        assert h.world.reviews[1] == []
+    finally:
+        c.close()
+
+
+# --- gate 1.6 r2: a transient proof read fails the whole poll ------------------
+
+
+def test_gate_r2_a_transient_proof_read_fails_the_poll_and_changes_nothing(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        assert c.poll().ok
+        assert h.job(1).state == JobState.QUEUED
+        h.world.prs[1]["state"] = "closed"  # would cancel its job
+        h.world.add(2, sha="d" * 40)  # valid proof: would get a job
+        h.world.add(3, sha="e" * 40)
+        h.world.unreachable_activity.add(3)
+        before = h.jobs()
+        poll = c.poll()
+        assert not poll.ok and poll.creatable == frozenset()
+        assert h.jobs() == before
+        state = State(h.cfg.db_path)
+        with closing(state.db):
+            row = state.db.execute(
+                "SELECT ok, error FROM polls ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        assert row["ok"] == 0 and "push history unreadable" in row["error"]
+    finally:
+        c.close()
