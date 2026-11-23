@@ -91,7 +91,14 @@ PROGRESS_LABELS = (
 
 
 class LaunchError(RuntimeError):
-    """The review cannot start; nothing ran."""
+    """The review cannot start; nothing ran.
+
+    `before_issuance` is True only when the launcher knows that no
+    credential of the review was issued yet (no GitHub token minted, no
+    proxy token issued): the claim may then end at once (story 1.6, AC7).
+    """
+
+    before_issuance: bool = False
 
 
 class PRMoved(LaunchError):
@@ -1077,20 +1084,28 @@ def launch(
     """Prepare, issue this review's credentials, run, and end them all: the
     proxy token and the review's GitHub token are revoked on every path.
     A claim uses the scheduler's review id, triage, and grant."""
-    check_timeout(cfg)
-    check_agents()
+    try:
+        check_timeout(cfg)
+        check_agents()
+    except LaunchError as error:
+        error.before_issuance = True
+        raise
     stop = _StopMonitor(should_stop, docker or Docker())
     with stop.active():
         stop.check()
-        dirs = prepare(
-            head,
-            cfg,
-            reader_token,
-            model=model,
-            remote_url=remote_url,
-            review_id=review_id,
-            triage=triage,
-        )
+        try:
+            dirs = prepare(
+                head,
+                cfg,
+                reader_token,
+                model=model,
+                remote_url=remote_url,
+                review_id=review_id,
+                triage=triage,
+            )
+        except LaunchError as error:
+            error.before_issuance = True
+            raise
         return _launch_prepared(
             dirs,
             app=app,
@@ -1119,9 +1134,10 @@ def _launch_prepared(
     cfg = dirs.cfg
     sleep = run_kwargs.get("sleep", time.sleep)
     github_token: str | None = None
-    proxy_attempted = False
+    mint_attempted = proxy_attempted = False
     try:
         if stop.check() is None:
+            mint_attempted = True
             github_token = app.mint(review_scope(cfg))
         stopped = stop.check()
         if stopped is not None:
@@ -1152,6 +1168,10 @@ def _launch_prepared(
                 **run_kwargs,
             )
     except BaseException as e:
+        if isinstance(e, LaunchError):
+            # Only an error raised before the first credential was asked for
+            # (a GitHub mint that failed may still have minted one).
+            e.before_issuance = not mint_attempted
         problems, interrupt = _revoke_all(
             app,
             tokens,
