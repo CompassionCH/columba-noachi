@@ -20,7 +20,7 @@ from columba.controller.github import (
     new_http_client,
     read_secret,
 )
-from columba.controller.poller import Verdict, poll_once
+from columba.controller.poller import PushHistoryUnreadable, Verdict, poll_once
 from columba.controller.state import State
 
 log = logging.getLogger("columba")
@@ -60,7 +60,7 @@ def cmd_poll(cfg: Config, once: bool) -> int:
             log.error("%s; doing nothing this poll", e)
             if once:
                 return 2
-        except (GitHubError, OSError) as e:
+        except (GitHubError, OSError, PushHistoryUnreadable) as e:
             log.error("poll failed: %s", e)
             if once:
                 return 1
