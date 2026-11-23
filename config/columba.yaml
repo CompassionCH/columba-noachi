@@ -4,7 +4,7 @@
 
 # dry-run: writes nothing to GitHub (FR37). live: real writes, but until E6
 # only on the PRs listed in a repo's live_prs; every other PR stays a dry run.
-mode: dry-run
+mode: live
 
 github:
   org: CompassionCH
@@ -24,7 +24,7 @@ github:
 repos:
   compassion-website:
     base_branches: ["18.0"]
-    live_prs: [] # Noé's test PRs (E1-E5)
+    live_prs: [456] # Noé's test PRs (E1-E5); 456 = E1 test PR
 
 poll_interval_seconds: 120
 concurrency: 1
