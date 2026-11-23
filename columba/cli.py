@@ -377,6 +377,7 @@ def cmd_review_local(
         month_position=money.month_position,
         decide=money.decide,
         start=lambda claim, should_stop: run["start"](claim, should_stop),
+        record_approval=money.record_approval,
     )
     try:
         try:
