@@ -537,8 +537,9 @@ def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
         )
 
     fake.on("POST", REVIEWS, create)
+    done_by = "Done by: Claude Sonnet 5.5 · high effort · Claude Code 2.1.330 · 0.08 $"
     assert pub.publish_review(
-        head, result(finding(start_line=42, line=43)), secrets=()
+        head, result(finding(start_line=42, line=43)), secrets=(), done_by=done_by
     ) == (Outcome.PUBLISHED)
     assert [attempt["event"] for attempt in attempts] == ["COMMENT", "COMMENT"]
     assert [attempt["commit_id"] for attempt in attempts] == [SHA, SHA]
@@ -562,6 +563,7 @@ def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
     assert "What happened" not in attempts[0]["body"]
     assert not attempts[1].get("comments")
     assert "**Fix:** Validate the amount" in attempts[1]["body"]
+    assert all(attempt["body"].splitlines()[-2] == done_by for attempt in attempts)
     assert pub.review_url(head) == URL
 
 

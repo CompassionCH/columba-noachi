@@ -21,7 +21,7 @@ from columba import cli
 from columba.config import ProxyConfig, RepoConfig
 from columba.controller import launcher, proxy
 from columba.controller.jobs import JobState, load_jobs
-from columba.controller.ledger import TokenStore
+from columba.controller.ledger import Ledger, TokenStore, Usage
 from columba.controller.loop import NO_POLL, Controller, Poll, listed
 from columba.controller.publisher import Publisher
 from columba.controller.queue import Queue, Scheduler
@@ -208,6 +208,7 @@ class Launches:
         self.tmp_path = tmp_path
         self.outcome = outcome
         self.findings = findings
+        self.run_record = None
         self.cleanup = cleanup
         self.calls: list[dict] = []
         self.entered = threading.Event()
@@ -253,7 +254,12 @@ class Launches:
             path = frozen_dir / "findings.json"
             data = self.findings or result(finding())
             path.write_text(json.dumps({**data, "head_sha": head.head_sha}))
-            frozen = launcher.Frozen(frozen_dir, {"findings.json": path}, {}, ())
+            files = {"findings.json": path}
+            if self.run_record is not None:
+                run_path = frozen_dir / "run.json"
+                run_path.write_text(json.dumps(self.run_record))
+                files["run.json"] = run_path
+            frozen = launcher.Frozen(frozen_dir, files, {}, ())
             kw["tokens"].revoke(review_id)
             stopped = kw["should_stop"]()
             outcome = "stopped" if stopped and self.outcome == "ok" else self.outcome
@@ -960,6 +966,103 @@ def test_dry_run_publishes_a_listed_pr_to_local_files(h):
     assert (directory / "review.json").is_file()
     assert (directory / "started.md").read_text().startswith("Columba finished")
     assert h.world.writes() == []
+
+
+@pytest.mark.parametrize("mode", ["live", "dry-run"])
+@pytest.mark.parametrize(
+    ("calls", "metadata", "expected"),
+    [
+        (
+            [("claude-sonnet-5-5", "settled", 0.08)],
+            {"effort": "low", "claude_code_version": "2.1.330"},
+            "Claude Sonnet 5.5 · low effort · Claude Code 2.1.330 · 0.08 $",
+        ),
+        (
+            [
+                ("claude-sonnet-5-5", "settled", 0.02),
+                ("claude-haiku-5-5", "settled", 0.01),
+                ("claude-opus-5-5-20261123", "settled", 0.06),
+                ("claude-sonnet-5-5", "settled", 0.01),
+            ],
+            {"effort": "xhigh", "claude_code_version": "2.1.330"},
+            "Claude Sonnet 5.5 + Claude Opus 5.5 · xhigh effort · Claude Code 2.1.330"
+            " · 0.10 $",
+        ),
+        ([], None, "sonnet · medium effort · Claude Code · 0.00 $"),
+        (
+            [("alternate-model", "settled", 0.003)],
+            {"effort": "max"},
+            "alternate-model · max effort · Claude Code · under 0.01 $",
+        ),
+        (
+            [
+                ("claude-opus-5-5", "settled", 0.08),
+                ("claude-haiku-5-5", "incomplete", 0.023),
+            ],
+            {"effort": "high", "claude_code_version": "2.1.330"},
+            "Claude Opus 5.5 · high effort · Claude Code 2.1.330 · at most 0.11 $",
+        ),
+        (
+            [("claude-haiku-5-5", "incomplete", 0)],
+            {},
+            "sonnet · medium effort · Claude Code · at most 0.00 $",
+        ),
+        (
+            [
+                ("claude-sonnet-5-5", "settled", 0.08),
+                ("sekret-proxy-token", "incomplete", 0.01),
+                ("untrusted\nmetadata", "settled", 0),
+            ],
+            {"effort": "arbitrary text", "claude_code_version": "2.1.330\nuntrusted"},
+            "Claude Sonnet 5.5 · medium effort · Claude Code · at most 0.09 $",
+        ),
+    ],
+)
+def test_published_review_credits_its_metered_calls_and_recorded_run(
+    h, mode, calls, metadata, expected
+):
+    h.cfg = replace(h.cfg, mode=mode, review=replace(h.cfg.review, effort="medium"))
+    if metadata is not None:
+        h.launches.run_record = {
+            "model": "unrelated-model",
+            "total_cost_usd": 99,
+            **metadata,
+        }
+    h.world.add(1)
+
+    def record_calls(launch):
+        state = State(h.cfg.db_path)
+        with closing(state.db):
+            ledger = Ledger(state)
+            rows = [("another-review", "other", "settled", 10)]
+            rows.extend((launch["review_id"], *call) for call in calls)
+            for review_id, model, status, amount in rows:
+                call = ledger.start_call(review_id, "/v1/messages", model=model)
+                if status == "incomplete":
+                    ledger.reserve(call, amount)
+                ledger.settle(
+                    call,
+                    state=status,
+                    http_status=200,
+                    model=None,
+                    request_id=None,
+                    usage=Usage(),
+                    cost_usd=amount if status == "settled" else 0,
+                )
+
+    h.launches.during = record_calls
+    assert h.controller().run(once=True) == 0
+    if mode == "dry-run":
+        directory = h.cfg.state_dir / "dry-run" / "site" / "1" / SHA
+        body = (directory / "review.md").read_text()
+        assert json.loads((directory / "review.json").read_text())["body"] == body
+    else:
+        (review,) = h.world.reviews[1]
+        body = review["body"]
+    assert body.splitlines()[-2:] == [
+        f"Done by: {expected}",
+        f"<!-- columba:head={SHA} -->",
+    ]
 
 
 def test_a_launch_error_before_issuance_frees_the_slot(h):

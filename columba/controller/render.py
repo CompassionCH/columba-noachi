@@ -20,6 +20,7 @@ REQUEST_LIMIT = 60_000
 INLINE_LIMIT = 50
 SHA = re.compile(r"[0-9a-fA-F]{40}")
 REVIEW_URL = re.compile(r"https://github\.com/[A-Za-z0-9._/#%+?=-]+")
+_CLAUDE_MODEL = re.compile(r"claude-([a-z]+)-([0-9]+)-([0-9]+)(?:-.+)?")
 
 LEVELS = (
     ("must_fix", "Must fix"),
@@ -134,6 +135,22 @@ def started_marker(sha: str) -> str:
 
 def review_marker(sha: str) -> str:
     return f"<!-- columba:head={sha} -->"
+
+
+def _model_name(model: str) -> str:
+    match = _CLAUDE_MODEL.fullmatch(model)
+    if match is None:
+        return model
+    family, major, minor = match.groups()
+    return f"Claude {family.capitalize()} {major}.{minor}"
+
+
+def done_by_line(
+    models: Iterable[str], effort: str, version: str | None, cost: str
+) -> str:
+    names = _fit(" + ".join(_model_name(model) for model in models), 2000)
+    harness = f"Claude Code {version}" if version else "Claude Code"
+    return f"Done by: {names} · {effort} effort · {harness} · {cost}"
 
 
 def started_is_final(body: str) -> bool:
@@ -425,6 +442,7 @@ def render_review(
     *,
     blockers: Collection[object] = (),
     inline: bool = True,
+    done_by: str | None = None,
 ) -> dict[str, Any]:
     sha = findings["head_sha"]
     result = verdict(findings, blockers)
@@ -445,6 +463,7 @@ def render_review(
             header=("| Area | Status | Files |", "|---|---|---|"),
         ),
         "",
+        *([done_by] if done_by else []),
         review_marker(sha),
     ]
 
