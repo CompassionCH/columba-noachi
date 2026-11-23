@@ -5,16 +5,18 @@
 
 # Columba Noachi
 
+<sub>*Latin for "Noah's dove"*</sub>
+
 > And behold, the dove returned to him in the evening with a freshly plucked
 > olive leaf in her beak. So Noah knew that the waters had receded from the
 > earth.
 >
 > Genesis 8:11, Berean Standard Bible
 
-After the flood, Noah sent a dove out over the water. It came back with an
-olive leaf, so Noah knew the land was dry. *Columba Noachi* is Latin for
-"Noah's dove". Like that dove flying ahead, Columba reviews each change
-before anyone merges it.
+After the flood, Noah sent a dove out over the water, and the bird came back
+with a leaf, so Noah knew the land was dry. Columba Noachi has the same
+purpose. It is sent into a change no one has checked yet to find out whether
+it is safe, and it comes back with what it found before anyone merges.
 
 ## Why it exists
 
