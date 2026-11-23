@@ -58,6 +58,7 @@ class World:
         self.checks: list[dict] = []
         self.created = 100
         self.fail_review_posts = 0
+        self.fail_activity = 0
         fake.on("GET", "/app", {"id": 42, "slug": "columba"})
         fake.on("GET", "/orgs/acme/installation", {"id": 7})
         fake.on(
@@ -133,6 +134,9 @@ class World:
         self.fake.on("GET", f"{REPO}/commits/{sha}/check-runs", listing)
 
     def activity(self, request):
+        if self.fail_activity:
+            self.fail_activity -= 1
+            return httpx.Response(503, json={"message": "unavailable"})
         ref = request.url.params["ref"].removeprefix("refs/heads/branch-")
         n = int(ref)
         pusher = self.pusher.get(n)
@@ -1372,3 +1376,54 @@ def test_readme_documents_the_controller():
     section = text.split("## Run the controller", 1)[1].split("\n## ", 1)[0]
     for needle in ("columba run", "--once", "live_prs", "SIGTERM", "dry-run", "alerts"):
         assert needle in section, needle
+
+
+# --- gate 1.6 r1 -----------------------------------------------------------------
+
+
+def test_gate_4_a_transient_proof_read_before_launch_requeues(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        h.world.fail_activity = 1
+        c.scheduler.tick()
+        c.scheduler.wait()
+        job = h.job(1)
+        assert (job.state, job.review_id) == (JobState.QUEUED, None)
+        assert h.launches.calls == []
+    finally:
+        c.close()
+
+
+def test_gate_4_a_transient_proof_read_after_a_spent_launch_is_retried(h):
+    h.world.add(1)
+    h.launches.spend = True
+    h.launches.during = lambda kw: setattr(h.world, "fail_activity", 1)
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert len(h.world.reviews[1]) == 1
+        assert h.clock.now > 0  # it waited, then proved the head again
+    finally:
+        c.close()
+
+
+def test_gate_4_a_retried_proof_must_still_hold(h):
+    h.world.add(1)
+    h.launches.spend = True
+
+    def during(kw):
+        h.world.fail_activity = 1
+        h.world.pusher[1] = "mallory"  # the next, completed check fails
+
+    h.launches.during = during
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert job.state == JobState.FAILED and "mallory" in job.reason
+        assert h.world.reviews[1] == []
+    finally:
+        c.close()
