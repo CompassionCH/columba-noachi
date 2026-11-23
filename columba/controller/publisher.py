@@ -1104,6 +1104,7 @@ class Publisher:
         findings: Payload,
         diff: Diff,
         blockers: Collection[object],
+        done_by: str | None,
         payload: Payload,
         mark_attempt: BeforeSend,
     ) -> Payload:
@@ -1128,7 +1129,11 @@ class Publisher:
         except GitHubError as error:
             if error.status != 422:
                 raise
-        return post(render_review(findings, diff, blockers=blockers, inline=False))
+        return post(
+            render_review(
+                findings, diff, blockers=blockers, inline=False, done_by=done_by
+            )
+        )
 
     def publish_review(
         self,
@@ -1137,6 +1142,7 @@ class Publisher:
         *,
         secrets: Iterable[str],
         blockers: Collection[object] = (),
+        done_by: str | None = None,
     ) -> Outcome:
         key = _key(head)
         if not valid_findings(head, findings):
@@ -1179,7 +1185,11 @@ class Publisher:
                 )
 
             payload = render_review(
-                findings, diff, blockers=blockers, inline=self._allow_inline
+                findings,
+                diff,
+                blockers=blockers,
+                inline=self._allow_inline,
+                done_by=done_by,
             )
             if not live:
                 if outcome := self._target_outcome(head):
@@ -1197,6 +1207,7 @@ class Publisher:
                     findings=findings,
                     diff=diff,
                     blockers=blockers,
+                    done_by=done_by,
                     payload=payload,
                     mark_attempt=mark_attempt,
                 )
