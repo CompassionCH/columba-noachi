@@ -1529,3 +1529,84 @@ def test_timed_progress_rechecks_pending_review_before_sending(setup, fake):
     clock.advance(10)
     assert publication_bodies(fake) == before
     assert remote.checks[0]["output"]["title"] == "First step"
+
+
+# --- story 1.6: start in a given status, local accessors -----------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "details", "text", "check"),
+    [
+        ("waiting_funds", {}, "Columba is waiting for budget", "queued"),
+        ("waiting_ok", {}, "waits for Noé's OK", "queued"),
+        ("running", {}, "Columba is reviewing", "in_progress"),
+        ("paused", {"pause": PauseReason.INTERRUPTED}, "was interrupted", "queued"),
+    ],
+)
+def test_start_creates_the_comment_directly_in_its_status(
+    setup, fake, status, details, text, check
+):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    assert pub.start(head, status=status, **details) is None
+    (comment,) = remote.comments[1]
+    assert text in comment["body"]
+    assert "queue" not in comment["body"]
+    assert remote.checks[0]["status"] == check
+    assert pub.has_started("site", 1, SHA)
+    # an existing comment is left as it is: start only ensures it
+    pub.start(head, 3)
+    assert len(fake.calls("POST", STARTED)) == 1
+    assert text in remote.comments[1][0]["body"]
+
+
+def test_start_refuses_a_final_status_or_a_queue_without_position(setup):
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    for kwargs in ({}, {"status": "done"}, {"status": "superseded"}):
+        with pytest.raises(ValueError):
+            pub.start(head, **kwargs)
+    assert not pub.has_started("site", 1, SHA)
+
+
+@pytest.mark.parametrize("mode", ["live", "dry-run"])
+def test_local_accessors_answer_without_github(setup, fake, mode):
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup, mode)
+    assert not pub.has_started("site", 1, SHA)
+    assert not pub.comment_final("site", 1, SHA)
+    assert pub.archived_findings(head) is None
+    pub.start(head, 1)
+    data = result(finding())
+    assert pub.publish_review(head, data, secrets=()) == Outcome.PUBLISHED
+    complete(pub, head)
+    before = len(fake.requests)
+    assert pub.has_started("site", 1, SHA)
+    assert pub.comment_final("site", 1, SHA)
+    assert pub.archived_findings(head) == data
+    assert not pub.held_record(head)
+    assert len(fake.requests) == before
+
+
+def test_review_url_is_found_again_after_a_restart(setup, tmp_path):
+    head = PullHead.from_api("site", pr_data())
+    first = publisher(setup)
+    first.start(head, 1)
+    assert first.publish_review(head, result(finding()), secrets=()) == (
+        Outcome.PUBLISHED
+    )
+    restarted = publisher(setup, state=State(tmp_path / "other.sqlite3"))
+    assert restarted.review_url(head) is None
+    assert restarted.published_review_url(head) == URL
+    assert publisher(setup, "dry-run").published_review_url(head) is None
+
+
+def test_held_record_is_seen(setup):
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup, "dry-run")
+    pub.start(head, 1)
+    held = result(finding(what="Call me at person@private.test"))
+    assert pub.publish_review(head, held, secrets=()) == Outcome.HELD
+    assert pub.held_record(head)
+    assert pub.archived_findings(head) is None

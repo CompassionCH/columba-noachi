@@ -49,7 +49,14 @@ PENDING_WINDOW = timedelta(minutes=10)
 PROGRESS_INTERVAL = 10.0
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 FINAL_STATUSES = frozenset(
-    {Status.DONE, Status.FAILED, Status.HELD, Status.SUPERSEDED, Status.BASE_CHANGED}
+    {
+        Status.DONE,
+        Status.FAILED,
+        Status.HELD,
+        Status.SUPERSEDED,
+        Status.BASE_CHANGED,
+        Status.CANCELLED,
+    }
 )
 Kind = Literal["started", "check", "review"]
 HeadKey = tuple[str, int, str]
@@ -122,15 +129,19 @@ def _call_later(delay: float, callback: Callable[[], None]) -> Callable[[], None
 
 
 def _key(head: PullHead) -> HeadKey:
+    return _key_of(head.repo, head.number, head.head_sha)
+
+
+def _key_of(repo: str, pr: int, sha: str) -> HeadKey:
     if (
-        not REPO_NAME.fullmatch(head.repo)
-        or head.repo in {".", ".."}
-        or type(head.number) is not int
-        or head.number < 1
-        or not SHA.fullmatch(head.head_sha)
+        not REPO_NAME.fullmatch(repo)
+        or repo in {".", ".."}
+        or type(pr) is not int
+        or pr < 1
+        or not SHA.fullmatch(sha)
     ):
         raise ValueError("invalid publication head")
-    return (head.repo, head.number, head.head_sha)
+    return (repo, pr, sha)
 
 
 def _write_file(path: Path, contents: str) -> None:
@@ -155,6 +166,26 @@ def _check_queued(position: int) -> Payload:
     if type(position) is not int or position < 1:
         raise ValueError("queue position must be a positive integer")
     return _check_update("queued", "Queued", f"Position {position} in the queue.")
+
+
+def _check_created(status: Status, position: int | None) -> Payload:
+    """The check a started comment is created with, in the job's status."""
+    match Status(status):
+        case Status.QUEUED:
+            return _check_queued(position)  # type: ignore[arg-type]
+        case Status.RUNNING:
+            return _check_update("in_progress", "Running", "Review in progress.")
+        case Status.WAITING_FUNDS:
+            return _check_update(
+                "queued", "Waiting for budget", "Waits for room in the monthly budget."
+            )
+        case Status.WAITING_OK:
+            return _check_update(
+                "queued", "Waiting for approval", "Waits for Noé's OK on this head."
+            )
+        case Status.PAUSED:
+            return _check_update("queued", "Paused", "The review is paused.")
+    raise ValueError(f"a started comment cannot be created as {status}")
 
 
 def _model_fields(value: Any, path: str = "") -> Iterator[tuple[str, str]]:
@@ -241,7 +272,10 @@ class Publisher:
             yield
 
     def _dry_directory(self, head: PullHead) -> Path:
-        repo, pr, sha = _key(head)
+        return self._dry_directory_of(_key(head))
+
+    def _dry_directory_of(self, key: HeadKey) -> Path:
+        repo, pr, sha = key
         return self.cfg.state_dir / "dry-run" / repo / str(pr) / sha
 
     def _read_write_time(self) -> float | None:
@@ -409,20 +443,27 @@ class Publisher:
     ) -> Payload:
         return self._writer.post(path, payload, before_send=before_send)
 
-    def start(self, head: PullHead, position: int) -> Outcome | None:
+    def start(
+        self,
+        head: PullHead,
+        position: int | None = None,
+        *,
+        status: Status = Status.QUEUED,
+        **details: Any,
+    ) -> Outcome | None:
+        """Ensure the started comment and the check. Created in `status`
+        (queued needs a position >= 1); an existing one is left as it is."""
         key = _key(head)
-        body = started_body(
-            head.head_sha,
-            Status.QUEUED,
-            gate_ratio=self.cfg.spend.gate_ratio,
-            position=position,
-        )
+        status = Status(status)
+        if status == Status.QUEUED:
+            details["position"] = position
+        body = self._status_body(head, status, **details)
         payload = {
             "name": CHECK_NAME,
             "head_sha": head.head_sha,
             "external_id": self._external_id(head),
             "started_at": self._now().isoformat(),
-            **_check_queued(position),
+            **_check_created(status, position),
         }
         with self._locked():
             if self._writes_blocked(head):
@@ -543,12 +584,66 @@ class Publisher:
         )
 
     def _check_state_path(self, head: PullHead) -> Path:
-        if self.may_write(head.repo, head.number):
-            repo, pr, sha = _key(head)
+        return self._check_state_path_of(_key(head))
+
+    def _check_state_path_of(self, key: HeadKey) -> Path:
+        repo, pr, sha = key
+        if self.may_write(repo, pr):
             directory = self.cfg.state_dir / "publication" / repo / str(pr) / sha
         else:
-            directory = self._dry_directory(head)
+            directory = self._dry_directory_of(key)
         return directory / ".check-state.json"
+
+    # Read-only questions about one head, answered from local records: no
+    # GitHub read (story 1.6, the controller's status display).
+
+    def comment_final(self, repo: str, pr: int, sha: str) -> bool:
+        """Whether this head's started comment is recorded final."""
+        path = self._check_state_path_of(_key_of(repo, pr, sha))
+        try:
+            return bool(json.loads(path.read_text(encoding="utf-8"))["comment_final"])
+        except (FileNotFoundError, KeyError, TypeError, ValueError):
+            return False
+
+    def has_started(self, repo: str, pr: int, sha: str) -> bool:
+        """Whether a started comment was created, or its create attempted."""
+        key = _key_of(repo, pr, sha)
+        if self.may_write(repo, pr):
+            return self._state.get_post(*key, "started") is not None
+        return (self._dry_directory_of(key) / "started.md").is_file()
+
+    def _findings_directory(self, head: PullHead) -> Path:
+        if self.may_write(head.repo, head.number):
+            repo, pr, sha = _key(head)
+            return self.cfg.state_dir / "findings" / repo / str(pr) / sha
+        return self._dry_directory(head)
+
+    def archived_findings(self, head: PullHead) -> Payload | None:
+        """The findings archived before this head's review was first sent."""
+        path = self._findings_directory(head) / "findings.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if valid_findings(head, data) else None
+
+    def held_record(self, head: PullHead) -> bool:
+        """Whether the guard held a result for this head."""
+        return (self._findings_directory(head) / "held" / "findings.json").is_file()
+
+    def published_review_url(self, head: PullHead) -> str | None:
+        """The URL of the App's review of this head, also after a restart:
+        read from GitHub when this publisher did not post it."""
+        key = _key(head)
+        if key in self._review_urls or not self.may_write(head.repo, head.number):
+            return self._review_urls.get(key)
+        with self._locked():
+            item = self._reconcile(head, "review").item
+        url = (item or {}).get("html_url")
+        if isinstance(url, str):
+            self._review_urls[key] = url
+            return url
+        return None
 
     def _read_check_state(
         self, head: PullHead, *, recover_id: bool = False

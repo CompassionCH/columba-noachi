@@ -45,6 +45,9 @@ class Reason(StrEnum):
     HEAD_MISMATCH = "the latest push is not this head"
     UNKNOWN_PUSHER = "the pusher is unknown"
     PUSHER_NOT_IN_ROSTER = "the pusher is not in the roster"
+    NOT_ELIGIBLE = "the PR is no longer eligible"  # draft, base or author
+    REVIEW_FAILED = "review failed"
+    PUBLICATION_FAILED = "publication failed"
 
 
 class PauseReason(StrEnum):
@@ -52,6 +55,7 @@ class PauseReason(StrEnum):
 
     FUNDS = "funds"  # its grant was limited by the month's room
     RUNAWAY = "runaway"  # its grant was the full runaway factor
+    INTERRUPTED = "interrupted"  # Columba stopped while it ran, after spending
 
 
 PAUSE_TEXT = {
@@ -60,6 +64,7 @@ PAUSE_TEXT = {
     ),
     PauseReason.RUNAWAY: "its next model call could have taken it past {factor}× "
     "its estimate",
+    PauseReason.INTERRUPTED: "the review was interrupted when Columba stopped",
 }
 
 
@@ -73,6 +78,7 @@ class Status(StrEnum):
     WAITING_FUNDS = "waiting_funds"
     WAITING_OK = "waiting_ok"
     E2E_BLOCKED = "e2e_blocked"
+    CANCELLED = "cancelled"  # the PR closed or is no longer eligible
     PAUSED = "paused"  # FR35; resumable (story 3.2), so not final
     SUPERSEDED = "superseded"
     BASE_CHANGED = "base_changed"
@@ -121,6 +127,7 @@ def started_is_final(body: str) -> bool:
             "Columba did not publish ",
             "Columba finished reviewing ",
             "Columba could not finish ",
+            "Columba stopped reviewing ",
         )
     )
 
@@ -194,6 +201,10 @@ def started_body(
             body = (
                 f"The base branch moved since {short} was queued; this review stopped."
             )
+        case Status.CANCELLED:
+            if Reason(reason) not in (Reason.PR_CLOSED, Reason.NOT_ELIGIBLE):
+                raise ValueError("a cancellation needs a closed or refusal reason")
+            body = f"Columba stopped reviewing {short}: {Reason(reason)}."
         case Status.HELD:
             body = (
                 f"Columba did not publish its result for {short}: "
