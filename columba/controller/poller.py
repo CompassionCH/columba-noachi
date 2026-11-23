@@ -23,6 +23,11 @@ from columba.controller.github import GitHub
 from columba.controller.state import State
 
 
+class PushHistoryUnreadable(RuntimeError):
+    """A push-history read failed for a reason that may pass: the poll is
+    incomplete, so it fails and nothing is judged from it."""
+
+
 @dataclass(frozen=True)
 class Verdict:
     head: PullHead
@@ -50,6 +55,10 @@ def poll_once(cfg: Config, reader: GitHub, state: State) -> list[Verdict]:
                     head.repo, head.number, head.head_sha, head.author
                 )
                 proof = push_proof(reader, head, roster)
+                if proof.retryable:
+                    raise PushHistoryUnreadable(
+                        f"{head.repo}#{head.number}: {proof.reason}"
+                    )
                 verdicts.append(Verdict(head, None, new, proof))
     except Exception as e:
         state.finish_poll(poll_id, ok=False, error=str(e))

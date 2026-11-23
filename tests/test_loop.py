@@ -59,6 +59,7 @@ class World:
         self.created = 100
         self.fail_review_posts = 0
         self.fail_activity = 0
+        self.unreachable_activity: set[int] = set()
         fake.on("GET", "/app", {"id": 42, "slug": "columba"})
         fake.on("GET", "/orgs/acme/installation", {"id": 7})
         fake.on(
@@ -134,6 +135,9 @@ class World:
         self.fake.on("GET", f"{REPO}/commits/{sha}/check-runs", listing)
 
     def activity(self, request):
+        n = int(request.url.params["ref"].removeprefix("refs/heads/branch-"))
+        if n in self.unreachable_activity:
+            raise httpx.ConnectError("connection refused")
         if self.fail_activity:
             self.fail_activity -= 1
             return httpx.Response(503, json={"message": "unavailable"})
@@ -1608,5 +1612,32 @@ def test_gate_3_a_hold_waits_for_a_review_create_in_doubt(h):
         assert h.world.body(1).startswith("Columba did not publish its result")
         assert h.world.check()["conclusion"] == "neutral"
         assert h.world.reviews[1] == []
+    finally:
+        c.close()
+
+
+# --- gate 1.6 r2: a transient proof read fails the whole poll ------------------
+
+
+def test_gate_r2_a_transient_proof_read_fails_the_poll_and_changes_nothing(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        assert c.poll().ok
+        assert h.job(1).state == JobState.QUEUED
+        h.world.prs[1]["state"] = "closed"  # would cancel its job
+        h.world.add(2, sha="d" * 40)  # valid proof: would get a job
+        h.world.add(3, sha="e" * 40)
+        h.world.unreachable_activity.add(3)
+        before = h.jobs()
+        poll = c.poll()
+        assert not poll.ok and poll.creatable == frozenset()
+        assert h.jobs() == before
+        state = State(h.cfg.db_path)
+        with closing(state.db):
+            row = state.db.execute(
+                "SELECT ok, error FROM polls ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        assert row["ok"] == 0 and "push history unreadable" in row["error"]
     finally:
         c.close()
