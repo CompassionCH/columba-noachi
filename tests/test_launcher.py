@@ -2893,3 +2893,28 @@ def test_errors_after_issuance_are_not_marked(remote, config, app):
     assert app.bodies  # the review's GitHub token was minted first
     assert not refused.value.before_issuance
     assert not LaunchError("plain").before_issuance
+
+
+# --- story 1.6: review-local takes the lease before anything writes ------------
+
+
+def test_review_local_takes_the_lease_before_its_enqueue(config, app, github, capsys):
+    from columba.controller.queue import Scheduler
+
+    holder = Scheduler(
+        config.db_path,
+        config,
+        approval=lambda job: True,
+        month_position=lambda *a: None,
+        decide=lambda *a, **k: None,
+        start=lambda *a: None,
+    )
+    holder.acquire()
+    try:
+        launches = Launches()
+        assert review_local(config, app, launches) == 2
+        assert "scheduler is in use" in capsys.readouterr().out
+        assert launches.calls == [] and review_mints(app) == []
+        assert not config.db_path.exists() or local_jobs(config) == []
+    finally:
+        holder.close()
