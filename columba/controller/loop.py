@@ -155,6 +155,7 @@ class Controller:
         )
         self._image_retry_at = float("-inf")
         self._settled: set[int] = set()  # ended jobs with nothing left to show
+        self._in_doubt: set[int] = set()  # jobs whose review create is uncertain
         self._state: State | None = None
         self._publisher: Publisher | None = None
         self._served: Any = None
@@ -206,9 +207,13 @@ class Controller:
             self.scheduler.close()
             return False
         self._served = served
-        self._state = State(self.cfg.db_path)
-        self._publisher = self.publisher_factory(self._state)
-        self.scheduler.recover()
+        try:
+            self._state = State(self.cfg.db_path)
+            self._publisher = self.publisher_factory(self._state)
+            self.scheduler.recover()
+        except BaseException:
+            self.close()
+            raise
         self._step("reconciliation", self.reconcile, startup=True)
         self._step("status display", self.display, NO_POLL)
         return True
@@ -486,19 +491,32 @@ class Controller:
         re-posted; the verdict comes from the findings archived before the
         first send. At startup every claimed, unfinalized head is checked."""
         publisher = self.publisher
-        kinds = {JobState.DONE, JobState.FAILED}
-        if startup:
-            kinds |= {JobState.PAUSED, JobState.SUPERSEDED, JobState.CANCELLED}
+        kinds = frozenset(
+            {
+                JobState.DONE,
+                JobState.FAILED,
+                JobState.PAUSED,
+                JobState.SUPERSEDED,
+                JobState.CANCELLED,
+            }
+        )
         cache: dict[tuple[str, int], PullHead | None] = {}
-        for job in load_jobs(self.state, frozenset(kinds)):
+        for job in load_jobs(self.state, kinds):
             if job.review_id is None or job.id in self._settled:
                 continue
-            if job.state == JobState.FAILED and not (
-                startup or job.reason == PUBLICATION_FAILED
+            # each iteration: done, a missed publication, a create in doubt
+            if not (
+                startup
+                or job.id in self._in_doubt
+                or job.state == JobState.DONE
+                or job.reason == PUBLICATION_FAILED
             ):
                 continue
             key = (job.repo, job.pr, job.head_sha)
             if publisher.comment_final(*key) or not publisher.has_started(*key):
+                if job.state != JobState.PAUSED:
+                    self._settled.add(job.id)
+                self._in_doubt.discard(job.id)
                 continue
             head = self._head(job, NO_POLL, cache)
             if head is None:
@@ -513,6 +531,10 @@ class Controller:
     def _reconcile_one(self, job: Job, head: PullHead) -> None:
         publisher = self.publisher
         outcome = publisher.review_status(head)
+        if outcome == Outcome.PENDING:
+            self._in_doubt.add(job.id)  # a later iteration decides
+            return
+        self._in_doubt.discard(job.id)
         if outcome == Outcome.ALREADY_PUBLISHED:
             findings = publisher.archived_findings(head)
             if findings is None:
@@ -535,7 +557,6 @@ class Controller:
             # no review and no create in doubt any more: the failure is final
             publisher.finish(head, None, Reason.PUBLICATION_FAILED)
             publisher.set_status(head, Status.FAILED)
-        # PENDING: the review create is uncertain; a later iteration decides
 
     # --- AC3: the worker ---------------------------------------------------------
 
@@ -590,45 +611,13 @@ class _Worker:
     def run(self) -> Ending | launcher.RunResult:
         claim = self.claim
         try:
-            repo = self.cfg.repo(claim.repo)
-        except KeyError:
-            return Ending(JobState.CANCELLED, "the repo is no longer watched")
-
-        # 1. Right before launch: the PR read again, judged on that copy.
-        fresh = recheck(
-            self.c.reader,
-            self.cfg,
-            repo,
-            claim.pr,
-            head_sha=claim.head_sha,
-            base_sha=claim.base_sha,
-        )
-        match fresh.kind:
-            case "unreadable":
-                return Ending(JobState.QUEUED, "GitHub unreadable before launch")
-            case "moved":
-                return Ending(JobState.QUEUED, fresh.problem)
-            case "closed":
-                return Ending(JobState.CANCELLED, "PR closed")
-            case "refused":
-                return Ending(JobState.CANCELLED, fresh.problem)
-            case "no_proof":
-                return Ending(JobState.CANCELLED, f"no push proof: {fresh.problem}")
-        assert fresh.head is not None
-        head = fresh.head
-
-        # 2. Started comment and check, status running; the recheck above is
-        # the evidence that allows creating them.
-        try:
-            shown = self.publisher.start(
-                head, status=Status.RUNNING
-            ) or self.publisher.set_status(head, Status.RUNNING)
-            reader_token = self.c.app.token(Role.READER)
-        except Exception as error:
-            log.warning("job %d: not started (%s)", claim.id, _describe(error))
-            return Ending(JobState.QUEUED, "GitHub unavailable before launch")
-        if shown is not None:
-            return Ending(JobState.QUEUED, f"publication {shown} before launch")
+            ready = self.prepare()
+        except Exception as error:  # nothing issued yet: free the slot
+            log.warning("job %d: not launched (%s)", claim.id, _describe(error))
+            return Ending(JobState.QUEUED, "pre-launch check failed")
+        if isinstance(ready, Ending):
+            return ready
+        head, reader_token = ready
 
         # 3. The run. A launch error propagates: the scheduler frees the
         # slot only when nothing was issued (AC7).
@@ -669,6 +658,52 @@ class _Worker:
         except Exception as error:  # never hold the slot as "cleanup unresolved"
             log.error("job %d: after the run: %s", claim.id, _describe(error))
             return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
+
+    def prepare(self) -> Ending | tuple[PullHead, str]:
+        """Steps 1 and 2: nothing is issued here. The fresh head and the
+        reader token, or how the claim ends."""
+        claim = self.claim
+        try:
+            repo = self.cfg.repo(claim.repo)
+        except KeyError:
+            return Ending(JobState.CANCELLED, "the repo is no longer watched")
+
+        # 1. Right before launch: the PR read again, judged on that copy.
+        fresh = recheck(
+            self.c.reader,
+            self.cfg,
+            repo,
+            claim.pr,
+            head_sha=claim.head_sha,
+            base_sha=claim.base_sha,
+        )
+        match fresh.kind:
+            case "unreadable":
+                return Ending(JobState.QUEUED, "GitHub unreadable before launch")
+            case "moved":
+                return Ending(JobState.QUEUED, fresh.problem)
+            case "closed":
+                return Ending(JobState.CANCELLED, "PR closed")
+            case "refused":
+                return Ending(JobState.CANCELLED, fresh.problem)
+            case "no_proof":
+                return Ending(JobState.CANCELLED, f"no push proof: {fresh.problem}")
+        assert fresh.head is not None
+        head = fresh.head
+
+        # 2. Started comment and check, status running; the recheck above is
+        # the evidence that allows creating them.
+        try:
+            shown = self.publisher.start(
+                head, status=Status.RUNNING
+            ) or self.publisher.set_status(head, Status.RUNNING)
+            reader_token = self.c.app.token(Role.READER)
+        except Exception as error:
+            log.warning("job %d: not started (%s)", claim.id, _describe(error))
+            return Ending(JobState.QUEUED, "GitHub unavailable before launch")
+        if shown is not None:
+            return Ending(JobState.QUEUED, f"publication {shown} before launch")
+        return head, reader_token
 
     def after(self, head: PullHead, result: launcher.RunResult) -> Ending:
         if _UNRESOLVED.intersection(result.cleanup):

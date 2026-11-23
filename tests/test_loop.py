@@ -423,21 +423,24 @@ def test_run_once_returns_only_after_its_reviews_ended(h):
     assert h.job(1).state == JobState.DONE
 
 
-def test_the_proxy_thread_serves_on_an_ephemeral_port_and_stops_at_exit(h, tmp_path):
+def real_proxy(h, tmp_path):
+    """A config the real metering proxy starts with: a key file, prices and
+    an ephemeral port."""
+    from tests.test_proxy import make_cfg
+
     secrets = tmp_path / "secrets"
     secrets.mkdir(exist_ok=True)
     (secrets / "anthropic.key").write_text(FAKE_KEY)
     (secrets / "anthropic.key").chmod(0o600)
-    from tests.test_proxy import make_cfg
-
-    (tmp_path / "p").mkdir()
+    (tmp_path / "p").mkdir(exist_ok=True)
     prices = make_cfg(tmp_path / "p", "https://api.anthropic.com").prices
     h.cfg = replace(
-        h.cfg,
-        secrets_dir=secrets,
-        prices=prices,
-        proxy=ProxyConfig(listen_port=0),
+        h.cfg, secrets_dir=secrets, prices=prices, proxy=ProxyConfig(listen_port=0)
     )
+
+
+def test_the_proxy_thread_serves_on_an_ephemeral_port_and_stops_at_exit(h, tmp_path):
+    real_proxy(h, tmp_path)
     served = []
 
     def factory(cfg):
@@ -491,15 +494,11 @@ def test_a_held_proxy_lock_exits_non_zero_having_written_nothing(h, tmp_path):
             "INSERT INTO calls (review_id, endpoint, state, started_at,"
             " reserved_usd) VALUES ('r', '/v1/messages', 'pending', 'x', 1)"
         )
+    real_proxy(h, tmp_path)
     lock = proxy._DatabaseLock(proxy.lock_path(h.cfg.db_path))
-    lock.acquire()
+    lock.acquire()  # another proxy serves this database
     try:
-
-        class Locked(FakeProxy):
-            def start(self):
-                raise proxy.ProxyLockError("another metering proxy holds it")
-
-        assert h.controller(proxy_factory=Locked).run(once=True) == 1
+        assert h.controller(proxy_factory=proxy.ProxyThread).run(once=True) == 1
     finally:
         lock.release()
         state.db.close()
@@ -716,6 +715,21 @@ def test_the_pre_launch_recheck_issues_nothing(h, fake, change, state, reason):
         )
         assert h.launches.calls == []
         assert c.scheduler.active() == 0
+    finally:
+        c.close()
+
+
+def test_odd_github_data_before_launch_requeues_and_frees_the_slot(h, fake):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        fake.on("GET", f"{REPO}/pulls/1", {"number": 1})  # no head, no base
+        c.scheduler.tick()
+        c.scheduler.wait()
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.QUEUED, "pre-launch check failed")
+        assert h.launches.calls == [] and c.scheduler.active() == 0
     finally:
         c.close()
 
@@ -1237,8 +1251,9 @@ def test_an_uncertain_review_create_waits_for_a_later_iteration(h, monkeypatch):
             }
         )
         h.world.fake.on("GET", f"{REPO}/pulls/1/reviews/555", h.world.reviews[1][0])
-        c = restart(h, c)
+        cycle(c)  # a later iteration, no restart
         assert h.job(1).state == JobState.DONE
+        assert h.world.body(1).startswith("Columba finished reviewing")
         assert len(h.world.reviews[1]) == 1
     finally:
         c.close()
