@@ -1610,3 +1610,60 @@ def test_held_record_is_seen(setup):
     assert pub.publish_review(head, held, secrets=()) == Outcome.HELD
     assert pub.held_record(head)
     assert pub.archived_findings(head) is None
+
+
+# --- gate 1.6 r1 #8: the check follows the job state ---------------------------
+
+
+def test_the_check_follows_each_waiting_running_and_paused_state(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 2)
+
+    def shown():
+        check = remote.checks[0]
+        return check["status"], check["output"]["title"], check["output"]["summary"]
+
+    pub.set_check(head, Status.QUEUED, position=1)
+    assert shown() == ("queued", "Queued", "Position 1 in the queue.")
+    pub.set_check(head, Status.WAITING_FUNDS)
+    assert shown()[:2] == ("queued", "Waiting for budget")
+    pub.set_check(head, Status.WAITING_OK)
+    assert shown()[:2] == ("queued", "Waiting for approval")
+    pub.set_check(head, Status.RUNNING)
+    assert shown() == ("in_progress", "Running", "Review in progress.")
+    pub.set_check(head, Status.PAUSED, pause=PauseReason.RUNAWAY)
+    status, title, summary = shown()
+    assert (status, title) == ("queued", "Paused")
+    assert "could have taken it past 3× its estimate" in summary
+    pub.set_check(head, Status.QUEUED, position=1)  # requeued
+    assert shown()[1] == "Queued"
+
+
+def test_an_unchanged_running_check_keeps_its_live_progress(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    clock = Clock()
+    pub = publisher(setup, clock=clock)
+    pub.start(head, status=Status.RUNNING)
+    clock.advance(20)
+    pub.progress(head, "reviewing an area", secrets=(), diff_text="")
+    assert remote.checks[0]["output"]["title"] == "reviewing an area"
+    writes = len(publication_requests(fake))
+    pub.set_check(head, Status.RUNNING)
+    assert remote.checks[0]["output"]["title"] == "reviewing an area"
+    assert len(publication_requests(fake)) == writes
+
+
+def test_set_check_writes_nothing_when_current_or_completed(setup, fake):
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, status=Status.WAITING_FUNDS)
+    writes = len(publication_requests(fake))
+    pub.set_check(head, Status.WAITING_FUNDS)
+    assert len(publication_requests(fake)) == writes
+    pub.finish(head, None, Reason.PR_CLOSED)
+    writes = len(publication_requests(fake))
+    pub.set_check(head, Status.QUEUED, position=1)
+    assert len(publication_requests(fake)) == writes

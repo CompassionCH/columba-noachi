@@ -1445,3 +1445,33 @@ def test_gate_6_a_sigterm_during_the_approval_read_starts_no_review(h, fake):
     assert signalled and h.launches.calls == []
     job = h.job(1)
     assert (job.state, job.review_id) == (JobState.QUEUED, None)
+
+
+def test_gate_8_the_check_follows_the_job_state(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        c.display(Poll(True, {}, frozenset({("site", 1, SHA)})))
+        assert h.world.check()["output"]["title"] == "Queued"
+
+        def title():
+            c.display(NO_POLL)
+            return h.world.check()["status"], h.world.check()["output"]["title"]
+
+        set_job(h, 1, state="waiting_funds")
+        assert title() == ("queued", "Waiting for budget")
+        set_job(h, 1, state="waiting_ok")
+        assert title() == ("queued", "Waiting for approval")
+        set_job(h, 1, state="running", review_id="r-1", budget_usd=1.53)
+        assert title() == ("in_progress", "Running")
+        # the worker's live progress step on the check
+        h.world.check()["output"] = {"title": "reviewing an area", "summary": "x"}
+        writes = len(h.world.writes())
+        assert title() == ("in_progress", "reviewing an area")  # kept
+        assert len(h.world.writes()) == writes
+        set_job(h, 1, state="paused")
+        assert title() == ("queued", "Paused")
+        assert "interrupted" in h.world.check()["output"]["summary"]
+    finally:
+        c.close()

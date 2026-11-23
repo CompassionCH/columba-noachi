@@ -480,8 +480,7 @@ class Controller:
             publisher.start(head, position, status=status, **details)
             return
         publisher.set_status(head, status, **details)
-        if status == Status.QUEUED:
-            publisher.set_queue_position(head, details["position"])
+        publisher.set_check(head, status, **details)
 
     # --- AC5 and AC3.4: publication reconciliation -------------------------------
 

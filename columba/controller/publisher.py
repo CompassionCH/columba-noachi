@@ -28,9 +28,11 @@ from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
 from columba.controller.guard import scan
 from columba.controller.render import (
     SHA,
+    PauseReason,
     Reason,
     Status,
     Verdict,
+    pause_text,
     render_review,
     review_marker,
     started_body,
@@ -168,8 +170,14 @@ def _check_queued(position: int) -> Payload:
     return _check_update("queued", "Queued", f"Position {position} in the queue.")
 
 
-def _check_created(status: Status, position: int | None) -> Payload:
-    """The check a started comment is created with, in the job's status."""
+def _check_payload(
+    status: Status,
+    position: int | None = None,
+    *,
+    pause: PauseReason | str | None = None,
+    runaway_factor: float | None = None,
+) -> Payload:
+    """The check of a job in a non-final status (AC4)."""
     match Status(status):
         case Status.QUEUED:
             return _check_queued(position)  # type: ignore[arg-type]
@@ -184,7 +192,8 @@ def _check_created(status: Status, position: int | None) -> Payload:
                 "queued", "Waiting for approval", "Waits for Noé's OK on this head."
             )
         case Status.PAUSED:
-            return _check_update("queued", "Paused", "The review is paused.")
+            why = pause_text(pause, runaway_factor)
+            return _check_update("queued", "Paused", f"{why[:1].upper()}{why[1:]}.")
     raise ValueError(f"a started comment cannot be created as {status}")
 
 
@@ -463,7 +472,12 @@ class Publisher:
             "head_sha": head.head_sha,
             "external_id": self._external_id(head),
             "started_at": self._now().isoformat(),
-            **_check_created(status, position),
+            **_check_payload(
+                status,
+                position,
+                pause=details.get("pause"),
+                runaway_factor=self.cfg.spend.runaway_factor,
+            ),
         }
         with self._locked():
             if self._writes_blocked(head):
@@ -673,8 +687,13 @@ class Publisher:
         self._save_check_state(head, state)
 
     def _update_check(
-        self, head: PullHead, state: _CheckState, payload: Payload
+        self,
+        head: PullHead,
+        state: _CheckState,
+        payload: Payload,
+        should_update: Callable[[Payload, Payload], bool] | None = None,
     ) -> bool:
+        should_update = should_update or self._should_update
         if state.completed:
             return True
         progress = payload["status"] == "in_progress"
@@ -699,7 +718,7 @@ class Publisher:
             if current["status"] == "completed":
                 self._confirm_completion(head, state)
                 return True
-            if not self._should_update(current, payload):
+            if not should_update(current, payload):
                 return True
             path = self._object_path(head, "check", current["id"])
             response = self._writer.patch(
@@ -725,7 +744,7 @@ class Publisher:
             return False
         history = path.read_text(encoding="utf-8")
         current = json.loads(history.splitlines()[-1])
-        if self._should_update(current, payload):
+        if should_update(current, payload):
             if progress:
                 record_progress()
             _write_file(path, history + json.dumps(payload) + "\n")
@@ -733,6 +752,36 @@ class Publisher:
         if current["status"] == "completed":
             self._confirm_completion(head, state)
         return True
+
+    @staticmethod
+    def _follows_job(current: Payload, update: Payload) -> bool:
+        """AC4: the check follows the job, back to queued too; a running
+        check keeps its live progress step."""
+        if current["status"] == "completed":
+            return False
+        if update["status"] == "in_progress" and current["status"] == "in_progress":
+            return False
+        output = current.get("output") or {}
+        return update["status"] != current["status"] or any(
+            output.get(key) != value for key, value in update["output"].items()
+        )
+
+    def set_check(self, head: PullHead, status: Status, **details: Any) -> None:
+        """Show a job's non-final status on its existing check."""
+        payload = _check_payload(
+            status,
+            details.get("position"),
+            pause=details.get("pause"),
+            runaway_factor=self.cfg.spend.runaway_factor,
+        )
+        with self._locked():
+            if self._writes_blocked(head):
+                return
+            state = self._read_check_state(head, recover_id=True)
+            if state.pending_finish or state.pending_comment:
+                self._resume_finalization(head, state)
+            else:
+                self._update_check(head, state, payload, self._follows_job)
 
     def set_queue_position(self, head: PullHead, n: int) -> None:
         _key(head)
