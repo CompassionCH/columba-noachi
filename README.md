@@ -16,6 +16,12 @@ first time it found nowhere to rest and came back with nothing. A week later
 it returned with a fresh olive leaf in its beak, and Noah knew there was dry
 ground again and that it was safe to step out of the ark.
 
+That dove gave the project its name. *Columba Noachi* is Latin for "Noah's
+dove", *columba* being the dove and *Noachi* the genitive of *Noachus*, the
+Latin form of Noah. In 1592 the cartographer Petrus Plancius gave the same
+name to a small constellation of the southern sky, known today simply as
+Columba.
+
 Columba does that job for our pull requests. Before anyone merges, it flies
 ahead over the change, reads it closely and comes back with what it found.
 Sometimes that is the olive leaf, a review with no blocking issues that says
