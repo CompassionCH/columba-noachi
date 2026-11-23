@@ -358,6 +358,11 @@ from the code) (spec r3 Q1).
 
 ## Decisions Log
 
+- 2026-11-23 — (Build) **Preview on real PRs before E6.** After the E1
+  acceptance, Columba posts code reviews (no E2E yet) on four open pilot PRs
+  (compassion-website #448, #444, #440, #433), listed in `live_prs`, with
+  Opus 5.5 at high effort; Noé tells the team it is the preview of a test
+  phase. Other real PRs stay unreviewed until E6 (the 2026-11-23 rule below).
 - 2026-11-23 — (Build) **Until go-live (E6) only the listed test PRs are
   reviewed.** The controller loop enqueues only heads of PRs in a repo's
   `live_prs`; real PRs get no dry-run review, so no money is spent on them
