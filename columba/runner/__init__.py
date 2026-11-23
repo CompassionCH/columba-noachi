@@ -92,12 +92,6 @@ QUIET_ENV = {
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
 }
 
-# The proxy reserves each call's worst case, max_tokens included, from the
-# review's budget (design §5). Claude Code asks for 128k output tokens by
-# default (about $1.28 per Sonnet call), more than a small review's whole
-# budget: cap it. Thinking counts as output; 32k leaves room for it.
-MAX_OUTPUT_TOKENS = 32_000
-
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _MODEL = re.compile(r"^[a-z0-9.\-\[\]]{1,64}$")
@@ -320,7 +314,6 @@ def build_options(
         env={
             "CLAUDE_CONFIG_DIR": str(paths.session / "claude"),
             **QUIET_ENV,
-            "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(MAX_OUTPUT_TOKENS),
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": job.background_model,
         },
         settings=json.dumps(
