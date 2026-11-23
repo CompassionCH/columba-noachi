@@ -120,10 +120,11 @@ addons run in Switzerland–Poland and in the Nordic instance (FR21).
 - **Review image:** the team's Odoo 18 base image, plus Chrome, Node, Claude
   Code, the Agent SDK, `gh`, the plugins, linters. Rebuilt daily
   (auto-update, FR45) and whenever the aggregator's deployed revisions change.
-- **Fixture database** (per review, never cached, so first installs are
-  tested): fresh database, the head's modules and their dependencies
-  installed, no demo data, as in Alexandre's harness; tour tests create their
-  own data.
+- **Fixture database** (rebuilt once per stack revision, cloned per review;
+  [ADR 0009](adr/0009-e2e-on-the-anonymized-clone.md)): fresh database, the
+  stack's modules installed, no demo data, as in Alexandre's harness. Used
+  only when a PR adds a module or changes what runs at install time, and for
+  tour tests that need a clean database.
 - **Anonymized staging template** (weekly, FR29): the sanitized dump arrives
   from the trusted side (built there with the anonymizer and its CI profile;
   raw production data never reaches this machine). Columba's import step
@@ -145,8 +146,9 @@ addons run in Switzerland–Poland and in the Nordic instance (FR21).
   tests and JS tour assets, run against the head's code; each expected method
   is matched to its result, and one that didn't run is "missing" even if
   Odoo exits 0. Tests the PR adds or edits run too and are reported apart
-  (FR22). Install on the fixture database, upgrade on the anonymized clone
-  (FR23).
+  (FR22). They run on the review's clone of the anonymized copy after the
+  PR's modules are upgraded (new ones installed); a fresh install on the
+  fixture template only when the PR needs one (FR23, ADR 0009).
 - **Staging:** every integration with a staging system uses it, the Connect
   API included; the rest are stubbed (FR27).
 
