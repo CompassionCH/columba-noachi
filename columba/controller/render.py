@@ -22,9 +22,9 @@ SHA = re.compile(r"[0-9a-fA-F]{40}")
 REVIEW_URL = re.compile(r"https://github\.com/[A-Za-z0-9._/#%+?=-]+")
 
 LEVELS = (
-    ("must_fix", "Must fix", "Must fix"),
-    ("should_fix", "Should fix", "Should fix"),
-    ("suggestion", "Suggestions", "Suggestion"),
+    ("must_fix", "Must fix"),
+    ("should_fix", "Should fix"),
+    ("suggestion", "Suggestion"),
 )
 
 
@@ -272,11 +272,11 @@ def _location(item: dict[str, Any], limit: int | None) -> str:
     return _fit(path, limit, with_line)
 
 
-def _details(item: dict[str, Any], limit: int | None, indent: str) -> list[str]:
-    return [
-        f"{indent}{label}: {_fit(item[key], limit)}"
-        for key, label in (("what", "What"), ("why", "Why"), ("fix", "How to fix"))
-    ]
+def _details(item: dict[str, Any], limit: int | None) -> tuple[str, str]:
+    return (
+        f"{_fit(item['what'], limit)} {_fit(item['why'], limit)}",
+        f"**Fix:** {_fit(item['fix'], limit)}",
+    )
 
 
 def _coverage_row(area: dict[str, Any]) -> str:
@@ -364,18 +364,21 @@ def _assemble(
 ) -> dict[str, Any]:
     lines = common.copy()
     comments = []
+    if findings["findings"]:
+        lines.append("")
     omitted_suggestions = omitted_should_details = omitted_must_details = 0
-    for level, section, label in LEVELS:
+    for level, label in LEVELS:
         items = [item for item in findings["findings"] if item["level"] == level]
         if not items:
             continue
         if level == "suggestion" and not limits.suggestions:
             omitted_suggestions = len(items)
             continue
-        lines.extend(("", f"### {section} ({len(items)})"))
-        for index, item in enumerate(items, 1):
+        for item in items:
             title = _fit(item["title"], limits.location)
-            heading = f"{index}. **{title}** ({_location(item, limits.location)}"
+            lines.append(
+                f"- **{label}** · {title} ({_location(item, limits.location)})"
+            )
             detail = limits.detail != 0 and (
                 level != "should_fix" or limits.should_details
             )
@@ -385,22 +388,20 @@ def _assemble(
                 and len(comments) < limits.inline
                 and diff.commentable(path, line, start)
             ):
-                body = "\n".join(
-                    [f"**{label}: {title}**", "", *_details(item, limits.detail, "")]
+                body = "\n\n".join(
+                    (f"**{label}: {title}**", *_details(item, limits.detail))
                 )
                 comment = {"path": path, "line": line, "side": "RIGHT", "body": body}
                 if start is not None and start != line:
                     comment.update(start_line=start, start_side="RIGHT")
                 comments.append(comment)
-                lines.append(heading + ", see the inline comment)")
+            elif detail:
+                for paragraph in _details(item, limits.detail):
+                    lines.extend(("", f"  {paragraph}"))
+            elif level == "should_fix":
+                omitted_should_details += 1
             else:
-                lines.append(heading + ")")
-                if detail:
-                    lines.extend(_details(item, limits.detail, "   "))
-                elif level == "should_fix":
-                    omitted_should_details += 1
-                else:
-                    omitted_must_details += 1
+                omitted_must_details += 1
     if limits.detail is not None:
         lines.extend(("", "Details shortened to fit GitHub's size limit."))
     for count, label in (
@@ -439,13 +440,10 @@ def render_review(
     optional = [
         *_optional(
             "Coverage",
-            findings["coverage"],
+            [area for area in findings["coverage"] if area["status"] != "reviewed"],
             _coverage_row,
             header=("| Area | Status | Files |", "|---|---|---|"),
         ),
-        "",
-        "### E2E",
-        "Not part of this review yet.",
         "",
         review_marker(sha),
     ]
