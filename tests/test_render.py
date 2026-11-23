@@ -232,3 +232,40 @@ def test_paused_accepts_every_factor_the_config_accepts():
         SHA, Status.PAUSED, gate_ratio=0.2, pause="runaway", runaway_factor=1000
     )
     assert "past 1000× its estimate" in body
+
+
+# --- story 1.6: interrupted, cancelled, review failed --------------------------
+
+
+def test_paused_by_an_interruption_says_so():
+    body = started_body(SHA, Status.PAUSED, gate_ratio=0.2, pause="interrupted")
+    assert body.startswith(
+        "Columba paused its review of `aaaaaaa`: the review was interrupted when "
+        "Columba stopped. The work so far is kept."
+    )
+    assert not started_is_final(body)
+
+
+@pytest.mark.parametrize(
+    ("reason", "text"),
+    [
+        (Reason.PR_CLOSED, "PR closed"),
+        (Reason.NOT_ELIGIBLE, "the PR is no longer eligible"),
+    ],
+)
+def test_cancelled_is_final_and_names_its_reason(reason, text):
+    body = started_body(SHA, Status.CANCELLED, gate_ratio=0.2, reason=reason)
+    assert body.startswith(f"Columba stopped reviewing `aaaaaaa`: {text}.")
+    assert started_is_final(body)
+    with pytest.raises(ValueError):
+        started_body(SHA, Status.CANCELLED, gate_ratio=0.2, reason="agent words")
+
+
+def test_failure_reasons_title_the_check():
+    from columba.controller.render import verdict_title
+
+    assert verdict_title(None, Reason.REVIEW_FAILED) == "No verdict: review failed"
+    assert (
+        verdict_title(None, Reason.PUBLICATION_FAILED)
+        == "No verdict: publication failed"
+    )

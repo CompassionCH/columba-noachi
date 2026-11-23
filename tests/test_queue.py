@@ -1085,3 +1085,342 @@ def test_a_running_claim_keeps_verified_triage_that_arrives_meanwhile(state, cfg
     job = load_job(state, claim.id)
     assert job.state == JobState.RUNNING and job.review_id == claim.review_id
     assert job.triage == verified.to_json()
+
+
+# --- story 1.6: the loop's finish rules, cancellation, listed-only claims ------
+
+from columba.controller.queue import Ending  # noqa: E402
+
+
+def run_to_end(state, cfg, schedulers, end, *, stop_with=None):
+    """Claim HEAD, let its worker return `end` (a callable of the claim),
+    optionally after a stop was requested, and return the finished job."""
+    queue = Queue(state)
+    job = queue.enqueue(HEAD, triage([], cfg))
+
+    path = state.db.execute("PRAGMA database_list").fetchone()["file"]
+
+    def start(claim, should_stop):
+        if stop_with is not None:
+            own = State(path)  # sqlite connections stay on their thread
+            with closing(own.db):
+                stop_with(Queue(own))
+        return end(claim)
+
+    scheduler = schedulers(start)
+    scheduler.tick()
+    scheduler.close()
+    return load_job(state, job.id)
+
+
+@pytest.mark.parametrize(
+    ("ending", "expected"),
+    [
+        (Ending(JobState.FAILED, "findings_invalid"), JobState.FAILED),
+        (Ending(JobState.PAUSED, "runaway guard"), JobState.PAUSED),
+        (Ending(JobState.CANCELLED, "PR closed"), JobState.CANCELLED),
+        (Ending(JobState.SUPERSEDED, "newer head", superseded_by="f" * 40), "s"),
+    ],
+)
+def test_a_launched_ending_sets_its_state_and_keeps_the_spent_budget(
+    state, cfg, tmp_path, schedulers, ending, expected
+):
+    def end(claim):
+        return replace(ending, result=settled(claim, tmp_path))
+
+    finished = run_to_end(state, cfg, schedulers, end)
+    if expected == "s":
+        assert (finished.state, finished.superseded_by) == (
+            JobState.SUPERSEDED,
+            "f" * 40,
+        )
+    else:
+        assert (finished.state, finished.reason) == (expected, ending.reason)
+    assert finished.review_id is not None and finished.budget_usd == 2.0
+
+
+def test_a_published_review_is_done_even_when_a_stop_came_meanwhile(
+    state, cfg, tmp_path, schedulers
+):
+    def stop(queue):
+        queue.enqueue(replace(HEAD, head_sha="f" * 40), triage([], cfg))
+
+    finished = run_to_end(
+        state,
+        cfg,
+        schedulers,
+        lambda claim: Ending(JobState.DONE, None, settled(claim, tmp_path)),
+        stop_with=stop,
+    )
+    assert finished.state == JobState.DONE
+
+
+def test_a_stop_wins_over_a_pause_or_a_failure(state, cfg, tmp_path, schedulers):
+    finished = run_to_end(
+        state,
+        cfg,
+        schedulers,
+        lambda claim: Ending(JobState.PAUSED, "runaway", settled(claim, tmp_path)),
+        stop_with=lambda queue: queue.cancel_pr(HEAD.repo, HEAD.number, "draft"),
+    )
+    assert (finished.state, finished.reason) == (JobState.CANCELLED, "draft")
+
+
+def test_unresolved_cleanup_keeps_the_claim_whatever_the_ending(
+    state, cfg, tmp_path, schedulers
+):
+    finished = run_to_end(
+        state,
+        cfg,
+        schedulers,
+        lambda claim: Ending(
+            JobState.DONE,
+            None,
+            settled(claim, tmp_path, cleanup=("container_not_removed",)),
+        ),
+    )
+    assert (finished.state, finished.reason) == (JobState.RUNNING, "cleanup unresolved")
+
+
+@pytest.mark.parametrize(
+    ("ending", "expected"),
+    [
+        (Ending(JobState.QUEUED, "the PR head moved"), JobState.QUEUED),
+        (Ending(JobState.CANCELLED, "draft"), JobState.CANCELLED),
+    ],
+)
+def test_an_unlaunched_ending_frees_the_slot_and_returns_the_budget(
+    state, cfg, schedulers, ending, expected
+):
+    finished = run_to_end(state, cfg, schedulers, lambda claim: ending)
+    assert finished.state == expected
+    if expected == JobState.QUEUED:
+        assert (finished.review_id, finished.budget_usd) == (None, None)
+
+
+def test_an_unlaunched_ending_applies_a_requested_stop_first(state, cfg, schedulers):
+    finished = run_to_end(
+        state,
+        cfg,
+        schedulers,
+        lambda claim: Ending(JobState.QUEUED, "GitHub unreadable"),
+        stop_with=lambda queue: queue.cancel_closed(set(), HEAD.repo),
+    )
+    assert (finished.state, finished.reason) == (JobState.CANCELLED, "PR closed")
+
+
+def _raises(error):
+    def end(claim):
+        raise error
+
+    return end
+
+
+def _before_issuance(error):
+    error.before_issuance = True
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "state_", "reason"),
+    [
+        (_before_issuance(launcher.PRMoved("head moved")), JobState.QUEUED, None),
+        (
+            _before_issuance(launcher.LaunchError("git fetch failed")),
+            JobState.FAILED,
+            "git fetch failed",
+        ),
+        (
+            launcher.LaunchError("after issuance"),
+            JobState.RUNNING,
+            "cleanup unresolved",
+        ),
+        (RuntimeError("anything else"), JobState.RUNNING, "cleanup unresolved"),
+    ],
+)
+def test_a_launch_that_never_started_frees_its_slot(
+    state, cfg, schedulers, error, state_, reason
+):
+    finished = run_to_end(state, cfg, schedulers, _raises(error))
+    assert (finished.state, finished.reason) == (state_, reason)
+
+
+def test_a_launch_that_never_started_obeys_a_stop_first(state, cfg, schedulers):
+    finished = run_to_end(
+        state,
+        cfg,
+        schedulers,
+        _raises(_before_issuance(launcher.PRMoved("moved"))),
+        stop_with=lambda queue: queue.cancel_closed(set(), HEAD.repo),
+    )
+    assert (finished.state, finished.reason) == (JobState.CANCELLED, "PR closed")
+
+
+def test_the_claim_filter_skips_unlisted_jobs(state, cfg, tmp_path):
+    queue = Queue(state)
+    unlisted = queue.enqueue(HEAD, triage([], cfg))
+    listed = queue.enqueue(replace(HEAD, number=13), triage([], cfg))
+    scheduler = Scheduler(
+        tmp_path / "state.sqlite3",
+        replace(cfg, state_dir=tmp_path),
+        approval=lambda job: True,
+        month_position=month_position,
+        decide=decide,
+        start=lambda job, should_stop: settled(job, tmp_path),
+        claimable=lambda job: job.pr == 13,
+    )
+    try:
+        assert [job.id for job in scheduler.tick().claimed] == [listed.id]
+        assert not scheduler.tick().claimed
+        scheduler.wait()
+        assert load_job(state, unlisted.id).state == JobState.QUEUED
+        assert load_job(state, listed.id).state == JobState.DONE
+    finally:
+        scheduler.close()
+
+
+def test_cancel_and_supersede_by_pr(state, cfg):
+    queue = Queue(state)
+    old = queue.enqueue(HEAD, triage([], cfg))
+    other = queue.enqueue(replace(HEAD, number=13), triage([], cfg))
+    queue.supersede_pr(HEAD.repo, HEAD.number, HEAD.head_sha)  # its own head
+    assert load_job(state, old.id).state == JobState.QUEUED
+    queue.supersede_pr(HEAD.repo, HEAD.number, "f" * 40)
+    superseded = load_job(state, old.id)
+    assert (superseded.state, superseded.superseded_by) == (
+        JobState.SUPERSEDED,
+        "f" * 40,
+    )
+    queue.cancel_pr(HEAD.repo, 13, "author someone is not in the roster")
+    cancelled = load_job(state, other.id)
+    assert (cancelled.state, cancelled.reason) == (
+        JobState.CANCELLED,
+        "author someone is not in the roster",
+    )
+
+
+def test_cancel_and_supersede_stop_a_running_claim(state, cfg):
+    claim = running_claim(state, cfg)
+    queue = Queue(state)
+    queue.cancel_pr(HEAD.repo, HEAD.number, "draft")
+    assert queue.stop_requested(claim.id) == "cancelled:draft"
+    queue.supersede_pr(HEAD.repo, HEAD.number, "f" * 40)
+    assert queue.stop_requested(claim.id) == f"superseded:{'f' * 40}"
+    assert load_job(state, claim.id).state == JobState.RUNNING
+
+
+@pytest.mark.parametrize(
+    "ended", [JobState.PAUSED, JobState.FAILED, JobState.SUPERSEDED]
+)
+def test_a_review_found_published_marks_the_job_done(state, cfg, ended):
+    claim = running_claim(state, cfg)
+    with state.db:
+        state.db.execute("UPDATE jobs SET state = ? WHERE id = ?", (ended, claim.id))
+    queue = Queue(state)
+    assert queue.mark_published(claim.id)
+    done = load_job(state, claim.id)
+    assert (done.state, done.review_id) == (JobState.DONE, claim.review_id)
+    assert not queue.mark_published(claim.id)
+
+
+def test_a_running_claim_is_not_marked_published(state, cfg):
+    claim = running_claim(state, cfg)
+    assert not Queue(state).mark_published(claim.id)
+    assert load_job(state, claim.id).state == JobState.RUNNING
+
+
+def test_the_lease_is_taken_alone_and_refuses_a_second_holder(cfg, tmp_path):
+    def make():
+        return Scheduler(
+            tmp_path / "state.sqlite3",
+            replace(cfg, state_dir=tmp_path),
+            approval=lambda job: True,
+            month_position=month_position,
+            decide=decide,
+            start=lambda job, should_stop: None,
+        )
+
+    first, second = make(), make()
+    try:
+        first.acquire()
+        with pytest.raises(BlockingIOError):
+            second.acquire()
+        assert not (tmp_path / "state.sqlite3").exists()
+        assert first.active() == 0
+    finally:
+        first.close()
+        second.close()
+
+
+def test_each_transition_is_logged_once_without_model_text(state, cfg, caplog):
+    caplog.set_level("INFO", logger="columba.controller.queue")
+    queue = Queue(state)
+    job = queue.enqueue(HEAD, triage([], cfg))
+    queue.cancel_pr(HEAD.repo, HEAD.number, "draft")
+    lines = [r.getMessage() for r in caplog.records if "->" in r.getMessage()]
+    assert lines == [
+        f"job {job.id} site#12 aaaaaaa -> queued",
+        f"job {job.id} site#12 aaaaaaa -> cancelled (draft)",
+    ]
+
+
+# --- gate 1.6 r1 #6: nothing new is claimed once shutdown began ----------------
+
+
+def test_a_shutdown_during_the_approval_reads_claims_nothing(state, cfg, tmp_path):
+    Queue(state).enqueue(HEAD, triage([], cfg))
+    stopping = Event()
+
+    def approval(job):
+        stopping.set()  # the signal arrives during the blocking read
+        return True
+
+    scheduler = Scheduler(
+        tmp_path / "state.sqlite3",
+        replace(cfg, state_dir=tmp_path),
+        approval=approval,
+        month_position=month_position,
+        decide=decide,
+        start=lambda job, should_stop: pytest.fail("launched after shutdown"),
+        shutting_down=stopping.is_set,
+    )
+    try:
+        assert scheduler.tick().claimed == []
+        (job,) = [load_job(state, 1)]
+        assert (job.state, job.review_id) == (JobState.QUEUED, None)
+    finally:
+        scheduler.close()
+
+
+def test_a_shutdown_between_claim_and_dispatch_releases_the_claim(
+    state, cfg, tmp_path, monkeypatch
+):
+    Queue(state).enqueue(HEAD, triage([], cfg))
+    stopping = Event()
+    real = Scheduler._claim
+
+    def claim_then_signal(self, queue, approvals):
+        result = real(self, queue, approvals)
+        stopping.set()
+        return result
+
+    monkeypatch.setattr(Scheduler, "_claim", claim_then_signal)
+    scheduler = Scheduler(
+        tmp_path / "state.sqlite3",
+        replace(cfg, state_dir=tmp_path),
+        approval=lambda job: True,
+        month_position=month_position,
+        decide=decide,
+        start=lambda job, should_stop: pytest.fail("launched after shutdown"),
+        shutting_down=stopping.is_set,
+    )
+    try:
+        assert scheduler.tick().claimed == []
+        job = load_job(state, 1)
+        assert (job.state, job.review_id, job.budget_usd) == (
+            JobState.QUEUED,
+            None,
+            None,
+        )
+    finally:
+        scheduler.close()
