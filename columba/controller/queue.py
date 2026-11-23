@@ -15,7 +15,7 @@ from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from threading import Lock, Thread, current_thread
-from typing import Protocol, Self, TextIO
+from typing import Any, Protocol, Self, TextIO
 
 from columba.config import Config
 from columba.controller import launcher
@@ -486,6 +486,8 @@ class Scheduler:
         decide: Decide,
         start: Callable[[Job, Callable[[], str | None]], launcher.RunResult | Ending],
         claimable: Callable[[Job], bool] | None = None,
+        shutting_down: Callable[[], bool] | None = None,
+        record_approval: Callable[[State, Any], object] | None = None,
     ):
         self.state_path = state_path
         self.cfg = cfg
@@ -495,6 +497,11 @@ class Scheduler:
         self.start = start
         # which jobs tick() may claim at all (story 1.6: listed PRs only)
         self.claimable = claimable or (lambda job: True)
+        # D7: once true, nothing new is claimed or dispatched
+        self.shutting_down = shutting_down or (lambda: False)
+        # the audit row of a gate approval a claim relied on (FR34), written
+        # in the claim's own transaction
+        self.record_approval = record_approval
         self._guard = Lock()
         self._lock_file: TextIO | None = None
         self._closed = False
@@ -604,9 +611,17 @@ class Scheduler:
 
             with self._guard:
                 self._lock_scheduler()
+                if self.shutting_down():  # it came during the approval reads
+                    return TickResult([], [])
                 result = self._claim(Queue(state), approvals)
+                started = []
                 for job in result.claimed:
                     assert job.review_id is not None
+                    if self.shutting_down():
+                        # claimed, not dispatched: nothing was issued
+                        self._finish(Queue(state), job, thread_failed=True)
+                        continue
+                    started.append(job)
                     try:
                         worker = Thread(target=self._work, args=(job,))
                         self._workers[job.review_id] = worker
@@ -615,7 +630,7 @@ class Scheduler:
                         self._workers.pop(job.review_id, None)
                         log.warning("could not start review worker for job %d", job.id)
                         self._finish(Queue(state), job, thread_failed=True)
-            return result
+            return TickResult(started, result.waits)
 
     def _claim(self, queue: Queue, approvals: list[tuple[Job, bool]]) -> TickResult:
         state = queue.state
@@ -648,6 +663,10 @@ class Scheduler:
                 elif kind != "ADMIT" or decision.budget_usd is None:
                     raise ValueError("invalid admission decision")
                 elif running < self.cfg.concurrency:
+                    if self.record_approval is not None and self._relied_on(
+                        job, position, approved
+                    ):
+                        self.record_approval(state, approved)
                     review_id = launcher.new_review_id(job, now, secrets.token_hex(4))
                     queue._set_state(
                         job,
@@ -664,6 +683,13 @@ class Scheduler:
                 elif job.state != JobState.QUEUED or job.reason is not None:
                     queue._set_state(job, JobState.QUEUED)
         return result
+
+    def _relied_on(self, job: Job, position: Position, approved: object) -> bool:
+        """Whether this admission needed the gate approval it was given."""
+        if not approved or isinstance(approved, bool):
+            return False
+        kind = self.decide(job, position, self.cfg, approved=False).kind
+        return (kind.name if isinstance(kind, Enum) else kind) == "WAIT_OK"
 
     def run_one(self, job_id: int) -> RunNow:
         """`columba review-local`: claim this one job now, by the normal rules

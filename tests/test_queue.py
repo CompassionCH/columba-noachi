@@ -1362,3 +1362,65 @@ def test_each_transition_is_logged_once_without_model_text(state, cfg, caplog):
         f"job {job.id} site#12 aaaaaaa -> queued",
         f"job {job.id} site#12 aaaaaaa -> cancelled (draft)",
     ]
+
+
+# --- gate 1.6 r1 #6: nothing new is claimed once shutdown began ----------------
+
+
+def test_a_shutdown_during_the_approval_reads_claims_nothing(state, cfg, tmp_path):
+    Queue(state).enqueue(HEAD, triage([], cfg))
+    stopping = Event()
+
+    def approval(job):
+        stopping.set()  # the signal arrives during the blocking read
+        return True
+
+    scheduler = Scheduler(
+        tmp_path / "state.sqlite3",
+        replace(cfg, state_dir=tmp_path),
+        approval=approval,
+        month_position=month_position,
+        decide=decide,
+        start=lambda job, should_stop: pytest.fail("launched after shutdown"),
+        shutting_down=stopping.is_set,
+    )
+    try:
+        assert scheduler.tick().claimed == []
+        (job,) = [load_job(state, 1)]
+        assert (job.state, job.review_id) == (JobState.QUEUED, None)
+    finally:
+        scheduler.close()
+
+
+def test_a_shutdown_between_claim_and_dispatch_releases_the_claim(
+    state, cfg, tmp_path, monkeypatch
+):
+    Queue(state).enqueue(HEAD, triage([], cfg))
+    stopping = Event()
+    real = Scheduler._claim
+
+    def claim_then_signal(self, queue, approvals):
+        result = real(self, queue, approvals)
+        stopping.set()
+        return result
+
+    monkeypatch.setattr(Scheduler, "_claim", claim_then_signal)
+    scheduler = Scheduler(
+        tmp_path / "state.sqlite3",
+        replace(cfg, state_dir=tmp_path),
+        approval=lambda job: True,
+        month_position=month_position,
+        decide=decide,
+        start=lambda job, should_stop: pytest.fail("launched after shutdown"),
+        shutting_down=stopping.is_set,
+    )
+    try:
+        assert scheduler.tick().claimed == []
+        job = load_job(state, 1)
+        assert (job.state, job.review_id, job.budget_usd) == (
+            JobState.QUEUED,
+            None,
+            None,
+        )
+    finally:
+        scheduler.close()

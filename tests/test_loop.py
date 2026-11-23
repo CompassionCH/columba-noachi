@@ -1427,3 +1427,21 @@ def test_gate_4_a_retried_proof_must_still_hold(h):
         assert h.world.reviews[1] == []
     finally:
         c.close()
+
+
+def test_gate_6_a_sigterm_during_the_approval_read_starts_no_review(h, fake):
+    h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("Noe",)))
+    h.world.add(1)
+    signalled = []
+
+    def comments(request):
+        if not signalled:  # the scheduler's approval read comes first
+            signalled.append(True)
+            signal.raise_signal(signal.SIGTERM)  # through cmd_run's handler
+        return list(h.world.comments[1])
+
+    fake.on("GET", f"{REPO}/issues/1/comments", comments)
+    assert cli.cmd_run(h.cfg, True, controller=h.controller()) == 0
+    assert signalled and h.launches.calls == []
+    job = h.job(1)
+    assert (job.state, job.review_id) == (JobState.QUEUED, None)

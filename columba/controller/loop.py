@@ -152,6 +152,8 @@ class Controller:
             decide=money.decide,
             start=self._start,
             claimable=lambda job: listed(cfg, job.repo, job.pr),
+            shutting_down=self.stopping.is_set,
+            record_approval=money.record_approval,
         )
         self._image_retry_at = float("-inf")
         self._settled: set[int] = set()  # ended jobs with nothing left to show

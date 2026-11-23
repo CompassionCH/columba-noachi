@@ -97,7 +97,7 @@ def make_scheduler(cfg, fake, release):
     reader = GitHub(fake.http(), lambda: "tok", sleep=lambda s: None)
     with ExitStack() as stack:
 
-        def make(*, concurrency=1, before_approval=lambda job: None):
+        def make(*, concurrency=1, before_approval=lambda job: None, record=None):
             def approval(job):
                 before_approval(job)
                 return money.approval_is_current(reader, replace(cfg), job)
@@ -115,6 +115,7 @@ def make_scheduler(cfg, fake, release):
                 month_position=money.month_position,
                 decide=money.decide,
                 start=start,
+                record_approval=record,
             )
             stack.callback(scheduler.close)
             stack.callback(release.set)  # runs first: workers end, then close
@@ -272,3 +273,47 @@ def test_recovery_never_redispatches_a_placeholder_without_approval(
     assert [(waiting.id, wait) for waiting, wait, _ in result.waits] == [
         (job.id, JobState.WAITING_OK)
     ]
+
+
+# --- gate 1.6 r1: a claim that relied on a gate approval records it ------------
+
+
+def approvals(state):
+    return [
+        tuple(row)
+        for row in state.db.execute(
+            "SELECT repo, pr, head_sha, approver, comment_id FROM approvals"
+        )
+    ]
+
+
+def test_a_claim_relying_on_a_gate_approval_records_which_comment(
+    cfg, state, comments, make_scheduler
+):
+    job = Queue(state).enqueue(HEAD, triage(changed(20_000), cfg))  # above the gate
+    comments.go(HEAD.head_sha)
+    scheduler = make_scheduler(record=money.record_approval)
+    (claimed,) = scheduler.tick().claimed
+    assert claimed.id == job.id
+    assert approvals(state) == [("site", 12, HEAD.head_sha, "NoeBerdoz", 1)]
+
+
+def test_a_claim_below_the_gate_records_no_approval(
+    cfg, state, comments, make_scheduler
+):
+    Queue(state).enqueue(HEAD, triage(changed(10), cfg))
+    comments.go(HEAD.head_sha)  # present, but not needed
+    scheduler = make_scheduler(record=money.record_approval)
+    assert scheduler.tick().claimed
+    assert approvals(state) == []
+
+
+def test_an_approval_is_recorded_only_with_its_claim(
+    cfg, state, comments, make_scheduler
+):
+    spent(state, 189.0)  # no room: the approved job waits for funds
+    Queue(state).enqueue(HEAD, triage(changed(20_000), cfg))
+    comments.go(HEAD.head_sha)
+    scheduler = make_scheduler(record=money.record_approval)
+    assert not scheduler.tick().claimed
+    assert approvals(state) == []
