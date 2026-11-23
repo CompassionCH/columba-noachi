@@ -289,9 +289,13 @@ def _location(item: dict[str, Any], limit: int | None) -> str:
     return _fit(path, limit, with_line)
 
 
+def finding_paragraph(item: dict[str, Any], render: Callable[[str], str]) -> str:
+    return f"{render(item['what'])} {render(item['why'])}"
+
+
 def _details(item: dict[str, Any], limit: int | None) -> tuple[str, str]:
     return (
-        f"{_fit(item['what'], limit)} {_fit(item['why'], limit)}",
+        finding_paragraph(item, partial(_fit, limit=limit)),
         f"**Fix:** {_fit(item['fix'], limit)}",
     )
 

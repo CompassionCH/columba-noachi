@@ -500,6 +500,33 @@ def test_review_holds_additional_identifier_forms_with_no_diff(setup, fake, iden
     assert not fake.calls("POST", REVIEWS)
 
 
+@pytest.mark.parametrize("inline", [True, False], ids=["inline", "body-only"])
+def test_guard_holds_a_review_if_joined_finding_prose_contains_private_data(
+    setup, fake, inline
+):
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+    fake.on(
+        "GET",
+        FILES,
+        [{"filename": "checkout.py", "patch": "@@ -41 +41,2 @@\n prior\n+next"}],
+    )
+    path = "checkout.py" if inline else "outside.py"
+    data = result(
+        finding(
+            path=path, what="private [fixture](https://example.com)  ", why="  token"
+        )
+    )
+
+    assert pub.publish_review(head, data, secrets=("private fixture token",)) == (
+        Outcome.HELD
+    )
+    assert not fake.calls("POST", REVIEWS)
+    assert remote.checks[0]["output"]["title"] == "No verdict: result held"
+
+
 def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
     _, _, remote = setup
     pub = publisher(setup)

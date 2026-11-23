@@ -32,6 +32,7 @@ from columba.controller.render import (
     Reason,
     Status,
     Verdict,
+    finding_paragraph,
     pause_text,
     render_review,
     review_marker,
@@ -1086,6 +1087,10 @@ class Publisher:
             value = plain_text(raw)
             if value != raw:
                 normalized[path] = value
+        for index, item in enumerate(findings["findings"]):
+            normalized[f"findings/{index}/paragraph"] = finding_paragraph(
+                item, lambda text: plain_text(text).strip()
+            )
         secret_values = tuple(secrets)
         return any(
             scan(
