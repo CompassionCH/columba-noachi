@@ -261,6 +261,7 @@ def prepare(
         "base_sha": head.base_sha,
         "head_sha": head.head_sha,
         "model": model or cfg.review.model,
+        "effort": cfg.review.effort,
         "background_model": cfg.review.background_model,
         "retention_days": cfg.retention_days,
         "phase": "A",

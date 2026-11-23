@@ -224,6 +224,7 @@ def run(paths, fake, environ=PROXY_ENV):
 
 def test_options_isolate_the_session_from_the_checkout(job, paths):
     o = runner.build_options(job, paths, context7=True)
+    assert o.effort == "high"  # also used for jobs written before effort was explicit
     assert o.permission_mode == "bypassPermissions"
     assert o.setting_sources == []
     assert o.skills == []
