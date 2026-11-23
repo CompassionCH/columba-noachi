@@ -60,13 +60,13 @@ blocks the merge, `should_fix`, `suggestion`, as the team's rules define them).
 - `fix` gives one best fix in one or two sentences. Offer an alternative only
   when the author's intent is unclear. A suggested test names its expected outcome.
 
-Also return:
+Include the information the orchestrator needs for coverage and human review.
 
-- questions only when a human must answer to judge the change, giving the
-  file and line;
-- changes to business rules or to public critical flows (donation, payment,
-  sponsorship) that need a human;
-- what you could not review, and why.
+- Ask a question only when a human must answer to judge the change. Give the
+  file and line.
+- Flag changes to business rules or to public critical flows (donation,
+  payment, sponsorship) that need a human.
+- Identify any area you could not review and explain why.
 
 Use plain text with backticks for code names, fields, and parameters.
 Leave out emojis, `@` mentions, links, and images. Report progress with the
