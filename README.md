@@ -30,6 +30,34 @@ uv run columba poll --once   # the PRs Columba would review (dry run)
 uv run pytest && uv run ruff check .
 ```
 
+## Run the controller
+
+```sh
+uv run columba run           # poll, queue, review and publish until stopped
+uv run columba run --once    # one iteration, wait for its reviews, then exit
+```
+
+`columba run` is one process: it serves the metering proxy on a background
+thread and, every `poll_interval_seconds`, polls the watched repos, queues the
+eligible heads whose latest push a roster member made, admits them under the
+monthly budget, reviews each in its container and publishes the result. A
+second `columba run` (or a `review-local` while it runs) refuses to start.
+
+- **Listed PRs only until go-live.** Only PRs listed in their repo's
+  `live_prs` in the config get reviews, in every mode. Other eligible PRs are
+  polled and logged, never queued, so no money is spent on them.
+- **Where the results go.** In `live` mode a listed PR gets its started
+  comment, its check and one `COMMENT` review on GitHub. In `dry-run` mode
+  they are files under `<state_dir>/dry-run/<repo>/<pr>/<sha>/` instead.
+- **Alerts.** The 75% monthly spend alert is a file in
+  `<state_dir>/alerts/`.
+- **Stopping.** Ctrl-C or `SIGTERM` once: no new polls or reviews; the
+  running reviews finish and publish, then it exits. A second signal exits at
+  once; the next start recovers what was running (a review that already spent
+  is paused, never given a second budget).
+- `uv run columba queue` lists the unfinished jobs, `uv run columba money`
+  the month's budget position.
+
 ## Why
 
 - **Volume.** The organization opened 65 PRs in August 2026, 101 in September

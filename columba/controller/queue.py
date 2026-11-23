@@ -225,7 +225,7 @@ class Queue:
                 ):
                     self._stop(job, JobState.SUPERSEDED, head_sha)
 
-    def mark_published(self, job_id: int) -> bool:
+    def mark_published(self, job_id: int, reason: str = "published") -> bool:
         """Publication reconciliation: the App's review (or a held result)
         exists for this ended or paused job's head, so the job is done. A
         live claim is left to its worker."""
@@ -233,7 +233,7 @@ class Queue:
             job = load_job(self.state, job_id)
             if job is None or job.state in (JobState.DONE, *OPEN_STATES):
                 return False
-            self._set_state(job, JobState.DONE, "published after a restart")
+            self._set_state(job, JobState.DONE, reason)
             return True
 
     def stop_requested(self, job_id: int) -> str | None:
