@@ -299,6 +299,19 @@ def test_agents_come_from_the_agent_files_with_their_models(job, paths):
     assert "Write" not in reviewer.tools and "Edit" not in reviewer.tools
 
 
+def test_reviewer_prompts_ask_for_concise_actionable_findings(job, paths):
+    options = runner.build_options(job, paths, context7=False)
+    orchestrator = options.system_prompt["append"]
+    reviewer = options.agents["code-reviewer"].prompt
+    assert "`summary` in one or two sentences" in " ".join(orchestrator.split())
+    for instructions in (orchestrator, reviewer):
+        text = " ".join(instructions.split())
+        assert "one finding when one fix removes both" in text
+        assert "concrete consequence" in text
+        assert "one best fix" in text
+        assert "expected outcome" in text
+
+
 def test_model_is_the_jobs_alias(job, paths):
     assert runner.build_options(job, paths, context7=False).model == "sonnet"
     opus = Job(**{**job.__dict__, "model": "opus"})

@@ -968,6 +968,15 @@ def test_dry_run_publishes_a_listed_pr_to_local_files(h):
     assert h.world.writes() == []
 
 
+def test_readme_describes_the_human_review_callout_and_attribution():
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    assert "when a human needs to look before merge" in readme
+    assert (
+        "**Done by** line showing the models, effort, Claude Code version and cost"
+        in (readme)
+    )
+
+
 @pytest.mark.parametrize("mode", ["live", "dry-run"])
 @pytest.mark.parametrize(
     ("calls", "metadata", "expected"),
