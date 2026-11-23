@@ -24,7 +24,7 @@ github:
 repos:
   compassion-website:
     base_branches: ["18.0"]
-    live_prs: [456] # Noé's test PRs (E1-E5); 456 = E1 test PR
+    live_prs: [456, 448, 444, 440, 433] # 456: E1 test PR; the others: preview on real PRs (PRD Decisions Log 2026-11-23)
 
 poll_interval_seconds: 120
 concurrency: 1
@@ -65,7 +65,7 @@ review:
   memory: 8g
   cpus: 2
   timeout_minutes: 50 # below the read-only GitHub token's hour (renewal: story 3.2)
-  model: sonnet
+  model: claude-opus-5-5
   effort: high
   background_model: claude-haiku-5-5
   proxy_url_in_container: http://host.docker.internal:8788
