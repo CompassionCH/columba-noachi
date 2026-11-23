@@ -121,3 +121,69 @@ def test_poll_checks_push_proof_for_eligible_heads_only(cfg, fake, gh):
     assert verdicts[1].proof.ok
     assert verdicts[2].proof is None
     assert len(fake.calls("GET", ACTIVITY)) == 1
+
+
+# --- gate 1.6 r1 #4: a read error that may pass is not a completed check -------
+
+
+@pytest.mark.parametrize(
+    ("status", "retryable"),
+    [(503, True), (502, True), (429, True), (404, False), (403, False)],
+)
+def test_a_transient_history_read_is_retryable_and_a_refusal_is_not(
+    fake, gh, status, retryable
+):
+    fake.on("GET", ACTIVITY, status)
+    proof = push_proof(gh, head(), ROSTER)
+    assert not proof.ok and proof.retryable == retryable
+    assert proof.reason == f"push history unreadable ({status})"
+
+
+def test_a_rate_limited_history_read_is_retryable(fake, gh):
+    import httpx
+
+    fake.on(
+        "GET",
+        ACTIVITY,
+        lambda r: httpx.Response(403, json={"message": "API rate limit exceeded"}),
+    )
+    assert push_proof(gh, head(), ROSTER).retryable
+
+
+def test_a_connection_error_reads_as_retryable(gh, fake):
+    import httpx
+
+    def broken(request):
+        raise httpx.ConnectError("down")
+
+    fake.on("GET", ACTIVITY, broken)
+    proof = push_proof(gh, head(), ROSTER)
+    assert not proof.ok and proof.retryable
+
+
+def test_a_completed_check_is_never_retryable(fake, gh):
+    fake.on("GET", ACTIVITY, [activity("push", "mallory", HEAD)])
+    assert not push_proof(gh, head(), ROSTER).retryable
+
+
+def test_recheck_tells_a_retryable_proof_read_apart(fake, gh, cfg):
+    from columba.controller.eligibility import recheck
+
+    pr_path = "/repos/acme/site/pulls/1"
+    fake.on(
+        "GET",
+        pr_path,
+        {
+            "number": 1,
+            "state": "open",
+            "user": {"login": "alice", "type": "User"},
+            "head": {"sha": HEAD, "ref": "feature", "repo": {"full_name": "acme/site"}},
+            "base": {"sha": "f" * 40, "ref": "18.0"},
+        },
+    )
+    fake.on("GET", ACTIVITY, 503)
+    fresh = recheck(gh, cfg, cfg.repos[0], 1, head_sha=HEAD, roster=ROSTER)
+    assert fresh.kind == "unreadable"
+    fake.on("GET", ACTIVITY, [activity("push", "mallory", HEAD)])
+    fresh = recheck(gh, cfg, cfg.repos[0], 1, head_sha=HEAD, roster=ROSTER)
+    assert fresh.kind == "no_proof"

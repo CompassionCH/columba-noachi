@@ -63,6 +63,10 @@ class PushProof:
 
     ok: bool
     reason: str
+    # The history could not be read for a reason that may pass (a server
+    # error, a rate limit, a lost connection): no completed check, so the
+    # caller retries instead of judging the head unproven.
+    retryable: bool = False
 
 
 def read_roster(gh: GitHub, org: str, team: str) -> frozenset[str]:
@@ -98,6 +102,14 @@ def refusal(
     return None
 
 
+def _transient(error: GitHubError) -> bool:
+    """A server error, a timeout or a rate limit may pass; a refusal (a fork
+    outside the installation, a missing repo) is a completed answer."""
+    if error.status in (408, 429) or error.status >= 500:
+        return True
+    return error.status == 403 and "rate limit" in str(error).lower()
+
+
 # Activity types that move a branch to a new commit.
 PUSH_TYPES = frozenset({"push", "force_push", "branch_creation"})
 
@@ -119,7 +131,9 @@ def push_proof(gh: GitHub, head: PullHead, roster: frozenset[str]) -> PushProof:
             {"ref": f"refs/heads/{head.head_ref}", "per_page": 30},
         )
     except GitHubError as e:
-        return PushProof(False, f"push history unreadable ({e.status})")
+        return PushProof(False, f"push history unreadable ({e.status})", _transient(e))
+    except httpx.HTTPError:
+        return PushProof(False, "push history unreadable (connection)", True)
     latest = next((a for a in activities if a["activity_type"] in PUSH_TYPES), None)
     if latest is None:
         return PushProof(False, "no push found for this branch")
@@ -180,6 +194,8 @@ def recheck(
     if reason:
         return Recheck("refused", reason, head)
     proof = push_proof(reader, head, roster)
+    if proof.retryable:
+        return Recheck("unreadable", proof.reason, head)
     if not proof.ok:
         return Recheck("no_proof", proof.reason, head)
     return Recheck("ok", None, head)
