@@ -21,7 +21,23 @@ and what a review would have to contain for them to act on it._
 _(For an internal tool: a pilot on a few repos, with the success number written
 down before starting.)_
 
-_None yet._
+- **2026-11-23 — First reviews on real PRs, and a model calibration.** Live,
+  Opus 5.5 high reviewed compassion-website #448, #444, #440 and #433 in about
+  5 minutes each for 0.47–0.77 USD; on #440 it caught a real problem (the
+  public photo route serves full originals with GPS metadata to anonymous
+  visitors). The same five PRs (with the #456 test PR) were then reviewed in
+  dry run with three setups:
+
+  | Setup | Cost for 5 PRs | Average time | Important issues found |
+  |---|---|---|---|
+  | Sonnet 5.5, high effort | 0.77 USD | 2.6 min | the two security bugs (#456, #440); missed the portal-invitation issue (#433) and the translation issue (#444) |
+  | Opus 5.5, high effort | 3.28 USD | 4.8 min | all of the above |
+  | Opus 5.5, max effort | 16.94 USD | 14.1 min | the same as Opus high, nothing more |
+
+  Opus 5.5 at high effort is the best value: max effort costs five times as
+  much, takes three times as long and found nothing more. One review costs
+  0.19–1.32 USD with Opus high. Source: Columba's ledger and the dry-run
+  findings (`var/calib-*`, local). Confidence: medium (five PRs).
 
 ## Research findings
 
