@@ -1074,6 +1074,38 @@ def test_published_review_credits_its_metered_calls_and_recorded_run(
     ]
 
 
+def test_done_by_includes_a_reservation_still_pending_at_publication(h):
+    h.world.add(1)
+    pending = []
+
+    def reserve_call(launch):
+        state = State(h.cfg.db_path)
+        with closing(state.db):
+            ledger = Ledger(state)
+            call = ledger.start_call(launch["review_id"], "/v1/messages")
+            ledger.reserve(call, 0.12)
+            pending.append(call)
+
+    h.launches.during = reserve_call
+    assert h.controller().run(once=True) == 0
+    (review,) = h.world.reviews[1]
+    assert review["body"].splitlines()[-2].endswith(" · at most 0.12 $")
+
+    state = State(h.cfg.db_path)
+    with closing(state.db):
+        ledger = Ledger(state)
+        (call,) = pending
+        assert ledger.settle(
+            call,
+            state="settled",
+            http_status=200,
+            model="claude-sonnet-5-5",
+            request_id=None,
+            usage=Usage(),
+            cost_usd=0.08,
+        )
+
+
 def test_a_launch_error_before_issuance_frees_the_slot(h):
     h.world.add(1)
 
