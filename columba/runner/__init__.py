@@ -45,6 +45,7 @@ from claude_agent_sdk import (
 from claude_agent_sdk import __version__ as _sdk_version
 from jsonschema import Draft202012Validator
 
+from columba.config import DEFAULT_REVIEW_EFFORT, REVIEW_EFFORTS, ReviewEffort
 from columba.schemas import _validator
 
 RUNNER_VERSION = "0.1.0"
@@ -135,6 +136,7 @@ class Job:
     phase: str
     plugin_dirs: tuple[str, ...] = ()
     triage: dict[str, Any] | None = None
+    effort: ReviewEffort = DEFAULT_REVIEW_EFFORT
 
 
 def load_job(path: Path) -> Job:
@@ -147,6 +149,9 @@ def load_job(path: Path) -> Job:
     triage = data.get("triage")
     if triage is not None and not isinstance(triage, dict):
         raise JobError("job.json: triage is not an object")
+    effort = data.get("effort", DEFAULT_REVIEW_EFFORT)
+    if effort not in REVIEW_EFFORTS:
+        raise JobError("job.json: effort is not valid")
     try:
         job = Job(
             review_id=_str(data, "review_id", _NAME),
@@ -165,6 +170,7 @@ def load_job(path: Path) -> Job:
                 _str({"p": p}, "p") for p in data.get("plugin_dirs") or ()
             ),
             triage=triage,
+            effort=effort,
         )
     except (KeyError, TypeError) as e:
         raise JobError(f"job.json: {e}") from e
@@ -281,6 +287,7 @@ def build_options(
             prompt=prompt,
             tools=[str(t) for t in meta.get("tools") or ()] or None,
             model=str(meta["model"]),
+            effort=job.effort,
         )
     servers: dict[str, Any] = {
         "columba": create_sdk_mcp_server(
@@ -309,6 +316,7 @@ def build_options(
         },
         agents=agents,
         model=job.model,
+        effort=job.effort,
         mcp_servers=servers,
         plugins=[{"type": "local", "path": p} for p in job.plugin_dirs],
         env={
@@ -435,6 +443,7 @@ class RunRecord:
     runner_version: str = RUNNER_VERSION
     tool_versions: dict[str, str] = field(default_factory=_linter_versions)
     model: str | None = None
+    effort: ReviewEffort = DEFAULT_REVIEW_EFFORT
     model_usage: dict[str, dict[str, Any]] = field(default_factory=dict)
     total_cost_usd: float = 0.0
     num_turns: int = 0
@@ -605,7 +614,7 @@ async def run_review(
     environ: Mapping[str, str] = os.environ,
 ) -> int:
     """Run the review session; write out/run.json; return the exit code."""
-    record = RunRecord(review_id=job.review_id)
+    record = RunRecord(review_id=job.review_id, effort=job.effort)
     record.write(paths.out)
     code = _refusal(environ)
     if code:

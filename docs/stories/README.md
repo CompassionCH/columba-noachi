@@ -14,7 +14,7 @@ rest of E1 into buildable pieces.
 | [1.4c Triage and queue](1.4c-triage-queue.md) | Done (c606c62) | 1.4b |
 | [1.5 Money rules](1.5-money-rules.md): admission, 75% alert, 20% gate, runaway guard | Done (b24a98c) | 1.4a, 1.4c |
 | [1.6 Controller loop](1.6-controller-loop.md) and E1 acceptance on compassion-website#456 | Done (b7bf55b); E1 acceptance passed 2026-11-23 | all |
-| [1.7 A review that reads well](1.7-review-format.md): human needed at the top, Done by line, tone | Ready | 1.6 |
+| [1.7 A review that reads well](1.7-review-format.md): human needed at the top, Done by line, tone | Done (this merge) | 1.6 |
 
 ```
 1.1 ─ 1.2 ─┬─ 1.3 ──────────────┐

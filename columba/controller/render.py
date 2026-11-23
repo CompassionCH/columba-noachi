@@ -9,6 +9,7 @@ from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
+from itertools import chain
 from typing import Any
 
 from columba.controller.diff import Diff
@@ -19,11 +20,12 @@ REQUEST_LIMIT = 60_000
 INLINE_LIMIT = 50
 SHA = re.compile(r"[0-9a-fA-F]{40}")
 REVIEW_URL = re.compile(r"https://github\.com/[A-Za-z0-9._/#%+?=-]+")
+_CLAUDE_MODEL = re.compile(r"claude-([a-z]+)-([0-9]+)-([0-9]+)(?:-.+)?")
 
 LEVELS = (
-    ("must_fix", "Must fix", "Must fix"),
-    ("should_fix", "Should fix", "Should fix"),
-    ("suggestion", "Suggestions", "Suggestion"),
+    ("must_fix", "Must fix"),
+    ("should_fix", "Should fix"),
+    ("suggestion", "Suggestion"),
 )
 
 
@@ -133,6 +135,22 @@ def started_marker(sha: str) -> str:
 
 def review_marker(sha: str) -> str:
     return f"<!-- columba:head={sha} -->"
+
+
+def _model_name(model: str) -> str:
+    match = _CLAUDE_MODEL.fullmatch(model)
+    if match is None:
+        return model
+    family, major, minor = match.groups()
+    return f"Claude {family.capitalize()} {major}.{minor}"
+
+
+def done_by_line(
+    models: Iterable[str], effort: str, version: str | None, cost: str
+) -> str:
+    names = _fit(" + ".join(_model_name(model) for model in models), 2000)
+    harness = f"Claude Code {version}" if version else "Claude Code"
+    return f"Done by: {names} · {effort} effort · {harness} · {cost}"
 
 
 def started_is_final(body: str) -> bool:
@@ -271,11 +289,15 @@ def _location(item: dict[str, Any], limit: int | None) -> str:
     return _fit(path, limit, with_line)
 
 
-def _details(item: dict[str, Any], limit: int | None, indent: str) -> list[str]:
-    return [
-        f"{indent}{label}: {_fit(item[key], limit)}"
-        for key, label in (("what", "What"), ("why", "Why"), ("fix", "How to fix"))
-    ]
+def finding_paragraph(item: dict[str, Any], render: Callable[[str], str]) -> str:
+    return f"{render(item['what'])} {render(item['why'])}"
+
+
+def _details(item: dict[str, Any], limit: int | None) -> tuple[str, str]:
+    return (
+        finding_paragraph(item, partial(_fit, limit=limit)),
+        f"**Fix:** {_fit(item['fix'], limit)}",
+    )
 
 
 def _coverage_row(area: dict[str, Any]) -> str:
@@ -292,6 +314,39 @@ def _coverage_row(area: dict[str, Any]) -> str:
     if note:
         contents += (" — " if contents else "") + note
     return f"| {_fit(area['area'], 120, table_text)} | {area['status']} | {contents} |"
+
+
+def _human_review(
+    findings: dict[str, Any], no_verdict: Reason | None, *, limit: int | None = None
+) -> list[str]:
+    heading = "**Human review needed before merge:**"
+    reasons = findings.get("human_needed", [])
+    questions = findings.get("questions", [])
+    total = len(reasons) + len(questions)
+    extra = f"Columba could not reach a verdict: {no_verdict}" if no_verdict else ""
+    rows = chain(
+        (_fit(item["reason"], 500) for item in reasons),
+        (
+            f"{_location(item, 120)}: {_fit(item['question'], 500)}"
+            for item in questions
+        ),
+    )
+    lines = []
+    remaining = None if limit is None else limit - _wire_size(extra)
+    for index, reason in enumerate(rows):
+        if remaining is not None:
+            remaining -= _wire_size(reason)
+            if remaining < 0:
+                lines.append(f"{total - index} more reasons omitted.")
+                break
+        lines.append(reason)
+    if extra:
+        lines.append(extra)
+    if not lines:
+        return []
+    if len(lines) == 1:
+        return [f"{heading} {lines[0]}", ""]
+    return [heading, *(f"- {reason}" for reason in lines), ""]
 
 
 def _optional(
@@ -333,18 +388,21 @@ def _assemble(
 ) -> dict[str, Any]:
     lines = common.copy()
     comments = []
+    if findings["findings"]:
+        lines.append("")
     omitted_suggestions = omitted_should_details = omitted_must_details = 0
-    for level, section, label in LEVELS:
+    for level, label in LEVELS:
         items = [item for item in findings["findings"] if item["level"] == level]
         if not items:
             continue
         if level == "suggestion" and not limits.suggestions:
             omitted_suggestions = len(items)
             continue
-        lines.extend(("", f"### {section} ({len(items)})"))
-        for index, item in enumerate(items, 1):
+        for item in items:
             title = _fit(item["title"], limits.location)
-            heading = f"{index}. **{title}** ({_location(item, limits.location)}"
+            lines.append(
+                f"- **{label}** · {title} ({_location(item, limits.location)})"
+            )
             detail = limits.detail != 0 and (
                 level != "should_fix" or limits.should_details
             )
@@ -354,22 +412,20 @@ def _assemble(
                 and len(comments) < limits.inline
                 and diff.commentable(path, line, start)
             ):
-                body = "\n".join(
-                    [f"**{label}: {title}**", "", *_details(item, limits.detail, "")]
+                body = "\n\n".join(
+                    (f"**{label}: {title}**", *_details(item, limits.detail))
                 )
                 comment = {"path": path, "line": line, "side": "RIGHT", "body": body}
                 if start is not None and start != line:
                     comment.update(start_line=start, start_side="RIGHT")
                 comments.append(comment)
-                lines.append(heading + ", see the inline comment)")
+            elif detail:
+                for paragraph in _details(item, limits.detail):
+                    lines.extend(("", f"  {paragraph}"))
+            elif level == "should_fix":
+                omitted_should_details += 1
             else:
-                lines.append(heading + ")")
-                if detail:
-                    lines.extend(_details(item, limits.detail, "   "))
-                elif level == "should_fix":
-                    omitted_should_details += 1
-                else:
-                    omitted_must_details += 1
+                omitted_must_details += 1
     if limits.detail is not None:
         lines.extend(("", "Details shortened to fit GitHub's size limit."))
     for count, label in (
@@ -393,38 +449,29 @@ def render_review(
     *,
     blockers: Collection[object] = (),
     inline: bool = True,
+    done_by: str | None = None,
 ) -> dict[str, Any]:
     sha = findings["head_sha"]
-    label = verdict_title(verdict(findings, blockers), verdict_reason(blockers))
+    result = verdict(findings, blockers)
+    reason = verdict_reason(blockers) if result is None else None
+    label = verdict_title(result, reason)
     summary = _fit(findings["summary"], 3000, lambda value: sanitize(value, block=True))
-    common = [f"**Columba review of `{sha[:7]}`: {label}**", "", summary]
+    headline = [f"**Columba review of `{sha[:7]}`: {label}**", ""]
+    common = [*headline, *_human_review(findings, reason), summary]
     optional = [
         *_optional(
-            "Human needed",
-            findings.get("human_needed", []),
-            lambda item: "- " + _fit(item["reason"], 500),
-        ),
-        *_optional(
-            "Questions",
-            findings.get("questions", []),
-            lambda item: f"- {_location(item, 120)}: {_fit(item['question'], 500)}",
-        ),
-        *_optional(
             "Coverage",
-            findings["coverage"],
+            [area for area in findings["coverage"] if area["status"] != "reviewed"],
             _coverage_row,
             header=("| Area | Status | Files |", "|---|---|---|"),
         ),
         "",
-        "### E2E",
-        "Not part of this review yet.",
-        "",
-        "Columba is an AI reviewer. "
-        "Its findings are advice; a human approves the merge.",
+        *([done_by] if done_by else []),
         review_marker(sha),
     ]
 
     inline_limit = INLINE_LIMIT if inline else 0
+    compact = _Limits(120, 0, 0, suggestions=False, should_details=False)
     for limits in (
         _Limits(None, None, inline_limit),
         _Limits(120, 600, inline_limit),
@@ -433,10 +480,15 @@ def render_review(
         _Limits(120, 80, inline_limit, suggestions=False, should_details=False),
         _Limits(120, 50, inline_limit // 2, suggestions=False, should_details=False),
         _Limits(120, 20, inline_limit // 5, suggestions=False, should_details=False),
-        _Limits(120, 0, 0, suggestions=False, should_details=False),
+        compact,
     ):
         payload = _assemble(findings, diff, common, optional, limits)
         if _wire_size(payload) < REQUEST_LIMIT:
             return payload
+
+    common = [*headline, *_human_review(findings, reason, limit=2400), summary]
+    payload = _assemble(findings, diff, common, optional, compact)
+    if _wire_size(payload) < REQUEST_LIMIT:
+        return payload
     # At most 100 rows, each with two 120-character fields, plus fixed sections.
     raise ValueError("review exceeds the publication size limit")

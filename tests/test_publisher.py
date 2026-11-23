@@ -500,6 +500,33 @@ def test_review_holds_additional_identifier_forms_with_no_diff(setup, fake, iden
     assert not fake.calls("POST", REVIEWS)
 
 
+@pytest.mark.parametrize("inline", [True, False], ids=["inline", "body-only"])
+def test_guard_holds_a_review_if_joined_finding_prose_contains_private_data(
+    setup, fake, inline
+):
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+    fake.on(
+        "GET",
+        FILES,
+        [{"filename": "checkout.py", "patch": "@@ -41 +41,2 @@\n prior\n+next"}],
+    )
+    path = "checkout.py" if inline else "outside.py"
+    data = result(
+        finding(
+            path=path, what="private [fixture](https://example.com)  ", why="  token"
+        )
+    )
+
+    assert pub.publish_review(head, data, secrets=("private fixture token",)) == (
+        Outcome.HELD
+    )
+    assert not fake.calls("POST", REVIEWS)
+    assert remote.checks[0]["output"]["title"] == "No verdict: result held"
+
+
 def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
     _, _, remote = setup
     pub = publisher(setup)
@@ -537,8 +564,9 @@ def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
         )
 
     fake.on("POST", REVIEWS, create)
+    done_by = "Done by: Claude Sonnet 5.5 · high effort · Claude Code 2.1.330 · 0.08 $"
     assert pub.publish_review(
-        head, result(finding(start_line=42, line=43)), secrets=()
+        head, result(finding(start_line=42, line=43)), secrets=(), done_by=done_by
     ) == (Outcome.PUBLISHED)
     assert [attempt["event"] for attempt in attempts] == ["COMMENT", "COMMENT"]
     assert [attempt["commit_id"] for attempt in attempts] == [SHA, SHA]
@@ -550,14 +578,19 @@ def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
             "start_line": 42,
             "start_side": "RIGHT",
             "body": (
-                "**Must fix: Unvalidated amount**\n\nWhat: What happened\n"
-                "Why: Why it matters\nHow to fix: Validate the amount"
+                "**Must fix: Unvalidated amount**\n\nWhat happened "
+                "Why it matters\n\n**Fix:** Validate the amount"
             ),
         }
     ]
-    assert "see the inline comment" in attempts[0]["body"]
+    assert (
+        "- **Must fix** · Unvalidated amount (`checkout.py:42-43`)"
+        in attempts[0]["body"]
+    )
+    assert "What happened" not in attempts[0]["body"]
     assert not attempts[1].get("comments")
-    assert "How to fix: Validate the amount" in attempts[1]["body"]
+    assert "**Fix:** Validate the amount" in attempts[1]["body"]
+    assert all(attempt["body"].splitlines()[-2] == done_by for attempt in attempts)
     assert pub.review_url(head) == URL
 
 
