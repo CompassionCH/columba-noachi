@@ -15,8 +15,9 @@
 
 After the flood, Noah sent a dove out over the water, and the bird came back
 with a leaf, so Noah knew the land was dry. Columba Noachi has the same
-purpose. It is sent into a change no one has checked yet to find out whether
-it is safe, and it comes back with what it found before anyone merges.
+purpose. It is sent into each proposed code change, across our ocean of code,
+to see whether it is safe, and it comes back with what it found before anyone
+merges.
 
 ## Why it exists
 
