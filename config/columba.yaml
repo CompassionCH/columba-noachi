@@ -72,7 +72,16 @@ review:
   budget_usd: 2 # per-review token limit for review-local (the loop uses runaway_factor x estimate)
   image_max_age_hours: 24 # rebuild the review image when older (FR45)
   large_change_lines: 1500 # triage flags a larger change as large (E3 fan-out)
-  read_repos: [] # the Odoo stack the agents may read (E2); empty: watched repos
+  # The Odoo stack the agents may read with their read-only token, besides
+  # the watched repos: what the App is installed on (2026-11-23).
+  read_repos:
+    [account-analytic, account-financial-reporting, account-financial-tools,
+     account-payment, account_ebics, addons-compassion-base,
+     addons-compassion-switzerland, bank-payment, bank-statement-import,
+     compassion-accounting, compassion-modules, compassion-nordic,
+     compassion-switzerland, ebilling-postfinance, hr, l10n-switzerland,
+     mis-builder, paid-addons, partner-contact, report-print-send,
+     translation-platform-web]
   plugin_dirs: []
 
 # USD per million tokens (platform.claude.com pricing, checked 2026-11-19).
