@@ -970,11 +970,8 @@ def test_dry_run_publishes_a_listed_pr_to_local_files(h):
 
 def test_readme_describes_the_human_review_callout_and_attribution():
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
-    assert "when a human needs to look before merge" in readme
-    assert (
-        "**Done by** line showing the models, effort, Claude Code version and cost"
-        in (readme)
-    )
+    assert "**Human review needed before merge**" in readme
+    assert "Done by: Claude Opus 5.5 · high effort · Claude Code" in readme
 
 
 @pytest.mark.parametrize("mode", ["live", "dry-run"])
@@ -1562,7 +1559,9 @@ def test_the_worker_keeps_no_connection_across_threads(h):
 
 
 def test_readme_documents_the_controller():
-    text = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    root = Path(__file__).resolve().parents[1]
+    assert "docs/operations.md" in (root / "README.md").read_text()
+    text = (root / "docs" / "operations.md").read_text()
     section = text.split("## Run the controller", 1)[1].split("\n## ", 1)[0]
     for needle in ("columba run", "--once", "live_prs", "SIGTERM", "dry-run", "alerts"):
         assert needle in section, needle

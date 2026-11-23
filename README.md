@@ -5,101 +5,93 @@
 
 # Columba Noachi
 
-_Noah's dove: sent out over the water, it comes back with something useful._
+_Noah's dove, flying ahead of every merge._
 
-An always-on AI reviewer for pull requests in the
-[CompassionCH](https://github.com/CompassionCH) GitHub organization, private
-and public repositories, in the spirit of CodeRabbit or Greptile.
+When the flood began to recede, Noah sent a dove out over the water. The
+first time, it found nowhere to land and came back with nothing. A week
+later it came back with a fresh olive leaf in its beak, and Noah knew the
+ground was there: it was safe to step out.
 
-> **Status: building the first slice (E1).** The controller polls the pilot
-> repo in dry-run mode and posts nothing yet. What gets built and why:
-> [`docs/prd.md`](docs/prd.md), [`docs/design.md`](docs/design.md),
-> [`docs/adr/`](docs/adr/).
+Columba does that job for our pull requests. Before anyone merges, it flies
+ahead over the change, reads it closely, and comes back with what it found:
+either the olive leaf (*no blocking issues*, safe to land) or a clear account
+of what still needs fixing. And when the water is too deep for a machine to
+judge, it says so plainly: a human needs to look before the merge.
 
-## Run it locally
+(On the banner, the river splits and joins again, like a branch and its
+merge. Columba Noachi is also the old name of a small constellation in the
+southern sky.)
 
-Needs [uv](https://docs.astral.sh/uv/). The secrets are files in
-`~/.config/columba/` (or `$COLUMBA_SECRETS_DIR`), each readable by their owner
-only: `github-app.pem` (the GitHub App's private key), `anthropic.key`,
-`context7.key`. Settings are in [`config/columba.yaml`](config/columba.yaml).
+## Why it exists
 
-```sh
-uv sync
-uv run columba check-setup   # App, installed repos, scoped tokens, roster
-uv run columba poll --once   # the PRs Columba would review (dry run)
-uv run pytest && uv run ruff check .
-```
+In August 2026 our GitHub organization opened 65 pull requests. In
+September, 101. In October, 142. Most of that growth came from AI coding
+agents: they write changes much faster than people can read them, and code
+review became the bottleneck. Greptile helped, but its quota runs out
+quickly, and a generic reviewer doesn't know our Odoo stack, our two
+instances or our rules.
 
-## Run the controller
+So I built Columba: an always-on reviewer, made for Compassion Switzerland.
 
-```sh
-uv run columba run           # poll, queue, review and publish until stopped
-uv run columba run --once    # one iteration, wait for its reviews, then exit
-```
+## What it does on a pull request
 
-`columba run` is one process: it serves the metering proxy on a background
-thread and, every `poll_interval_seconds`, polls the watched repos, queues the
-eligible heads whose latest push a roster member made, admits them under the
-monthly budget, reviews each in its container and publishes the result. A
-second `columba run` (or a `review-local` while it runs) refuses to start.
+When a team member opens a pull request or pushes to one, Columba:
 
-- **Listed PRs only until go-live.** Only PRs listed in their repo's
-  `live_prs` in the config get reviews, in every mode. Other eligible PRs are
-  polled and logged, never queued, so no money is spent on them.
-- **Where the results go.** In `live` mode a listed PR gets its started
-  comment, its check and one `COMMENT` review on GitHub. In `dry-run` mode
-  they are files under `<state_dir>/dry-run/<repo>/<pr>/<sha>/` instead.
-  Reviews flag when a human needs to look before merge and end with a **Done by** line showing the models, effort, Claude Code version and cost.
-- **Alerts.** The 75% monthly spend alert is a file in
-  `<state_dir>/alerts/`.
-- **Stopping.** Ctrl-C or `SIGTERM` once: no new polls or reviews; the
-  running reviews finish and publish, then it exits. A second signal exits at
-  once; the next start recovers what was running (a review that already spent
-  is paused, never given a second budget).
-- `uv run columba queue` lists the unfinished jobs, `uv run columba money`
-  the month's budget position.
+1. posts a short comment saying it has started, and a **Columba review**
+   check that shows each step as it happens;
+2. reviews the change in an isolated container with Claude Code, like a
+   senior Odoo 18 developer would: correctness, security, Odoo
+   conventions, the code that calls what changed, and the effect on each
+   instance (Switzerland–Poland and Nordic);
+3. publishes one review on the PR:
+   - a plain verdict: *No blocking issues* or *Changes requested*;
+   - **Human review needed before merge**, only when a person really has
+     to decide something (a business rule, a public donation or
+     sponsorship flow, a question only the team can answer);
+   - the findings, ranked **Must fix**, **Should fix** and **Suggestion**,
+     each written on the exact line with what is wrong, why it matters and
+     how to fix it;
+   - who did the work and what it cost, for example
+     `Done by: Claude Opus 5.5 · high effort · Claude Code 2.1.330 · 0.68 $`.
 
-## Why
+It never approves, never merges and never uses GitHub's "request changes"
+state: people stay in charge of the merge. A new push replaces the review of
+the previous commit.
 
-- **Volume.** The organization opened 65 PRs in August 2026, 101 in September
-  and 142 in October. AI coding agents make PRs faster than people review them.
-- **Quota.** Greptile already reviews about two PRs out of three, and its
-  limits are reached quickly.
-- **Depth.** Semi-automated reviews (launching AI agents by hand to review a
-  PR and run E2E tests) work well, but they depend on someone launching them.
-  The goal is a reviewer that never sleeps.
+## Made for Compassion Switzerland
 
-## Constraints
+- **Our rules, not its own.** Columba reads each repository's own agent
+  docs, ADRs and the team's code rules, and uses the team's levels. It keeps
+  no business rules of its own; when a change touches one, it asks.
+- **Team members only.** It reviews pull requests from the team, and only
+  runs code from a branch whose latest push came from a team member, so
+  outside contributions to public repositories can't reach anything
+  sensitive.
+- **Keys stay outside.** The review agents get no key that can post on
+  GitHub or spend money freely: every model call goes through a metering
+  proxy that holds each review to its own budget.
+- **Personal data stays home.** End-to-end tests will run on an anonymized
+  copy of the database, and nothing derived from it ever reaches GitHub.
+- **A fixed budget.** About 200 $ a month, with an alert at 75% and an
+  explicit OK for any unusually large review. A review costs well under a
+  dollar today.
 
-- **Budget:** about 200 USD/month of Anthropic API credits — roughly
-  0.50–0.60 USD per review pass at today's volume.
-- **Public repositories:** anyone can open a PR, so the reviewer must not let
-  untrusted PR content reach secrets or run untrusted code. One option is to
-  review automatically only PRs by organization members.
-- **Advisory:** the reviewer helps people decide; humans keep approving merges.
+## Where it stands
 
-## How this repo works
+- **Done:** the first full slice. Polling, the queue, the money rules,
+  reviews in containers, publication and restart safety, tested end to end
+  on a test PR and then, on 23 November 2026, as a preview on four real
+  `compassion-website` pull requests.
+- **Next:** end-to-end tests. Odoo runs the PR's code on an anonymized copy
+  of the database, the tour tests run, and an agent drives a real browser
+  through the flows the change touches.
+- Until go-live, Columba only reviews the pull requests it is told to.
 
-The project follows a phased playbook: **Discover → Spec → Design → Shard →
-Implement → Review → Launch**. Each phase is driven by short, async question
-rounds, each written in the voice of one critical persona (Skeptic,
-Strategist, Engineer, Operator, Marketer, Cynic).
+## For maintainers
 
-| Path | What it is |
-|---|---|
-| [`docs/brief.md`](docs/brief.md) | The living brief: vision, users, tech, ops, numbers, risks, kill criteria, decisions log. |
-| [`docs/evidence.md`](docs/evidence.md) | External facts only: team conversations, pilot results, cited research. |
-| [`docs/_questions/`](docs/_questions/) | The active question round. Answered rounds move to `_archive/`. |
-| [`AGENTS.md`](AGENTS.md) | Instructions for AI agents working in this repo. |
-
-### Answering a round
-
-Open the active file in `docs/_questions/`. Every question has a recommended
-default.
-
-- Write `ok` on the `Reply:` line to accept all defaults, or
-  `ok, Q3 b, Q7: <your answer>` to override some.
-- Or write a longer answer after `A<n>:`.
-- `LATER` defers a question to the next round.
-
-The next run integrates the answers into the brief and writes the next round.
+- How to set it up, run it and look inside: [`docs/operations.md`](docs/operations.md).
+- What gets built and why: [`docs/brief.md`](docs/brief.md),
+  [`docs/prd.md`](docs/prd.md),
+  [`docs/design.md`](docs/design.md), [`docs/adr/`](docs/adr/) and the build
+  stories in [`docs/stories/`](docs/stories/).
+- Instructions for AI agents working here: [`AGENTS.md`](AGENTS.md).
