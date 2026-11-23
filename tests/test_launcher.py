@@ -2854,3 +2854,42 @@ def test_image_build_reconciles_the_tag_when_docker_loses_its_acknowledgement(
     assert manifest.read_text() == "old manifest"
     assert active == old_id
     assert observed == [old_id, new_id, old_id]
+
+
+# --- story 1.6 AC7: a launch error says whether anything was issued ---------
+
+
+def test_errors_before_issuance_are_marked_so(
+    remote, config, app, monkeypatch, tmp_path
+):
+    tokens = FakeTokens()
+    with pytest.raises(PRMoved) as moved:
+        launcher.launch(
+            pull_head(remote, head_sha=remote.base_sha),
+            config,
+            app=app,
+            tokens=tokens,
+            reader_token="r",
+            context7_key="",
+            on_progress=lambda s: None,
+            docker=FakeDocker(),
+            remote_url=remote.url,
+        )
+    assert moved.value.before_issuance
+    monkeypatch.setattr(launcher, "AGENTS_DIR", tmp_path / "no-agents")
+    with pytest.raises(LaunchError) as missing:
+        do_launch(remote, config, app, tokens, LaunchDocker(remote))
+    assert missing.value.before_issuance
+    assert tokens.issued == [] and app.bodies == []
+
+
+def test_errors_after_issuance_are_not_marked(remote, config, app):
+    class Refusing(FakeTokens):
+        def issue(self, review_id, **kwargs):
+            raise LaunchError("refused at issuance")
+
+    with pytest.raises(LaunchError) as refused:
+        do_launch(remote, config, app, Refusing(), LaunchDocker(remote))
+    assert app.bodies  # the review's GitHub token was minted first
+    assert not refused.value.before_issuance
+    assert not LaunchError("plain").before_issuance
