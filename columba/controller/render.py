@@ -312,7 +312,9 @@ def _coverage_row(area: dict[str, Any]) -> str:
     return f"| {_fit(area['area'], 120, table_text)} | {area['status']} | {contents} |"
 
 
-def _human_review(findings: dict[str, Any], no_verdict: Reason | None) -> list[str]:
+def _human_review(
+    findings: dict[str, Any], no_verdict: Reason | None, *, limit: int | None = None
+) -> list[str]:
     heading = "**Human review needed before merge:**"
     reasons = findings.get("human_needed", [])
     questions = findings.get("questions", [])
@@ -326,12 +328,13 @@ def _human_review(findings: dict[str, Any], no_verdict: Reason | None) -> list[s
         ),
     )
     lines = []
-    remaining = 2400 - _wire_size(extra)
+    remaining = None if limit is None else limit - _wire_size(extra)
     for index, reason in enumerate(rows):
-        remaining -= _wire_size(reason)
-        if remaining < 0:
-            lines.append(f"{total - index} more reasons omitted.")
-            break
+        if remaining is not None:
+            remaining -= _wire_size(reason)
+            if remaining < 0:
+                lines.append(f"{total - index} more reasons omitted.")
+                break
         lines.append(reason)
     if extra:
         lines.append(extra)
@@ -449,12 +452,8 @@ def render_review(
     reason = verdict_reason(blockers) if result is None else None
     label = verdict_title(result, reason)
     summary = _fit(findings["summary"], 3000, lambda value: sanitize(value, block=True))
-    common = [
-        f"**Columba review of `{sha[:7]}`: {label}**",
-        "",
-        *_human_review(findings, reason),
-        summary,
-    ]
+    headline = [f"**Columba review of `{sha[:7]}`: {label}**", ""]
+    common = [*headline, *_human_review(findings, reason), summary]
     optional = [
         *_optional(
             "Coverage",
@@ -468,6 +467,7 @@ def render_review(
     ]
 
     inline_limit = INLINE_LIMIT if inline else 0
+    compact = _Limits(120, 0, 0, suggestions=False, should_details=False)
     for limits in (
         _Limits(None, None, inline_limit),
         _Limits(120, 600, inline_limit),
@@ -476,10 +476,15 @@ def render_review(
         _Limits(120, 80, inline_limit, suggestions=False, should_details=False),
         _Limits(120, 50, inline_limit // 2, suggestions=False, should_details=False),
         _Limits(120, 20, inline_limit // 5, suggestions=False, should_details=False),
-        _Limits(120, 0, 0, suggestions=False, should_details=False),
+        compact,
     ):
         payload = _assemble(findings, diff, common, optional, limits)
         if _wire_size(payload) < REQUEST_LIMIT:
             return payload
+
+    common = [*headline, *_human_review(findings, reason, limit=2400), summary]
+    payload = _assemble(findings, diff, common, optional, compact)
+    if _wire_size(payload) < REQUEST_LIMIT:
+        return payload
     # At most 100 rows, each with two 120-character fields, plus fixed sections.
     raise ValueError("review exceeds the publication size limit")

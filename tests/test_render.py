@@ -121,6 +121,20 @@ def test_human_review_reasons_go_between_the_verdict_and_summary(
     assert "a human approves the merge" not in body
 
 
+def test_every_human_review_reason_is_shown_when_the_review_fits():
+    reasons = [{"reason": f"Confirm policy {i}. " + "x" * 460} for i in range(8)]
+    review = render_review(result(human_needed=reasons), Diff({}, ""))
+    assert all(f"- {item['reason']}" in review["body"] for item in reasons)
+
+
+def test_human_review_overflow_preserves_the_reason_for_no_verdict():
+    flags = [{"reason": f"Confirm policy {i}. " + "x" * 460} for i in range(250)]
+    review = render_review(result(human_needed=flags, status="partial"), Diff({}, ""))
+    assert len(json.dumps(review, ensure_ascii=False, separators=(",", ":"))) < 60_000
+    assert "more reasons omitted." in review["body"]
+    assert "- Columba could not reach a verdict: coverage incomplete" in review["body"]
+
+
 def test_final_markdown_uses_controller_structure_and_only_the_real_marker():
     path = "render```name.py"
     data = result(
@@ -180,7 +194,8 @@ def test_archived_website_review_has_a_compact_index_and_inline_details():
     validate_findings(data)
     path = "website_crm_request/models/crm_claim.py"
 
-    review = render_review(data, Diff({path: (range(14, 18),)}, ""))
+    done_by = "Done by: Claude Sonnet 5.5 · high effort · Claude Code 2.1.330 · 0.08 $"
+    review = render_review(data, Diff({path: (range(14, 18),)}, ""), done_by=done_by)
 
     body = review["body"]
     index = (
@@ -196,6 +211,7 @@ def test_archived_website_review_has_a_compact_index_and_inline_details():
         body.index("**Human review needed before merge:**")
         < body.index(sanitize(data["summary"], block=True))
         < body.index(index)
+        < body.index(done_by)
         < body.index("<!-- columba:head=")
     )
     assert body.count(index) == 1
