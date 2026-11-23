@@ -49,6 +49,7 @@ second `columba run` (or a `review-local` while it runs) refuses to start.
 - **Where the results go.** In `live` mode a listed PR gets its started
   comment, its check and one `COMMENT` review on GitHub. In `dry-run` mode
   they are files under `<state_dir>/dry-run/<repo>/<pr>/<sha>/` instead.
+  Reviews flag when a human needs to look before merge and end with a **Done by** line showing the models, effort, Claude Code version and cost.
 - **Alerts.** The 75% monthly spend alert is a file in
   `<state_dir>/alerts/`.
 - **Stopping.** Ctrl-C or `SIGTERM` once: no new polls or reviews; the
