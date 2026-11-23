@@ -5,40 +5,28 @@
 
 # Columba Noachi
 
-> And the dove came in to him in the evening; and, lo, in her mouth was an
-> olive leaf pluckt off: so Noah knew that the waters were abated from off
-> the earth.
+> And behold, the dove returned to him in the evening with a freshly plucked
+> olive leaf in her beak. So Noah knew that the waters had receded from the
+> earth.
 >
-> Genesis 8:11
+> Genesis 8:11, Berean Standard Bible
 
-When the flood began to recede, Noah sent a dove out over the water. The
-first time it found nowhere to rest and came back with nothing. A week later
-it returned with a fresh olive leaf in its beak, and Noah knew there was dry
-ground again and that it was safe to step out of the ark.
-
-That dove gave the project its name. *Columba Noachi* is Latin for "Noah's
-dove", *columba* being the dove and *Noachi* the genitive of *Noachus*, the
-Latin form of Noah. In 1592 the cartographer Petrus Plancius gave the same
-name to a small constellation of the southern sky, known today simply as
-Columba.
-
-Columba does that job for our pull requests. Before anyone merges, it flies
-ahead over the change, reads it closely and comes back with what it found.
-Sometimes that is the olive leaf, a review with no blocking issues that says
-the change is safe to land. Sometimes it is a clear account of what still
-needs fixing. And when the water is too deep for a machine to judge, it says
-so plainly and asks for a human to look before the merge.
+After the flood, Noah sent a dove out over the water. It came back with an
+olive leaf, so Noah knew the land was dry. *Columba Noachi* is Latin for
+"Noah's dove". Like that dove flying ahead, Columba reviews each change
+before anyone merges it.
 
 ## Why it exists
 
-In August 2026 our GitHub organization opened 65 pull requests, in September
-101 and in October 142. Most of that growth came from AI coding agents,
-which write changes much faster than people can read them, so code review
-became the bottleneck. Greptile helped, but its quota runs out quickly, and
-a generic reviewer doesn't know our Odoo stack, our two instances or the way
-we work.
+Our GitHub organization opened 65 pull requests in August 2026, 101 in
+September and 142 in October. Most of that growth came from AI coding agents,
+which write changes much faster than people can review them, so review became
+our bottleneck. Greptile helped, but its quota runs out quickly, and a generic
+reviewer doesn't know our Odoo stack, our two instances or how we work.
 
 So I built Columba, an always-on reviewer made for Compassion Switzerland.
+
+*Noé Berdoz*
 
 ## What it does on a pull request
 
