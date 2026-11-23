@@ -10,12 +10,15 @@ import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, get_args
 
 import yaml
 
 MODES = ("dry-run", "replay", "live")
 DEFAULT_SECRETS_DIR = "~/.config/columba"
+ReviewEffort = Literal["low", "medium", "high", "xhigh", "max"]
+REVIEW_EFFORTS = get_args(ReviewEffort)
+DEFAULT_REVIEW_EFFORT: ReviewEffort = "high"
 
 
 class ConfigError(ValueError):
@@ -114,6 +117,7 @@ class ReviewConfig:
     cpus: float = 2
     timeout_minutes: int = 50  # below the GitHub token hour until 3.2 renews it
     model: str = "sonnet"
+    effort: ReviewEffort = DEFAULT_REVIEW_EFFORT
     background_model: str = "claude-haiku-5-5"
     proxy_url_in_container: str = "http://host.docker.internal:8788"
     # Hard spend limit of one review's proxy token until story 1.5 sizes it.
@@ -335,6 +339,7 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
             "cpus",
             "timeout_minutes",
             "model",
+            "effort",
             "background_model",
             "proxy_url_in_container",
             "budget_usd",
@@ -348,6 +353,11 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
     for key in ("image", "memory", "model", "background_model"):
         if key in data:
             kwargs[key] = str(data[key])
+    if "effort" in data:
+        if data["effort"] not in REVIEW_EFFORTS:
+            allowed = ", ".join(REVIEW_EFFORTS)
+            raise ConfigError(f"review.effort must be one of {allowed}")
+        kwargs["effort"] = data["effort"]
     if "proxy_url_in_container" in data:
         kwargs["proxy_url_in_container"] = str(data["proxy_url_in_container"])
     if "cpus" in data:

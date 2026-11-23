@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -22,17 +23,18 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from typing import Any
 
 import httpx
 
-from columba.config import Config
+from columba.config import REVIEW_EFFORTS, Config
 from columba.controller import image, launcher, money
 from columba.controller.eligibility import PullHead, recheck
 from columba.controller.github import GitHubApp, GitHubError, Role
+from columba.controller.guard import scan
 from columba.controller.jobs import UNFINISHED_STATES, Job, JobState, load_jobs
-from columba.controller.ledger import TokenStore
+from columba.controller.ledger import TokenStore, usd
 from columba.controller.poller import poll_once
 from columba.controller.publisher import Outcome, Publisher
 from columba.controller.queue import (
@@ -49,6 +51,7 @@ from columba.controller.render import (
     PauseReason,
     Reason,
     Status,
+    done_by_line,
     verdict,
     verdict_reason,
 )
@@ -59,6 +62,9 @@ log = logging.getLogger(__name__)
 
 NOT_LISTED = "not listed before go-live"
 PUBLICATION_FAILED = "publication failed"
+_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}")
+_CODE_VERSION = re.compile(r"(?:[0-9]{1,4}\.){2}[0-9]{1,4}")
+_CENT = Decimal("0.01")
 PUBLICATION_WINDOW_SECONDS = 15 * 60
 IMAGE_RETRY_SECONDS = 60 * 60
 FIRST_RETRY_SECONDS = 5.0
@@ -761,6 +767,56 @@ class _Worker:
             return None
         return data if isinstance(data, dict) else None
 
+    def _done_by(self, result: launcher.RunResult) -> str:
+        metadata = {}
+        run = result.frozen.files.get("run.json") if result.frozen else None
+        if run is not None:
+            try:
+                record = json.loads(run.read_text(encoding="utf-8"))
+                if isinstance(record, dict):
+                    metadata = record
+            except (OSError, ValueError, RecursionError):
+                pass  # Older or unreadable records use controller defaults.
+        effort = metadata.get("effort")
+        if effort not in REVIEW_EFFORTS:
+            effort = self.cfg.review.effort
+        version = metadata.get("claude_code_version")
+        if not isinstance(version, str) or not _CODE_VERSION.fullmatch(version):
+            version = None
+
+        rows = self.state.db.execute(
+            "SELECT model, state, cost_usd, reserved_usd FROM calls"
+            " WHERE review_id = ? ORDER BY id",
+            (self.review_id,),
+        )
+        total = Decimal(0)
+        unsettled = False
+        models = {}
+        for model, status, cost, reserved in rows:
+            if (
+                status == "settled"
+                and model
+                and model != self.cfg.review.background_model
+            ):
+                models[model] = None
+            # Incomplete rows already retain the reservation in cost_usd.
+            total += usd(reserved if status == "pending" else cost)
+            unsettled |= status != "settled"
+        # Apply the publication guard to the provider's labels before formatting.
+        labels = [
+            model
+            for model in models
+            if _MODEL_ID.fullmatch(model)
+            and not scan({"model": model}, diff_text="", secrets=result.secrets)
+        ]
+        if unsettled:
+            cost = f"at most {total.quantize(_CENT, rounding=ROUND_CEILING)} $"
+        elif 0 < total < _CENT:
+            cost = "under 0.01 $"
+        else:
+            cost = f"{total.quantize(_CENT, rounding=ROUND_HALF_UP)} $"
+        return done_by_line(labels or [self.cfg.review.model], effort, version, cost)
+
     def publish(self, head: PullHead, result: launcher.RunResult) -> Ending:
         """AC3.4 for outcome ok: retried with backoff for up to the window."""
         findings = self._frozen_findings(result)
@@ -832,7 +888,9 @@ class _Worker:
                 return Ending(JobState.FAILED, "stopped before publication", result)
             if _latched(self.cfg, self.review_id):
                 return self.paused(head, result)
-            outcome = publisher.publish_review(head, findings, secrets=result.secrets)
+            outcome = publisher.publish_review(
+                head, findings, secrets=result.secrets, done_by=self._done_by(result)
+            )
             match outcome:
                 case Outcome.PUBLISHED | Outcome.ALREADY_PUBLISHED:
                     self.published = True

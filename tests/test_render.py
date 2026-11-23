@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -17,6 +18,8 @@ from columba.controller.render import (
     started_is_final,
     verdict,
 )
+from columba.controller.sanitize import sanitize
+from columba.schemas import validate_findings
 
 SHA = "a" * 40
 
@@ -62,6 +65,74 @@ def test_neutral_headline_gives_a_fixed_reason():
     assert review["body"].startswith(
         f"**Columba review of `aaaaaaa`: No verdict: {Reason.COVERAGE_INCOMPLETE}**"
     )
+
+
+@pytest.mark.parametrize(
+    ("extra", "blockers", "human_needed"),
+    [
+        ({}, (), ""),
+        (
+            {"human_needed": [{"reason": "Confirm the routing policy."}]},
+            (),
+            "**Human review needed before merge:** Confirm the routing policy.\n\n",
+        ),
+        (
+            {
+                "human_needed": [
+                    {"reason": "Confirm the routing policy."},
+                    {"reason": "Review the public flow."},
+                ],
+                "questions": [
+                    {"path": "checkout.py", "line": 42, "question": "Who owns it?"},
+                ],
+            },
+            ("missing",),
+            "**Human review needed before merge:**\n"
+            "- Confirm the routing policy.\n"
+            "- Review the public flow.\n"
+            "- `checkout.py:42`: Who owns it?\n"
+            "- Columba could not reach a verdict: required checks incomplete\n\n",
+        ),
+        (
+            {
+                "questions": [
+                    {"path": "checkout.py", "line": 42, "question": "Who owns it?"}
+                ]
+            },
+            (),
+            "**Human review needed before merge:** `checkout.py:42`: Who owns it?\n\n",
+        ),
+        (
+            {"status": "partial"},
+            (),
+            "**Human review needed before merge:** "
+            "Columba could not reach a verdict: coverage incomplete\n\n",
+        ),
+    ],
+)
+def test_human_review_reasons_go_between_the_verdict_and_summary(
+    extra, blockers, human_needed
+):
+    review = render_review(result(**extra), Diff({}, ""), blockers=blockers)
+    _, body = review["body"].split("\n\n", 1)
+    assert body.startswith(human_needed + "Summary")
+    assert body.count("Human review needed before merge:") == bool(human_needed)
+    assert "### Questions" not in body
+    assert "a human approves the merge" not in body
+
+
+def test_every_human_review_reason_is_shown_when_the_review_fits():
+    reasons = [{"reason": f"Confirm policy {i}. " + "x" * 460} for i in range(8)]
+    review = render_review(result(human_needed=reasons), Diff({}, ""))
+    assert all(f"- {item['reason']}" in review["body"] for item in reasons)
+
+
+def test_human_review_overflow_preserves_the_reason_for_no_verdict():
+    flags = [{"reason": f"Confirm policy {i}. " + "x" * 460} for i in range(250)]
+    review = render_review(result(human_needed=flags, status="partial"), Diff({}, ""))
+    assert len(json.dumps(review, ensure_ascii=False, separators=(",", ":"))) < 60_000
+    assert "more reasons omitted." in review["body"]
+    assert "- Columba could not reach a verdict: coverage incomplete" in review["body"]
 
 
 def test_final_markdown_uses_controller_structure_and_only_the_real_marker():
@@ -115,6 +186,75 @@ def test_final_markdown_uses_controller_structure_and_only_the_real_marker():
     assert "other.test" not in body
 
 
+def test_archived_website_review_has_a_compact_index_and_inline_details():
+    archive = (
+        Path(__file__).with_name("fixtures") / "compassion-website-456-findings.json"
+    )
+    data = json.loads(archive.read_text())
+    validate_findings(data)
+    path = "website_crm_request/models/crm_claim.py"
+
+    done_by = "Done by: Claude Sonnet 5.5 · high effort · Claude Code 2.1.330 · 0.08 $"
+    review = render_review(data, Diff({path: (range(14, 18),)}, ""), done_by=done_by)
+
+    body = review["body"]
+    index = (
+        "- **Must fix** · Anonymous visitors can choose the responsible user "
+        "of a request "
+        f"(`{path}:14-17`)\n"
+        rf"- **Should fix** · Non-numeric assign\_to raises ValueError (`{path}:16`)"
+        "\n"
+        f"- **Suggestion** · No test for the new behaviour (`{path}:17`)"
+    )
+    assert body.startswith("**Columba review of `eadbdb1`: Changes requested**")
+    assert (
+        body.index("**Human review needed before merge:**")
+        < body.index(sanitize(data["summary"], block=True))
+        < body.index(index)
+        < body.index(done_by)
+        < body.index("<!-- columba:head=")
+    )
+    assert body.count(index) == 1
+    assert len(review["comments"]) == 3
+    for item, comment in zip(data["findings"], review["comments"], strict=True):
+        what, why, fix = (sanitize(item[key]) for key in ("what", "why", "fix"))
+        assert what not in body
+        assert why not in body
+        assert fix not in body
+        assert f"\n\n{what} {why}\n\n**Fix:** {fix}" in comment["body"]
+    for text in (
+        "see the inline comment",
+        "### Coverage",
+        "### E2E",
+        "### Questions",
+        "Columba is an AI reviewer",
+    ):
+        assert text not in body
+
+
+def test_review_body_keeps_unanchored_details_and_incomplete_coverage():
+    data = result(
+        finding(title="Validate the amount", line=80),
+        coverage=[
+            {"area": "Reviewed area", "status": "reviewed"},
+            {"area": "Partial area", "status": "partial"},
+            {"area": "Skipped area", "status": "not_reviewed"},
+        ],
+    )
+    review = render_review(data, Diff({"checkout.py": (range(40, 43),)}, ""))
+
+    body = review["body"]
+    assert "comments" not in review
+    assert (
+        "- **Must fix** · Validate the amount (`checkout.py:80`)\n\n"
+        "  What happened Why it matters\n\n  **Fix:** Validate the amount"
+    ) in body
+    assert body.index("**Fix:**") < body.index("### Coverage")
+    assert "| Partial area | partial |" in body
+    assert "| Skipped area | not_reviewed |" in body
+    assert "Reviewed area" not in body
+
+
 @pytest.mark.parametrize("inline", [True, False])
 @pytest.mark.parametrize("count", [10, 100])
 def test_both_review_forms_keep_every_must_fix_inside_request_budget(inline, count):
@@ -148,7 +288,8 @@ def test_both_review_forms_keep_every_must_fix_inside_request_budget(inline, cou
 
 def test_inline_finding_count_is_bounded():
     findings = [
-        finding(title=f"Finding {number}", line=number) for number in range(1, 52)
+        finding(title=f"Finding {number}", line=number, what=f"Detail for {number}.")
+        for number in range(1, 52)
     ]
     diff = Diff({"checkout.py": (range(1, 52),)}, "")
 
@@ -156,7 +297,8 @@ def test_inline_finding_count_is_bounded():
 
     assert len(review["comments"]) == 50
     assert "Finding 51" in review["body"]
-    assert review["body"].count("see the inline comment") == 50
+    assert "Detail for 51." in review["body"]
+    assert "Detail for 50." not in review["body"]
 
 
 @pytest.mark.skipif(
@@ -167,7 +309,7 @@ def test_coverage_table_keeps_all_cell_text_after_gfm_parsing():
         coverage=[
             {
                 "area": "Area `left|right` name",
-                "status": "reviewed",
+                "status": "partial",
                 "files": ["module.py"],
                 "note": "compare `old|new` then run checks",
             }

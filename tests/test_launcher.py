@@ -22,13 +22,16 @@ from pathlib import Path
 import httpx
 import pytest
 
-from columba import cli
+from columba import cli, runner
+from columba.config import parse
 from columba.controller import launcher
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubApp, Role, role_scopes
 from columba.controller.launcher import LaunchError, PRMoved
 from columba.runner import QUIET_ENV
+from tests.conftest import BASE_CONFIG
 from tests.test_github import _expiry
+from tests.test_runner import FakeSession, findings, run
 
 SAMPLE = json.loads(
     files("columba.schemas").joinpath("findings-sample.json").read_text()
@@ -159,12 +162,31 @@ def test_job_json_is_written(remote, config):
         "base_sha": remote.base_sha,
         "head_sha": remote.head_sha,
         "model": "opus",
+        "effort": "high",
         "background_model": "claude-haiku-5-5",
         "retention_days": 365,
         "phase": "A",
         "plugin_dirs": [],
     }
     assert json.loads(prepare(remote, config).job.read_text())["model"] == "sonnet"
+
+
+def test_configured_effort_reaches_the_agents_and_run_record(remote, config):
+    configured = parse({**BASE_CONFIG, "review": {"effort": "xhigh"}})
+    dirs = prepare(remote, dataclasses.replace(config, review=configured.review))
+    assert json.loads(dirs.job.read_text())["effort"] == "xhigh"
+
+    paths = runner.Paths(review=dirs.root, agents=launcher.AGENTS_DIR)
+    session = FakeSession(paths, [findings(head_sha=remote.head_sha)])
+    assert run(paths, session) == runner.EXIT_OK
+    (call,) = session.calls
+    options = call["options"]
+    assert options.effort == "xhigh"
+    assert {name: agent.effort for name, agent in options.agents.items()} == {
+        "code-reviewer": "xhigh",
+        "second-opinion": "xhigh",
+    }
+    assert json.loads((dirs.out / "run.json").read_text())["effort"] == "xhigh"
 
 
 def test_two_launches_in_one_second_never_share_a_directory(remote, config):

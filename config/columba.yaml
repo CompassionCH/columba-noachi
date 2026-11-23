@@ -66,6 +66,7 @@ review:
   cpus: 2
   timeout_minutes: 50 # below the read-only GitHub token's hour (renewal: story 3.2)
   model: sonnet
+  effort: high
   background_model: claude-haiku-5-5
   proxy_url_in_container: http://host.docker.internal:8788
   budget_usd: 2 # per-review token limit for review-local (the loop uses runaway_factor x estimate)

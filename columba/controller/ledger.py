@@ -633,7 +633,9 @@ class Ledger:
         cost_usd: Decimal | float,
     ) -> bool:
         """Settle a pending row once. An incomplete call costs at least its
-        reservation. A settlement that leaves the review above its token's
+        reservation. Replace the pending request model with the provider's
+        model, or NULL if the response did not identify one. A settlement
+        that leaves the review above its token's
         budget stamps its runaway latch in the same transaction (story 1.5).
         False if the row was already settled. Raises ValueError, touching
         nothing, on a value the row cannot hold."""
@@ -649,7 +651,7 @@ class Ledger:
         with self._db:
             cursor = self._db.execute(
                 "UPDATE calls SET state = ?, finished_at = ?, http_status = ?,"
-                " model = COALESCE(?, model), request_id = ?, input_tokens = ?,"
+                " model = ?, request_id = ?, input_tokens = ?,"
                 " cache_write_5m_tokens = ?, cache_write_1h_tokens = ?,"
                 " cache_read_tokens = ?, output_tokens = ?, web_search_requests = ?,"
                 f" cost_usd = {cost} WHERE id = ? AND state = 'pending'",
