@@ -99,12 +99,32 @@ class Poll:
 NO_POLL = Poll(ok=False)
 
 
+def _reason_is(job: Job, text: str) -> bool:
+    """A reason the controller wrote, maybe extended by a cleanup warning.
+    For the shown text only: no decision depends on a reason."""
+    reason = job.reason or ""
+    return reason == text or reason.startswith(f"{text}; ")
+
+
 def _show_failed(job: Job) -> Reason:
-    if job.reason == INVALID_FINDINGS:
+    if _reason_is(job, INVALID_FINDINGS):
         return Reason.INVALID_RESULT
-    if job.reason == PUBLICATION_FAILED:
+    if _reason_is(job, PUBLICATION_FAILED):
         return Reason.PUBLICATION_FAILED
     return Reason.REVIEW_FAILED
+
+
+# A claimed job in one of these states may have a review (or a held result)
+# that its state does not show yet: the publication reconciliation decides.
+RECONCILED_STATES = frozenset(
+    {
+        JobState.DONE,
+        JobState.FAILED,
+        JobState.PAUSED,
+        JobState.SUPERSEDED,
+        JobState.CANCELLED,
+    }
+)
 
 
 class Controller:
@@ -156,8 +176,12 @@ class Controller:
             record_approval=money.record_approval,
         )
         self._image_retry_at = float("-inf")
-        self._settled: set[int] = set()  # ended jobs with nothing left to show
-        self._in_doubt: set[int] = set()  # jobs whose review create is uncertain
+        # Caches only: what they hold is found again from durable records
+        # after a restart. Settled: nothing left to reconcile or show.
+        # No review: reconciliation found definitely nothing published or
+        # held, so the display may show the job's end.
+        self._settled: set[int] = set()
+        self._no_review: set[int] = set()
         self._state: State | None = None
         self._publisher: Publisher | None = None
         self._served: Any = None
@@ -216,7 +240,7 @@ class Controller:
         except BaseException:
             self.close()
             raise
-        self._step("reconciliation", self.reconcile, startup=True)
+        self._step("reconciliation", self.reconcile)
         self._step("status display", self.display, NO_POLL)
         return True
 
@@ -405,10 +429,10 @@ class Controller:
         for job in load_jobs(self.state):
             if job.id in self._settled or job.state == JobState.DONE:
                 continue  # done: the publication reconciliation finishes it
-            if job.state == JobState.FAILED and job.reason == PUBLICATION_FAILED:
-                continue  # so is a missed publication, until it is certain
             key = (job.repo, job.pr, job.head_sha)
             ended = job.state not in UNFINISHED_STATES
+            if ended and job.review_id is not None and job.id not in self._no_review:
+                continue  # a review may exist: reconciliation answers first
             if publisher.comment_final(*key):
                 if ended:
                     self._settled.add(job.id)
@@ -484,44 +508,40 @@ class Controller:
 
     # --- AC5 and AC3.4: publication reconciliation -------------------------------
 
-    def reconcile(self, *, startup: bool = False) -> None:
-        """A review (or a held result) that exists for a head whose job is
-        not done yet makes it done and finalizes it: after a kill between the
-        review and the job's transition, after a publication that missed its
-        window, or a done job whose finalization is pending. Nothing is
-        re-posted; the verdict comes from the findings archived before the
-        first send. At startup every claimed, unfinalized head is checked."""
+    def reconcile(self) -> None:
+        """Every iteration, from durable records: a claimed head whose
+        findings were archived (a review may exist) or whose result was held
+        is looked up until the lookup answers. A review makes the job done
+        and finalizes it with the verdict of the findings archived before the
+        first send (nothing is re-posted); a held result with no review makes
+        it done and held. A read error or a create in doubt: next iteration.
+        A crash after finalization, a missed publication window or a cleanup
+        warning on the reason changes none of this."""
         publisher = self.publisher
-        kinds = frozenset(
-            {
-                JobState.DONE,
-                JobState.FAILED,
-                JobState.PAUSED,
-                JobState.SUPERSEDED,
-                JobState.CANCELLED,
-            }
-        )
         cache: dict[tuple[str, int], PullHead | None] = {}
-        for job in load_jobs(self.state, kinds):
-            if job.review_id is None or job.id in self._settled:
-                continue
-            # each iteration: done, a missed publication, a create in doubt
-            if not (
-                startup
-                or job.id in self._in_doubt
-                or job.state == JobState.DONE
-                or job.reason == PUBLICATION_FAILED
+        for job in load_jobs(self.state, RECONCILED_STATES):
+            if (
+                job.review_id is None
+                or job.id in self._settled
+                or job.id in self._no_review
             ):
                 continue
             key = (job.repo, job.pr, job.head_sha)
-            if publisher.comment_final(*key) or not publisher.has_started(*key):
-                if job.state != JobState.PAUSED:
+            if not publisher.has_started(*key) or not publisher.publication_attempted(
+                *key
+            ):
+                # nothing was ever sent or held for this head
+                if job.state == JobState.DONE:
                     self._settled.add(job.id)
-                self._in_doubt.discard(job.id)
+                else:
+                    self._no_review.add(job.id)
+                continue
+            if job.state == JobState.DONE and publisher.comment_final(*key):
+                self._settled.add(job.id)
                 continue
             head = self._head(job, NO_POLL, cache)
             if head is None:
-                continue
+                continue  # kept: the next iteration asks again
             try:
                 self._reconcile_one(job, head)
             except Exception as error:
@@ -531,11 +551,8 @@ class Controller:
 
     def _reconcile_one(self, job: Job, head: PullHead) -> None:
         publisher = self.publisher
+        key = (job.repo, job.pr, job.head_sha)
         outcome = publisher.review_status(head)
-        if outcome == Outcome.PENDING:
-            self._in_doubt.add(job.id)  # a later iteration decides
-            return
-        self._in_doubt.discard(job.id)
         if outcome == Outcome.ALREADY_PUBLISHED:
             findings = publisher.archived_findings(head)
             if findings is None:
@@ -552,12 +569,16 @@ class Controller:
             )
             Queue(self.state).mark_published(job.id, "published")
         elif outcome is None and publisher.held_record(head):
+            # no review and no create in doubt: the hold is confirmed
             publisher.finalize(head, None, Reason.RESULT_HELD, status=Status.HELD)
             Queue(self.state).mark_published(job.id, "result held")
-        elif outcome is None and job.reason == PUBLICATION_FAILED:
-            # no review and no create in doubt any more: the failure is final
-            publisher.finish(head, None, Reason.PUBLICATION_FAILED)
-            publisher.set_status(head, Status.FAILED)
+        elif outcome is None:
+            self._no_review.add(job.id)  # definite: the display shows its end
+            return
+        else:
+            return  # a create in doubt or a read that failed: next iteration
+        if publisher.comment_final(*key):
+            self._settled.add(job.id)
 
     # --- AC3: the worker ---------------------------------------------------------
 
@@ -747,7 +768,10 @@ class _Worker:
             return Ending(JobState.FAILED, INVALID_FINDINGS, result)
         deadline = self.c.monotonic() + self.c.publication_window
         delay = FIRST_RETRY_SECONDS
-        self.confirmed = False
+        # A review GitHub confirmed: only finalization is left. A held
+        # result is never "confirmed": publish_review decides it again on
+        # each attempt, after any review create in doubt is resolved.
+        self.published = False
         while True:
             try:
                 ending = self._attempt(head, findings, result)
@@ -760,17 +784,13 @@ class _Worker:
                 ending = None
             if ending is not None:
                 return ending
-            if not self.confirmed and self.publisher.held_record(head):
-                self.confirmed = True
             if self.c.monotonic() + delay > deadline:
                 break
             self.c.sleep(delay)
             delay = min(delay * 2, MAX_RETRY_SECONDS)
-        if self.confirmed:
-            log.warning(
-                "job %d: finalization still pending; the status display finishes it",
-                self.claim.id,
-            )
+        if self.published or self.publisher.held_record(head):
+            # the publication reconciliation finishes it, verdict or hold
+            log.warning("job %d: finalization still pending", self.claim.id)
             return Ending(JobState.DONE, "finalization pending", result)
         return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
 
@@ -778,7 +798,7 @@ class _Worker:
         self, head: PullHead, findings: dict[str, Any], result: launcher.RunResult
     ) -> Ending | None:
         publisher = self.publisher
-        if not self.confirmed:
+        if not self.published:
             repo = self.cfg.repo(head.repo)
             fresh = recheck(
                 self.c.reader,
@@ -815,7 +835,7 @@ class _Worker:
             outcome = publisher.publish_review(head, findings, secrets=result.secrets)
             match outcome:
                 case Outcome.PUBLISHED | Outcome.ALREADY_PUBLISHED:
-                    self.confirmed = True
+                    self.published = True
                 case Outcome.HELD:
                     return Ending(JobState.DONE, "result held", result)
                 case Outcome.PENDING:

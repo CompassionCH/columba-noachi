@@ -1028,6 +1028,7 @@ def test_nothing_is_created_without_this_iterations_proof(h):
 
 
 def shown(h, c, pr=1):
+    c.reconcile()  # as in every iteration: reconciliation, then display
     c.display(NO_POLL)
     return h.world.comments[pr][0]["body"]
 
@@ -1473,5 +1474,139 @@ def test_gate_8_the_check_follows_the_job_state(h):
         set_job(h, 1, state="paused")
         assert title() == ("queued", "Paused")
         assert "interrupted" in h.world.check()["output"]["summary"]
+    finally:
+        c.close()
+
+
+def _visible_review(h, n=1, review_id=999):
+    review = {
+        "id": review_id,
+        "user": BOT,
+        "state": "COMMENTED",
+        "commit_id": SHA,
+        "body": f"x\n<!-- columba:head={SHA} -->",
+        "html_url": URL.format(n=n, id=review_id),
+    }
+    h.world.reviews[n].append(review)
+    h.world.fake.on("GET", f"{REPO}/pulls/{n}/reviews/{review_id}", review)
+
+
+@kills
+def test_gate_1_a_crash_after_finalization_still_ends_done(h, monkeypatch):
+    h.world.add(1)
+    h.launches.spend = True
+
+    def killed(self, *a, **k):
+        raise Killed
+
+    monkeypatch.setattr(Scheduler, "_finish", killed)
+    c = h.started()
+    cycle(c)
+    monkeypatch.undo()
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    assert h.job(1).state == JobState.RUNNING
+    assert h.world.body(1).startswith("Columba finished reviewing")  # final
+    c = restart(h, c)
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert objects(h) == (1, 1, 1)
+    finally:
+        c.close()
+
+
+@kills
+def test_gate_2_a_read_error_at_startup_keeps_the_reconciliation(h, fake, monkeypatch):
+    h.world.add(1)
+    h.launches.spend = True
+    monkeypatch.setattr(
+        Publisher, "finalize", lambda self, *a, **k: (_ for _ in ()).throw(Killed())
+    )
+    c = h.started()
+    cycle(c)
+    monkeypatch.undo()
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    assert len(h.world.reviews[1]) == 1
+    c.close()
+    fake.on("GET", f"{REPO}/pulls/1", 503)  # the startup read fails
+    c = h.started()
+    try:
+        assert h.job(1).state == JobState.PAUSED
+        fake.on("GET", f"{REPO}/pulls/1", lambda r: h.world.prs[1])
+        cycle(c)
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert h.world.body(1).startswith("Columba finished reviewing")
+        assert objects(h) == (1, 1, 1)
+    finally:
+        c.close()
+
+
+def test_gate_3_a_held_result_never_shows_a_verdict(h, monkeypatch):
+    h.world.add(1)
+    h.launches.findings = result(finding(what="Mail person@private.test"))
+    real = Publisher._save_check_state
+    failed = []
+
+    def flaky(self, head, state):
+        if self.held_record(head) and not failed:
+            failed.append(True)
+            raise OSError("disk hiccup")
+        return real(self, head, state)
+
+    monkeypatch.setattr(Publisher, "_save_check_state", flaky)
+    c = h.started()
+    try:
+        cycle(c)
+        assert failed
+        assert h.job(1).state == JobState.DONE
+        assert h.world.reviews[1] == []
+        assert h.world.body(1).startswith("Columba did not publish its result")
+        check = h.world.check()
+        assert (check["conclusion"], check["output"]["title"]) == (
+            "neutral",
+            "No verdict: result held",
+        )
+    finally:
+        c.close()
+
+
+def test_gate_5_a_cleanup_warning_does_not_stop_the_reconciliation(h):
+    h.world.add(1)
+    h.world.fail_review_posts = 100
+    h.launches.cleanup = ("github_token_not_revoked",)
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert job.state == JobState.FAILED
+        assert job.reason.startswith("publication failed")
+        assert "github token expires on its own" in job.reason
+        _visible_review(h)
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert URL.format(n=1, id=999) in h.world.body(1)
+    finally:
+        c.close()
+
+
+def test_gate_3_a_hold_waits_for_a_review_create_in_doubt(h):
+    h.world.add(1)
+    h.world.fail_review_posts = 100
+    c = h.started()
+    try:
+        cycle(c)  # the window ends with the last create still in doubt
+        head = c._head(h.job(1), NO_POLL, {})
+        c.publisher._store_findings(head, result(finding()), live=True, held=True)
+        cycle(c)
+        assert h.job(1).state == JobState.FAILED  # in doubt: not decided yet
+        assert "Columba is reviewing" in h.world.body(1)
+        h.clock.now += 11 * 60  # the doubt ends: no review
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.DONE, "result held")
+        assert h.world.body(1).startswith("Columba did not publish its result")
+        assert h.world.check()["conclusion"] == "neutral"
+        assert h.world.reviews[1] == []
     finally:
         c.close()

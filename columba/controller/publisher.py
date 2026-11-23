@@ -627,10 +627,27 @@ class Publisher:
         return (self._dry_directory_of(key) / "started.md").is_file()
 
     def _findings_directory(self, head: PullHead) -> Path:
-        if self.may_write(head.repo, head.number):
-            repo, pr, sha = _key(head)
+        return self._findings_directory_of(_key(head))
+
+    def _findings_directory_of(self, key: HeadKey) -> Path:
+        repo, pr, sha = key
+        if self.may_write(repo, pr):
             return self.cfg.state_dir / "findings" / repo / str(pr) / sha
-        return self._dry_directory(head)
+        return self._dry_directory_of(key)
+
+    def publication_attempted(self, repo: str, pr: int, sha: str) -> bool:
+        """Whether a review of this head may exist or a result was held:
+        its findings were archived (before the first send), a review create
+        was reserved, or the guard held a result. Durable, local, no read."""
+        key = _key_of(repo, pr, sha)
+        directory = self._findings_directory_of(key)
+        if (directory / "findings.json").is_file() or (
+            directory / "held" / "findings.json"
+        ).is_file():
+            return True
+        if self.may_write(repo, pr):
+            return self._state.get_post(*key, "review") is not None
+        return (self._dry_directory_of(key) / "review.json").is_file()
 
     def archived_findings(self, head: PullHead) -> Payload | None:
         """The findings archived before this head's review was first sent."""
