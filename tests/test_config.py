@@ -9,8 +9,10 @@ from tests.conftest import BASE_CONFIG
 
 def test_repo_config_loads():
     cfg = config.load(Path(__file__).parent.parent / "config" / "columba.yaml")
-    assert cfg.mode == "dry-run"
+    # live, but GitHub writes only on the listed test PR (commit 24611d9)
+    assert cfg.mode == "live"
     assert cfg.repo("compassion-website").base_branches == ("18.0",)
+    assert cfg.repo("compassion-website").live_prs == (456,)
     assert cfg.github.roster_team == "compassion-odoo-contributors"
     assert cfg.spend.monthly_cap_usd == 200
 

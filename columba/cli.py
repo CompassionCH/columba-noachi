@@ -1,4 +1,4 @@
-"""Command line: `columba poll`, `columba check-setup`, `columba review-local`."""
+"""Command line: `columba run`, `columba poll`, `columba review-local` and tools."""
 
 from __future__ import annotations
 
@@ -537,6 +537,45 @@ def _review_local(
     return {"ok": 0, "invalid_findings": 3}.get(result.outcome, 4)
 
 
+def cmd_run(cfg: Config, once: bool, *, controller=None) -> int:
+    """`columba run`: the controller (story 1.6). The first SIGINT/SIGTERM
+    stops polling and claiming and lets the running reviews finish and
+    publish; a second one exits at once (the next start recovers)."""
+    import os
+    import signal
+
+    from columba.controller.loop import Controller
+
+    if controller is None:
+        try:
+            app = GitHubApp.from_config(cfg, new_http_client())
+        except SecretFileError as e:
+            log.error("not started: %s", e)
+            return 1
+        try:
+            context7_key = read_secret(cfg.secrets_dir / "context7.key").strip()
+        except SecretFileError as e:
+            log.warning("Context7 left out: %s", e)
+            context7_key = ""
+        controller = Controller(cfg, app, context7_key=context7_key)
+
+    def on_signal(signum: int, frame: object) -> None:
+        if controller.stopping.is_set():
+            log.warning("second signal: exiting now; the next start recovers")
+            os._exit(1)
+        log.info("stopping: no new polls or reviews; running reviews finish first")
+        controller.request_stop()
+
+    previous = {
+        sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        return controller.run(once=once)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def cmd_queue(cfg: Config) -> int:
     from contextlib import closing
 
@@ -593,6 +632,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     review.add_argument("--pr", type=int, required=True, help="PR number")
     review.add_argument("--model", help="model alias (default: review.model)")
+    run = sub.add_parser("run", help="run the controller: poll, review, publish")
+    run.add_argument(
+        "--once", action="store_true", help="one iteration, its reviews, then exit"
+    )
     sub.add_parser("queue", help="show unfinished review jobs")
     sub.add_parser(
         "image-build", help="build the review image and record tool versions"
@@ -615,6 +658,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_publish_test(cfg, args)
     if args.command == "review-local":
         return cmd_review_local(cfg, args.pr, args.model)
+    if args.command == "run":
+        return cmd_run(cfg, args.once)
     if args.command == "queue":
         return cmd_queue(cfg)
     if args.command == "image-build":

@@ -1,0 +1,812 @@
+"""The controller loop (story 1.6): `columba run`.
+
+One process: the metering proxy on a background thread, and on the main
+thread an iteration every `poll_interval_seconds` (poll → queue, image,
+scheduler tick, status display, spend alert). Reviews run on the
+scheduler's worker threads; each opens its own State and Publisher (sqlite3
+connections never cross threads; the publisher's file lock serializes
+writes between them).
+
+Until go-live only PRs listed in their repo's `live_prs` get jobs
+(`listed`, D5). Every other eligible PR is polled and logged, never queued.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import sqlite3
+import threading
+import time
+from collections.abc import Callable
+from contextlib import closing
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+import httpx
+
+from columba.config import Config
+from columba.controller import image, launcher, money
+from columba.controller.eligibility import PullHead, recheck
+from columba.controller.github import GitHubApp, GitHubError, Role
+from columba.controller.jobs import UNFINISHED_STATES, Job, JobState, load_jobs
+from columba.controller.ledger import TokenStore
+from columba.controller.poller import poll_once
+from columba.controller.publisher import Outcome, Publisher
+from columba.controller.queue import (
+    _UNRESOLVED,
+    ClaimTokens,
+    Ending,
+    Queue,
+    Scheduler,
+    _verified,
+)
+from columba.controller.render import (
+    REVIEW_URL,
+    SHA,
+    PauseReason,
+    Reason,
+    Status,
+    verdict,
+    verdict_reason,
+)
+from columba.controller.state import State
+from columba.controller.triage import TriageIncomplete, fetch_triage
+
+log = logging.getLogger(__name__)
+
+NOT_LISTED = "not listed before go-live"
+PUBLICATION_FAILED = "publication failed"
+PUBLICATION_WINDOW_SECONDS = 15 * 60
+IMAGE_RETRY_SECONDS = 60 * 60
+FIRST_RETRY_SECONDS = 5.0
+MAX_RETRY_SECONDS = 120.0
+INVALID_FINDINGS = "findings_invalid"
+
+HeadKey = tuple[str, int, str]
+
+
+def listed(cfg: Config, repo: str, pr: int) -> bool:
+    """D5, the one place of the go-live rule: until E6, only PRs listed in
+    their repo's `live_prs` get jobs, in every mode. E6 lifts it here."""
+    try:
+        return pr in cfg.repo(repo).live_prs
+    except KeyError:
+        return False
+
+
+def _describe(error: BaseException) -> str:
+    """An error for the log: ours, or its type only (never a body)."""
+    if isinstance(error, GitHubError):
+        return f"GitHub HTTP {error.status}"
+    if isinstance(error, httpx.HTTPError):
+        return "GitHub connection failed"
+    return type(error).__name__
+
+
+@dataclass(frozen=True)
+class Poll:
+    """What this iteration's poll found. Failed: nothing may be created."""
+
+    ok: bool
+    heads: dict[tuple[str, int], PullHead] = field(default_factory=dict)
+    # heads whose PR this successful poll found eligible, listed and proven
+    creatable: frozenset[HeadKey] = frozenset()
+
+
+NO_POLL = Poll(ok=False)
+
+
+def _show_failed(job: Job) -> Reason:
+    if job.reason == INVALID_FINDINGS:
+        return Reason.INVALID_RESULT
+    if job.reason == PUBLICATION_FAILED:
+        return Reason.PUBLICATION_FAILED
+    return Reason.REVIEW_FAILED
+
+
+class Controller:
+    def __init__(
+        self,
+        cfg: Config,
+        app: GitHubApp,
+        *,
+        launch: Callable[..., launcher.RunResult] = launcher.launch,
+        context7_key: str = "",
+        image_is_stale: Callable[[Config], bool] = image.image_is_stale,
+        build_image: Callable[[Config], None] = image.build_image,
+        proxy_factory: Callable[[Config], Any] | None = None,
+        publisher_factory: Callable[[State], Publisher] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        publication_window: float = PUBLICATION_WINDOW_SECONDS,
+    ):
+        self.cfg = cfg
+        self.app = app
+        self.reader = app.client(Role.READER)
+        self.launch = launch
+        self.context7_key = context7_key
+        self.image_is_stale = image_is_stale
+        self.build_image = build_image
+        if proxy_factory is None:
+            from columba.controller.proxy import ProxyThread
+
+            proxy_factory = ProxyThread
+        self.proxy_factory = proxy_factory
+        self.publisher_factory = publisher_factory or (
+            lambda state: Publisher(cfg, app, state)
+        )
+        self.monotonic = monotonic
+        self.sleep = sleep
+        self.now = now
+        self.publication_window = publication_window
+        self.stopping = threading.Event()
+        self.scheduler = Scheduler(
+            cfg.db_path,
+            cfg,
+            approval=lambda job: money.approval_is_current(self.reader, cfg, job),
+            month_position=money.month_position,
+            decide=money.decide,
+            start=self._start,
+            claimable=lambda job: listed(cfg, job.repo, job.pr),
+        )
+        self._image_retry_at = float("-inf")
+        self._settled: set[int] = set()  # ended jobs with nothing left to show
+        self._state: State | None = None
+        self._publisher: Publisher | None = None
+        self._served: Any = None
+
+    # --- process -------------------------------------------------------------
+
+    def run(self, *, once: bool = False) -> int:
+        """D2 then the loop (D3); D7 shutdown, D9 `--once`. 0 on a clean exit,
+        1 when the lease or the proxy is held, or the proxy cannot start."""
+        if not self.start():
+            return 1
+        try:
+            if once:
+                poll = self.iteration()
+                self.scheduler.wait()  # the reviews it started, and publication
+                self._step("reconciliation", self.reconcile)
+                self._step("status display", self.display, poll)
+                self._step("spend alert", self.alert)
+                return 0
+            while not self.stopping.is_set():
+                self.iteration()
+                self.stopping.wait(self.cfg.poll_interval_seconds)
+            log.info("stopping: waiting for the running reviews to finish")
+            self.scheduler.wait()
+            self._step("reconciliation", self.reconcile)
+            self._step("status display", self.display, NO_POLL)
+            self._step("spend alert", self.alert)
+            return 0
+        finally:
+            self.close()
+
+    def start(self) -> bool:
+        """D2: the lease, the proxy, recovery, publication reconciliation and
+        the status display. False (nothing written) when the lease or the
+        proxy's lock is held, or the proxy cannot start."""
+        try:
+            # the lease before anything writes: a second controller (or a
+            # review-local run) stops here having written nothing
+            self.scheduler.acquire()
+        except BlockingIOError:
+            log.error("the scheduler is in use (another controller or review-local)")
+            self.scheduler.close()
+            return False
+        served = self.proxy_factory(self.cfg)
+        try:
+            served.start()
+        except Exception as error:
+            log.error("metering proxy not started: %s", error)
+            self.scheduler.close()
+            return False
+        self._served = served
+        self._state = State(self.cfg.db_path)
+        self._publisher = self.publisher_factory(self._state)
+        self.scheduler.recover()
+        self._step("reconciliation", self.reconcile, startup=True)
+        self._step("status display", self.display, NO_POLL)
+        return True
+
+    def close(self) -> None:
+        """Wait for the workers, release the lease, stop the proxy."""
+        self.scheduler.close()
+        if self._state is not None:
+            self._state.db.close()
+            self._state = None
+        if self._served is not None:
+            self._served.stop()
+            self._served = None
+
+    def request_stop(self) -> None:
+        """D7, first signal: no more polls or claims; running reviews finish."""
+        self.stopping.set()
+
+    def _step(self, name: str, action: Callable[..., Any], *args: Any, **kw: Any):
+        try:
+            return action(*args, **kw)
+        except Exception as error:
+            log.error("%s failed: %s", name, _describe(error))
+            return None
+
+    @property
+    def state(self) -> State:
+        assert self._state is not None, "the controller is not running"
+        return self._state
+
+    @property
+    def publisher(self) -> Publisher:
+        assert self._publisher is not None, "the controller is not running"
+        return self._publisher
+
+    def iteration(self) -> Poll:
+        """D3: one iteration on the main thread. A failed poll skips step 1
+        only; every other step runs, and none stops the loop."""
+        poll = self._step("poll", self.poll) or NO_POLL
+        self._step("image", self.refresh_image)
+        if not self.stopping.is_set():
+            self._step("scheduler tick", self.scheduler.tick)
+        self._step("reconciliation", self.reconcile)
+        self._step("status display", self.display, poll)
+        self._step("spend alert", self.alert)
+        return poll
+
+    # --- D3.1: poll to queue ---------------------------------------------------
+
+    def poll(self) -> Poll:
+        try:
+            verdicts = poll_once(self.cfg, self.reader, self.state)
+        except Exception as error:
+            log.error(
+                "poll failed (%s): nothing queued or cancelled this time",
+                _describe(error),
+            )
+            return NO_POLL
+        queue = Queue(self.state)
+        heads: dict[tuple[str, int], PullHead] = {}
+        creatable: set[HeadKey] = set()
+        for repo in self.cfg.repos:
+            open_prs: set[int] = set()
+            for found in verdicts:
+                head = found.head
+                if head.repo != repo.name:
+                    continue
+                where = f"{head.repo}#{head.number} {head.head_sha[:7]}"
+                open_prs.add(head.number)
+                heads[(head.repo, head.number)] = head
+                if found.refusal:
+                    queue.cancel_pr(head.repo, head.number, found.refusal)
+                elif not listed(self.cfg, head.repo, head.number):
+                    log.info("%s: eligible, %s: no job", where, NOT_LISTED)
+                    queue.cancel_pr(head.repo, head.number, NOT_LISTED)
+                elif found.proof is None or not found.proof.ok:
+                    # D4: no proof, no job; a newer head still replaces older work
+                    reason = found.proof.reason if found.proof else "not checked"
+                    log.info("%s: no push proof (%s): no job", where, reason)
+                    queue.supersede_pr(head.repo, head.number, head.head_sha)
+                else:
+                    self._enqueue(queue, head)
+                    creatable.add((head.repo, head.number, head.head_sha))
+            queue.cancel_closed(open_prs, repo.name)
+        return Poll(True, heads, frozenset(creatable))
+
+    def _enqueue(self, queue: Queue, head: PullHead) -> None:
+        row = self.state.db.execute(
+            "SELECT * FROM jobs WHERE repo = ? AND pr = ? AND head_sha = ?",
+            (head.repo, head.number, head.head_sha),
+        ).fetchone()
+        job = Job.from_row(row) if row is not None else None
+        if job is not None and (
+            job.state in (JobState.DONE, JobState.FAILED)
+            or (
+                job.state in UNFINISHED_STATES
+                and job.stop_reason is None
+                and job.base_sha == head.base_sha
+                and _verified(job)
+            )
+        ):
+            # nothing an enqueue would change: spare the triage reads
+            queue.supersede_pr(head.repo, head.number, head.head_sha)
+            return
+        try:
+            found: Any = fetch_triage(self.reader, self.cfg, head)
+        except TriageIncomplete as incomplete:
+            found = incomplete
+        queue.enqueue(head, found)
+
+    # --- D3.2: image -------------------------------------------------------------
+
+    def refresh_image(self) -> None:
+        if self.scheduler.active() or self.monotonic() < self._image_retry_at:
+            return
+        if not self.image_is_stale(self.cfg):
+            return
+        try:
+            self.build_image(self.cfg)
+        except Exception as error:
+            self._image_retry_at = self.monotonic() + IMAGE_RETRY_SECONDS
+            log.error(
+                "image build failed (%s): the current image stays; retried in an hour",
+                error if isinstance(error, image.ImageBuildError) else _describe(error),
+            )
+        else:
+            log.info("review image rebuilt")
+
+    # --- D3.5: spend alert ---------------------------------------------------------
+
+    def alert(self) -> None:
+        money.spend_alert(
+            self.state,
+            self.cfg,
+            now=self.now(),
+            sink=money.alert_sink(self.cfg, self.state),
+        )
+
+    # --- AC4: status display ------------------------------------------------------
+
+    def _head(
+        self, job: Job, poll: Poll, cache: dict[tuple[str, int], PullHead | None]
+    ) -> PullHead | None:
+        """The job's own head, built from the PR as read now. None when
+        GitHub cannot be read."""
+        pr = poll.heads.get((job.repo, job.pr))
+        if pr is None:
+            if (job.repo, job.pr) not in cache:
+                path = f"/repos/{self.cfg.github.org}/{job.repo}/pulls/{job.pr}"
+                try:
+                    cache[(job.repo, job.pr)] = PullHead.from_api(
+                        job.repo, self.reader.get(path)
+                    )
+                except (GitHubError, httpx.HTTPError, KeyError, TypeError) as error:
+                    log.warning(
+                        "job %d: cannot read %s#%d (%s)",
+                        job.id,
+                        job.repo,
+                        job.pr,
+                        _describe(error),
+                    )
+                    cache[(job.repo, job.pr)] = None
+            pr = cache[(job.repo, job.pr)]
+        if pr is None:
+            return None
+        return replace(pr, head_sha=job.head_sha, base_sha=job.base_sha)
+
+    def pause_reason(self, job: Job, state: State | None = None) -> PauseReason:
+        latched = job.review_id is not None and TokenStore(
+            state or self.state
+        ).exhausted(job.review_id)
+        return money.pause_reason(job, self.cfg) if latched else PauseReason.INTERRUPTED
+
+    def display(self, poll: Poll) -> None:
+        """Show each job's state on its started comment and check (FR4,
+        FR43). Creates them only for heads this iteration's successful poll
+        found eligible, listed and proven; otherwise updates existing ones.
+        Writes nothing when what is shown is current."""
+        publisher = self.publisher
+        queued = [
+            job
+            for job in load_jobs(self.state, frozenset({JobState.QUEUED}))
+            if listed(self.cfg, job.repo, job.pr)
+        ]
+        positions = {job.id: n for n, job in enumerate(queued, 1)}
+        cache: dict[tuple[str, int], PullHead | None] = {}
+        for job in load_jobs(self.state):
+            if job.id in self._settled or job.state == JobState.DONE:
+                continue  # done: the publication reconciliation finishes it
+            if job.state == JobState.FAILED and job.reason == PUBLICATION_FAILED:
+                continue  # so is a missed publication, until it is certain
+            key = (job.repo, job.pr, job.head_sha)
+            ended = job.state not in UNFINISHED_STATES
+            if publisher.comment_final(*key):
+                if ended:
+                    self._settled.add(job.id)
+                continue
+            create = (
+                key in poll.creatable
+                and job.state != JobState.RUNNING
+                and not ended
+                and not publisher.has_started(*key)
+            )
+            if not create and not publisher.has_started(*key):
+                if ended:
+                    self._settled.add(job.id)
+                continue
+            head = self._head(job, poll, cache)
+            if head is None:
+                continue
+            try:
+                self._show(job, head, positions.get(job.id), create=create)
+            except Exception as error:
+                log.warning("job %d: status not shown (%s)", job.id, _describe(error))
+
+    def _show(
+        self, job: Job, head: PullHead, position: int | None, *, create: bool
+    ) -> None:
+        publisher = self.publisher
+        details: dict[str, Any] = {}
+        match job.state:
+            case JobState.QUEUED:
+                if position is None:
+                    return
+                status = Status.QUEUED
+                details["position"] = position
+            case JobState.WAITING_FUNDS:
+                status = Status.WAITING_FUNDS
+            case JobState.WAITING_OK:
+                status = Status.WAITING_OK
+            case JobState.RUNNING:
+                status = Status.RUNNING
+            case JobState.PAUSED:
+                status = Status.PAUSED
+                details["pause"] = self.pause_reason(job)
+            case JobState.SUPERSEDED:
+                new = job.superseded_by
+                if isinstance(new, str) and SHA.fullmatch(new) and new != job.head_sha:
+                    publisher.finish(head, None, Reason.SUPERSEDED)
+                    publisher.set_status(head, Status.SUPERSEDED, new_sha=new)
+                else:
+                    publisher.finish(head, None, Reason.SUPERSEDED)
+                    publisher.set_status(head, Status.BASE_CHANGED)
+                return
+            case JobState.CANCELLED:
+                reason = (
+                    Reason.PR_CLOSED
+                    if job.reason == "PR closed"
+                    else Reason.NOT_ELIGIBLE
+                )
+                publisher.finish(head, None, reason)
+                publisher.set_status(head, Status.CANCELLED, reason=reason)
+                return
+            case JobState.FAILED:
+                publisher.finish(head, None, _show_failed(job))
+                publisher.set_status(head, Status.FAILED)
+                return
+            case _:
+                return
+        if create:
+            position = details.pop("position", None)
+            publisher.start(head, position, status=status, **details)
+            return
+        publisher.set_status(head, status, **details)
+        if status == Status.QUEUED:
+            publisher.set_queue_position(head, details["position"])
+
+    # --- AC5 and AC3.4: publication reconciliation -------------------------------
+
+    def reconcile(self, *, startup: bool = False) -> None:
+        """A review (or a held result) that exists for a head whose job is
+        not done yet makes it done and finalizes it: after a kill between the
+        review and the job's transition, after a publication that missed its
+        window, or a done job whose finalization is pending. Nothing is
+        re-posted; the verdict comes from the findings archived before the
+        first send. At startup every claimed, unfinalized head is checked."""
+        publisher = self.publisher
+        kinds = {JobState.DONE, JobState.FAILED}
+        if startup:
+            kinds |= {JobState.PAUSED, JobState.SUPERSEDED, JobState.CANCELLED}
+        cache: dict[tuple[str, int], PullHead | None] = {}
+        for job in load_jobs(self.state, frozenset(kinds)):
+            if job.review_id is None or job.id in self._settled:
+                continue
+            if job.state == JobState.FAILED and not (
+                startup or job.reason == PUBLICATION_FAILED
+            ):
+                continue
+            key = (job.repo, job.pr, job.head_sha)
+            if publisher.comment_final(*key) or not publisher.has_started(*key):
+                continue
+            head = self._head(job, NO_POLL, cache)
+            if head is None:
+                continue
+            try:
+                self._reconcile_one(job, head)
+            except Exception as error:
+                log.warning(
+                    "job %d: publication not reconciled (%s)", job.id, _describe(error)
+                )
+
+    def _reconcile_one(self, job: Job, head: PullHead) -> None:
+        publisher = self.publisher
+        outcome = publisher.review_status(head)
+        if outcome == Outcome.ALREADY_PUBLISHED:
+            findings = publisher.archived_findings(head)
+            if findings is None:
+                log.error("job %d: its review exists but no archived findings", job.id)
+                return
+            result = verdict(findings, ())
+            reason = verdict_reason(()) if result is None else None
+            publisher.finalize(
+                head,
+                result,
+                reason,
+                status=Status.DONE,
+                review_url=_review_url(publisher.published_review_url(head)),
+            )
+            Queue(self.state).mark_published(job.id, "published")
+        elif outcome is None and publisher.held_record(head):
+            publisher.finalize(head, None, Reason.RESULT_HELD, status=Status.HELD)
+            Queue(self.state).mark_published(job.id, "result held")
+        elif outcome is None and job.reason == PUBLICATION_FAILED:
+            # no review and no create in doubt any more: the failure is final
+            publisher.finish(head, None, Reason.PUBLICATION_FAILED)
+            publisher.set_status(head, Status.FAILED)
+        # PENDING: the review create is uncertain; a later iteration decides
+
+    # --- AC3: the worker ---------------------------------------------------------
+
+    def _start(
+        self, claim: Job, should_stop: Callable[[], str | None]
+    ) -> Ending | launcher.RunResult:
+        state = State(self.cfg.db_path)
+        try:
+            publisher = self.publisher_factory(state)
+            return _Worker(self, claim, should_stop, state, publisher).run()
+        finally:
+            state.db.close()
+
+
+def _review_url(url: str | None) -> str | None:
+    return url if isinstance(url, str) and REVIEW_URL.fullmatch(url) else None
+
+
+def _latched(cfg: Config, review_id: str) -> bool:
+    """Read on its own connection: the stop monitor's thread calls it too."""
+    state = State(cfg.db_path)
+    with closing(state.db):
+        return TokenStore(state).exhausted(review_id)
+
+
+class _Worker:
+    """One claim, on a scheduler worker thread (AC3)."""
+
+    def __init__(
+        self,
+        controller: Controller,
+        claim: Job,
+        should_stop: Callable[[], str | None],
+        state: State,
+        publisher: Publisher,
+    ):
+        self.c = controller
+        self.cfg = controller.cfg
+        self.claim = claim
+        self.scheduler_stop = should_stop
+        self.state = state
+        self.publisher = publisher
+        assert claim.review_id is not None
+        self.review_id = claim.review_id
+
+    def stop(self) -> str | None:
+        """The scheduler's stop, or the review's latch (FR35)."""
+        return self.scheduler_stop() or (
+            "exhausted" if _latched(self.cfg, self.review_id) else None
+        )
+
+    def run(self) -> Ending | launcher.RunResult:
+        claim = self.claim
+        try:
+            repo = self.cfg.repo(claim.repo)
+        except KeyError:
+            return Ending(JobState.CANCELLED, "the repo is no longer watched")
+
+        # 1. Right before launch: the PR read again, judged on that copy.
+        fresh = recheck(
+            self.c.reader,
+            self.cfg,
+            repo,
+            claim.pr,
+            head_sha=claim.head_sha,
+            base_sha=claim.base_sha,
+        )
+        match fresh.kind:
+            case "unreadable":
+                return Ending(JobState.QUEUED, "GitHub unreadable before launch")
+            case "moved":
+                return Ending(JobState.QUEUED, fresh.problem)
+            case "closed":
+                return Ending(JobState.CANCELLED, "PR closed")
+            case "refused":
+                return Ending(JobState.CANCELLED, fresh.problem)
+            case "no_proof":
+                return Ending(JobState.CANCELLED, f"no push proof: {fresh.problem}")
+        assert fresh.head is not None
+        head = fresh.head
+
+        # 2. Started comment and check, status running; the recheck above is
+        # the evidence that allows creating them.
+        try:
+            shown = self.publisher.start(
+                head, status=Status.RUNNING
+            ) or self.publisher.set_status(head, Status.RUNNING)
+            reader_token = self.c.app.token(Role.READER)
+        except Exception as error:
+            log.warning("job %d: not started (%s)", claim.id, _describe(error))
+            return Ending(JobState.QUEUED, "GitHub unavailable before launch")
+        if shown is not None:
+            return Ending(JobState.QUEUED, f"publication {shown} before launch")
+
+        # 3. The run. A launch error propagates: the scheduler frees the
+        # slot only when nothing was issued (AC7).
+        def on_progress(step: str) -> None:
+            label = launcher.progress_label(step)
+            if label is None:
+                return
+            try:
+                self.publisher.progress(head, label, secrets=(), diff_text="")
+            except Exception as error:
+                log.warning(
+                    "job %d: progress not shown (%s)", claim.id, _describe(error)
+                )
+
+        try:
+            result = self.c.launch(
+                head,
+                self.cfg,
+                app=self.c.app,
+                tokens=ClaimTokens(self.state, claim, TokenStore(self.state)),
+                reader_token=reader_token,
+                context7_key=self.c.context7_key,
+                on_progress=on_progress,
+                review_id=self.review_id,
+                triage=claim.triage,
+                budget_usd=Decimal(str(claim.budget_usd)),
+                should_stop=self.stop,
+            )
+        finally:
+            try:
+                self.publisher.cancel_progress(head)
+            except Exception:
+                log.warning("job %d: progress not cancelled", claim.id)
+
+        # 4. After the run.
+        try:
+            return self.after(head, result)
+        except Exception as error:  # never hold the slot as "cleanup unresolved"
+            log.error("job %d: after the run: %s", claim.id, _describe(error))
+            return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
+
+    def after(self, head: PullHead, result: launcher.RunResult) -> Ending:
+        if _UNRESOLVED.intersection(result.cleanup):
+            # the claim waits for recovery, whatever the outcome; nothing posts
+            return Ending(JobState.FAILED, result.error, result)
+        if self.scheduler_stop() is not None:
+            return Ending(JobState.FAILED, result.error, result)  # the stop applies
+        if _latched(self.cfg, self.review_id):
+            return self.paused(head, result)
+        match result.outcome:
+            case "ok":
+                return self.publish(head, result)
+            case "invalid_findings":
+                return Ending(JobState.FAILED, INVALID_FINDINGS, result)
+            case _:
+                return Ending(JobState.FAILED, result.error or result.outcome, result)
+
+    def paused(self, head: PullHead, result: launcher.RunResult) -> Ending:
+        pause = money.pause_reason(self.claim, self.cfg)
+        try:
+            self.publisher.set_status(head, Status.PAUSED, pause=pause)
+        except Exception as error:
+            log.warning("job %d: pause not shown (%s)", self.claim.id, _describe(error))
+        return Ending(JobState.PAUSED, f"runaway guard ({pause})", result)
+
+    def _frozen_findings(self, result: launcher.RunResult) -> dict[str, Any] | None:
+        frozen = result.frozen
+        if frozen is None or not frozen.findings_ok:
+            return None
+        try:
+            data = json.loads(frozen.files["findings.json"].read_text(encoding="utf-8"))
+        except (OSError, ValueError, KeyError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def publish(self, head: PullHead, result: launcher.RunResult) -> Ending:
+        """AC3.4 for outcome ok: retried with backoff for up to the window."""
+        findings = self._frozen_findings(result)
+        if findings is None:
+            return Ending(JobState.FAILED, INVALID_FINDINGS, result)
+        deadline = self.c.monotonic() + self.c.publication_window
+        delay = FIRST_RETRY_SECONDS
+        self.confirmed = False
+        while True:
+            try:
+                ending = self._attempt(head, findings, result)
+            except (GitHubError, httpx.HTTPError, OSError, sqlite3.Error) as error:
+                log.warning(
+                    "job %d: publication attempt failed (%s)",
+                    self.claim.id,
+                    _describe(error),
+                )
+                ending = None
+            if ending is not None:
+                return ending
+            if not self.confirmed and self.publisher.held_record(head):
+                self.confirmed = True
+            if self.c.monotonic() + delay > deadline:
+                break
+            self.c.sleep(delay)
+            delay = min(delay * 2, MAX_RETRY_SECONDS)
+        if self.confirmed:
+            log.warning(
+                "job %d: finalization still pending; the status display finishes it",
+                self.claim.id,
+            )
+            return Ending(JobState.DONE, "finalization pending", result)
+        return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
+
+    def _attempt(
+        self, head: PullHead, findings: dict[str, Any], result: launcher.RunResult
+    ) -> Ending | None:
+        publisher = self.publisher
+        if not self.confirmed:
+            repo = self.cfg.repo(head.repo)
+            fresh = recheck(
+                self.c.reader,
+                self.cfg,
+                repo,
+                head.number,
+                head_sha=head.head_sha,
+                base_sha=head.base_sha,
+            )
+            match fresh.kind:
+                case "unreadable":
+                    return None
+                case "moved":
+                    assert fresh.head is not None
+                    new = fresh.head.head_sha
+                    return Ending(
+                        JobState.SUPERSEDED,
+                        "newer head",
+                        result,
+                        superseded_by=new if new != head.head_sha else None,
+                    )
+                case "closed":
+                    return Ending(JobState.CANCELLED, "PR closed", result)
+                case "refused":
+                    return Ending(JobState.CANCELLED, fresh.problem, result)
+                case "no_proof":
+                    return Ending(
+                        JobState.FAILED, f"no push proof: {fresh.problem}", result
+                    )
+            if self.scheduler_stop() is not None:
+                return Ending(JobState.FAILED, "stopped before publication", result)
+            if _latched(self.cfg, self.review_id):
+                return self.paused(head, result)
+            outcome = publisher.publish_review(head, findings, secrets=result.secrets)
+            match outcome:
+                case Outcome.PUBLISHED | Outcome.ALREADY_PUBLISHED:
+                    self.confirmed = True
+                case Outcome.HELD:
+                    return Ending(JobState.DONE, "result held", result)
+                case Outcome.PENDING:
+                    return None
+                case Outcome.SUPERSEDED:
+                    return Ending(
+                        JobState.SUPERSEDED,
+                        "newer head",
+                        result,
+                        superseded_by=self._new_head(head),
+                    )
+                case Outcome.CLOSED:
+                    return Ending(JobState.CANCELLED, "PR closed", result)
+                case Outcome.INVALID:
+                    return Ending(JobState.FAILED, INVALID_FINDINGS, result)
+        found = verdict(findings, ())
+        reason = verdict_reason(()) if found is None else None
+        url = publisher.review_url(head) or publisher.published_review_url(head)
+        finished = publisher.finalize(
+            head, found, reason, status=Status.DONE, review_url=_review_url(url)
+        )
+        return Ending(JobState.DONE, None, result) if finished is None else None
+
+    def _new_head(self, head: PullHead) -> str | None:
+        path = f"/repos/{self.cfg.github.org}/{head.repo}/pulls/{head.number}"
+        try:
+            sha = self.c.reader.get(path)["head"]["sha"]
+        except (GitHubError, httpx.HTTPError, KeyError, TypeError):
+            return None
+        return sha if isinstance(sha, str) and sha != head.head_sha else None
