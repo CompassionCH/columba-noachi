@@ -325,9 +325,9 @@ def _human_review(
     total = len(reasons) + len(questions)
     extra = f"Columba could not reach a verdict: {no_verdict}" if no_verdict else ""
     rows = chain(
-        (_fit(item["reason"], 500) for item in reasons),
+        (_fit(item["reason"], 1500) for item in reasons),
         (
-            f"{_location(item, 120)}: {_fit(item['question'], 500)}"
+            f"{_location(item, 120)}: {_fit(item['question'], 1500)}"
             for item in questions
         ),
     )
