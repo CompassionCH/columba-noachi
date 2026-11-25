@@ -10,10 +10,16 @@ The results come from Odoo's log, `evidence/tours.log`, read while it is
 written, so each method is recorded with `ctx.record` as soon as the next
 one starts: a cutoff at the deadline keeps the methods already done.
 A method is `pass`, `fail` (a failure or an error, its class's
-`setUpClass` included), `skipped` (Odoo skipped it, or the base skips it
-by decorator: `skipped_in_base`, never run), `missing` (Odoo ran the post
-tests and never started it, even when it exits 0) or `blocked` (the run
-timed out, was cut, or died before the post tests began).
+`setUpClass` and, for its last method, `tearDownClass` included),
+`skipped` (Odoo skipped it, or the base skips it by decorator:
+`skipped_in_base`, never run), `missing` (Odoo finished the post tests and
+never started it, even when it exits 0) or `blocked` (no result: the run
+timed out, was cut, or ended without its "N post-tests in" line while the
+method was running or not yet started).
+
+A method is settled only when the next test starts or the post tests end:
+Odoo 18 logs no per-test end record (`stopTest` only collects stats), so
+the next class's `setUpClass` time counts in the previous method.
 
 Case IDs are `T<n>.<method>`; `failed_step` and `issue` stay null: the
 details stay in the log, on the machine.
@@ -50,10 +56,12 @@ TEST_LOGGER = re.compile(r"^odoo\.addons\.(\w+)\.")
 STARTING = re.compile(r"^Starting (\w+)\.(test_\w+) \.\.\.")
 FAILED = re.compile(r"^(?:FAIL|ERROR): (?:Subtest )?(\w+)\.(test_\w+)\b")
 SKIPPED = re.compile(r"^skipped (\w+)\.(test_\w+) : ")
-# A class-level error or skip (odoo/tests/suite.py, an _ErrorHolder):
-# its methods never start.
-CLASS_SETUP = re.compile(
-    r"^(FAIL|ERROR|skipped):? setUpClass \(odoo\.addons\.(\w+)\.[\w.]*\.(\w+)\)"
+# A class-level error or skip (odoo/tests/suite.py, an _ErrorHolder): after
+# setUpClass its methods never start; after tearDownClass the class's last
+# method fails.
+CLASS_LEVEL = re.compile(
+    r"^(FAIL|ERROR|skipped):? (setUpClass|tearDownClass)"
+    r" \(odoo\.addons\.(\w+)\.[\w.]*\.(\w+)\)"
 )
 POST_START = "Starting post tests"
 POST_END = re.compile(r"^\d+ post-tests in ")
@@ -74,6 +82,7 @@ class LogState:
 
     methods: dict[Key, Method] = field(default_factory=dict)
     class_outcome: dict[tuple[str, str], str] = field(default_factory=dict)
+    last_of_class: dict[tuple[str, str], Key] = field(default_factory=dict)
     current: Key | None = None
     post_started: bool = False
     post_ended: bool = False
@@ -105,11 +114,14 @@ class LogState:
             self._finish(at)
             self.post_ended = True
             return
-        if found := CLASS_SETUP.match(message):
-            kind, module, cls = found.groups()
-            self.class_outcome[(module, cls)] = (
-                "skipped" if kind == "skipped" else "fail"
-            )
+        if found := CLASS_LEVEL.match(message):
+            kind, when, module, cls = found.groups()
+            if when == "setUpClass":
+                self.class_outcome[(module, cls)] = (
+                    "skipped" if kind == "skipped" else "fail"
+                )
+            elif kind != "skipped" and (module, cls) in self.last_of_class:
+                self._set(self.last_of_class[(module, cls)], "fail")
             return
         module_match = TEST_LOGGER.match(logger)
         if module_match is None:
@@ -119,6 +131,7 @@ class LogState:
             self._finish(at)
             key = (module, *found.groups())
             self.methods[key] = Method(start=at)
+            self.last_of_class[key[:2]] = key
             self.current = key
         elif found := FAILED.match(message):
             self._set((module, *found.groups()), "fail")
@@ -210,17 +223,17 @@ def settle(
             return case(planned_case, method.outcome, seconds)
         if not ended:
             return None  # still running
-        if cut:
-            return case(planned_case, "blocked")
-        # Odoo stopped in the middle of it: it did not pass.
-        end = log.last or method.start
-        return case(planned_case, "fail", (end - method.start).total_seconds())
+        if method.outcome == "fail":  # a failure seen before the run stopped
+            end = log.last or method.start
+            return case(planned_case, "fail", (end - method.start).total_seconds())
+        # Stopped, or Odoo died, in the middle of it: no result.
+        return case(planned_case, "blocked")
     if (module, cls) in log.class_outcome:
         return case(planned_case, log.class_outcome[(module, cls)])
     if not ended:
         return None
-    if cut or not log.post_started:
-        return case(planned_case, "blocked")
+    if cut or not log.post_ended:
+        return case(planned_case, "blocked")  # the run did not finish
     return case(planned_case, "missing")
 
 
@@ -309,7 +322,7 @@ def run(
         tours.update(ended=True, cut=cut)
         if cut:
             step.outcome = "timeout"
-        elif not tours.log.post_started:
+        elif not tours.log.post_ended:
             step.outcome = "failed"
     return tours.results()
 
