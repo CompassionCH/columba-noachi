@@ -276,6 +276,16 @@ INSERT INTO ir_config_parameter (key, value)
             "DELETE FROM ir_config_parameter"
             " WHERE key IN ('recaptcha_public_key', 'recaptcha_private_key')",
         ),
+        # A review agent reads its own clone, so Columba's copy holds no
+        # staging Connect credentials. Phase B runs with connect_fake.
+        counted(
+            "connect_credentials_deleted",
+            "DELETE FROM ir_config_parameter WHERE key IN ("
+            "'message_center_compassion.connect_api_key',"
+            " 'message_center_compassion.connect_client',"
+            " 'message_center_compassion.connect_secret',"
+            " 'message_center_compassion.delivery_service_api_key')",
+        ),
         counted("crons_disabled", "UPDATE ir_cron SET active = false WHERE active"),
         counted(
             "mail_servers_disabled",

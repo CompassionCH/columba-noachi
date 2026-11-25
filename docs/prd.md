@@ -358,6 +358,12 @@ from the code) (spec r3 Q1).
 
 ## Decisions Log
 
+- 2026-11-25 — (Build) **Columba's own copy holds no staging Connect
+  credentials.** A review agent can read its own clone, and no credential
+  for an outside service may be readable there, so Columba's import wiring
+  deletes the Connect key, client, secret and delivery-service key from its
+  template; phase B uses the fake Connect. How E2E reaches staging Connect
+  (FR27) is decided with E4.4.
 - 2026-11-25 — (Build) **The anonymizer is the only place that cleans
   data.** Gaps found in the anonymized copy are fixed by PRs to
   the team's anonymizer (`CompassionCH/tools`), so the pipeline stays
