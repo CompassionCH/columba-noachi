@@ -28,6 +28,30 @@ from columba.controller.state import State
 
 # Where the server's container sees `<state_dir>/pg-import` (compose.yaml).
 IMPORT_MOUNT = "/import"
+# Extensions a dump may carry that the restore leaves out: production's
+# monitoring extension cannot be created by the import role and holds no data
+# the tests need. Any other extension the role cannot create still fails the
+# restore, so the import refuses it.
+SKIPPED_EXTENSIONS = ("pg_stat_statements",)
+
+
+def restore_list(toc: str) -> str:
+    """The dump's table of contents without the skipped extensions' entries
+    (object names only: a TOC holds no row data)."""
+    skipped = tuple(
+        f"{kind} {name}"
+        for name in SKIPPED_EXTENSIONS
+        for kind in ("EXTENSION -", "COMMENT - EXTENSION")
+    )
+    return "".join(
+        line
+        for line in toc.splitlines(keepends=True)
+        if not any(
+            line.rstrip().endswith(entry) or f"{entry} " in line for entry in skipped
+        )
+    )
+
+
 _MAX_NAME = 40  # room for "_cand_<yyyymmddhhmm>" within PostgreSQL's 63
 
 
@@ -544,22 +568,38 @@ SELECT oid FROM pg_database WHERE datname = {literal(candidate)};
     report: dict = {"oid": int(oid)}
     try:
         with timer("restore"):
-            pg.exec(
-                [
-                    "pg_restore",
-                    "-U",
-                    SUPERUSER,
-                    "--no-owner",
-                    "--no-acl",
-                    f"--role={pg.import_role}",
-                    "-j",
-                    "4",
-                    "-d",
-                    candidate,
-                    f"{IMPORT_MOUNT}/{source}",
-                ],
-                what="restore the dump",
+            toc = pg.exec(
+                ["pg_restore", "-l", f"{IMPORT_MOUNT}/{source}"],
+                what="list the dump",
             )
+            listing = f"/tmp/{candidate}.toc"
+            pg.exec(
+                ["sh", "-c", f"cat > {listing}"],
+                what="write the restore list",
+                stdin=restore_list(toc),
+            )
+            try:
+                pg.exec(
+                    [
+                        "pg_restore",
+                        "-U",
+                        SUPERUSER,
+                        "--no-owner",
+                        "--no-acl",
+                        f"--role={pg.import_role}",
+                        "-j",
+                        "4",
+                        "-L",
+                        listing,
+                        "-d",
+                        candidate,
+                        f"{IMPORT_MOUNT}/{source}",
+                    ],
+                    what="restore the dump",
+                )
+            finally:
+                with suppress(PgError):
+                    pg.exec(["rm", "-f", listing], what="remove the restore list")
         with timer("check"):
             passed, report["check"] = check(
                 pg, candidate, (*CHECKS, SANITY), matviews=True

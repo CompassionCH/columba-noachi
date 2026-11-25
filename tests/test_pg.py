@@ -374,6 +374,8 @@ def test_import_refuses_a_dump_outside_the_import_dir(cfg, state, tmp_path):
 
 def test_a_failed_restore_drops_the_candidate_and_keeps_the_template(cfg, state):
     def answer(argv, stdin):
+        if "pg_restore" in argv and "-l" in argv:
+            return 0, "3; 3079 1 EXTENSION - pg_trgm \n", ""
         if "pg_restore" in argv:
             return 1, "", "pg_restore: error: COPY failed: line 1: secret-value"
         if "CREATE DATABASE" in stdin:
@@ -389,7 +391,9 @@ def test_a_failed_restore_drops_the_candidate_and_keeps_the_template(cfg, state)
 
     assert not outcome.approved
     assert outcome.report == {"oid": 7, "error": "restore the dump failed"}
-    restore = next(argv for argv, _ in fake.calls if "pg_restore" in argv)
+    restore = next(
+        argv for argv, _ in fake.calls if "pg_restore" in argv and "-L" in argv
+    )
     assert restore[4:] == [
         "pg_restore",
         "-U",
@@ -399,6 +403,8 @@ def test_a_failed_restore_drops_the_candidate_and_keeps_the_template(cfg, state)
         "--role=columba_import",
         "-j",
         "4",
+        "-L",
+        "/tmp/columba_template_cand_202611251200.toc",
         "-d",
         "columba_template_cand_202611251200",
         "/import/anon.dump",
@@ -528,3 +534,22 @@ def test_every_script_holds_the_server_lock(cfg):
 
     assert len(fake.calls) >= 6
     assert "pg_advisory_lock" in LOCK and "pg_advisory_unlock" in UNLOCK
+
+
+def test_the_restore_list_leaves_out_only_the_skipped_extensions():
+    from columba.controller.template import restore_list
+
+    toc = (
+        ";\n; Archive created at 2026-11-25\n"
+        "4; 3079 10770258 EXTENSION - pg_stat_statements \n"
+        "25648; 0 0 COMMENT - EXTENSION pg_stat_statements \n"
+        "3; 3079 10770295 EXTENSION - pg_trgm \n"
+        "25649; 0 0 COMMENT - EXTENSION pg_trgm \n"
+        "300; 1259 20000 TABLE public pg_stat_statements_report noe\n"
+        "301; 1259 20001 TABLE public res_partner noe\n"
+    )
+    kept = restore_list(toc)
+    assert "pg_stat_statements \n" not in kept
+    assert "EXTENSION - pg_trgm" in kept and "COMMENT - EXTENSION pg_trgm" in kept
+    assert "pg_stat_statements_report" in kept and "res_partner" in kept
+    assert kept.startswith(";\n; Archive created")
