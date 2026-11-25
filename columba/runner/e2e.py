@@ -3,8 +3,11 @@
 Code, not the agent, runs the deterministic steps on the review's clone,
 once the controller has written `/review/handover/go`:
 
-1. `upgrade`: the PR's modules upgraded (new ones installed) from
-   `/review/pr`, then every cron set inactive again (FR27);
+1. `catch_up` (story 2.7): the clone brought up to the stack, the
+   installed modules the base branch has in a higher version upgraded
+   (`expected.json`'s `catch_up`); its failure is the environment's;
+   `upgrade`: the PR's modules upgraded (new ones installed) from
+   `/review/pr`; after each, every cron set inactive again (FR27);
 2. `tours.run(ctx)` (story 2.4);
 3. `odoo_start`: the server, until `/web/login` answers;
 4. `browser.run(ctx)` (story 2.5), the agent's own checks;
@@ -382,6 +385,7 @@ class Results:
     def __init__(self, ctx: PhaseB):
         self.ctx = ctx
         self.setup: dict[str, Any] = {
+            "catch_up": "not_run",
             "upgrade": "not_run",
             "server": "not_run",
             "modules_upgraded": list(ctx.expected.get("upgrade") or ()),
@@ -503,6 +507,9 @@ def _steps(
     tours_run: Callable[[PhaseB], list[dict]],
     browser_run: Callable[[PhaseB], list[dict]],
 ) -> None:
+    catch_up(ctx, results)
+    if results.setup["catch_up"] != "ok":
+        return  # the environment's failure: every planned case stays blocked
     upgrade(ctx, results)
     if results.setup["upgrade"] != "ok":
         return  # every planned case stays blocked
@@ -516,6 +523,35 @@ def _steps(
     finally:
         if server is not None:
             ctx.stop(server)
+
+
+def catch_up(ctx: PhaseB, results: Results) -> None:
+    """Story 2.7 D3: -u the installed modules the stack has in a higher
+    version, what the next deployment of the base branch would do."""
+    modules = [m for m in ctx.expected.get("catch_up") or () if isinstance(m, str)]
+    with ctx.phase("catch_up") as step:
+        if not modules:
+            results.setup["catch_up"] = "ok"
+            step.outcome = "skipped"
+            return
+        args = ctx.odoo_args("--stop-after-init", "--no-http", "-u", ",".join(modules))
+        results.setup["catch_up"] = step.outcome = _odoo_step(
+            ctx, args, ctx.evidence / "catch_up.log"
+        )
+
+
+def _odoo_step(ctx: PhaseB, args: list[str], log: Path) -> str:
+    """One `--stop-after-init` run, then the crons off: ok, failed or timeout."""
+    timeout = min(UPGRADE_TIMEOUT_SECONDS, ctx.remaining())
+    try:
+        code = ctx.run(args, log, timeout)
+    except Exception:  # noqa: BLE001 - it could not even start
+        return "failed"
+    if code is None:
+        return "timeout"
+    if code != 0 or not crons_off(ctx):
+        return "failed"
+    return "ok"
 
 
 def upgrade(ctx: PhaseB, results: Results) -> None:
@@ -532,19 +568,9 @@ def upgrade(ctx: PhaseB, results: Results) -> None:
             args += ["-u", ",".join(upgraded)]
         if installed:
             args += ["-i", ",".join(installed)]
-        timeout = min(UPGRADE_TIMEOUT_SECONDS, ctx.remaining())
-        try:
-            code = ctx.run(args, ctx.evidence / "upgrade.log", timeout)
-        except Exception:  # noqa: BLE001 - it could not even start
-            results.setup["upgrade"] = step.outcome = "failed"
-            return
-        if code is None:
-            results.setup["upgrade"] = step.outcome = "timeout"
-            return
-        if code != 0 or not crons_off(ctx):
-            results.setup["upgrade"] = step.outcome = "failed"
-            return
-        results.setup["upgrade"] = "ok"
+        results.setup["upgrade"] = step.outcome = _odoo_step(
+            ctx, args, ctx.evidence / "upgrade.log"
+        )
 
 
 CRONS_OFF = "UPDATE ir_cron SET active = false WHERE active"

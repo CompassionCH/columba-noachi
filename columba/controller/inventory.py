@@ -15,6 +15,13 @@ never `head/`, which the container could change.
                       "test_old": "skipped_in_base"},
                "T2": {}}}
 
+Story 2.7 adds three lists, filled at the hand-over from what the clone
+has installed (`catch_up`): `catch_up`, the installed modules the stack
+(the base branch) has in a higher version, which phase B upgrades first;
+`not_installed`, the PR's modules production has not installed (neither
+upgraded nor installed); `missing_in_stack`, installed modules the stack
+does not hold (reported only).
+
 Every planned tour ID is a key of `tours`; `{}` means the class was not
 found (the case `T2` alone, expected `missing`). A method is `expected`, or
 `skipped_in_base` when the base skips it by decorator (it does not count
@@ -56,6 +63,9 @@ class Inventory:
     install: list[str] = field(default_factory=list)
     tours: list[dict[str, Any]] = field(default_factory=list)
     cases: list[dict[str, Any]] = field(default_factory=list)
+    catch_up: list[str] = field(default_factory=list)
+    not_installed: list[str] = field(default_factory=list)
+    missing_in_stack: list[str] = field(default_factory=list)
 
     @property
     def has_modules(self) -> bool:
@@ -71,6 +81,9 @@ class Inventory:
             "head_sha": self.head_sha,
             "upgrade": self.upgrade,
             "install": self.install,
+            "catch_up": self.catch_up,
+            "not_installed": self.not_installed,
+            "missing_in_stack": self.missing_in_stack,
             "tours": tours,
         }
 
@@ -128,6 +141,116 @@ def build(
     for tour in plan.get("tours") or ():
         _plan_tour(inventory, tour, base=base, head=head, stack=stack)
     return inventory
+
+
+def catch_up(
+    inventory: Inventory,
+    installed: Mapping[str, str | None],
+    *,
+    base: Path,
+    stack: Path | None,
+    series: str,
+) -> None:
+    """Story 2.7 D1, D2: what the next deployment of the base branch would
+    upgrade, from production's installed modules and their `latest_version`
+    (`installed`) and the manifests of the stack, the PR's repo read at its
+    base (the PR's own change is not part of the catch-up)."""
+    inventory.not_installed = [m for m in inventory.upgrade if m not in installed]
+    inventory.upgrade = [m for m in inventory.upgrade if m in installed]
+    pr_modules = {*inventory.upgrade, *inventory.install, *inventory.not_installed}
+    where = _stack_modules(stack) if stack is not None else {}
+    for name in sorted(installed):
+        if name in pr_modules or not MODULE.fullmatch(name):
+            continue
+        module_dir = base / name if _is_module(base / name) else where.get(name)
+        if module_dir is None:
+            inventory.missing_in_stack.append(name)
+            continue
+        version = manifest_version(module_dir, series)
+        if version is not None and parse_version(version) > parse_version(
+            installed[name] or ""
+        ):
+            inventory.catch_up.append(name)
+
+
+def _stack_modules(stack: Path) -> dict[str, Path]:
+    """Every module of the stack by name, first found wins (the order of
+    `_stack_module`)."""
+    roots = [stack / "odoo" / "addons", stack / "odoo" / "odoo" / "addons"]
+    try:
+        parents = sorted(p for p in stack.iterdir() if p.name != "odoo" and _is_dir(p))
+    except OSError:
+        parents = []
+    for parent in parents:
+        try:
+            roots += sorted(s for s in parent.iterdir() if _is_dir(s))
+        except OSError:
+            continue
+    found: dict[str, Path] = {}
+    for root in roots:
+        try:
+            children = sorted(root.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if child.name not in found and _is_module(child):
+                found[child.name] = child
+    return found
+
+
+def manifest_version(module_dir: Path, series: str) -> str | None:
+    """The manifest's version as Odoo stores it (`adapt_version`: the
+    series prefixed when absent, `1.0` by default); None if unreadable."""
+    path = module_dir / "__manifest__.py"
+    try:
+        if os.lstat(path).st_size > MAX_TEST_FILE_BYTES:
+            return None
+        manifest = ast.literal_eval(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
+        return None
+    if not isinstance(manifest, dict):
+        return None
+    version = manifest.get("version", "1.0")
+    if not isinstance(version, str):
+        return None
+    if version == series or not version.startswith(series + "."):
+        version = f"{series}.{version}"
+    return version
+
+
+_VERSION_PART = re.compile(r"(\d+ | [a-z]+ | \.| -)", re.VERBOSE)
+_VERSION_REPLACE = {
+    "pre": "c",
+    "preview": "c",
+    "-": "final-",
+    "_": "final-",
+    "rc": "c",
+    "dev": "@",
+    "saas": "",
+    "~": "",
+}
+
+
+def parse_version(s: str) -> tuple[str, ...]:
+    """`odoo.tools.parse_version`: a sortable key, `2.4.0` equal to `2.4`."""
+
+    def pieces():
+        for raw in _VERSION_PART.split((s or "0.1").lower()):
+            part = _VERSION_REPLACE.get(raw, raw)
+            if part and part != ".":
+                yield part.zfill(8) if part[:1] in "0123456789" else "*" + part
+        yield "*final"
+
+    parts: list[str] = []
+    for part in pieces():
+        if part.startswith("*"):
+            if part < "*final":
+                while parts and parts[-1] == "*final-":
+                    parts.pop()
+            while parts and parts[-1] == "00000000":
+                parts.pop()
+        parts.append(part)
+    return tuple(parts)
 
 
 def _plan_tour(
