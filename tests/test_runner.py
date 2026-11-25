@@ -947,3 +947,14 @@ def test_run_record_includes_installed_linter_versions(paths, monkeypatch):
     monkeypatch.setattr(metadata, "version", version)
     assert run(paths, FakeSession(paths, [findings()])) == 0
     assert _read_json(paths.out / "run.json")["tool_versions"] == versions
+
+
+def test_a_resumed_session_keeps_the_known_mcp_versions():
+    record = runner.RunRecord(review_id="r")
+    record.on_init(init_message().data)
+    record.on_mcp_status(MCP_STATUS)
+    record.on_init(init_message().data)  # resumed: no version reported yet
+    assert {s["name"]: s["version"] for s in record.mcp_servers} == {
+        "columba": "0.1.0",
+        "context7": "1.2.3",
+    }

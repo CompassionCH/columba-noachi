@@ -254,6 +254,8 @@ class E2EDocker(FakeDocker):
                 json.dumps(findings(self.remote, summary="written after go"))
             )
             (out / "e2e-plan.json").write_text("{}")
+            with open(out / "progress.jsonl", "a") as f:
+                f.write(json.dumps({"ts": "x", "step": "seen on the clone"}) + "\n")
             for name, data in (self.phase_b or default_phase_b(self.remote)).items():
                 (out / name).write_text(
                     data if isinstance(data, str) else json.dumps(data)
@@ -394,6 +396,10 @@ def test_the_published_findings_stay_the_frozen_copies(world, remote):
     assert frozen(result, "findings.json")["summary"] == SAMPLE["summary"]
     assert frozen(result, "e2e-plan.json")["tours"]
     assert result.frozen.findings_ok
+    # Progress is phase A's, frozen at the hand-over: never what came after.
+    assert "seen on the clone" in (out / "progress.jsonl").read_text()
+    progress = result.frozen.files["progress.jsonl"].read_text()
+    assert "phase A done" in progress and "seen on the clone" not in progress
 
 
 def test_odoo_conf_names_only_the_clone_and_its_role(world, remote, config):

@@ -12,13 +12,17 @@ record each outcome with the tools below.
 
 ## Where things are
 
-- Odoo answers at `http://localhost:{{port}}`. Each website answers at
-  `http://<website id>.localhost:{{port}}`, where the website id is the `id`
-  of its `website` row. A plan's `website` is an XML ID: find its row
-  through `ir_model_data`.
+- Odoo answers at `http://localhost:{{port}}`.
 - The database access is in `/review/handover/db.json`. You may query your
   own copy with `psql`, for example to find a record to open or to check
   what a step saved.
+- Each website answers at its own address, the `domain` of its `website`
+  row (such as `http://www-example-org.localhost:{{port}}`). A case's
+  `website` is an XML ID: find its row through `ir_model_data` (`model =
+  'website'`, `module` and `name` from the XML ID), then open that row's
+  `domain` followed by the case's `start_path`. When a case names no
+  website, list the websites the same way (`SELECT id, name, domain FROM
+  website`) and pick the one the case is about.
 - Save screenshots in `/review/evidence/browser/`, named after the case,
   for example `B1-2-form.png`. They stay on the review machine.
 - The back office: {{login}}

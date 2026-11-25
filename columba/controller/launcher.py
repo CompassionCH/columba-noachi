@@ -87,8 +87,10 @@ LIMITS = {
     "phases.jsonl": phases.MAX_EVENTS * (phases.MAX_LINE_BYTES + 1),
 }
 E1_FILES = ("findings.json", "run.json", "progress.jsonl")
-PHASE_A_FILES = ("findings.json", "e2e-plan.json")  # frozen at the hand-over
-PHASE_B_FILES = ("run.json", "progress.jsonl", "cases.json", "phases.jsonl")
+# Frozen at the hand-over. Phase A's progress too: phase B's agent has seen
+# the clone, so out/progress.jsonl is never collected after the hand-over.
+PHASE_A_FILES = ("findings.json", "e2e-plan.json", "progress.jsonl")
+PHASE_B_FILES = ("run.json", "cases.json", "phases.jsonl")
 EXIT_INVALID_FINDINGS = 3  # the runner's exit codes: 0 ok, 3 invalid, 4 error
 PROGRESS_LINE_MAX = 1024
 PROGRESS_MAX_LINES = 10_000
