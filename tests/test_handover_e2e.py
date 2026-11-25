@@ -6,8 +6,9 @@ stubs; then the clone is gone.
 Needs `columba-pg`, a synced stack (`columba stack sync`) and a review
 image built from this branch (COLUMBA_TEST_IMAGE, default
 `columba-review:t23`): the runner code is baked into the image. Every
-database and role is named `t23_*` and dropped at the end; the template
-row lives in this test's own state.
+database and role is named t23_<run>_*, <run> random per test run so
+overlapping runs never touch each other's, and dropped at the end; the
+template row lives in this test's own state.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import dataclasses
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 from datetime import UTC, datetime
@@ -34,15 +36,17 @@ pytestmark = pytest.mark.e2e
 
 IMAGE = os.environ.get("COLUMBA_TEST_IMAGE", "columba-review:t23")
 PG = "columba-pg"
-FIX, TPL = "t23_fix", "t23_tpl"
+RUN = f"t23_{secrets.token_hex(3)}"
+LIKE_RUN = RUN.replace("_", r"\_") + r"\_%"
+FIX, TPL = f"{RUN}_fix", f"{RUN}_tpl"
 MODULE = "website_crm_request"
 REPO = "compassion-website"
 
 
 class T23Postgres(Postgres):
-    clone_prefix = "t23_cr_"
-    import_role = "t23_import"
-    build_role = "t23_build"
+    clone_prefix = f"{RUN}_cr_"
+    import_role = f"{RUN}_import"
+    build_role = f"{RUN}_build"
     seen: dict[str, str | None] = {}
 
     def drop_review_db(self, review_id: str) -> None:
@@ -72,13 +76,13 @@ def _version(pg: Postgres, db: str) -> str | None:
 
 def _cleanup(pg: Postgres) -> None:
     for (db,) in pg.psql(
-        r"SELECT datname FROM pg_database WHERE datname LIKE 't23\_%';",
-        what="t23 databases",
+        f"SELECT datname FROM pg_database WHERE datname LIKE '{LIKE_RUN}';",
+        what="this run's databases",
     ):
         pg.drop_database(db)
     for (role,) in pg.psql(
-        r"SELECT rolname FROM pg_roles WHERE rolname LIKE 't23\_%';",
-        what="t23 roles",
+        f"SELECT rolname FROM pg_roles WHERE rolname LIKE '{LIKE_RUN}';",
+        what="this run's roles",
     ):
         pg.psql(f'DROP OWNED BY "{role}"; DROP ROLE "{role}";', what="drop role")
 

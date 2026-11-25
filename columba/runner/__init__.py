@@ -502,7 +502,7 @@ class RunRecord:
     mcp_servers: list[dict[str, Any]] = field(default_factory=list)
     plugins: list[dict[str, Any]] = field(default_factory=list)
     cli_stderr_lines: int = 0  # counted only: stderr may quote anything
-    # With E2E: plan_invalid | no_answer | abort | go | phase_b_error.
+    # With E2E: plan_invalid | no_answer | abort | go | cutoff | phase_b_error.
     e2e: str | None = None
     _sessions: dict[str, tuple[dict, float]] = field(default_factory=dict, repr=False)
 
@@ -757,6 +757,8 @@ async def _e2e(
         agent = e2e.AgentSession(record.session_id, client_factory, options, record)
         ctx = e2e.load(job, paths, agent)
         await asyncio.to_thread(phase_b or e2e.run, ctx)
+        if ctx.cut_off:
+            record.e2e = "cutoff"  # the controller reports phase_b_timeout
     except Exception:  # noqa: BLE001 - cases.json says what ran
         record.e2e = "phase_b_error"
 
