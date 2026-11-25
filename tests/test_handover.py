@@ -406,6 +406,8 @@ def test_odoo_conf_names_only_the_clone_and_its_role(world, remote, config):
         "server_wide_modules": "base,web",
         "limit_time_cpu": "0",
         "limit_time_real": "0",
+        "limit_memory_hard": "0",
+        "limit_memory_soft": "0",
         "connect_fake": "True",
         "log_level": "info",
     }
