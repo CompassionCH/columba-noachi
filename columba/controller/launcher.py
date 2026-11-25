@@ -1018,6 +1018,7 @@ def _run(
             ended=ended.kind,
             exit_code=ended.code,
             cases=frozen.files.get("cases.json"),
+            run=frozen.files.get("run.json"),
         )
         _write_e2e(dirs, frozen, handover, blocked)
         if db is not None and handover.go:
