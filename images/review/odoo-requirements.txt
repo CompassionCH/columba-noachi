@@ -384,3 +384,9 @@ websocket-client==1.8.0
 google-api-python-client
 google-auth-httplib2
 google-auth-oauthlib
+# Test-only imports (E2 milestone 2): without -u Odoo imports the tests of
+# every installed module, and one import error aborts the whole tour run.
+vcrpy==7.0.0
+vcrpy-unittest==0.1.7
+xmlunittest==1.0.1
+requests-mock==1.12.1
