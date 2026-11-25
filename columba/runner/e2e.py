@@ -154,10 +154,31 @@ class PhaseB:
             if still_open:
                 self._event(name, started, step.outcome, case_id)
 
-    def _event(
-        self, name: str, started: str, outcome: str, case_id: str | None
+    def event(
+        self,
+        name: str,
+        started: str,
+        finished: str,
+        outcome: str,
+        case_id: str | None = None,
     ) -> None:
-        event = phases.Event(name, started, phases.now(), outcome, case_id)
+        """One event timed by the step itself (a tour method, from Odoo's log)."""
+        self._event(name, started, outcome, case_id, finished)
+
+    @property
+    def cut_done(self) -> bool:
+        """The deadline's cut happened: every child was killed."""
+        return self._cut
+
+    def _event(
+        self,
+        name: str,
+        started: str,
+        outcome: str,
+        case_id: str | None,
+        finished: str | None = None,
+    ) -> None:
+        event = phases.Event(name, started, finished or phases.now(), outcome, case_id)
         with self._lock:
             if self._events >= phases.MAX_EVENTS:
                 return
