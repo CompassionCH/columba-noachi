@@ -78,11 +78,10 @@ def decide(
     cfg: Config,
     state: Any,
     template_status: Callable[..., Any],
-    approved_oid: Callable[..., int | None],
 ) -> E2EStart:
     """E2E runs when it is enabled and the template is usable (2.1's
-    `template_status`, the only source of the dataset label). `approved_oid`
-    gives the identity `template_status` checked the live template against."""
+    `template_status`, the only source of the dataset label). The template's
+    identity (OID) comes from the same approved row as its label and age."""
     if not cfg.e2e.enabled:
         return DISABLED
     status = template_status(state, cfg)
@@ -90,8 +89,8 @@ def decide(
     if not status.usable:
         reason = status.reason if status.reason in BLOCKED else "template_missing"
         return E2EStart(True, False, status.dataset, reason, age)
-    oid = approved_oid(state, cfg)
-    if status.dataset not in DATASETS or not isinstance(oid, int):
+    oid = getattr(status, "oid", None)
+    if status.dataset not in DATASETS or type(oid) is not int:
         return E2EStart(True, False, None, "template_missing", age)
     return E2EStart(True, True, status.dataset, None, age, oid)
 
