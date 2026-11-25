@@ -15,6 +15,7 @@
       "additionalProperties": false,
       "required": ["upgrade", "server"],
       "properties": {
+        "catch_up": {"$ref": "#/$defs/step"},
         "upgrade": {"$ref": "#/$defs/step"},
         "server": {"$ref": "#/$defs/step"},
         "modules_upgraded": {"$ref": "#/$defs/modules"},

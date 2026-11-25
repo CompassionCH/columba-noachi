@@ -72,6 +72,15 @@ def test_addons_path_never_matches_another_owner(stack_cfg):
         stack.addons_path(stack_cfg, "hr")
 
 
+def test_pr_in_stack_names_every_pinned_copy_of_the_prs_repo(stack_cfg):
+    root = stack_cfg.e2e.stack_dir.resolve()
+    assert stack.pr_in_stack(stack_cfg, "site") == (
+        root / "addons-compassion-base" / "compassion-website",
+        root / "addons-compassion-switzerland" / "nested" / "site",
+    )
+    assert stack.pr_in_stack(stack_cfg, "hr") == ()
+
+
 def test_addons_path_needs_a_synced_stack(cfg, tmp_path):
     cfg = replace(cfg, e2e=replace(cfg.e2e, stack_dir=tmp_path / "none"))
     with pytest.raises(StackError, match="stack sync"):

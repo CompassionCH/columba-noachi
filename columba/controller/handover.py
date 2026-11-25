@@ -6,8 +6,11 @@ its own clone of the template and a way to reach it:
 
 1. freeze `findings.json` and `e2e-plan.json` (the frozen copies are the
    only ones used from now on);
-2. the inventory (`inventory.py`), written as `expected.json`;
-3. the clone (`pg.create_review_db`), timed as the `clone` phase;
+2. the inventory (`inventory.py`), from the code;
+3. the clone (`pg.create_review_db`), timed as the `clone` phase; then
+   what production has installed, read on the clone (the template takes
+   no connections), gives the catch-up (story 2.7); the inventory is
+   written as `expected.json`;
 4. `handover/`: the plan, the inventory, the deadline, the database access
    and Odoo's configuration, for the container's uid only;
 5. the review's read-only GitHub token revoked (phase B needs none);
@@ -47,6 +50,7 @@ BLOCKED = (
     "findings_invalid",
     "plan_invalid",
     "handover_failed",
+    "catch_up_failed",
     "upgrade_failed",
     "upgrade_timeout",
     "server_failed",
@@ -55,6 +59,9 @@ BLOCKED = (
     "results_invalid",
 )
 NOT_APPLICABLE = "no_module_no_case"
+PR_ADDONS, BASE_ADDONS = "/review/pr", "/review/base"  # as the container sees them
+# Story 2.7 D2: every module of the PR is not installed in production.
+NOT_INSTALLED = "modules_not_installed"
 
 
 @dataclass(frozen=True)
@@ -229,6 +236,11 @@ class Handover:
     freeze: Callable[[], PhaseAFrozen] = field(repr=False)
     revoke_github: Callable[[], bool] = field(repr=False)
     addons_path: Callable[[Config, str], str] = field(repr=False)
+    # The stack's pinned copy of the PR's repo (its submodule directory),
+    # which Odoo does not see: /review/pr or /review/base replaces it.
+    pr_in_stack: Callable[[Config, str], tuple[Path, ...]] = field(
+        repr=False, default=lambda cfg, repo: ()
+    )
     git_env: Mapping[str, str] = field(repr=False, default_factory=dict)
     db: sqlite3.Connection | None = field(repr=False, default=None)
     file_mode: int = 0o600
@@ -281,9 +293,9 @@ class Handover:
         found = inventory.build(
             plan, changed, base=self.base_dir, head=self.pr_dir, stack=stack
         )
-        expected = json.dumps(found.to_json(), indent=2) + "\n"
-        _write(self.frozen_dir / "expected.json", expected, 0o600)
-        if not found.has_modules and not plan["tours"] and not plan["browser"]:
+        nothing_planned = not plan["tours"] and not plan["browser"]
+        if not found.has_modules and nothing_planned:
+            _write(self.frozen_dir / "expected.json", _json(found), 0o600)
             self.not_applicable = NOT_APPLICABLE
             self._signal("abort")
             return "skipped"
@@ -299,16 +311,44 @@ class Handover:
             oid = self.pg.database_oid(self.cfg.e2e.template)
             if oid is None or oid != self.start.template_oid:
                 raise HandoverError("the template changed before the clone")
+        # 3b. Story 2.7: what the next deployment of the base branch would
+        # upgrade, from what production has installed.
+        inventory.catch_up(
+            found,
+            self.pg.installed_modules(review_db.dbname),
+            base=self.base_dir,
+            stack=stack,
+            series=self.cfg.e2e.stack_branch,
+            pr_in_stack=self.pr_in_stack(self.cfg, self.pr_repo),
+        )
+        if found.missing_in_stack:
+            log.info(
+                "review %s: %d installed modules not in the stack: %s",
+                self.review_id,
+                len(found.missing_in_stack),
+                ", ".join(found.missing_in_stack),
+            )
+        expected = _json(found)
+        _write(self.frozen_dir / "expected.json", expected, 0o600)
+        if found.not_installed and not found.has_modules and nothing_planned:
+            self.not_applicable = NOT_INSTALLED
+            self.drop()
+            self._signal("abort")
+            return "skipped"
         if self.stopped():
             return self._abort("phase_b_interrupted")
         # 4. What phase B needs, for the container's uid only.
         assert self.deadline is not None
-        conf = odoo_conf(
-            self.cfg,
-            review_db,
-            self.addons_path(self.cfg, self.pr_repo),
-            secrets.token_urlsafe(24),
+        addons = self.addons_path(self.cfg, self.pr_repo)
+        admin = secrets.token_urlsafe(24)
+        conf = odoo_conf(self.cfg, review_db, addons, admin)
+        # Story 2.7: the catch-up runs on the PR repo's base, never its head.
+        base_addons = ",".join(
+            BASE_ADDONS if entry == PR_ADDONS else entry for entry in addons.split(",")
         )
+        if base_addons == addons:
+            raise HandoverError("the addons path has no PR entry")
+        catch_up_conf = odoo_conf(self.cfg, review_db, base_addons, admin)
         access = {
             "host": review_db.host,
             "port": review_db.port,
@@ -322,6 +362,7 @@ class Handover:
             "deadline": self.deadline.isoformat(timespec="seconds") + "\n",
             "db.json": json.dumps(access) + "\n",
             "odoo.conf": conf,
+            "odoo-catch-up.conf": catch_up_conf,
         }
         for name, text in files.items():
             _write(self.handover_dir / name, text, self.file_mode)
@@ -371,6 +412,10 @@ class Handover:
         return None if self.drop() else "clone_not_dropped"
 
 
+def _json(found: inventory.Inventory) -> str:
+    return json.dumps(found.to_json(), indent=2) + "\n"
+
+
 def _write(path: Path, text: str, mode: int) -> None:
     """A new file the controller writes in a directory it owns."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -404,6 +449,8 @@ def outcome_after_run(
     if upgrade is None:
         return None  # no readable cases.json: 2.6's check says results_invalid
     incomplete = "phase_b_timeout" if _cut_off(run) else "phase_b_interrupted"
+    if setup.get("catch_up") in ("failed", "timeout"):
+        return "catch_up_failed"  # the environment's, not the PR's (2.7 D3)
     if upgrade == "timeout":
         return "upgrade_timeout"
     if upgrade == "failed":
@@ -441,7 +488,7 @@ def _setup(cases: Path | None) -> dict[str, Any]:
         return {}
     return {
         key: setup[key]
-        for key in ("upgrade", "server")
+        for key in ("catch_up", "upgrade", "server")
         if setup.get(key) in ("ok", "failed", "timeout", "not_run")
     }
 

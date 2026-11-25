@@ -249,7 +249,8 @@ if "--test-enable" in args:  # the tours (2.4): every selected method passes
     print(log % (2, "odoo.service.server", f"{len(tags)} post-tests in 2.00s"))
     sys.exit(0)
 if "--stop-after-init" in args:
-    mode = os.environ.get("FAKE_UPGRADE", "ok")
+    catch_up = "hr_switzerland" in " ".join(args)  # the tests' catch-up module
+    mode = os.environ.get("FAKE_CATCH_UP" if catch_up else "FAKE_UPGRADE", "ok")
     if mode == "sleep":
         time.sleep(60)
     sys.exit(0 if mode == "ok" else 1)
@@ -311,6 +312,7 @@ def odoo(paths, tmp_path, monkeypatch):
                 "tours": {"T1": {"test_a": "expected", "test_b": "skipped_in_base"}},
             },
             odoo_conf=paths.review / "handover" / "odoo.conf",
+            catch_up_conf=paths.review / "handover" / "odoo-catch-up.conf",
             db_name="cr_0123456789abcdef",
             http_port=port,
             deadline=deadline or datetime.now(UTC) + timedelta(hours=1),
@@ -353,6 +355,7 @@ def test_phase_b_upgrades_runs_the_stubs_and_starts_the_server(paths, odoo):
     data = e2e.run(ctx)
     assert data == cases_json(paths)
     assert data["setup"] == {
+        "catch_up": "ok",
         "upgrade": "ok",
         "server": "ok",
         "modules_upgraded": ["website_crm_request"],
@@ -385,6 +388,7 @@ def test_phase_b_upgrades_runs_the_stubs_and_starts_the_server(paths, odoo):
     assert "UPDATE ir_cron SET active = false WHERE active" in psql
     assert "PGPASSWORD=set" in psql and "role-pw" not in psql
     assert events(paths) == [
+        ("catch_up", "skipped"),
         ("upgrade", "ok"),
         ("tour", "pass"),
         ("tours", "ok"),
@@ -404,7 +408,7 @@ def test_a_failed_upgrade_blocks_every_case(paths, odoo, monkeypatch):
     assert data["setup"]["upgrade"] == "failed"
     assert data["setup"]["server"] == "not_run"
     assert outcomes(data) == {"T1.test_a": "blocked", "T2": "missing", "B1": "blocked"}
-    assert events(paths) == [("upgrade", "failed")]
+    assert events(paths) == [("catch_up", "skipped"), ("upgrade", "failed")]
     assert odoo.psql() == ""
 
 
@@ -420,7 +424,7 @@ def test_an_upgrade_timeout(paths, odoo, monkeypatch):
     data = e2e.run(odoo())
     assert data["setup"]["upgrade"] == "timeout"
     assert set(outcomes(data).values()) == {"blocked"}
-    assert events(paths) == [("upgrade", "timeout")]
+    assert events(paths) == [("catch_up", "skipped"), ("upgrade", "timeout")]
 
 
 def test_no_module_skips_the_upgrade(paths, odoo):
@@ -438,7 +442,62 @@ def test_no_module_skips_the_upgrade(paths, odoo):
     assert [c["args"][-1] for c in odoo.calls()] == [
         "cr_0123456789abcdef"
     ]  # server only
-    assert events(paths)[0] == ("upgrade", "skipped")
+    assert events(paths)[:2] == [("catch_up", "skipped"), ("upgrade", "skipped")]
+
+
+# Story 2.7: the clone brought up to the stack first
+
+CATCH_UP = ["hr_switzerland", "website_sale"]
+
+
+def test_the_catch_up_runs_before_the_prs_upgrade(paths, odoo):
+    ctx = odoo(expected={**odoo().expected, "catch_up": CATCH_UP})
+    data = e2e.run(ctx)
+    assert (data["setup"]["catch_up"], data["setup"]["upgrade"]) == ("ok", "ok")
+    catch_up, upgrade = odoo.calls()[:2]
+    assert catch_up["args"][-4:] == [
+        "--stop-after-init",
+        "--no-http",
+        "-u",
+        "hr_switzerland,website_sale",
+    ]
+    assert "website_crm_request" in upgrade["args"]
+    # The catch-up on base code, the PR's upgrade on the head's config.
+    handover = paths.review / "handover"
+    assert catch_up["args"][:2] == ["-c", str(handover / "odoo-catch-up.conf")]
+    assert upgrade["args"][:2] == ["-c", str(handover / "odoo.conf")]
+    assert not catch_up["secret"]
+    # The crons off after each step.
+    assert odoo.psql().count("UPDATE ir_cron") == 2
+    assert events(paths)[:2] == [("catch_up", "ok"), ("upgrade", "ok")]
+    assert (paths.review / "evidence" / "catch_up.log").exists()
+
+
+@pytest.mark.parametrize("mode", ["fail", "sleep"])
+def test_a_failed_catch_up_blocks_everything(paths, odoo, monkeypatch, mode):
+    monkeypatch.setenv("FAKE_CATCH_UP", mode)
+    monkeypatch.setattr(e2e, "UPGRADE_TIMEOUT_SECONDS", 1)
+    tours = {"T1": {"test_a": "expected"}, "T2": {}}
+    ctx = odoo(expected={**odoo().expected, "catch_up": CATCH_UP, "tours": tours})
+    data = e2e.run(ctx)
+    step = "failed" if mode == "fail" else "timeout"
+    assert data["setup"]["catch_up"] == step
+    assert (data["setup"]["upgrade"], data["setup"]["server"]) == (
+        "not_run",
+        "not_run",
+    )
+    assert set(outcomes(data).values()) == {"blocked"}
+    assert outcomes(data)["T2"] == "blocked"  # not found, but nothing ran
+    assert len(odoo.calls()) == 1  # the PR's upgrade never ran
+    assert events(paths) == [("catch_up", step)]
+
+
+def test_a_catch_up_alone_still_turns_the_crons_off(paths, odoo):
+    expected = {**odoo().expected, "catch_up": CATCH_UP, "upgrade": [], "install": []}
+    data = e2e.run(odoo(expected=expected))
+    assert data["setup"]["catch_up"] == "ok" and data["setup"]["upgrade"] == "ok"
+    assert odoo.psql().count("UPDATE ir_cron") == 1
+    assert events(paths)[:2] == [("catch_up", "ok"), ("upgrade", "skipped")]
 
 
 def test_a_server_that_does_not_start_blocks_the_browser_cases(
@@ -524,6 +583,7 @@ def test_the_steps_report_every_planned_case(paths, odoo):
 def test_load_reads_the_hand_over(paths):
     hand_over(paths, port=8077)
     ctx = e2e.load(runner.load_job(paths.job), paths)
+    assert ctx.catch_up_conf == paths.review / "handover" / "odoo-catch-up.conf"
     assert ctx.http_port == 8077 and ctx.db["password"] == "role-pw"
     assert ctx.deadline.tzinfo is not None
     assert "role-pw" not in repr(ctx)
@@ -600,7 +660,7 @@ def test_an_upgrade_that_cannot_start_is_failed(paths, odoo):
     ctx.python = "/nonexistent/python"
     data = e2e.run(ctx)
     assert data["setup"]["upgrade"] == "failed"
-    assert events(paths) == [("upgrade", "failed")]
+    assert events(paths) == [("catch_up", "skipped"), ("upgrade", "failed")]
 
 
 def test_a_server_that_cannot_start_is_failed(paths, odoo):

@@ -122,6 +122,21 @@ def addons_path(cfg: Config, pr_repo: str) -> str:
     return ",".join(entries)
 
 
+def pr_in_stack(cfg: Config, pr_repo: str) -> tuple[Path, ...]:
+    """The stack's pinned copies of the PR's repo (submodule directories on
+    the host), which `addons_path` replaces: Odoo never sees them."""
+    root = Path(cfg.e2e.stack_dir).resolve()
+    found = []
+    for parent in PARENTS:
+        gitmodules = root / parent / ".gitmodules"
+        if not gitmodules.is_file():
+            continue
+        for path, url in _submodules(gitmodules):
+            if pr_repo and _repo_of(url, cfg.github.org) == pr_repo:
+                found.append(root / parent / path)
+    return tuple(found)
+
+
 # --- revisions ----------------------------------------------------------------
 
 
