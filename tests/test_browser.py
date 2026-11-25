@@ -189,8 +189,8 @@ def started(ctx_, case_id="B1"):
 )
 def test_a_wrong_record_names_the_field_never_the_value(ctx, args, field):
     c = ctx()
-    cases = started(c, "B2")
-    result = cases.record({"id": "B2", **args})
+    cases = started(c, "B1")
+    result = cases.record({"id": "B1", **args})
     assert result["is_error"] is True
     assert text(result).startswith(f"{field}:")
     assert SECRET not in text(result) and "[" not in text(result)
@@ -211,6 +211,7 @@ def test_only_planned_browser_cases_can_be_started(ctx, case_id):
 def test_cases_are_started_then_recorded_one_at_a_time(ctx):
     cases = browser.Cases(ctx())
     assert "start_case" in text(cases.record({"id": "B1", "outcome": "pass"}))
+    assert "plan's order says B1 next" in text(cases.start({"id": "B2"}))
     assert "error" not in text(cases.start({"id": "B1"}))
     assert text(cases.start({"id": "B1"})) == "id: this case is already started"
     assert text(cases.start({"id": "B2"})) == "id: record case B1 first"
@@ -278,7 +279,9 @@ def test_the_message_holds_the_frozen_plan_the_port_and_the_login(ctx, paths):  
     text_ = browser.message(c, "pw-123")
     assert "{{" not in text_ and "}}" not in text_
     assert f"http://localhost:{c.http_port}" in text_
-    assert f"http://<website id>.localhost:{c.http_port}" in text_
+    assert "<website id>.localhost" not in text_  # 2.1 wires website.domain
+    assert "ir_model_data" in text_ and "`domain`" in text_
+    assert "SELECT id, name, domain FROM\n  website" in text_
     assert "an anonymized copy of production" in text_
     assert "login `admin` and password `pw-123`" in text_
     assert "/review/handover/db.json" in text_
@@ -335,7 +338,9 @@ def test_the_session_resumes_phase_a_with_the_case_tools(ctx):
     (options,) = c.fake.options
     assert options.resume == SESSION
     assert set(browser.TOOL_NAMES) <= set(options.tools)
-    assert "mcp__columba__report_progress" in options.tools
+    # No free-text tool in phase B: the agent has seen the clone.
+    assert "mcp__columba__report_progress" not in options.tools
+    assert set(c.fake.handlers) == {"start_case", "record_case"}
     assert options.mcp_servers["columba"]["type"] == "sdk"
     assert len(c.fake.prompts) == 1
     assert c.agent.record.total_cost_usd > 0  # the usage goes into run.json
@@ -411,12 +416,29 @@ def test_the_session_is_interrupted_before_the_deadline(ctx, paths, monkeypatch)
     assert ("browser_case", "blocked", "B2") in events(paths)
 
 
-def test_no_time_left_starts_no_session(ctx, monkeypatch):
+def test_no_time_left_starts_no_session_nor_the_password_step(
+    ctx,
+    paths,  # noqa: F811
+    monkeypatch,
+):
     monkeypatch.setattr(browser, "STOP_MARGIN_SECONDS", 2 * 3600)
     c = ctx(turns=[record_both()])
     cases = browser.run(c)
-    assert c.fake.options == []
+    assert c.fake.options == [] and c.shell() is None
     assert outcomes({"cases": cases}) == {"B1": "blocked", "B2": "blocked"}
+    assert ("browser", "timeout", None) in events(paths)
+
+
+def test_the_password_step_ends_by_the_browser_cutoff(ctx, monkeypatch):
+    deadline = datetime.now(UTC) + timedelta(hours=1)
+    left = 20
+    margin = (deadline - datetime.now(UTC)).total_seconds() - left
+    monkeypatch.setattr(browser, "STOP_MARGIN_SECONDS", margin)
+    c = ctx(deadline=deadline)
+    seen = []
+    c.run = lambda args, log, timeout, env, stdin: seen.append(timeout) or 0
+    assert browser.set_admin_password(c) is not None
+    assert 0 < seen[0] <= left < browser.PASSWORD_TIMEOUT_SECONDS
 
 
 def test_an_error_result_blocks_the_cases_left(ctx, paths):  # noqa: F811

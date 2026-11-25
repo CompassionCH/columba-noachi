@@ -23,7 +23,6 @@ import time
 from collections.abc import Callable
 from datetime import timedelta
 from importlib.resources import files
-from pathlib import Path
 from typing import Any
 
 from columba.runner.e2e import PhaseB, odoo_env
@@ -95,6 +94,13 @@ class Cases:
             if self.open[0] == case_id:
                 return _text("id: this case is already started", True)
             return _text(f"id: record case {self.open[0]} first", True)
+        first = self.unrecorded()[0]
+        if case_id != first:
+            return _text(
+                f"id: the plan's order says {first} next; a case you cannot "
+                "do is recorded blocked",
+                True,
+            )
         cm = self.ctx.phase("browser_case", case_id)
         step = cm.__enter__()
         self.open = (case_id, self.monotonic(), cm, step)
@@ -221,25 +227,30 @@ def case_tools(cases: Cases) -> list[Any]:
     return [start_case, record_case]
 
 
-def phase_b_options(options: Any, cases: Cases, out: Path) -> Any:
-    """The runner's options with the case tools on its MCP server."""
+def phase_b_options(options: Any, cases: Cases) -> Any:
+    """The runner's options with the case tools as the only tools of its MCP
+    server: no `report_progress`, whose free text could carry what the agent
+    sees on the clone."""
     from claude_agent_sdk import create_sdk_mcp_server
 
-    from columba.runner import RUNNER_VERSION, report_progress_tool
+    from columba.runner import RUNNER_VERSION
 
-    server = create_sdk_mcp_server(
-        "columba",
-        RUNNER_VERSION,
-        [report_progress_tool(out), *case_tools(cases)],
-    )
+    server = create_sdk_mcp_server("columba", RUNNER_VERSION, case_tools(cases))
+    tools = [t for t in options.tools or () if not t.startswith("mcp__columba__")]
     return dataclasses.replace(
         options,
-        tools=[*(options.tools or ()), *TOOL_NAMES],
+        tools=[*tools, *TOOL_NAMES],
         mcp_servers={**options.mcp_servers, "columba": server},
     )
 
 
 # --- the back office's password ---------------------------------------------
+
+
+def time_left(ctx: PhaseB) -> float:
+    """Seconds before the browser session must end (D5)."""
+    stop_at = ctx.deadline - timedelta(seconds=STOP_MARGIN_SECONDS)
+    return (stop_at - ctx.clock()).total_seconds()
 
 
 def set_admin_password(ctx: PhaseB) -> str | None:
@@ -258,7 +269,7 @@ def set_admin_password(ctx: PhaseB) -> str | None:
         "--no-http",
     ]
     env = {**odoo_env(), PASSWORD_ENV: password}
-    timeout = min(PASSWORD_TIMEOUT_SECONDS, ctx.remaining())
+    timeout = min(PASSWORD_TIMEOUT_SECONDS, time_left(ctx))
     try:
         code = ctx.run(
             args,
@@ -336,6 +347,10 @@ def run(ctx: PhaseB) -> list[dict[str, Any]]:
         cases.close("blocked")
         return cases.results()
     with ctx.phase("browser") as step:
+        if time_left(ctx) <= 0:  # past the cutoff: not even the password
+            step.outcome = "timeout"
+            cases.close("blocked")
+            return cases.results()
         (ctx.evidence / "browser").mkdir(parents=True, exist_ok=True)
         password = set_admin_password(ctx)
         try:
@@ -351,11 +366,10 @@ async def session(ctx: PhaseB, cases: Cases, first: str) -> str:
     `browser` step's outcome: ok, timeout or failed."""
     agent = ctx.agent
     assert agent is not None
-    options = phase_b_options(agent.options(agent.session_id), cases, ctx.paths.out)
-    stop_at = ctx.deadline - timedelta(seconds=STOP_MARGIN_SECONDS)
+    options = phase_b_options(agent.options(agent.session_id), cases)
 
     def left() -> float:
-        return (stop_at - ctx.clock()).total_seconds()
+        return time_left(ctx)
 
     if left() <= 0:
         return "timeout"
