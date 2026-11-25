@@ -238,6 +238,7 @@ def test_status_age_counts_from_the_source_time(
     assert status.age_days == pytest.approx(age)
     assert status.dataset == "anonymized"
     assert status.approved_at == NOW.isoformat()
+    assert status.oid == 42  # the approved row's, read with its label and age
 
 
 def test_status_when_the_server_is_down_is_template_missing(cfg, state):
