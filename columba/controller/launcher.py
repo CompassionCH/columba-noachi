@@ -60,7 +60,12 @@ CONTAINER_UID = 1000
 # The trusted prompts ship inside the package, so an installed controller has
 # them too; they are mounted read-only into the container.
 AGENTS_DIR = Path(__file__).resolve().parents[1] / "agents"
-AGENT_FILES = ("orchestrator.md", "code-reviewer.md", "second-opinion.md")
+AGENT_FILES = (
+    "orchestrator.md",
+    "code-reviewer.md",
+    "second-opinion.md",
+    "e2e-browser.md",
+)
 # Cleanup and revocation: tries, with a pause between them.
 CLEANUP_ATTEMPTS = 3
 CLEANUP_PAUSE_SECONDS = 2
