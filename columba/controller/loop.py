@@ -28,7 +28,9 @@ from typing import Any
 
 import httpx
 
+from columba import phases
 from columba.config import REVIEW_EFFORTS, Config
+from columba.controller import e2e as e2e_results
 from columba.controller import image, launcher, money
 from columba.controller.eligibility import PullHead, recheck
 from columba.controller.github import GitHubApp, GitHubError, Role
@@ -48,12 +50,13 @@ from columba.controller.queue import (
 from columba.controller.render import (
     REVIEW_URL,
     SHA,
+    Decision,
     PauseReason,
     Reason,
     Status,
+    decide,
     done_by_line,
-    verdict,
-    verdict_reason,
+    duration_text,
 )
 from columba.controller.state import State
 from columba.controller.triage import TriageIncomplete, fetch_triage
@@ -564,12 +567,13 @@ class Controller:
             if findings is None:
                 log.error("job %d: its review exists but no archived findings", job.id)
                 return
-            result = verdict(findings, ())
-            reason = verdict_reason(()) if result is None else None
+            # the verdict stored before the first send (story 2.6); an older
+            # archive has none: its findings alone decided
+            decision = publisher.archived_decision(head) or decide(findings)
             publisher.finalize(
                 head,
-                result,
-                reason,
+                decision.verdict,
+                decision.reason,
                 status=Status.DONE,
                 review_url=_review_url(publisher.published_review_url(head)),
             )
@@ -638,6 +642,7 @@ class _Worker:
 
     def run(self) -> Ending | launcher.RunResult:
         claim = self.claim
+        self._record_queue()
         try:
             ready = self.prepare()
         except Exception as error:  # nothing issued yet: free the slot
@@ -686,6 +691,21 @@ class _Worker:
         except Exception as error:  # never hold the slot as "cleanup unresolved"
             log.error("job %d: after the run: %s", claim.id, _describe(error))
             return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
+
+    def _record_queue(self) -> None:
+        """D5 (story 2.6): the wait from enqueue to this claim."""
+        if self.claim.started_at is None:
+            return
+        try:
+            phases.record(
+                self.state.db,
+                self.review_id,
+                phases.Event(
+                    "queue", self.claim.enqueued_at, self.claim.started_at, "ok"
+                ),
+            )
+        except (phases.PhaseError, sqlite3.Error) as error:
+            log.warning("job %d: queue time not recorded (%s)", self.claim.id, error)
 
     def prepare(self) -> Ending | tuple[PullHead, str]:
         """Steps 1 and 2: nothing is issued here. The fresh head and the
@@ -815,13 +835,48 @@ class _Worker:
             cost = "under 0.01 $"
         else:
             cost = f"{total.quantize(_CENT, rounding=ROUND_HALF_UP)} $"
-        return done_by_line(labels or [self.cfg.review.model], effort, version, cost)
+        return done_by_line(
+            labels or [self.cfg.review.model], effort, version, cost, self._wall()
+        )
+
+    def _wall(self) -> str | None:
+        """The review's wall time, from its claim to now (its publication)."""
+        try:
+            claimed = datetime.fromisoformat(self.claim.started_at or "")
+        except ValueError:
+            return None
+        return duration_text((datetime.now(UTC) - claimed).total_seconds())
+
+    def _check(self, head: PullHead, result: launcher.RunResult) -> Decision:
+        """D1 and D2 (story 2.6): check the E2E results against the trusted
+        inputs, decide the verdict once and store it with the frozen results
+        before anything is posted."""
+        frozen = result.frozen
+        assert frozen is not None
+        self.e2e = e2e_results.load(frozen.dir, head.head_sha)
+        decision = decide(self.findings, (), self.e2e)
+        path = frozen.dir / "verdict.json"
+        path.write_text(json.dumps(decision.to_json()) + "\n", encoding="utf-8")
+        return decision
 
     def publish(self, head: PullHead, result: launcher.RunResult) -> Ending:
         """AC3.4 for outcome ok: retried with backoff for up to the window."""
-        findings = self._frozen_findings(result)
-        if findings is None:
-            return Ending(JobState.FAILED, INVALID_FINDINGS, result)
+        with phases.timed(self.state.db, self.review_id, "check") as row:
+            findings = self._frozen_findings(result)
+            if findings is None:
+                phases.finish(self.state.db, row, "failed")
+                return Ending(JobState.FAILED, INVALID_FINDINGS, result)
+            self.findings = findings
+            self.decision = self._check(head, result)
+        with phases.timed(self.state.db, self.review_id, "publish") as row:
+            ending = self._publish(head, findings, result)
+            if ending.state == JobState.FAILED:
+                phases.finish(self.state.db, row, "failed")
+            return ending
+
+    def _publish(
+        self, head: PullHead, findings: dict[str, Any], result: launcher.RunResult
+    ) -> Ending:
         deadline = self.c.monotonic() + self.c.publication_window
         delay = FIRST_RETRY_SECONDS
         # A review GitHub confirmed: only finalization is left. A held
@@ -889,7 +944,12 @@ class _Worker:
             if _latched(self.cfg, self.review_id):
                 return self.paused(head, result)
             outcome = publisher.publish_review(
-                head, findings, secrets=result.secrets, done_by=self._done_by(result)
+                head,
+                findings,
+                secrets=result.secrets,
+                done_by=self._done_by(result),
+                e2e=self.e2e,
+                decision=self.decision,
             )
             match outcome:
                 case Outcome.PUBLISHED | Outcome.ALREADY_PUBLISHED:
@@ -909,11 +969,13 @@ class _Worker:
                     return Ending(JobState.CANCELLED, "PR closed", result)
                 case Outcome.INVALID:
                     return Ending(JobState.FAILED, INVALID_FINDINGS, result)
-        found = verdict(findings, ())
-        reason = verdict_reason(()) if found is None else None
         url = publisher.review_url(head) or publisher.published_review_url(head)
         finished = publisher.finalize(
-            head, found, reason, status=Status.DONE, review_url=_review_url(url)
+            head,
+            self.decision.verdict,
+            self.decision.reason,
+            status=Status.DONE,
+            review_url=_review_url(url),
         )
         return Ending(JobState.DONE, None, result) if finished is None else None
 

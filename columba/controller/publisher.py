@@ -23,13 +23,16 @@ import httpx
 
 from columba.config import Config, GuardConfig
 from columba.controller.diff import Diff
+from columba.controller.e2e import E2E
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
 from columba.controller.guard import scan
 from columba.controller.render import (
     SHA,
+    Decision,
     PauseReason,
     Reason,
+    Reasons,
     Status,
     Verdict,
     finding_paragraph,
@@ -48,6 +51,7 @@ from columba.schemas import SchemaError, validate_findings
 log = logging.getLogger(__name__)
 
 CHECK_NAME = "Columba review"
+VERDICT_FILE = "verdict.json"
 PENDING_WINDOW = timedelta(minutes=10)
 PROGRESS_INTERVAL = 10.0
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+")
@@ -659,6 +663,16 @@ class Publisher:
             return None
         return data if valid_findings(head, data) else None
 
+    def archived_decision(self, head: PullHead) -> Decision | None:
+        """The verdict archived with the findings (story 2.6), or None for an
+        archive made before verdicts were stored."""
+        path = self._findings_directory(head) / VERDICT_FILE
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return Decision.from_json(data)
+
     def held_record(self, head: PullHead) -> bool:
         """Whether the guard held a result for this head."""
         return (self._findings_directory(head) / "held" / "findings.json").is_file()
@@ -923,7 +937,7 @@ class Publisher:
         self,
         head: PullHead,
         verdict: Verdict | None,
-        reason: Reason | None,
+        reason: Reasons | None,
         *,
         status: Status | None = None,
         review_url: str | None = None,
@@ -958,7 +972,7 @@ class Publisher:
         return self._resume_finalization(head, state)
 
     def finish(
-        self, head: PullHead, verdict: Verdict | None, reason: Reason | None
+        self, head: PullHead, verdict: Verdict | None, reason: Reasons | None
     ) -> Outcome | None:
         with self._locked():
             return self._recheck_pending(head, self._finalize(head, verdict, reason))
@@ -967,7 +981,7 @@ class Publisher:
         self,
         head: PullHead,
         verdict: Verdict | None,
-        reason: Reason | None,
+        reason: Reasons | None,
         *,
         status: Status | None = None,
         review_url: str | None = None,
@@ -1038,7 +1052,13 @@ class Publisher:
         return outcome
 
     def _store_findings(
-        self, head: PullHead, findings: Payload, *, live: bool, held: bool = False
+        self,
+        head: PullHead,
+        findings: Payload,
+        *,
+        live: bool,
+        held: bool = False,
+        decision: Decision | None = None,
     ) -> None:
         if live:
             repo, pr, sha = _key(head)
@@ -1047,6 +1067,11 @@ class Publisher:
             directory = self._dry_directory(head)
         if held:
             directory /= "held"
+        if decision is not None:
+            _write_file(
+                directory / VERDICT_FILE,
+                json.dumps(decision.to_json(), indent=2) + "\n",
+            )
         _write_file(directory / "findings.json", json.dumps(findings, indent=2) + "\n")
 
     def _review_status(self, head: PullHead) -> Outcome | None:
@@ -1078,10 +1103,15 @@ class Publisher:
             return outcome
 
     def _guard_hits(
-        self, findings: Payload, diff: Diff, secrets: Iterable[str]
+        self,
+        findings: Payload,
+        diff: Diff,
+        secrets: Iterable[str],
+        prose: dict[str, str] | None = None,
     ) -> bool:
         fields = dict(_model_fields(findings))
         fields.pop("head_sha", None)
+        fields.update(prose or {})  # the E2E plan's words (story 2.6)
         normalized = {}
         for path, raw in fields.items():
             value = plain_text(raw)
@@ -1112,6 +1142,8 @@ class Publisher:
         done_by: str | None,
         payload: Payload,
         mark_attempt: BeforeSend,
+        e2e: E2E | None = None,
+        decision: Decision | None = None,
     ) -> Payload:
         archived = False
 
@@ -1119,7 +1151,7 @@ class Publisher:
             nonlocal archived
             self._assert_target(head)
             if not archived:
-                self._store_findings(head, findings, live=True)
+                self._store_findings(head, findings, live=True, decision=decision)
                 archived = True
             mark_attempt()
 
@@ -1136,7 +1168,13 @@ class Publisher:
                 raise
         return post(
             render_review(
-                findings, diff, blockers=blockers, inline=False, done_by=done_by
+                findings,
+                diff,
+                blockers=blockers,
+                inline=False,
+                done_by=done_by,
+                e2e=e2e,
+                decision=decision,
             )
         )
 
@@ -1148,7 +1186,11 @@ class Publisher:
         secrets: Iterable[str],
         blockers: Collection[object] = (),
         done_by: str | None = None,
+        e2e: E2E | None = None,
+        decision: Decision | None = None,
     ) -> Outcome:
+        """Publish the review of `findings` (and of `e2e`, story 2.6) with
+        `decision`, the stored verdict, when given."""
         key = _key(head)
         if not valid_findings(head, findings):
             return Outcome.INVALID
@@ -1171,7 +1213,9 @@ class Publisher:
             diff = Diff.from_files(
                 self._reader.paginate(f"{self._repo(head)}/pulls/{head.number}/files")
             )
-            held = self._guard_hits(findings, diff, secrets)
+            held = self._guard_hits(
+                findings, diff, secrets, e2e.prose if e2e is not None else None
+            )
             if held:
                 self._store_findings(head, findings, live=live, held=True)
             if previous == Outcome.PENDING:
@@ -1195,11 +1239,13 @@ class Publisher:
                 blockers=blockers,
                 inline=self._allow_inline,
                 done_by=done_by,
+                e2e=e2e,
+                decision=decision,
             )
             if not live:
                 if outcome := self._target_outcome(head):
                     return outcome
-                self._store_findings(head, findings, live=False)
+                self._store_findings(head, findings, live=False, decision=decision)
                 _write_file(directory / "review.md", payload["body"])
                 _write_file(
                     directory / "review.json", json.dumps(payload, indent=2) + "\n"
@@ -1215,6 +1261,8 @@ class Publisher:
                     done_by=done_by,
                     payload=payload,
                     mark_attempt=mark_attempt,
+                    e2e=e2e,
+                    decision=decision,
                 )
 
             try:
