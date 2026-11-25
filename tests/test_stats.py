@@ -105,3 +105,20 @@ def test_the_cli_prints_stats(cfg, tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(cli.config_mod, "load", lambda path: cfg)
     assert cli.main(["stats", "--review", "nope"]) == 0
     assert "No phases recorded for review nope." in capsys.readouterr().out
+
+
+def test_a_call_in_the_first_second_of_a_phase_counts_there():
+    state = State(":memory:")
+    db = state.db
+    for name, start, end in (("review", 5.3, 9.7), ("check", 9.8, 12.0)):
+        phases.record(db, "r1", phases.Event(name, at(start), at(end), "ok"))
+    for second, cost in ((5, 1.0), (9, 0.5), (12, 2.0)):
+        db.execute(
+            "INSERT INTO calls (review_id, endpoint, state, started_at, cost_usd)"
+            " VALUES ('r1', '/v1/messages', 'settled', ?, ?)",
+            (f"2026-11-25T10:00:{second:02d}+00:00", cost),
+        )
+    db.commit()
+    found = {row.phase: row.cost for row in stats.rows(db, "r1")}
+    # whole seconds, start inclusive, end exclusive: 10:00:09 is in check
+    assert found == {"review": 1.0, "check": 0.5}

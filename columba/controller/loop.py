@@ -868,8 +868,11 @@ class _Worker:
                 return Ending(JobState.FAILED, INVALID_FINDINGS, result)
             self.findings = findings
             self.decision = self._check(head, result)
-        with phases.timed(self.state.db, self.review_id, "publish"):
-            return self._publish(head, findings, result)
+        with phases.timed(self.state.db, self.review_id, "publish") as row:
+            ending = self._publish(head, findings, result)
+            if ending.state == JobState.FAILED:
+                phases.finish(self.state.db, row, "failed")
+            return ending
 
     def _publish(
         self, head: PullHead, findings: dict[str, Any], result: launcher.RunResult

@@ -32,6 +32,7 @@ from columba.controller.render import (
     Decision,
     PauseReason,
     Reason,
+    Reasons,
     Status,
     Verdict,
     finding_paragraph,
@@ -936,7 +937,7 @@ class Publisher:
         self,
         head: PullHead,
         verdict: Verdict | None,
-        reason: Reason | None,
+        reason: Reasons | None,
         *,
         status: Status | None = None,
         review_url: str | None = None,
@@ -971,7 +972,7 @@ class Publisher:
         return self._resume_finalization(head, state)
 
     def finish(
-        self, head: PullHead, verdict: Verdict | None, reason: Reason | None
+        self, head: PullHead, verdict: Verdict | None, reason: Reasons | None
     ) -> Outcome | None:
         with self._locked():
             return self._recheck_pending(head, self._finalize(head, verdict, reason))
@@ -980,7 +981,7 @@ class Publisher:
         self,
         head: PullHead,
         verdict: Verdict | None,
-        reason: Reason | None,
+        reason: Reasons | None,
         *,
         status: Status | None = None,
         review_url: str | None = None,

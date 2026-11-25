@@ -1935,3 +1935,24 @@ def test_a_restart_finalizes_with_the_stored_verdict(h, monkeypatch):
         assert h.world.check()["conclusion"] == "failure"
     finally:
         c.close()
+
+
+def test_a_failed_publication_closes_the_publish_phase_failed(h, monkeypatch):
+    from columba.controller.publisher import Outcome
+
+    monkeypatch.setattr(
+        Publisher, "publish_review", lambda self, *a, **k: Outcome.INVALID
+    )
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    job = h.job(1)
+    assert job.state == JobState.FAILED
+    state = State(h.cfg.db_path)
+    with closing(state.db):
+        found = dict(
+            state.db.execute(
+                "SELECT phase, outcome FROM phases WHERE review_id = ?",
+                (job.review_id,),
+            ).fetchall()
+        )
+    assert found["publish"] == "failed" and found["check"] == "ok"

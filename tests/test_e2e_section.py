@@ -416,3 +416,79 @@ def test_many_cases_are_cut_to_fit(tmp_path):
 )
 def test_duration_text(seconds, text):
     assert duration_text(seconds) == text
+
+
+# --- fix round 1 ----------------------------------------------------------------------
+
+
+def not_found_inventory():
+    the_plan = plan()
+    the_plan["tours"].append(
+        {"id": "T2", "test": "/website:TestGone", "why": "A tour that went away."}
+    )
+    return the_plan, {**EXPECTED, "tours": {**EXPECTED["tours"], "T2": {}}}
+
+
+@pytest.mark.parametrize("outcome", ["pass", "fail", "skipped", "blocked"])
+def test_a_class_not_found_must_be_reported_missing(tmp_path, caplog, outcome):
+    the_plan, expected = not_found_inventory()
+    found = cases()
+    found["cases"].append(
+        {"id": "T2", "plan_id": "T2", "layer": "tour", "outcome": outcome}
+    )
+    with caplog.at_level(logging.WARNING):
+        checked = load(tmp_path, plan_data=the_plan, expected=expected, found=found)
+    assert checked.blocked == "results_invalid"
+    assert "cases/2/outcome" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("upgrade", "words"),
+    [
+        ("failed", "(the upgrade failed)"),
+        ("timeout", "(the upgrade timed out)"),
+        ("not_run", "(the upgrade did not run)"),
+    ],
+)
+def test_modules_are_upgraded_only_when_the_upgrade_was_ok(tmp_path, upgrade, words):
+    found = cases(*ALL_PASS, setup={"upgrade": upgrade})
+    text = section(load(tmp_path, found=found))
+    assert "modules upgraded" not in text
+    assert f"modules to upgrade: `website_crm_request` {words}." in text
+
+
+def test_every_no_verdict_reason_is_kept_and_shown(tmp_path):
+    checked = load(tmp_path, status={**STATUS, "blocked": "template_too_old"})
+    decision = decide(result(status="partial"), (), checked)
+    both = (Reason.COVERAGE_INCOMPLETE, Reason.E2E_TEMPLATE_TOO_OLD)
+    assert decision == Decision(None, both)
+    assert Decision.from_json(json.loads(json.dumps(decision.to_json()))) == decision
+    joined = "; ".join(both)
+    body = render_review(result(status="partial"), Diff({}, ""), e2e=checked)["body"]
+    assert body.startswith(f"**Columba review of `aaaaaaa`: No verdict: {joined}**")
+    assert f"Columba could not reach a verdict: {joined}" in body
+    comment = started_body(SHA, Status.DONE, gate_ratio=0.2, reason=decision.reason)
+    assert joined in comment
+
+
+@pytest.mark.parametrize("blocked", ["phase_b_timeout", "phase_b_interrupted"])
+def test_cases_that_never_ran_are_listed_from_the_plan(tmp_path, blocked):
+    checked = load(tmp_path, status={**STATUS, "blocked": blocked}, found=...)
+    text = section(checked)
+    assert _sentence_of(E2E_REASONS[blocked]) in text
+    assert "- – T1 `/my_compassion:TestContactUs.test_contact_us`: not run\n" in text
+    assert "- – B1 A visitor cannot choose who handles a contact request: not run" in (
+        text
+    )
+    assert decide(result(), (), checked) == Decision(None, E2E_REASONS[blocked])
+
+
+def _sentence_of(reason):
+    return f"{reason[:1].upper()}{reason[1:]}."
+
+
+def test_a_whole_float_step_is_an_integer(tmp_path):
+    checked = load(tmp_path, found=cases((1, {"failed_step": 3.0})))
+    browser = checked.cases[1]
+    assert browser.failed_step == 3 and isinstance(browser.failed_step, int)
+    assert "failed at step 3, check" in section(checked)
