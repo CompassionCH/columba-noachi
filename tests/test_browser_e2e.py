@@ -39,7 +39,7 @@ from tests.test_handover_e2e import (
 
 pytestmark = pytest.mark.e2e
 
-IMAGE = os.environ.get("COLUMBA_TEST_IMAGE", "columba-review:t25")
+IMAGE = os.environ.get("COLUMBA_TEST_IMAGE", "columba-review:dev")
 FIX, TPL = "t25_fix", "t25_tpl"
 
 

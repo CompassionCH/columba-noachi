@@ -32,7 +32,7 @@ from tests.test_handover_e2e import remote as _remote
 
 pytestmark = pytest.mark.e2e
 
-IMAGE = os.environ.get("COLUMBA_TEST_IMAGE", "columba-review:t24")
+IMAGE = os.environ.get("COLUMBA_TEST_IMAGE", "columba-review:dev")
 CONFIG = os.environ.get("COLUMBA_TEST_CONFIG", "config/columba.yaml")
 PG = "columba-pg"
 FIX, TPL = "t24_fix", "t24_tpl"
