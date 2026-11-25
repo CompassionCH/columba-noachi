@@ -1,8 +1,7 @@
 # Stories
 
-One file per story, self-contained: a builder reads only its story file
-(and the code). E1's plan is in `docs/design.md` §8; this folder breaks the
-rest of E1 into buildable pieces.
+One file per story: a builder reads its story file, this README's section
+for its epic, and the code. E1's plan is in `docs/design.md` §8.
 
 | Story | Status | Depends on |
 |---|---|---|
@@ -39,3 +38,146 @@ conductor's only.
 How a story is built: one builder in its own git worktree and branch, tests
 first; an independent reviewer checks it against the story file and runs
 the tests; the conductor merges into main.
+
+## E2: first end-to-end tests
+
+Goal (PRD epic E2, ADR 0009): the review of a test PR shows the result of
+the tours its change can affect and of the agent's own browser checks, run
+on a clone of the anonymized copy of production with the PR's code, and
+how long each phase took. Acceptance on compassion-website#456.
+
+| Story | Builder | Status | Depends on |
+|---|---|---|---|
+| [2.1 Columba's PostgreSQL and the template import](2.1-template-import.md) | Opus 5.5 high | — | contracts |
+| [2.2 Odoo and Chrome in the review image, the stack](2.2-odoo-image-stack.md) | Opus 5.5 medium | — | contracts |
+| [2.3 Hand-over and phase B](2.3-handover-phase-b.md) | Opus 5.5 high | — | 2.1, 2.2 (interfaces below) |
+| [2.4 Tours](2.4-tours.md) | Opus 5.5 medium | — | 2.3 |
+| [2.5 Browser checks](2.5-browser-checks.md) | Opus 5.5 medium | — | 2.3 |
+| [2.6 E2E section, verdict and timing](2.6-e2e-section-timing.md) | Opus 5.5 medium | — | contracts |
+
+Wave 1 builds 2.1, 2.2, 2.3 and 2.6 in parallel; 2.3 codes against the
+interfaces below with fakes and merges main once 2.1 and 2.2 are in. Wave 2
+builds 2.4 and 2.5. Landed on main first (the contracts): the `e2e` config
+section (`columba/config.py`, `config/columba.yaml`, off by default), the
+`phases` and `templates` tables (migrations 8 and 9), `columba/phases.py`,
+the schemas `e2e-plan` and `cases` with samples, the plan section of
+`columba/agents/orchestrator.md`, and `deploy/compose.yaml`.
+
+### The shape of a review with E2E
+
+1. **Phase A, as in E1, no database.** The orchestrator reviews the code and
+   writes `out/findings.json`, then `out/e2e-plan.json`: the tours to run,
+   its own browser checks (title and steps) and what remains for a human.
+   The plan is written before the agent sees any data, so its words may
+   reach GitHub (ADR 0006). `/stack` (the Odoo stack) is mounted read-only
+   so it can find tours in other modules.
+2. **Hand-over** (controller). When the runner says phase A is done, the
+   controller freezes `findings.json` and `e2e-plan.json`, clones the
+   template into a database owned by a new role for this review only,
+   writes the Odoo config and the database access into `/review/handover/`,
+   revokes the review's GitHub token, connects the container to the
+   `columba-e2e` network (only now can it reach PostgreSQL), and says go.
+3. **Phase B** (runner, in the same container). Code, not the agent, does
+   the deterministic steps: upgrade the PR's modules (install new ones),
+   run the planned tours and record each method's result and time, start
+   the Odoo server. Then the same agent session continues and runs its
+   planned browser checks with `agent-browser`, recording each outcome
+   through a tool. The runner writes `out/cases.json` (IDs, enums and
+   numbers only) and `out/phases.jsonl`.
+4. **Check and publish** (controller). Cases are checked against the frozen
+   plan; the review gets an E2E section and the FR8 verdict rule; the clone
+   and the role are dropped. Screenshots, logs and transcripts stay on the
+   machine.
+
+Rules that hold everywhere:
+
+- **Columba's PostgreSQL holds only checked templates and review clones**
+  (`deploy/compose.yaml`, container `columba-pg`, network `columba-e2e`, no
+  host port; the controller works through `docker exec columba-pg ...`).
+  No builder or agent connects to any other database server: real data
+  lives outside Columba. Only the conductor imports the anonymized copy.
+- **Nothing seen in phase B reaches GitHub.** GitHub gets plan text written
+  in phase A, module and test names from the code, enums and numbers.
+- The review container never gets the PostgreSQL superuser password; it
+  gets one role that can reach only its own clone.
+- **Tests:** unit tests with fakes for logic; integration tests against
+  `columba-pg` are marked `e2e` (`pytest -m e2e`, skipped when the container
+  is not running) and use databases named after the story (`t21_*`,
+  `t22_*`, ...), dropped at the end.
+- No paid model calls by builders: the conductor runs live reviews.
+
+### Interfaces between the stories
+
+**2.1 → 2.3** `columba/controller/pg.py`:
+
+```python
+@dataclass(frozen=True)
+class ReviewDb:
+    dbname: str     # e.g. "cr_<16 hex of sha256(review_id)>"
+    user: str       # the review's role, LOGIN, no other rights
+    password: str   # random; never logged, never in an exception message
+    host: str       # cfg.e2e.postgres_host
+    port: int       # cfg.e2e.postgres_port
+
+class Postgres:
+    def __init__(self, cfg: Config, run: Callable[..., CompletedProcess] | None = None): ...
+    def create_review_db(self, review_id: str) -> ReviewDb: ...
+    def drop_review_db(self, review_id: str) -> None: ...          # idempotent
+    def orphan_review_dbs(self, running: set[str]) -> list[str]: ... # names, for cleanup
+
+@dataclass(frozen=True)
+class TemplateStatus:
+    usable: bool
+    reason: str | None   # "template_missing" | "template_too_old"
+    dataset: str | None
+    approved_at: str | None
+    age_days: float | None
+
+def template_status(state: State, cfg: Config, now: datetime | None = None) -> TemplateStatus: ...
+```
+
+**2.2 → 2.3** `columba/controller/stack.py`:
+
+```python
+def addons_path(cfg: Config, pr_repo: str) -> str:
+    """Odoo's addons_path as the container sees it: /stack/... entries, with
+    the PR repo's submodule replaced by /review/head."""
+def revisions(cfg: Config) -> dict[str, str]:  # path in the stack -> SHA
+```
+
+The image (2.2) provides `/opt/odoo/bin/python` (Odoo's dependencies),
+`agent-browser` on `PATH`, Chrome with `ODOO_BROWSER_BIN` set, and expects
+the stack mounted read-only at `/stack` (`/stack/odoo/odoo-bin`).
+
+**2.3 → 2.4, 2.5** `columba/runner/e2e.py` calls, in this order:
+
+```python
+tours.run(ctx: PhaseB) -> list[dict]     # columba/runner/tours.py (2.4)
+browser.run(ctx: PhaseB) -> list[dict]   # columba/runner/browser.py (2.5)
+```
+
+`PhaseB` (defined by 2.3) carries the job, the frozen plan (read from
+`/review/handover/plan.json`, never from `out/`), the paths, the Odoo
+config path, the HTTP port, the modules upgraded and installed, a
+`phase(name, case_id)` context manager that appends to `out/phases.jsonl`,
+and, for 2.5, the agent session to continue. Each returns case objects of
+`cases.schema.json`. 2.3 ships stubs that report every planned case as
+`skipped`; 2.4 and 2.5 replace them.
+
+**2.3 → 2.6** the run's E2E status, `frozen/e2e.json` written by the
+controller after the run:
+
+```json
+{"enabled": true, "blocked": null, "template_age_days": 3.2}
+```
+
+`blocked` is null or one of: `template_missing`, `template_too_old`,
+`findings_invalid`, `plan_invalid`, `handover_failed`,
+`upgrade_failed`, `upgrade_timeout`, `server_failed`, `phase_b_timeout`,
+`phase_b_interrupted`, `results_invalid`. With E2E disabled the file says
+`{"enabled": false}` and the review is an E1 review.
+
+**Phases** (`columba/phases.py`): 2.3 times `prepare`, `review`,
+`handover`, `clone`, `cleanup` and writes the container's `upgrade`,
+`odoo_start`; 2.4 `tours` and each `tour`; 2.5 `browser` and each
+`browser_case`; 2.6 `queue`, `check`, `publish` and the report.

@@ -133,6 +133,38 @@ class ReviewConfig:
 
 
 @dataclass(frozen=True)
+class E2EConfig:
+    """End-to-end tests on a per-review clone (epic E2, ADR 0009).
+
+    Off by default: a review is then the E1 code review only. The PostgreSQL
+    server is Columba's own (`deploy/compose.yaml`): it holds only checked
+    templates and review clones, never a database with real data.
+    """
+
+    enabled: bool = False
+    # What the template holds, shown in the E2E section (FR7).
+    dataset: Literal["anonymized", "fixture"] = "anonymized"
+    # The approved template database each review clones (story 2.1 imports
+    # it, 2.2 can build a fixture one).
+    template: str = "columba_template"
+    template_max_age_days: int = 28  # FR30
+    postgres_container: str = "columba-pg"
+    # The server's name on the E2E network, as the review container sees it.
+    postgres_host: str = "columba-pg"
+    postgres_port: int = 5432
+    # The Docker network a review container joins only at the hand-over.
+    network: str = "columba-e2e"
+    # odoo/ and the two parent addon repos with their submodules (story 2.2).
+    stack_dir: Path = Path("var/stack")
+    stack_branch: str = "18.0"
+    # A review container with E2E gets this memory and, for phase B, this
+    # much time on top of review.timeout_minutes.
+    memory: str = "12g"
+    timeout_minutes: int = 45
+    http_port: int = 8069
+
+
+@dataclass(frozen=True)
 class Config:
     mode: str
     github: GitHubConfig
@@ -142,6 +174,7 @@ class Config:
     proxy: ProxyConfig = field(default_factory=ProxyConfig)
     prices: PricesConfig = field(default_factory=PricesConfig)
     review: ReviewConfig = field(default_factory=ReviewConfig)
+    e2e: E2EConfig = field(default_factory=E2EConfig)
     poll_interval_seconds: int = 120
     concurrency: int = 1
     retention_days: int = 365
@@ -163,6 +196,11 @@ class Config:
     @property
     def github_app_key_path(self) -> Path:
         return self.secrets_dir / "github-app.pem"
+
+    @property
+    def postgres_password_path(self) -> Path:
+        """The superuser password of Columba's PostgreSQL (story 2.1)."""
+        return self.secrets_dir / "columba-pg.password"
 
 
 def _take(data: dict[str, Any], section: str, allowed: set[str]) -> dict[str, Any]:
@@ -195,6 +233,7 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
             "proxy",
             "prices",
             "review",
+            "e2e",
         },
     )
     _require(top, "config", "mode", "github", "repos", "spend")
@@ -282,6 +321,8 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
         extra["prices"] = _prices(dict(top["prices"] or {}))
     if "review" in top:
         extra["review"] = _review(dict(top["review"] or {}))
+    if "e2e" in top:
+        extra["e2e"] = _e2e(dict(top["e2e"] or {}))
     for key in ("poll_interval_seconds", "concurrency", "retention_days"):
         if key in top:
             extra[key] = int(top[key])
@@ -373,6 +414,39 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
         if key in data:
             kwargs[key] = tuple(str(x) for x in data[key] or ())
     return ReviewConfig(**kwargs)
+
+
+_E2E_STR = (
+    "template",
+    "postgres_container",
+    "postgres_host",
+    "network",
+    "stack_branch",
+    "memory",
+)
+_E2E_INT = ("template_max_age_days", "postgres_port", "timeout_minutes", "http_port")
+
+
+def _e2e(data: dict[str, Any]) -> E2EConfig:
+    data = _take(data, "e2e", {"enabled", "dataset", "stack_dir", *_E2E_STR, *_E2E_INT})
+    kwargs: dict[str, Any] = {}
+    if "enabled" in data:
+        if not isinstance(data["enabled"], bool):
+            raise ConfigError("e2e.enabled must be true or false")
+        kwargs["enabled"] = data["enabled"]
+    if "dataset" in data:
+        if data["dataset"] not in ("anonymized", "fixture"):
+            raise ConfigError("e2e.dataset must be anonymized or fixture")
+        kwargs["dataset"] = data["dataset"]
+    for key in _E2E_STR:
+        if key in data:
+            kwargs[key] = str(data[key])
+    for key in _E2E_INT:
+        if key in data:
+            kwargs[key] = int(data[key])
+    if "stack_dir" in data:
+        kwargs["stack_dir"] = Path(data["stack_dir"])
+    return E2EConfig(**kwargs)
 
 
 def load(path: str | Path = "config/columba.yaml") -> Config:

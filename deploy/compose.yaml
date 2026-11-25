@@ -1,0 +1,58 @@
+# Columba's own PostgreSQL for the end-to-end tests (epic E2; ADRs 0004 and
+# 0009). It holds only checked templates and per-review clones, never a
+# database with real data. A review container reaches it only after its
+# code review is frozen, by joining the columba-e2e network (story 2.3).
+#
+#   docker compose -f deploy/compose.yaml up -d
+#
+# The superuser password is a file in Columba's secrets directory
+# (columba-pg.password, created once by the operator; docs/operations.md).
+# Nothing is published on a host port: the controller works through
+# `docker exec columba-pg ...`.
+name: columba
+
+services:
+  columba-pg:
+    image: postgres:17-bookworm
+    container_name: columba-pg
+    environment:
+      POSTGRES_USER: columba
+      POSTGRES_DB: columba
+      POSTGRES_PASSWORD_FILE: /run/secrets/columba-pg-password
+    secrets:
+      - columba-pg-password
+    # A test server: templates can be imported again, so commits need not
+    # wait for the disk. Sized for upgrading Odoo on a large clone.
+    command:
+      - postgres
+      - -c
+      - synchronous_commit=off
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - maintenance_work_mem=1GB
+      - -c
+      - work_mem=32MB
+      - -c
+      - max_wal_size=8GB
+      - -c
+      - max_connections=200
+    volumes:
+      - columba-pg-data:/var/lib/postgresql/data
+      # Dumps to import (story 2.1), read-only.
+      - ${COLUMBA_IMPORT_DIR:-../var/pg-import}:/import:ro
+    networks:
+      - columba-e2e
+    shm_size: 1gb
+    restart: unless-stopped
+
+networks:
+  columba-e2e:
+    name: columba-e2e
+
+volumes:
+  columba-pg-data:
+
+secrets:
+  columba-pg-password:
+    file: ${COLUMBA_SECRETS_DIR:-${HOME}/.config/columba}/columba-pg.password

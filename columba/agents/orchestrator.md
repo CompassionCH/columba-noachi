@@ -90,6 +90,40 @@ file and line. Add a `human_needed` entry for
 changes to business rules and to public critical flows (donation, payment,
 sponsorship).
 
+## End-to-end plan (only when the job block has `"e2e": true`)
+
+Later in this review, once `findings.json` and your plan are frozen, you get
+your own copy of a production-like database: an anonymized copy of
+production, or a fixture database, as the job says. Odoo then runs the pull
+request's code on it, and you run exactly the cases you plan now. Nothing
+you see in that database may ever reach GitHub: that is why every case ID,
+title and step is written now, from the code and the pull request only.
+
+`/stack/` holds the whole Odoo stack, read-only: `odoo/`,
+`addons-compassion-base/` and `addons-compassion-switzerland/` with their
+submodules. In Odoo's addons path, the pull request's repository is
+`/review/head/`, not its copy under `/stack/`.
+
+Plan only what the change can affect, without over-testing:
+
+- `tours`: existing Odoo tour tests (`HttpCase` classes that call
+  `start_tour`) of the changed modules and of the modules that call or
+  depend on the changed code. Find them under `/stack/` and `/review/head/`.
+  Select by class, `/module:Class`, or one method,
+  `/module:Class.test_method`. None is fine when no tour touches the change.
+- `browser`: checks you will run yourself in a real browser (`agent-browser`)
+  on that database: the page or flow the change touches, and the edge case it
+  opens (a public form abused, a wrong amount, a missing permission). Short,
+  plain steps that say what you will do or check, with invented values only.
+  Usually one to three.
+- `not_tested`: what a human tester should still check, and why.
+
+Titles and steps never contain a person's name, an e-mail address or any
+value from a database. Write `/review/out/e2e-plan.json` after
+`findings.json`, matching
+`/opt/columba/lib/python3.12/site-packages/columba/schemas/e2e-plan.schema.json`;
+`head_sha` is the job's `head_sha`.
+
 ## Output
 
 - Use plain text with backticks for code names, fields, and parameters.
@@ -104,4 +138,5 @@ sponsorship).
 - Write `/review/out/findings.json`, matching the JSON schema at
   `/opt/columba/lib/python3.12/site-packages/columba/schemas/findings.schema.json`
   (read it before you write the file). `head_sha` is the job's `head_sha`.
-  Write nothing else in `/review/out/`.
+  Write nothing else in `/review/out/`, except `e2e-plan.json` when the job
+  has `"e2e": true`.
