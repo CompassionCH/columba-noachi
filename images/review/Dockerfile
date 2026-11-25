@@ -6,6 +6,13 @@
 # Updates come from rebuilding this image, never from Claude Code's updater.
 # The image holds no secret: the launcher passes the proxy token, the
 # read-only GitHub token and the Context7 key at run time.
+#
+# Odoo 18 (story 2.2): its system packages, wkhtmltopdf, the PostgreSQL 17
+# client and its Python dependencies in a separate virtualenv /opt/odoo;
+# Chrome for Testing with agent-browser for the tours and the browser
+# checks. The Odoo stack itself is not in the image: it is mounted read-only
+# at /stack (columba stack sync). Layer order: what changes least comes
+# first, so a change to Columba's code rebuilds none of Odoo's layers.
 
 FROM ghcr.io/astral-sh/uv:0.13.5 AS uv
 
@@ -28,6 +35,25 @@ RUN uv pip install --python /opt/columba/bin/python \
       --upgrade-package claude-agent-sdk --upgrade-package pre-commit \
       --upgrade-package ruff claude-agent-sdk pre-commit ruff
 
+# --- odoo-build: Odoo's Python dependencies in /opt/odoo ---------------------
+# Same base as the review image, so the virtualenv's interpreter path holds.
+# The -dev packages stay in this stage; the review image gets the runtime
+# libraries only. pkg-config and libcairo2-dev: pycairo (through rlpycairo)
+# may compile (local-infra's Dockerfile.odoo18 explains why reportlab needs it).
+FROM python:3.12-slim-bookworm AS odoo-build
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential pkg-config git \
+      libpq-dev libxml2-dev libxslt1-dev libldap2-dev libsasl2-dev \
+      libjpeg-dev zlib1g-dev libffi-dev libssl-dev libcups2-dev \
+      libcairo2-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY images/review/odoo-requirements.txt /tmp/odoo-requirements.txt
+RUN python -m venv /opt/odoo \
+ && /opt/odoo/bin/pip install --no-cache-dir --upgrade pip \
+ && /opt/odoo/bin/pip install --no-cache-dir -r /tmp/odoo-requirements.txt
+
 # --- the review image --------------------------------------------------------
 FROM python:3.12-slim-bookworm
 ARG DEBIAN_FRONTEND=noninteractive
@@ -44,9 +70,64 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends gh \
  && rm -rf /var/lib/apt/lists/*
 
-# Odoo 18 runtime layer (PostgreSQL client, Odoo's system and Python
-# dependencies) goes here: story 2.2.
-# Chrome for the E2E checks goes here: story 2.3.
+# Odoo 18's runtime system packages (as local-infra's Dockerfile.odoo18,
+# without the -dev ones) and wkhtmltopdf, checked by its SHA-256.
+ARG WKHTMLTOX_URL=https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-3/wkhtmltox_0.12.6.1-3.bookworm_amd64.deb
+ARG WKHTMLTOX_SHA256=98ba0d157b50d36f23bd0dedf4c0aa28c7b0c50fcdcdc54aa5b6bbba81a3941d
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      libpq5 libxml2 libxslt1.1 libldap-2.5-0 libsasl2-2 libjpeg62-turbo \
+      zlib1g libffi8 libssl3 libcups2 libcairo2 libzbar0 \
+      poppler-utils tesseract-ocr fonts-liberation xfonts-75dpi xfonts-base \
+ && curl -fsSL -o /tmp/wkhtmltox.deb "$WKHTMLTOX_URL" \
+ && echo "$WKHTMLTOX_SHA256  /tmp/wkhtmltox.deb" | sha256sum -c - \
+ && apt-get install -y --no-install-recommends /tmp/wkhtmltox.deb \
+ && rm -rf /tmp/wkhtmltox.deb /var/lib/apt/lists/* \
+ && wkhtmltopdf --version
+
+# The PostgreSQL 17 client from PGDG (bookworm ships 15, which cannot dump a
+# 17 server). Odoo finds pg_dump and psql on PATH.
+RUN install -d /usr/share/postgresql-common/pgdg \
+ && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+      https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+ && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
+      > /etc/apt/sources.list.d/pgdg.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends postgresql-client-17 \
+ && rm -rf /var/lib/apt/lists/* \
+ && psql --version
+
+# Node 22, agent-browser and Chrome for Testing (with its libraries, which
+# need root: here, at build time). Chrome moves to /opt/chrome, readable by
+# reviewer; Odoo's tours find it through ODOO_BROWSER_BIN, agent-browser
+# through AGENT_BROWSER_EXECUTABLE_PATH. Without CAP_SYS_ADMIN Chrome's
+# sandbox cannot start: both run it with --no-sandbox (Odoo does on its own),
+# and without /dev/shm, which Docker keeps small.
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && npm install -g --no-fund --no-audit agent-browser@0.44.0 \
+ && apt-get update \
+ && agent-browser install --with-deps \
+ && rm -rf /var/lib/apt/lists/* \
+ && chrome=$(find /root/.agent-browser/browsers -type f -name chrome -perm -u+x | head -n 1) \
+ && test -n "$chrome" \
+ && mv "$(dirname "$chrome")" /opt/chrome \
+ && rm -rf /root/.agent-browser /root/.npm \
+ && chmod -R a+rX /opt/chrome \
+ && /opt/chrome/chrome --version
+
+ENV ODOO_BROWSER_BIN=/opt/chrome/chrome \
+    AGENT_BROWSER_EXECUTABLE_PATH=/opt/chrome/chrome \
+    AGENT_BROWSER_ARGS=--no-sandbox,--disable-dev-shm-usage \
+    AGENT_BROWSER_NO_VERSION_CHECK=1
+
+# Odoo's dependencies, then a check that the compiled ones find their
+# runtime libraries here.
+COPY --from=odoo-build /opt/odoo /opt/odoo
+RUN /opt/odoo/bin/python -c "import psycopg2, lxml.etree, ldap, cups, cairo, \
+PIL, reportlab, gevent, pyzbar.pyzbar, websocket, googleapiclient"
 
 COPY --from=build /opt/columba /opt/columba
 
