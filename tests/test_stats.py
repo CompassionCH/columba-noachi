@@ -1,0 +1,107 @@
+"""Story 2.6, D6: `columba stats` on a seeded state database."""
+
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import replace
+
+from columba import cli, phases
+from columba.controller import stats
+from columba.controller.state import State
+
+T0 = "2026-11-25T10:00:00.000+00:00"
+
+
+def at(seconds: float) -> str:
+    minutes, rest = divmod(seconds, 60)
+    return f"2026-11-25T10:{int(minutes):02d}:{rest:06.3f}+00:00"
+
+
+def seed(db, review_id="r1", offset=0):
+    def phase(name, start, end, outcome="ok", case_id=None):
+        phases.record(
+            db,
+            review_id,
+            phases.Event(name, at(offset + start), at(offset + end), outcome, case_id),
+        )
+
+    def call(start, cost, state="settled"):
+        db.execute(
+            "INSERT INTO calls (review_id, endpoint, state, started_at, cost_usd)"
+            " VALUES (?, '/v1/messages', ?, ?, ?)",
+            (review_id, state, at(offset + start), cost),
+        )
+        db.commit()
+
+    phase("queue", 0, 5)
+    phase("review", 5, 300)
+    phase("tours", 310, 400)
+    phase("tour", 312, 353, "pass", "T1.test_contact_us")
+    phase("browser", 400, 520)
+    phase("browser_case", 405, 500, "fail", "B1")
+    phase("publish", 530, 535)
+    call(10, 0.25)
+    call(200, 0.10, "incomplete")
+    call(250, 0.05, "pending")  # not spent yet: never counted
+    call(450, 0.20)  # inside browser and browser_case
+    call(600, 9.0, "settled")  # after every phase: only the total
+
+
+def test_a_review_report_has_each_phase_its_cases_and_cost_per_window():
+    state = State(":memory:")
+    seed(state.db)
+    lines = stats.review_report(state.db, "r1")
+    assert lines[0] == "Review r1 (UTC)"
+    body = "\n".join(lines)
+    rows = {
+        line.split()[0]
+        + (" " + line.split()[1] if line.startswith("    ") else ""): line
+        for line in lines[2:]
+    }
+    assert "0.3500 $" in rows["review"]  # 0.25 settled + 0.10 incomplete
+    assert "295.0 s" in rows["review"]
+    assert "0.2000 $" in rows["browser"]
+    assert "0.2000 $" in rows["browser_case B1"] and "fail" in rows["browser_case B1"]
+    assert "41.0 s" in rows["tour T1.test_contact_us"]
+    # cases sit right under their phase
+    order = [line.split()[0] for line in lines[2:]]
+    assert order == [
+        "queue",
+        "review",
+        "tours",
+        "tour",
+        "browser",
+        "browser_case",
+        "publish",
+        "total",
+    ]
+    assert "535.0 s" in rows["total"] and "9.5500 $" in rows["total"]
+    assert "0.05" not in body
+
+
+def test_the_summary_over_the_last_reviews():
+    state = State(":memory:")
+    seed(state.db, "r1")
+    seed(state.db, "r2", offset=1000)
+    seed(state.db, "r3", offset=2000)
+    lines = stats.summary(state.db, 2)
+    assert lines[0] == "Last 2 reviews (UTC)"
+    assert lines[1].split()[0] == "r3" and lines[2].split()[0] == "r2"
+    review = next(line for line in lines if line.split()[:1] == ["review"])
+    assert review.split()[1:] == ["2", "295.0", "s", "295.0", "s", "0.3500", "$"]
+
+
+def test_the_cli_prints_stats(cfg, tmp_path, capsys, monkeypatch):
+    cfg = replace(cfg, state_dir=tmp_path / "state")
+    assert cli.cmd_stats(cfg, None, 10) == 0
+    assert "No phases recorded yet." in capsys.readouterr().out
+    state = State(cfg.db_path)
+    with closing(state.db):
+        seed(state.db)
+    assert cli.cmd_stats(cfg, "r1", 10) == 0
+    assert "Review r1 (UTC)" in capsys.readouterr().out
+    assert cli.cmd_stats(cfg, None, 10) == 0
+    assert "Last 1 reviews (UTC)" in capsys.readouterr().out
+    monkeypatch.setattr(cli.config_mod, "load", lambda path: cfg)
+    assert cli.main(["stats", "--review", "nope"]) == 0
+    assert "No phases recorded for review nope." in capsys.readouterr().out

@@ -1,0 +1,418 @@
+"""Story 2.6: the E2E results check (D1), the verdict (D2) and the section (D3)."""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+from importlib import resources
+
+import pytest
+
+from columba.controller import e2e
+from columba.controller.diff import Diff
+from columba.controller.render import (
+    E2E_REASONS,
+    Decision,
+    Reason,
+    Status,
+    Verdict,
+    decide,
+    duration_text,
+    render_review,
+    started_body,
+)
+from tests.test_render import SHA, finding, result
+
+
+def sample(name):
+    text = resources.files("columba.schemas").joinpath(f"{name}-sample.json")
+    return json.loads(text.read_text())
+
+
+def plan():
+    data = sample("e2e-plan")
+    data["head_sha"] = SHA
+    return data
+
+
+def cases(*overrides, setup=None):
+    data = sample("cases")
+    data["head_sha"] = SHA
+    if setup:
+        data["setup"].update(setup)
+    for index, fields in overrides:
+        data["cases"][index].update(fields)
+    return data
+
+
+EXPECTED = {
+    "upgrade": ["website_crm_request"],
+    "install": [],
+    "tours": {"T1": {"test_contact_us": "expected"}},
+}
+STATUS = {
+    "enabled": True,
+    "dataset": "anonymized",
+    "blocked": None,
+    "not_applicable": None,
+    "template_age_days": 3.2,
+}
+
+
+def frozen(tmp_path, *, status=STATUS, plan_data=None, expected=EXPECTED, found=None):
+    """A frozen directory as 2.3 leaves it; None leaves a file out."""
+    directory = tmp_path / "frozen"
+    directory.mkdir(exist_ok=True)
+    files = {
+        "e2e.json": status,
+        "e2e-plan.json": plan() if plan_data is None else plan_data,
+        "expected.json": expected,
+        "cases.json": cases() if found is None else found,
+    }
+    for name, data in files.items():
+        path = directory / name
+        if data is ...:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(json.dumps(data))
+    return directory
+
+
+def load(tmp_path, **kw):
+    return e2e.load(frozen(tmp_path, **kw), SHA)
+
+
+def section(checked, findings=None):
+    body = render_review(findings or result(), Diff({}, ""), e2e=checked)["body"]
+    start = body.find("### End-to-end tests")
+    return body[start:].split("\n\n<!--")[0] if start >= 0 else None
+
+
+# --- D1: the check --------------------------------------------------------------------
+
+
+def test_the_samples_check_and_names_come_from_the_trusted_inputs(tmp_path):
+    checked = load(tmp_path)
+    assert checked.ran and checked.blocked is None
+    assert [(c.plan_id, c.name, c.outcome) for c in checked.cases] == [
+        ("T1", "/my_compassion:TestContactUs.test_contact_us", "pass"),
+        ("B1", "A visitor cannot choose who handles a contact request", "fail"),
+    ]
+    browser = checked.cases[1]
+    assert (
+        browser.step_text
+        == "check the new request's responsible user in the back office"
+    )
+    assert browser.issue == "access"
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (
+            lambda c: c["cases"].append({**c["cases"][1], "id": "B7", "plan_id": "B7"}),
+            "cases/2/id: not an expected or planned case",
+        ),
+        (
+            lambda c: c["cases"].append(copy.deepcopy(c["cases"][0])),
+            "cases/2/id: duplicate",
+        ),
+        (
+            lambda c: c["cases"][0].update(id="T1.test_other"),
+            "cases/0/id: not an expected",
+        ),
+        (lambda c: c.update(head_sha="b" * 40), "head_sha: not the reviewed head"),
+        (lambda c: c.update(dataset="fixture"), "dataset: not the template's"),
+        (lambda c: c["cases"][1].update(failed_step=4), "cases/1/failed_step: beyond"),
+        (
+            lambda c: c["cases"][1].update(layer="tour"),
+            "cases/1/layer: not the planned layer",
+        ),
+        (lambda c: c["cases"][0].update(plan_id="T2"), "cases/0/plan_id"),
+        (
+            lambda c: c["cases"][0].update(outcome="secret@example.com"),
+            "cases/0/outcome: does not match the schema",
+        ),
+    ],
+)
+def test_invalid_cases_block_with_field_paths_never_values(
+    tmp_path, caplog, change, problem
+):
+    data = cases()
+    change(data)
+    with caplog.at_level(logging.WARNING):
+        checked = load(tmp_path, found=data)
+    assert checked.blocked == "results_invalid" and not checked.cases
+    assert problem in caplog.text
+    assert "secret@example.com" not in caplog.text
+    assert decide(result(), (), checked) == Decision(None, Reason.E2E_RESULTS_INVALID)
+
+
+def test_an_expected_case_absent_from_cases_is_missing(tmp_path):
+    data = cases()
+    del data["cases"][0]
+    checked = load(tmp_path, found=data)
+    assert checked.cases[0].outcome == "missing"
+    assert checked.incomplete() == e2e.CASES_INCOMPLETE
+
+
+def test_a_bad_inventory_or_no_cases_file_refuses_the_results(tmp_path):
+    assert load(tmp_path, expected={"upgrade": "x"}).blocked == "results_invalid"
+    bad_tour = {**EXPECTED, "tours": {"T9": {}}}
+    assert load(tmp_path, expected=bad_tour).blocked == "results_invalid"
+    assert load(tmp_path, found=...).blocked == "results_invalid"
+
+
+def test_no_status_file_is_an_e1_review_and_disabled_says_so(tmp_path):
+    assert not load(tmp_path, status=...).enabled
+    assert not load(tmp_path, status={"enabled": False}).enabled
+    assert load(tmp_path, status={"enabled": "yes"}).blocked == "results_invalid"
+
+
+def test_an_invalid_plan_blocks(tmp_path):
+    bad = plan()
+    bad["head_sha"] = "b" * 40
+    checked = load(tmp_path, plan_data=bad)
+    assert checked.blocked == "plan_invalid" and not checked.not_tested
+
+
+# --- D2: the verdict ------------------------------------------------------------------
+
+
+def checked_with(tmp_path, *overrides, **kw):
+    return load(tmp_path, found=cases(*overrides, **kw))
+
+
+ALL_PASS = ((1, {"outcome": "pass", "failed_step": None, "issue": None}),)
+
+
+@pytest.mark.parametrize(
+    ("findings", "overrides", "setup", "expected"),
+    [
+        (result(), ALL_PASS, None, Decision(Verdict.NO_BLOCKING_ISSUES)),
+        (result(finding()), ALL_PASS, None, Decision(Verdict.CHANGES_REQUESTED)),
+        (result(), (), None, Decision(Verdict.CHANGES_REQUESTED)),  # B1 fails
+        (
+            result(status="partial"),
+            (),
+            None,
+            Decision(Verdict.CHANGES_REQUESTED),  # a fail beats incomplete coverage
+        ),
+        (
+            result(status="partial"),
+            ALL_PASS,
+            None,
+            Decision(None, Reason.COVERAGE_INCOMPLETE),
+        ),
+        (
+            result(),
+            ((0, {"outcome": "skipped"}), *ALL_PASS),
+            None,
+            Decision(None, Reason.E2E_CASES_INCOMPLETE),
+        ),
+        (
+            result(),
+            ((0, {"outcome": "blocked"}), *ALL_PASS),
+            None,
+            Decision(None, Reason.E2E_CASES_INCOMPLETE),
+        ),
+        (
+            result(),
+            ALL_PASS,
+            {"server": "failed"},
+            Decision(None, Reason.E2E_SERVER_FAILED),
+        ),
+        (
+            result(),
+            ALL_PASS,
+            {"upgrade": "timeout"},
+            Decision(None, Reason.E2E_UPGRADE_TIMEOUT),
+        ),
+        (
+            result(),
+            ALL_PASS,
+            {"upgrade": "not_run"},
+            Decision(None, Reason.E2E_UPGRADE_FAILED),
+        ),
+    ],
+)
+def test_verdict_table(tmp_path, findings, overrides, setup, expected):
+    assert decide(findings, (), checked_with(tmp_path, *overrides, setup=setup)) == (
+        expected
+    )
+
+
+def test_skipped_in_base_does_not_count(tmp_path):
+    expected = {**EXPECTED, "tours": {"T1": {"test_contact_us": "skipped_in_base"}}}
+    checked = load(
+        tmp_path,
+        expected=expected,
+        found=cases((0, {"outcome": "skipped"}), *ALL_PASS),
+    )
+    assert decide(result(), (), checked) == Decision(Verdict.NO_BLOCKING_ISSUES)
+
+
+@pytest.mark.parametrize("blocked", e2e.BLOCKED)
+def test_each_blocked_reason_gives_no_verdict_and_says_why(tmp_path, blocked):
+    checked = load(tmp_path, status={**STATUS, "blocked": blocked}, found=...)
+    decision = decide(result(), (), checked)
+    assert decision == Decision(None, E2E_REASONS[blocked])
+    body = render_review(result(), Diff({}, ""), e2e=checked)["body"]
+    reason = E2E_REASONS[blocked]
+    assert body.startswith(f"**Columba review of `aaaaaaa`: No verdict: {reason}**")
+    assert f"Columba could not reach a verdict: {reason}" in body
+    assert f"{reason[:1].upper()}{reason[1:]}." in section(checked)
+    # D4: the started comment and the check title carry the same sentence
+    comment = started_body(SHA, Status.DONE, gate_ratio=0.2, reason=decision.reason)
+    assert reason in comment
+
+
+def test_not_applicable_does_not_block(tmp_path):
+    checked = load(
+        tmp_path,
+        status={**STATUS, "not_applicable": "no_module_no_case"},
+        found=...,
+    )
+    assert decide(result(), (), checked) == Decision(Verdict.NO_BLOCKING_ISSUES)
+    assert "Not applicable: the change touches no Odoo module" in section(checked)
+
+
+def test_e2e_disabled_is_unchanged(tmp_path):
+    checked = load(tmp_path, status={"enabled": False})
+    plain = render_review(result(), Diff({}, ""))
+    assert render_review(result(), Diff({}, ""), e2e=checked) == plain
+    assert decide(result(), (), checked) == Decision(Verdict.NO_BLOCKING_ISSUES)
+
+
+def test_a_stored_decision_round_trips_and_a_bad_one_is_refused():
+    decision = Decision(None, Reason.E2E_UPGRADE_FAILED)
+    assert Decision.from_json(json.loads(json.dumps(decision.to_json()))) == decision
+    assert Decision.from_json({"verdict": "approved", "reason": None}) is None
+    assert Decision.from_json({"verdict": None, "reason": None}) is None
+    assert Decision.from_json("x") is None
+
+
+# --- D3: the section ------------------------------------------------------------------
+
+
+def test_the_sample_section_reads_well(tmp_path):
+    checked = load(tmp_path)
+    body = render_review(
+        result(), Diff({}, ""), e2e=checked, done_by="Done by: x · 0.68 $ · 14 min"
+    )["body"]
+    assert body.startswith("**Columba review of `aaaaaaa`: Changes requested**")
+    assert section(checked) == (
+        "### End-to-end tests\n"
+        "\n"
+        "On an anonymized copy of production (3 days old), with this PR's code"
+        " (`aaaaaaa`); modules upgraded: `website_crm_request`.\n"
+        "\n"
+        "- ✓ T1 `/my_compassion:TestContactUs.test_contact_us`: passed · 41 s\n"
+        "- ✗ B1 A visitor cannot choose who handles a contact request: failed at"
+        " step 3, check the new request's responsible user in the back office"
+        " (access problem) · 1 min 35 s\n"
+        "\n"
+        "Still for a human tester:\n"
+        "- The Nordic instance — No Nordic database in the test environment."
+    )
+    assert body.index("### End-to-end tests") < body.index("Done by:")
+
+
+def test_a_fixture_run_says_so_and_names_installed_modules(tmp_path):
+    expected = {**EXPECTED, "install": ["new_module"]}
+    found = cases(*ALL_PASS)
+    found["dataset"] = "fixture"
+    checked = load(
+        tmp_path,
+        status={**STATUS, "dataset": "fixture", "template_age_days": None},
+        expected=expected,
+        found=found,
+    )
+    assert (
+        "On a fixture database (fresh install, no production data), with this PR's"
+        " code (`aaaaaaa`); modules upgraded: `website_crm_request`;"
+        " modules installed: `new_module`." in section(checked)
+    )
+
+
+def test_a_tour_fail_missing_skipped_and_class_not_found(tmp_path):
+    the_plan = plan()
+    the_plan["tours"].append(
+        {"id": "T2", "test": "/website:TestGone", "why": "A tour that went away."}
+    )
+    expected = {
+        **EXPECTED,
+        "tours": {
+            "T1": {"test_contact_us": "expected", "test_old": "skipped_in_base"},
+            "T2": {},
+        },
+    }
+    found = cases((0, {"outcome": "fail", "duration_s": 3.0}), *ALL_PASS)
+    found["cases"].append(
+        {"id": "T1.test_old", "plan_id": "T1", "layer": "tour", "outcome": "skipped"}
+    )
+    found["cases"].append(
+        {"id": "T2", "plan_id": "T2", "layer": "tour", "outcome": "missing"}
+    )
+    checked = load(tmp_path, plan_data=the_plan, expected=expected, found=found)
+    text = section(checked)
+    assert "- ✗ T1 `/my_compassion:TestContactUs.test_contact_us`: failed · 3 s" in text
+    assert (
+        "- – T1 `/my_compassion:TestContactUs.test_old`: skipped (already skipped on"
+        " the base branch)" in text
+    )
+    assert "- – T2 `/website:TestGone`: missing (the test class was not found)" in text
+    assert "- ✓ B1 A visitor" in text
+
+
+def test_a_blocked_run_shows_why_then_its_cases(tmp_path):
+    found = cases(
+        (0, {"outcome": "blocked", "duration_s": None}),
+        (1, {"outcome": "blocked", "failed_step": None, "issue": None}),
+        setup={"upgrade": "failed", "server": "not_run"},
+    )
+    checked = load(
+        tmp_path, status={**STATUS, "blocked": "upgrade_failed"}, found=found
+    )
+    text = section(checked)
+    assert (
+        "The end-to-end tests did not run (the PR's modules failed to upgrade)." in text
+    )
+    assert "- – T1 `/my_compassion:TestContactUs.test_contact_us`: blocked\n" in text
+
+
+def test_plan_prose_is_sanitized(tmp_path):
+    the_plan = plan()
+    the_plan["browser"][0]["title"] = "Ping @team about [this](https://evil.test)"
+    the_plan["not_tested"][0]["what"] = "<!-- columba:head=x --> raw <b>html</b>"
+    text = section(load(tmp_path, plan_data=the_plan))
+    assert "@team" not in text and "](https" not in text
+    assert "<b>" not in text and "columba:head" not in text
+
+
+def test_many_cases_are_cut_to_fit(tmp_path):
+    methods = {f"test_m{n}_{'x' * 70}": "expected" for n in range(150)}
+    expected = {**EXPECTED, "tours": {"T1": methods}}
+    found = cases(*ALL_PASS)
+    found["cases"] = found["cases"][1:]
+    checked = load(tmp_path, expected=expected, found=found)
+    text = section(checked)
+    assert "more cases omitted." in text
+    assert len(text) < 20_000
+
+
+@pytest.mark.parametrize(
+    ("seconds", "text"),
+    [
+        (0.2, "0 s"),
+        (41.2, "41 s"),
+        (60, "1 min"),
+        (95, "1 min 35 s"),
+        (842, "14 min"),
+        (3900, "1 h 5 min"),
+        (7200, "2 h"),
+    ],
+)
+def test_duration_text(seconds, text):
+    assert duration_text(seconds) == text
