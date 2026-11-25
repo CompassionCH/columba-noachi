@@ -358,6 +358,14 @@ from the code) (spec r3 Q1).
 
 ## Decisions Log
 
+- 2026-11-25 — (Build) **Staging Connect credentials stay in the
+  anonymized copy; Columba's own copy drops them.** The anonymizer keeps
+  them: dev and stage environments need them (Noé). Staging Connect returns
+  production's children under the same ids (counts-only check: 45 of 46
+  answered ids matched the real child), and a review agent can read its
+  own clone, so Columba's import wiring deletes the Connect key, client,
+  secret and delivery-service key from its template; phase B uses the fake
+  Connect. How E2E reaches staging Connect (FR27) is decided with E4.4.
 - 2026-11-25 — (Build) **The anonymizer is the only place that cleans
   data.** Gaps found in the anonymized copy (production secrets and tokens,
   personal data in derived views and free-text fields) are fixed by PRs to

@@ -141,7 +141,10 @@ INSERT INTO ir_config_parameter (key, value) VALUES
   ('payment.return_url', 'https://pay.example.org/return'),
   ('report.url', 'http://localhost:8069'),
   ('recaptcha_public_key', 'k1'),
-  ('recaptcha_private_key', 'k2');
+  ('recaptcha_private_key', 'k2'),
+  ('message_center_compassion.connect_api_key', 'staging-key'),
+  ('message_center_compassion.connect_secret', 'staging-secret'),
+  ('message_center_compassion.connect_gpid', 'CH');
 INSERT INTO google_calendar_credentials (calendar_token) VALUES (NULL);
 INSERT INTO account_move (access_token) VALUES (NULL), ('');
 INSERT INTO ir_attachment (public, url, res_model, res_id, create_uid) VALUES
@@ -338,6 +341,7 @@ def test_clean_dump_is_approved_wired_and_promoted(cfg, state, pg):
     assert outcome.report["wiring"] == {
         "url_parameters": 1,
         "recaptcha_keys_deleted": 2,
+        "connect_credentials_deleted": 2,
         "crons_disabled": 2,
         "mail_servers_disabled": 1,
         "asset_bundles_deleted": 1,

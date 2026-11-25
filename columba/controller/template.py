@@ -276,6 +276,18 @@ INSERT INTO ir_config_parameter (key, value)
             "DELETE FROM ir_config_parameter"
             " WHERE key IN ('recaptcha_public_key', 'recaptcha_private_key')",
         ),
+        # Staging Connect serves real children's data under production's
+        # ids: the anonymizer keeps these credentials for dev and stage
+        # (Noé, 2026-11-25), but a review agent reads its own clone, so
+        # Columba's copy holds none. Phase B runs with connect_fake.
+        counted(
+            "connect_credentials_deleted",
+            "DELETE FROM ir_config_parameter WHERE key IN ("
+            "'message_center_compassion.connect_api_key',"
+            " 'message_center_compassion.connect_client',"
+            " 'message_center_compassion.connect_secret',"
+            " 'message_center_compassion.delivery_service_api_key')",
+        ),
         counted("crons_disabled", "UPDATE ir_cron SET active = false WHERE active"),
         counted(
             "mail_servers_disabled",
