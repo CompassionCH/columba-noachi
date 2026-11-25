@@ -300,7 +300,8 @@ def test_without_a_password_the_message_says_there_is_no_login(ctx):
     c = ctx()
     c.job = dataclasses.replace(c.job, dataset="fixture")
     text_ = browser.message(c, None)
-    assert "no login is available" in text_ and "password" not in text_
+    assert "no back-office login is available" in text_
+    assert "failed or timed out" in text_ and "password" not in text_
     assert "a fixture database" in text_
 
 
@@ -439,6 +440,14 @@ def test_the_password_step_ends_by_the_browser_cutoff(ctx, monkeypatch):
     c.run = lambda args, log, timeout, env, stdin: seen.append(timeout) or 0
     assert browser.set_admin_password(c) is not None
     assert 0 < seen[0] <= left < browser.PASSWORD_TIMEOUT_SECONDS
+
+
+def test_the_password_step_gets_the_servers_budget(ctx):
+    c = ctx(deadline=datetime.now(UTC) + timedelta(hours=2))
+    seen = []
+    c.run = lambda args, log, timeout, env, stdin: seen.append(timeout) or 0
+    assert browser.set_admin_password(c) is not None
+    assert seen == [e2e.SERVER_TIMEOUT_SECONDS] == [300]
 
 
 def test_an_error_result_blocks_the_cases_left(ctx, paths):  # noqa: F811
