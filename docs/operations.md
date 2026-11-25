@@ -130,5 +130,7 @@ The tour run ends with `0 failed, 0 error(s) of 1 tests` in Odoo's log.
 On a Linux host the container's uid 1000 must be able to read the 0600
 password file; setting that up is part of the dedicated machine's setup.
 `--pr-head DIR` replaces the first watched repo's submodule with `DIR`.
+Never use `--pr-head` on code from outside the team: Odoo runs that code in
+a container where the build role's password is readable.
 Each step prints how long it took. Drop a database you no longer need with
 `docker exec columba-pg dropdb -U columba NAME`.

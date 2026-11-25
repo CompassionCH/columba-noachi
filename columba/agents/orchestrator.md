@@ -119,6 +119,9 @@ Plan only what the change can affect, without over-testing:
   plain steps that say what you will do or check, with invented values only.
   Usually one to three.
 - `not_tested`: what a human tester should still check, and why.
+- Queued jobs do not run during the browser checks: a step whose result
+  comes from a queued job is recorded `blocked` at that step, never `fail`.
+  Prefer checks whose result the request itself produces.
 
 Titles and steps never contain a person's name, an e-mail address or any
 value from a database. Write `/review/out/e2e-plan.json` after
