@@ -90,6 +90,33 @@ def _check_anthropic(cfg: Config) -> tuple[bool, str]:
     return True, f"key works, runs in workspace {workspace}"
 
 
+def _check_postgres(cfg: Config) -> list[tuple[bool, str]]:
+    """The server, its password file and the template in use (story 2.1)."""
+    from columba.controller.pg import Postgres, template_status
+
+    lines = []
+    try:
+        read_secret(cfg.postgres_password_path)
+        lines.append((True, f"{cfg.postgres_password_path.name} present"))
+    except SecretFileError as e:
+        lines.append((False, str(e)))
+    pg = Postgres(cfg)
+    if not pg.reachable():
+        return [*lines, (False, f"{cfg.e2e.postgres_container} not reachable")]
+    lines.append((True, f"{cfg.e2e.postgres_container} reachable"))
+    status = template_status(State(cfg.db_path), cfg, pg=pg)
+    name = cfg.e2e.template
+    if status.dataset is None:
+        text = f"template {name}: none approved"
+    else:
+        text = f"template {name}: {status.dataset}, {status.age_days:.1f} days old"
+    if status.reason:
+        text += f" ({status.reason})"
+    # Without E2E no review clones a template: a missing one is no problem.
+    lines.append((status.usable or not cfg.e2e.enabled, text))
+    return lines
+
+
 def cmd_check_setup(cfg: Config) -> int:
     """Check the one-time setup without printing any secret."""
     problems = 0
@@ -109,6 +136,10 @@ def cmd_check_setup(cfg: Config) -> int:
 
     print("Anthropic:")
     report(*_check_anthropic(cfg))
+
+    print("Columba's PostgreSQL (end-to-end tests):")
+    for ok, text in _check_postgres(cfg):
+        report(ok, text)
 
     http = new_http_client()
     try:
@@ -637,6 +668,56 @@ def cmd_image_build(cfg: Config) -> int:
     return 0
 
 
+def cmd_template(cfg: Config, args: argparse.Namespace) -> int:
+    """Import, promote or show the E2E template (story 2.1)."""
+    import json
+    from pathlib import Path
+
+    from columba.controller.pg import PgError, current_template, template_status
+    from columba.controller.template import (
+        TemplateError,
+        import_dump,
+        promote_fixture,
+    )
+
+    state = State(cfg.db_path)
+    if args.action == "status":
+        status = template_status(state, cfg)
+        row = current_template(state, cfg.e2e.template)
+        print(f"Template {cfg.e2e.template}:")
+        if row is None:
+            print("  none approved")
+            return 1
+        print(f"  dataset   {row['dataset']}")
+        print(f"  source    {row['source']} (made {row['created_at']})")
+        print(f"  approved  {row['approved_at']}")
+        print(f"  age       {status.age_days:.1f} days")
+        print(f"  usable    {'yes' if status.usable else status.reason}")
+        print(
+            "  report    "
+            + json.dumps(json.loads(row["check_json"]), indent=2).replace(
+                "\n", "\n            "
+            )
+        )
+        return 0 if status.usable else 1
+    try:
+        if args.action == "import":
+            name = args.name or cfg.e2e.template
+            outcome = import_dump(cfg, state, Path(args.dump), name=name)
+        else:
+            name = args.as_name
+            outcome = promote_fixture(cfg, state, args.db, name=name)
+    except (TemplateError, PgError) as e:
+        log.error("%s", e)
+        return 1
+    print(json.dumps(outcome.report, indent=2, sort_keys=True))
+    if outcome.approved:
+        print(f"Approved and promoted as {name}.")
+        return 0
+    print("Refused; the current template stays in use.")
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="columba")
     parser.add_argument("--config", default="config/columba.yaml")
@@ -671,6 +752,21 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser(
         "image-build", help="build the review image and record tool versions"
     )
+    template = sub.add_parser("template", help="the E2E template database")
+    actions = template.add_subparsers(dest="action", required=True)
+    imp = actions.add_parser(
+        "import", help="check, wire and promote a dump of the anonymized copy"
+    )
+    imp.add_argument("dump", help="a pg_dump -Fc file inside <state_dir>/pg-import")
+    imp.add_argument("--name", help="template name (default: e2e.template)")
+    imp.add_argument("--dataset", choices=["anonymized"], default="anonymized")
+    prom = actions.add_parser(
+        "promote", help="check, wire and promote a fixture database on the server"
+    )
+    prom.add_argument("db", help="the database built with odoo-run")
+    prom.add_argument("--as", dest="as_name", required=True, help="template name")
+    prom.add_argument("--dataset", choices=["fixture"], required=True)
+    actions.add_parser("status", help="the template in use: dataset, age, counts")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -697,6 +793,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_stats(cfg, args.review, args.last)
     if args.command == "image-build":
         return cmd_image_build(cfg)
+    if args.command == "template":
+        return cmd_template(cfg, args)
     return cmd_check_setup(cfg)
 
 
