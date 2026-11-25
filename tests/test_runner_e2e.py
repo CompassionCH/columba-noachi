@@ -1,0 +1,560 @@
+"""The runner's end of phase A and phase B (story 2.3 D3, D6).
+
+The Agent SDK is faked as in test_runner. Phase B runs real subprocesses:
+a fake `odoo-bin` (a Python script that records its arguments and serves
+/web/login) and a fake `psql` on PATH.
+"""
+
+import asyncio
+import copy
+import json
+import os
+import socket
+import stat
+import sys
+import time
+from datetime import UTC, datetime, timedelta
+from importlib.resources import files
+
+import pytest
+
+from columba import phases, runner
+from columba.controller.launcher import AGENTS_DIR
+from columba.runner import e2e
+from columba.schemas import validate_cases
+from tests.test_runner import (
+    HEAD,
+    JOB,
+    PROXY_ENV,
+    SESSION,
+    FakeSession,
+    findings,
+)
+
+PLAN = json.loads(files("columba.schemas").joinpath("e2e-plan-sample.json").read_text())
+E2E_JOB = {**JOB, "e2e": True, "dataset": "anonymized"}
+
+
+def plan(**changes):
+    return {**copy.deepcopy(PLAN), "head_sha": HEAD, **changes}
+
+
+@pytest.fixture
+def paths(tmp_path):
+    review = tmp_path / "review"
+    for sub in ("out", "session", "base", "head", "handover", "evidence"):
+        (review / sub).mkdir(parents=True)
+    (review / "job.json").write_text(json.dumps(E2E_JOB))
+    return runner.Paths(review=review, agents=AGENTS_DIR)
+
+
+def run(paths, fake, **kw):
+    job = runner.load_job(paths.job)
+    return asyncio.run(
+        runner.run_review(job, paths, client_factory=fake, environ=PROXY_ENV, **kw)
+    )
+
+
+def session(paths, attempts, plans):
+    """Each attempt writes its findings (FakeSession) and its plan."""
+    plans = list(plans)
+
+    def during(options):
+        if plans:
+            data = plans.pop(0)
+            if data is not None:
+                text = data if isinstance(data, str) else json.dumps(data)
+                (paths.out / "e2e-plan.json").write_text(text)
+
+    return FakeSession(paths, attempts, during=during)
+
+
+def progress(paths):
+    path = paths.out / "progress.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line)["step"] for line in path.read_text().splitlines()]
+
+
+def record(paths):
+    return json.loads((paths.out / "run.json").read_text())
+
+
+def hand_over(paths, deadline=None, port=8069):
+    handover = paths.review / "handover"
+    handed = plan(browser=[{**PLAN["browser"][0]}], tours=[])
+    (handover / "plan.json").write_text(json.dumps(handed))
+    (handover / "expected.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "head_sha": HEAD,
+                "upgrade": ["website_crm_request"],
+                "install": [],
+                "tours": {},
+            }
+        )
+    )
+    when = deadline or datetime.now(UTC) + timedelta(hours=1)
+    (handover / "deadline").write_text(when.isoformat(timespec="seconds") + "\n")
+    (handover / "db.json").write_text(
+        json.dumps(
+            {
+                "host": "columba-pg",
+                "port": 5432,
+                "dbname": "cr_0123456789abcdef",
+                "user": "cr_0123456789abcdef",
+                "password": "role-pw",
+            }
+        )
+    )
+    (handover / "odoo.conf").write_text(
+        f"[options]\ndb_name = cr_0123456789abcdef\nhttp_port = {port}\n"
+    )
+    return handed
+
+
+# The job
+
+
+def test_the_job_carries_e2e_and_its_dataset(paths):
+    job = runner.load_job(paths.job)
+    assert (job.e2e, job.dataset) == (True, "anonymized")
+    message = runner.first_message(job)
+    assert '"e2e": true' in message and '"dataset": "anonymized"' in message
+    assert "/review/out/e2e-plan.json" in message
+
+
+@pytest.mark.parametrize(
+    "changes", [{"e2e": "yes"}, {"dataset": "production"}, {"dataset": None}]
+)
+def test_a_bad_e2e_job_is_refused(paths, changes):
+    paths.job.write_text(json.dumps({**E2E_JOB, **changes}))
+    with pytest.raises(runner.JobError):
+        runner.load_job(paths.job)
+
+
+def test_an_e1_job_has_no_e2e(tmp_path):
+    path = tmp_path / "job.json"
+    path.write_text(json.dumps(JOB))
+    job = runner.load_job(path)
+    assert (job.e2e, job.dataset) == (False, None)
+    assert "e2e" not in runner.first_message(job)
+
+
+# D3: the end of phase A
+
+
+def test_a_valid_plan_says_phase_a_done_then_waits(paths):
+    (paths.review / "handover" / "abort").write_text("")
+    fake = session(paths, [findings()], [plan()])
+    assert run(paths, fake) == 0
+    assert progress(paths) == ["phase A done"]
+    assert record(paths)["e2e"] == "abort"
+    assert record(paths)["outcome"] == "ok"
+
+
+def test_an_invalid_plan_is_corrected_in_the_same_session(paths):
+    (paths.review / "handover" / "abort").write_text("")
+    bad = plan(head_sha="c" * 40)
+    bad["browser"][0]["id"] = "SECRET-ID"
+    fake = session(paths, [findings(), None], [bad, plan()])
+    assert run(paths, fake) == 0
+    first, second = fake.calls
+    assert second["options"].resume == SESSION
+    assert "e2e-plan.json" in second["prompt"] and "head_sha" in second["prompt"]
+    assert "SECRET-ID" not in second["prompt"]
+    assert progress(paths) == ["phase A done"]
+
+
+def test_a_plan_still_invalid_asks_for_no_hand_over(paths):
+    fake = session(paths, [findings(), None, None], ["{}", "{}", "{}"])
+    assert run(paths, fake) == 0  # phase A's findings stand
+    assert len(fake.calls) == 3
+    assert progress(paths) == []
+    assert record(paths)["e2e"] == "plan_invalid"
+
+
+def test_duplicate_case_ids_are_invalid(paths):
+    tour = {"id": "T1", "test": "/a:TestX", "why": "x"}
+    dup = plan(tours=[tour, {**tour, "test": "/a:TestY"}])
+    (paths.out / "e2e-plan.json").write_text(json.dumps(dup))
+    assert runner.check_plan(paths.out, HEAD) == [
+        "tours/browser: case ids must be unique"
+    ]
+
+
+def test_no_answer_ends_phase_a(paths):
+    fake = session(paths, [findings()], [plan()])
+    assert run(paths, fake, handover_wait=0.05) == 0
+    assert record(paths)["e2e"] == "no_answer"
+
+
+def test_go_runs_phase_b_on_the_frozen_plan(paths):
+    handed = hand_over(paths, port=8123)
+    (paths.review / "handover" / "go").write_text("")
+    seen = []
+    fake = session(paths, [findings()], [plan()])
+    assert run(paths, fake, phase_b=seen.append) == 0
+    (ctx,) = seen
+    assert ctx.plan == handed != json.loads((paths.out / "e2e-plan.json").read_text())
+    assert ctx.db_name == "cr_0123456789abcdef"
+    assert ctx.http_port == 8123
+    assert ctx.odoo_conf == paths.review / "handover" / "odoo.conf"
+    assert ctx.agent.session_id == SESSION
+    assert ctx.agent.options(SESSION).resume == SESSION
+    assert record(paths)["e2e"] == "go"
+
+
+def test_a_phase_b_error_never_fails_phase_a(paths):
+    hand_over(paths)
+    (paths.review / "handover" / "go").write_text("")
+
+    def broken(ctx):
+        raise RuntimeError("boom")
+
+    fake = session(paths, [findings()], [plan()])
+    assert run(paths, fake, phase_b=broken) == 0
+    assert record(paths)["e2e"] == "phase_b_error"
+    assert record(paths)["outcome"] == "ok"
+
+
+# D6: phase B with a fake Odoo
+
+FAKE_ODOO = r"""
+import http.server, json, os, sys, time
+args = sys.argv[1:]
+with open(os.environ["FAKE_CALLS"], "a") as f:
+    f.write(json.dumps({"args": args, "secret": "GH_TOKEN" in os.environ}) + "\n")
+if "--stop-after-init" in args:
+    mode = os.environ.get("FAKE_UPGRADE", "ok")
+    if mode == "sleep":
+        time.sleep(60)
+    sys.exit(0 if mode == "ok" else 1)
+if os.environ.get("FAKE_SERVER") == "fail":
+    sys.exit(1)
+port = int(os.environ["FAKE_PORT"])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == "/web/login" else 404)
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+"""
+
+FAKE_PSQL = """#!/bin/sh
+echo "$@ PGPASSWORD=${PGPASSWORD:+set}" >> "$FAKE_PSQL_CALLS"
+exit "${FAKE_PSQL_EXIT:-0}"
+"""
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def odoo(paths, tmp_path, monkeypatch):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = tmp_path / "odoo-bin"
+    script.write_text(FAKE_ODOO)
+    psql = bin_dir / "psql"
+    psql.write_text(FAKE_PSQL)
+    psql.chmod(psql.stat().st_mode | stat.S_IXUSR)
+    port = free_port()
+    calls = tmp_path / "calls.jsonl"
+    psql_calls = tmp_path / "psql.txt"
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_CALLS", str(calls))
+    monkeypatch.setenv("FAKE_PSQL_CALLS", str(psql_calls))
+    monkeypatch.setenv("FAKE_PORT", str(port))
+    monkeypatch.setenv("GH_TOKEN", "gh-secret")
+    monkeypatch.setattr(e2e, "STOP_GRACE_SECONDS", 2)
+
+    def make(expected=None, plan_=None, deadline=None):
+        job = runner.load_job(paths.job)
+        return e2e.PhaseB(
+            job=job,
+            paths=paths,
+            plan=plan_ or plan(),
+            expected=expected
+            or {
+                "schema_version": 1,
+                "head_sha": HEAD,
+                "upgrade": ["website_crm_request"],
+                "install": ["new_module"],
+                "tours": {"T1": {"test_a": "expected", "test_b": "skipped_in_base"}},
+            },
+            odoo_conf=paths.review / "handover" / "odoo.conf",
+            db_name="cr_0123456789abcdef",
+            http_port=port,
+            deadline=deadline or datetime.now(UTC) + timedelta(hours=1),
+            db={
+                "host": "columba-pg",
+                "port": 5432,
+                "dbname": "cr_0123456789abcdef",
+                "user": "cr_0123456789abcdef",
+                "password": "role-pw",
+            },
+            python=sys.executable,
+            odoo_bin=str(script),
+        )
+
+    make.calls = lambda: [json.loads(x) for x in calls.read_text().splitlines()]
+    make.psql = lambda: psql_calls.read_text() if psql_calls.exists() else ""
+    make.port = port
+    return make
+
+
+def cases_json(paths):
+    data = json.loads((paths.out / "cases.json").read_text())
+    validate_cases(data)
+    return data
+
+
+def outcomes(data):
+    return {c["id"]: c["outcome"] for c in data["cases"]}
+
+
+def events(paths):
+    raw = (paths.out / "phases.jsonl").read_bytes()
+    found, problems = phases.read_events(raw)
+    assert problems == []
+    return [(e.phase, e.outcome) for e in found]
+
+
+def test_phase_b_upgrades_runs_the_stubs_and_starts_the_server(paths, odoo):
+    ctx = odoo()
+    data = e2e.run(ctx)
+    assert data == cases_json(paths)
+    assert data["setup"] == {
+        "upgrade": "ok",
+        "server": "ok",
+        "modules_upgraded": ["website_crm_request"],
+        "modules_installed": ["new_module"],
+    }
+    assert data["dataset"] == "anonymized" and data["head_sha"] == HEAD
+    assert outcomes(data) == {
+        "T1.test_a": "skipped",
+        "T1.test_b": "skipped",
+        "B1": "skipped",
+    }
+    upgrade, server = odoo.calls()
+    conf = str(paths.review / "handover" / "odoo.conf")
+    assert upgrade["args"] == [
+        "-c",
+        conf,
+        "-d",
+        "cr_0123456789abcdef",
+        "--stop-after-init",
+        "--no-http",
+        "-u",
+        "website_crm_request",
+        "-i",
+        "new_module",
+    ]
+    assert server["args"] == ["-c", conf, "-d", "cr_0123456789abcdef"]
+    assert not upgrade["secret"] and not server["secret"]  # no credential
+    psql = odoo.psql()
+    assert "UPDATE ir_cron SET active = false WHERE active" in psql
+    assert "PGPASSWORD=set" in psql and "role-pw" not in psql
+    assert events(paths) == [("upgrade", "ok"), ("odoo_start", "ok")]
+    # The server was stopped.
+    with pytest.raises(OSError), socket.create_connection(("127.0.0.1", odoo.port), 1):
+        pass
+
+
+def test_a_failed_upgrade_blocks_every_case(paths, odoo, monkeypatch):
+    monkeypatch.setenv("FAKE_UPGRADE", "fail")
+    ctx = odoo(
+        expected={**odoo().expected, "tours": {"T1": {"test_a": "expected"}, "T2": {}}}
+    )
+    data = e2e.run(ctx)
+    assert data["setup"]["upgrade"] == "failed"
+    assert data["setup"]["server"] == "not_run"
+    assert outcomes(data) == {"T1.test_a": "blocked", "T2": "missing", "B1": "blocked"}
+    assert events(paths) == [("upgrade", "failed")]
+    assert odoo.psql() == ""
+
+
+def test_crons_not_turned_off_is_a_failed_upgrade(paths, odoo, monkeypatch):
+    monkeypatch.setenv("FAKE_PSQL_EXIT", "1")
+    data = e2e.run(odoo())
+    assert data["setup"]["upgrade"] == "failed"
+
+
+def test_an_upgrade_timeout(paths, odoo, monkeypatch):
+    monkeypatch.setenv("FAKE_UPGRADE", "sleep")
+    monkeypatch.setattr(e2e, "UPGRADE_TIMEOUT_SECONDS", 1)
+    data = e2e.run(odoo())
+    assert data["setup"]["upgrade"] == "timeout"
+    assert set(outcomes(data).values()) == {"blocked"}
+    assert events(paths) == [("upgrade", "timeout")]
+
+
+def test_no_module_skips_the_upgrade(paths, odoo):
+    ctx = odoo(
+        expected={
+            "schema_version": 1,
+            "head_sha": HEAD,
+            "upgrade": [],
+            "install": [],
+            "tours": {},
+        }
+    )
+    data = e2e.run(ctx)
+    assert data["setup"]["upgrade"] == "ok"
+    assert [c["args"][-1] for c in odoo.calls()] == [
+        "cr_0123456789abcdef"
+    ]  # server only
+    assert events(paths)[0] == ("upgrade", "skipped")
+
+
+def test_a_server_that_does_not_start_blocks_the_browser_cases(
+    paths, odoo, monkeypatch
+):
+    monkeypatch.setenv("FAKE_SERVER", "fail")
+    data = e2e.run(odoo())
+    assert data["setup"]["server"] == "failed"
+    assert outcomes(data)["B1"] == "blocked"
+    assert outcomes(data)["T1.test_a"] == "skipped"  # the tours ran before
+    assert events(paths)[-1] == ("odoo_start", "failed")
+
+
+def test_cases_json_comes_before_the_deadline_with_the_rest_blocked(paths, odoo):
+    deadline = datetime.now(UTC) + timedelta(seconds=e2e.CASES_MARGIN_SECONDS + 2)
+    ctx = odoo(deadline=deadline)
+
+    def slow_tours(ctx):
+        with ctx.phase("tours"):
+            time.sleep(30)
+        return []
+
+    started = time.monotonic()
+    data = e2e.run(ctx, tours_run=slow_tours, browser_run=lambda c: [])
+    assert time.monotonic() - started < 10
+    assert (paths.out / "cases.json").exists()
+    assert set(outcomes(data).values()) == {"blocked"}
+    assert data["setup"]["upgrade"] == "ok"
+    assert ("tours", "timeout") in events(paths)
+
+
+def test_a_step_reports_only_planned_valid_cases(paths, odoo):
+    ctx = odoo()
+    results = e2e.Results(ctx)
+    results.update(
+        [
+            {
+                "id": "T1.test_a",
+                "plan_id": "T1",
+                "layer": "tour",
+                "outcome": "pass",
+                "duration_s": 4.5,
+            },
+            {"id": "T1.test_b", "plan_id": "T1", "layer": "tour", "outcome": "SECRET"},
+            {"id": "T9.test_x", "plan_id": "T9", "layer": "tour", "outcome": "pass"},
+            {"id": "B1", "plan_id": "B1", "layer": "tour", "outcome": "pass"},
+            "junk",
+        ],
+        "tour",
+    )
+    results.update("not a list", "browser")
+    assert outcomes(results.document()) == {
+        "T1.test_a": "pass",
+        "T1.test_b": "blocked",
+        "B1": "blocked",
+    }
+    assert results.document()["cases"][0]["duration_s"] == 4.5
+
+
+def test_events_never_follow_a_planted_link(paths, odoo, tmp_path):
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("")
+    (paths.out / "phases.jsonl").symlink_to(outside)
+    ctx = odoo()
+    with ctx.phase("upgrade"):
+        pass
+    assert outside.read_text() == ""
+
+
+def test_the_stubs_report_every_planned_case(paths, odoo):
+    from columba.runner import browser, tours
+
+    ctx = odoo(
+        expected={**odoo().expected, "tours": {"T1": {"test_a": "expected"}, "T2": {}}}
+    )
+    assert [(c["id"], c["outcome"]) for c in tours.run(ctx)] == [
+        ("T1.test_a", "skipped"),
+        ("T2", "missing"),
+    ]
+    assert [(c["id"], c["outcome"]) for c in browser.run(ctx)] == [("B1", "skipped")]
+
+
+def test_load_reads_the_hand_over(paths):
+    hand_over(paths, port=8077)
+    ctx = e2e.load(runner.load_job(paths.job), paths)
+    assert ctx.http_port == 8077 and ctx.db["password"] == "role-pw"
+    assert ctx.deadline.tzinfo is not None
+    assert "role-pw" not in repr(ctx)
+
+
+def test_odoo_gets_no_review_credential(monkeypatch):
+    for name in ("ANTHROPIC_AUTH_TOKEN", "GH_TOKEN", "CONTEXT7_API_KEY"):
+        monkeypatch.setenv(name, "x")
+    env = e2e.odoo_env()
+    assert not {"ANTHROPIC_AUTH_TOKEN", "GH_TOKEN", "CONTEXT7_API_KEY"} & set(env)
+
+
+def test_a_recorded_case_survives_the_cutoff_written_first(paths, odoo):
+    deadline = datetime.now(UTC) + timedelta(seconds=e2e.CASES_MARGIN_SECONDS + 2)
+    ctx = odoo(deadline=deadline)
+    seen = {}
+    cut = ctx.cut
+
+    def checked_cut():
+        seen["written"] = (paths.out / "cases.json").exists()
+        cut()
+
+    ctx.cut = checked_cut
+
+    def tours(ctx):
+        ctx.record(
+            {"id": "T1.test_a", "plan_id": "T1", "layer": "tour", "outcome": "pass"}
+        )
+        time.sleep(30)
+        return []
+
+    data = e2e.run(ctx, tours_run=tours, browser_run=lambda c: [])
+    assert seen == {"written": True}  # the snapshot before stopping anything
+    assert outcomes(data) == {
+        "T1.test_a": "pass",
+        "T1.test_b": "blocked",
+        "B1": "blocked",
+    }
+    assert data == cases_json(paths)
+
+
+def test_an_upgrade_that_cannot_start_is_failed(paths, odoo):
+    ctx = odoo()
+    ctx.python = "/nonexistent/python"
+    data = e2e.run(ctx)
+    assert data["setup"]["upgrade"] == "failed"
+    assert events(paths) == [("upgrade", "failed")]
+
+
+def test_a_server_that_cannot_start_is_failed(paths, odoo):
+    no_module = {
+        "schema_version": 1,
+        "head_sha": HEAD,
+        "upgrade": [],
+        "install": [],
+        "tours": {},
+    }
+    ctx = odoo(expected=no_module)
+    ctx.python = "/nonexistent/python"
+    data = e2e.run(ctx)
+    assert (data["setup"]["upgrade"], data["setup"]["server"]) == ("ok", "failed")
+    assert events(paths)[-1] == ("odoo_start", "failed")

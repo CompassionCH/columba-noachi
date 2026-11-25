@@ -1,0 +1,564 @@
+"""Phase B in the review container (story 2.3 D6, ADR 0006).
+
+Code, not the agent, runs the deterministic steps on the review's clone,
+once the controller has written `/review/handover/go`:
+
+1. `upgrade`: the PR's modules upgraded (new ones installed) from
+   `/review/pr`, then every cron set inactive again (FR27);
+2. `tours.run(ctx)` (story 2.4);
+3. `odoo_start`: the server, until `/web/login` answers;
+4. `browser.run(ctx)` (story 2.5), the agent's own checks;
+5. the server stopped, `out/cases.json` written.
+
+`out/phases.jsonl` gets one event as each step ends. Whatever happens,
+`cases.json` is written at least `CASES_MARGIN_SECONDS` before the deadline
+in `handover/deadline`, with every planned case not run yet `blocked`.
+
+Everything here reads the hand-over's files, written by the controller and
+mounted read-only: the frozen plan, never `out/e2e-plan.json`.
+"""
+
+from __future__ import annotations
+
+import configparser
+import contextlib
+import json
+import os
+import signal
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from columba import phases
+from columba.schemas import SchemaError, validate_cases
+
+ODOO_PYTHON = "/opt/odoo/bin/python"
+ODOO_BIN = "/stack/odoo/odoo-bin"
+ODOO_CONF = "odoo.conf"
+HANDOVER_WAIT_SECONDS = 600  # D3: the runner waits this long for go or abort
+UPGRADE_TIMEOUT_SECONDS = 25 * 60
+SERVER_TIMEOUT_SECONDS = 5 * 60
+CASES_MARGIN_SECONDS = 3 * 60
+STOP_GRACE_SECONDS = 30
+CRON_TIMEOUT_SECONDS = 120
+# Odoo runs the PR's code: it gets none of the review's credentials.
+SECRET_ENV = (
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "GH_TOKEN",
+    "CONTEXT7_API_KEY",
+)
+CASE_KEYS = ("id", "plan_id", "layer", "outcome", "failed_step", "issue", "duration_s")
+
+
+@dataclass
+class AgentSession:
+    """The phase A session, for 2.5 to continue: `options(resume)` builds the
+    runner's options, resuming `session_id` when the client was closed;
+    `record` is the run record (its usage and cost go into run.json)."""
+
+    session_id: str | None
+    client_factory: Any
+    options: Callable[[str | None], Any]
+    record: Any
+
+
+@dataclass
+class Step:
+    outcome: str = "ok"
+
+
+@dataclass
+class PhaseB:
+    """What phase B's steps get (README, "2.3 -> 2.4, 2.5")."""
+
+    job: Any  # columba.runner.Job
+    paths: Any  # columba.runner.Paths
+    plan: dict[str, Any]  # the frozen plan, from the hand-over
+    expected: dict[str, Any]  # the trusted inventory (inventory.py)
+    odoo_conf: Path
+    db_name: str  # the clone
+    http_port: int
+    deadline: datetime  # absolute; cases.json is written before it
+    db: dict[str, Any] = field(repr=False, default_factory=dict)  # db.json
+    agent: AgentSession | None = field(repr=False, default=None)
+    python: str = ODOO_PYTHON
+    odoo_bin: str = ODOO_BIN
+    clock: Callable[[], datetime] = field(repr=False, default=lambda: datetime.now(UTC))
+    _lock: threading.Lock = field(repr=False, default_factory=threading.Lock)
+    _processes: list[subprocess.Popen] = field(repr=False, default_factory=list)
+    _open: dict[int, tuple[str, str, str | None]] = field(
+        repr=False, default_factory=dict
+    )
+    _events: int = 0
+    _cut: bool = False
+    _results: Results | None = field(repr=False, default=None)
+
+    def record(self, case: dict[str, Any]) -> None:
+        """A layer reports one case the moment it is finished, so a cutoff at
+        the deadline keeps it (README, "2.3 -> 2.4, 2.5")."""
+        if self._results is not None and isinstance(case, dict):
+            self._results.update([case], str(case.get("layer")))
+
+    @property
+    def evidence(self) -> Path:
+        return self.paths.review / "evidence"
+
+    @property
+    def handover(self) -> Path:
+        return self.paths.review / "handover"
+
+    def remaining(self) -> float:
+        """Seconds left before cases.json must be written."""
+        left = (self.deadline - self.clock()).total_seconds()
+        return left - CASES_MARGIN_SECONDS
+
+    def odoo_args(self, *extra: str) -> list[str]:
+        """Every odoo-bin call: the hand-over's config and the clone."""
+        return [
+            self.python,
+            self.odoo_bin,
+            "-c",
+            str(self.odoo_conf),
+            "-d",
+            self.db_name,
+            *extra,
+        ]
+
+    @contextlib.contextmanager
+    def phase(self, name: str, case_id: str | None = None) -> Iterator[Step]:
+        """Time a step: one event in out/phases.jsonl when it ends, with the
+        outcome the block sets (`ok` by default, `failed` if it raises)."""
+        step = Step()
+        key = id(step)
+        started = phases.now()
+        with self._lock:
+            self._open[key] = (name, started, case_id)
+        try:
+            yield step
+        except BaseException:
+            step.outcome = "failed"
+            raise
+        finally:
+            with self._lock:
+                still_open = self._open.pop(key, None) is not None
+            if still_open:
+                self._event(name, started, step.outcome, case_id)
+
+    def _event(
+        self, name: str, started: str, outcome: str, case_id: str | None
+    ) -> None:
+        event = phases.Event(name, started, phases.now(), outcome, case_id)
+        with self._lock:
+            if self._events >= phases.MAX_EVENTS:
+                return
+            if _append(self.paths.out / phases.EVENTS_FILE, phases.event_line(event)):
+                self._events += 1
+
+    def spawn(self, args: list[str], log: Path, env: dict[str, str] | None = None):
+        """A child in its own process group, output to a log in evidence/."""
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+        fd = os.open(log, flags, 0o644)
+        try:
+            with self._lock:
+                if self._cut:
+                    raise RuntimeError("phase B is over")
+                proc = subprocess.Popen(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    stdout=fd,
+                    stderr=subprocess.STDOUT,
+                    env=env if env is not None else odoo_env(),
+                    start_new_session=True,
+                )
+                self._processes.append(proc)
+        finally:
+            os.close(fd)
+        return proc
+
+    def run(
+        self,
+        args: list[str],
+        log: Path,
+        timeout: float,
+        env: dict[str, str] | None = None,
+    ) -> int | None:
+        """Run to the end; None when it hit `timeout` (it is then stopped)."""
+        if timeout <= 0:
+            return None
+        proc = self.spawn(args, log, env)
+        try:
+            return proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.stop(proc)
+            return None
+
+    def stop(self, proc: subprocess.Popen) -> None:
+        """SIGTERM to its group, then SIGKILL after a grace period."""
+        _signal_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            _signal_group(proc, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=STOP_GRACE_SECONDS)
+
+    def cut(self) -> None:
+        """The deadline: kill every child, close the open steps as timeout."""
+        with self._lock:
+            self._cut = True
+            processes = list(self._processes)
+            still_open = list(self._open.values())
+            self._open.clear()
+        for proc in processes:
+            _signal_group(proc, signal.SIGKILL)
+        for name, started, case_id in still_open:
+            self._event(name, started, "timeout", case_id)
+
+
+def odoo_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
+
+
+def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, sig)
+
+
+def _append(path: Path, line: str) -> bool:
+    """Append to a file of out/ (agent-writable): never through a link, never
+    waiting on a FIFO."""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags, 0o644)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        os.write(fd, line.encode())
+    finally:
+        os.close(fd)
+    return True
+
+
+# --- the hand-over, seen from the container ----------------------------------
+
+
+async def wait_for_handover(
+    handover: Path,
+    *,
+    timeout: float = HANDOVER_WAIT_SECONDS,
+    poll: float = 1.0,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> str:
+    """go, abort (abort wins) or no_answer after `timeout` seconds."""
+    import asyncio
+
+    end = monotonic() + timeout
+    while True:
+        if (handover / "abort").exists():
+            return "abort"
+        if (handover / "go").exists():
+            return "go"
+        if monotonic() >= end:
+            return "no_answer"
+        await asyncio.sleep(poll)
+
+
+def load(job: Any, paths: Any, agent: AgentSession | None = None) -> PhaseB:
+    """PhaseB from the hand-over's files (controller-written, read-only)."""
+    handover = paths.review / "handover"
+    plan = json.loads((handover / "plan.json").read_text(encoding="utf-8"))
+    expected = json.loads((handover / "expected.json").read_text(encoding="utf-8"))
+    db = json.loads((handover / "db.json").read_text(encoding="utf-8"))
+    deadline = datetime.fromisoformat((handover / "deadline").read_text().strip())
+    if deadline.tzinfo is None:
+        raise ValueError("deadline: no time zone")
+    conf = configparser.RawConfigParser()
+    conf.read(handover / ODOO_CONF, encoding="utf-8")
+    return PhaseB(
+        job=job,
+        paths=paths,
+        plan=plan,
+        expected=expected,
+        odoo_conf=handover / ODOO_CONF,
+        db_name=str(db["dbname"]),
+        http_port=conf.getint("options", "http_port"),
+        deadline=deadline,
+        db=db,
+        agent=agent,
+    )
+
+
+# --- the results ---------------------------------------------------------------
+
+
+def expected_cases(expected: dict[str, Any]) -> list[tuple[str, str, str | None]]:
+    """(case ID, plan ID, status) of every expected tour case: `T<n>.<method>`
+    with `expected` or `skipped_in_base`, or `T<n>` alone with None when the
+    class was not found."""
+    found: list[tuple[str, str, str | None]] = []
+    for plan_id, methods in (expected.get("tours") or {}).items():
+        if not methods:
+            found.append((plan_id, plan_id, None))
+        for method, status in methods.items():
+            found.append((f"{plan_id}.{method}", plan_id, status))
+    return found
+
+
+def _case(case_id: str, plan_id: str, layer: str, outcome: str) -> dict[str, Any]:
+    return {
+        "id": case_id,
+        "plan_id": plan_id,
+        "layer": layer,
+        "outcome": outcome,
+        "failed_step": None,
+        "issue": None,
+        "duration_s": None,
+    }
+
+
+class Results:
+    """out/cases.json. Every planned case starts `blocked` (a class not found
+    `missing`), and a step's results replace them: a case cut by the
+    deadline stays blocked. Written once."""
+
+    def __init__(self, ctx: PhaseB):
+        self.ctx = ctx
+        self.setup: dict[str, Any] = {
+            "upgrade": "not_run",
+            "server": "not_run",
+            "modules_upgraded": list(ctx.expected.get("upgrade") or ()),
+            "modules_installed": list(ctx.expected.get("install") or ()),
+        }
+        self.cases: dict[str, dict[str, Any]] = {}
+        for case_id, plan_id, status in expected_cases(ctx.expected):
+            outcome = "missing" if status is None else "blocked"
+            self.cases[case_id] = _case(case_id, plan_id, "tour", outcome)
+        for case in ctx.plan.get("browser") or ():
+            self.cases[case["id"]] = _case(case["id"], case["id"], "browser", "blocked")
+        self._lock = threading.Lock()
+        self._written = False
+
+    def update(self, returned: Any, layer: str) -> None:
+        """A step's cases; any not planned for that layer, or not valid, is
+        left out."""
+        if not isinstance(returned, list):
+            return
+        with self._lock:
+            if self._written:
+                return
+            for case in returned:
+                if not isinstance(case, dict):
+                    continue
+                known = self.cases.get(case.get("id"))  # type: ignore[arg-type]
+                if known is None or known["layer"] != layer:
+                    continue
+                merged = {**known, **{k: case[k] for k in CASE_KEYS if k in case}}
+                if merged["plan_id"] == known["plan_id"] and self._valid([merged]):
+                    self.cases[known["id"]] = merged
+
+    def document(self) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "head_sha": self.ctx.job.head_sha,
+            "dataset": self.ctx.job.dataset,
+            "setup": dict(self.setup),
+            "cases": list(self.cases.values()),
+        }
+
+    def _valid(self, cases: list[dict[str, Any]]) -> bool:
+        try:
+            validate_cases({**self.document(), "cases": cases})
+        except (SchemaError, RecursionError):
+            return False
+        return True
+
+    def write(self) -> dict[str, Any] | None:
+        """Atomic, once: the first call wins (the deadline or the end)."""
+        with self._lock:
+            if self._written:
+                return None
+            self._written = True
+            data = self.document()
+        out = self.ctx.paths.out
+        fd, tmp = tempfile.mkstemp(prefix=".cases.", suffix=".tmp", dir=out)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                os.fchmod(f.fileno(), 0o644)
+                f.write(json.dumps(data, indent=2) + "\n")
+            os.replace(tmp, out / "cases.json")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+        return data
+
+
+# --- the steps -------------------------------------------------------------------
+
+
+def run(
+    ctx: PhaseB,
+    *,
+    tours_run: Callable[[PhaseB], list[dict]] | None = None,
+    browser_run: Callable[[PhaseB], list[dict]] | None = None,
+) -> dict[str, Any] | None:
+    """Phase B; returns what was written to out/cases.json. The steps run on
+    a worker thread: at the deadline minus the margin, the children are
+    killed and cases.json is written with what is known."""
+    if tours_run is None or browser_run is None:
+        from columba.runner import browser, tours
+
+        tours_run = tours_run or tours.run
+        browser_run = browser_run or browser.run
+    results = Results(ctx)
+    ctx._results = results
+
+    def body() -> None:
+        with contextlib.suppress(Exception):  # the cases written say what ran
+            _steps(ctx, results, tours_run, browser_run)
+
+    worker = threading.Thread(target=body, name="phase-b", daemon=True)
+    worker.start()
+    worker.join(max(0.0, ctx.remaining()))
+    if not worker.is_alive():
+        return results.write()
+    # The cutoff: the snapshot first, then stop the children and the steps.
+    written = results.write()
+    ctx.cut()
+    worker.join(5)
+    return written
+
+
+def _steps(
+    ctx: PhaseB,
+    results: Results,
+    tours_run: Callable[[PhaseB], list[dict]],
+    browser_run: Callable[[PhaseB], list[dict]],
+) -> None:
+    upgrade(ctx, results)
+    if results.setup["upgrade"] != "ok":
+        return  # every planned case stays blocked
+    with contextlib.suppress(Exception):
+        results.update(tours_run(ctx), "tour")
+    server = start_server(ctx, results)
+    try:
+        if server is not None:
+            with contextlib.suppress(Exception):
+                results.update(browser_run(ctx), "browser")
+    finally:
+        if server is not None:
+            ctx.stop(server)
+
+
+def upgrade(ctx: PhaseB, results: Results) -> None:
+    """D6.1: -u the changed modules, -i the new ones, then the crons off."""
+    upgraded = results.setup["modules_upgraded"]
+    installed = results.setup["modules_installed"]
+    with ctx.phase("upgrade") as step:
+        if not upgraded and not installed:
+            results.setup["upgrade"] = "ok"
+            step.outcome = "skipped"
+            return
+        args = ctx.odoo_args("--stop-after-init", "--no-http")
+        if upgraded:
+            args += ["-u", ",".join(upgraded)]
+        if installed:
+            args += ["-i", ",".join(installed)]
+        timeout = min(UPGRADE_TIMEOUT_SECONDS, ctx.remaining())
+        try:
+            code = ctx.run(args, ctx.evidence / "upgrade.log", timeout)
+        except Exception:  # noqa: BLE001 - it could not even start
+            results.setup["upgrade"] = step.outcome = "failed"
+            return
+        if code is None:
+            results.setup["upgrade"] = step.outcome = "timeout"
+            return
+        if code != 0 or not crons_off(ctx):
+            results.setup["upgrade"] = step.outcome = "failed"
+            return
+        results.setup["upgrade"] = "ok"
+
+
+CRONS_OFF = "UPDATE ir_cron SET active = false WHERE active"
+
+
+def crons_off(ctx: PhaseB) -> bool:
+    """FR27: an upgrade can turn crons on again; the review's role turns
+    them off. The password goes in the environment, never in argv."""
+    db = ctx.db
+    args = [
+        "psql",
+        "-X",
+        "-q",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-h",
+        str(db["host"]),
+        "-p",
+        str(db["port"]),
+        "-U",
+        str(db["user"]),
+        "-d",
+        ctx.db_name,
+        "-c",
+        CRONS_OFF,
+    ]
+    env = {**odoo_env(), "PGPASSWORD": str(db["password"]), "PGCONNECT_TIMEOUT": "10"}
+    timeout = min(CRON_TIMEOUT_SECONDS, ctx.remaining())
+    with contextlib.suppress(OSError, RuntimeError):
+        return ctx.run(args, ctx.evidence / "crons.log", timeout, env) == 0
+    return False
+
+
+def start_server(ctx: PhaseB, results: Results) -> subprocess.Popen | None:
+    """D6.3: the server in the background, until /web/login answers 200."""
+    with ctx.phase("odoo_start") as step:
+        try:
+            proc = ctx.spawn(ctx.odoo_args(), ctx.evidence / "odoo.log")
+        except Exception:  # noqa: BLE001 - it could not even start
+            results.setup["server"] = step.outcome = "failed"
+            return None
+        timeout = min(SERVER_TIMEOUT_SECONDS, ctx.remaining())
+        if wait_login(ctx, proc, timeout):
+            results.setup["server"] = "ok"
+            return proc
+        results.setup["server"] = step.outcome = "failed"
+        ctx.stop(proc)
+        return None
+
+
+def wait_login(
+    ctx: PhaseB,
+    proc: subprocess.Popen,
+    timeout: float,
+    *,
+    poll: float = 1.0,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> bool:
+    url = f"http://127.0.0.1:{ctx.http_port}/web/login"
+    end = monotonic() + timeout
+    while monotonic() < end:
+        if proc.poll() is not None:
+            return False
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:  # noqa: S310
+                if response.status == 200:
+                    return True
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        time.sleep(poll)
+    return False

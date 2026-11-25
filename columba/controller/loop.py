@@ -31,7 +31,7 @@ import httpx
 from columba import phases
 from columba.config import REVIEW_EFFORTS, Config
 from columba.controller import e2e as e2e_results
-from columba.controller import image, launcher, money
+from columba.controller import handover, image, launcher, money
 from columba.controller.eligibility import PullHead, recheck
 from columba.controller.github import GitHubApp, GitHubError, Role
 from columba.controller.guard import scan
@@ -152,6 +152,7 @@ class Controller:
         sleep: Callable[[float], None] = time.sleep,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         publication_window: float = PUBLICATION_WINDOW_SECONDS,
+        postgres_factory: Callable[[Config], Any] | None = None,
     ):
         self.cfg = cfg
         self.app = app
@@ -172,6 +173,11 @@ class Controller:
         self.sleep = sleep
         self.now = now
         self.publication_window = publication_window
+        if postgres_factory is None:
+            from columba.controller.pg import Postgres
+
+            postgres_factory = Postgres
+        self.postgres_factory = postgres_factory
         self.stopping = threading.Event()
         self.scheduler = Scheduler(
             cfg.db_path,
@@ -249,9 +255,26 @@ class Controller:
         except BaseException:
             self.close()
             raise
+        self._step("orphan clones", self.drop_orphan_clones)
         self._step("reconciliation", self.reconcile)
         self._step("status display", self.display, NO_POLL)
         return True
+
+    def drop_orphan_clones(self) -> list[str]:
+        """FR31, on start (story 2.3 D8), whenever Columba's PostgreSQL
+        answers, E2E enabled or not: no review is resumed into phase B, so
+        the clone of every review not running is dropped."""
+        postgres = self.postgres_factory(self.cfg)
+        if not postgres.reachable():
+            return []
+        running = {
+            rid
+            for (rid,) in self.state.db.execute(
+                "SELECT review_id FROM jobs WHERE state = ? AND review_id IS NOT NULL",
+                (JobState.RUNNING,),
+            )
+        }
+        return handover.drop_orphans(postgres, running)
 
     def close(self) -> None:
         """Wait for the workers, release the lease, stop the proxy."""
@@ -678,6 +701,7 @@ class _Worker:
                 triage=claim.triage,
                 budget_usd=Decimal(str(claim.budget_usd)),
                 should_stop=self.stop,
+                state=self.state,
             )
         finally:
             try:
@@ -759,7 +783,7 @@ class _Worker:
             return Ending(JobState.FAILED, result.error, result)
         if self.scheduler_stop() is not None:
             return Ending(JobState.FAILED, result.error, result)  # the stop applies
-        if _latched(self.cfg, self.review_id):
+        if self._pauses(result):
             return self.paused(head, result)
         match result.outcome:
             case "ok":
@@ -768,6 +792,14 @@ class _Worker:
                 return Ending(JobState.FAILED, INVALID_FINDINGS, result)
             case _:
                 return Ending(JobState.FAILED, result.error or result.outcome, result)
+
+    def _pauses(self, result: launcher.RunResult) -> bool:
+        """The latch pauses the review, except after the hand-over: it then
+        ends phase B only, and phase A's frozen results publish with
+        phase_b_interrupted (story 2.3 D8)."""
+        if result.handed_over and result.outcome == "ok":
+            return False
+        return _latched(self.cfg, self.review_id)
 
     def paused(self, head: PullHead, result: launcher.RunResult) -> Ending:
         pause = money.pause_reason(self.claim, self.cfg)
@@ -941,7 +973,7 @@ class _Worker:
                     )
             if self.scheduler_stop() is not None:
                 return Ending(JobState.FAILED, "stopped before publication", result)
-            if _latched(self.cfg, self.review_id):
+            if self._pauses(result):
                 return self.paused(head, result)
             outcome = publisher.publish_review(
                 head,
