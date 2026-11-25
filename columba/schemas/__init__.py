@@ -38,3 +38,11 @@ def validate(name: str, data: Any) -> None:
 
 def validate_findings(data: Any) -> None:
     validate("findings", data)
+
+
+def validate_e2e_plan(data: Any) -> None:
+    validate("e2e-plan", data)
+
+
+def validate_cases(data: Any) -> None:
+    validate("cases", data)

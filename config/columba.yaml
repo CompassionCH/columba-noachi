@@ -84,6 +84,26 @@ review:
      translation-platform-web]
   plugin_dirs: []
 
+# End-to-end tests (epic E2, ADR 0009, docs/stories/README.md "E2"). Off: a
+# review is the code review only. On: after the code review is frozen, the
+# review container gets its own clone of the template on Columba's
+# PostgreSQL (deploy/compose.yaml), upgrades the PR's modules, runs the
+# planned tours and browser checks.
+e2e:
+  enabled: false
+  dataset: anonymized # what the template holds: anonymized or fixture (FR7)
+  template: columba_template
+  template_max_age_days: 28 # FR30
+  postgres_container: columba-pg
+  postgres_host: columba-pg
+  postgres_port: 5432
+  network: columba-e2e
+  stack_dir: var/stack
+  stack_branch: "18.0"
+  memory: 12g
+  timeout_minutes: 45 # phase B, on top of review.timeout_minutes
+  http_port: 8069
+
 # USD per million tokens (platform.claude.com pricing, checked 2026-11-19).
 # A model missing here is priced as the most expensive one (FR45).
 prices:

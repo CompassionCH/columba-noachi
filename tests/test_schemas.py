@@ -32,3 +32,55 @@ def test_invalid_findings_are_refused(change, where):
     change(data)
     with pytest.raises(SchemaError, match=where):
         validate_findings(data)
+
+
+def _load(name):
+    return json.loads(files("columba.schemas").joinpath(name).read_text())
+
+
+def test_sample_e2e_plan_and_cases_are_valid():
+    from columba.schemas import validate_cases, validate_e2e_plan
+
+    validate_e2e_plan(_load("e2e-plan-sample.json"))
+    validate_cases(_load("cases-sample.json"))
+
+
+@pytest.mark.parametrize(
+    "change, where",
+    [
+        (lambda d: d["tours"][0].update(test="tours"), "tours/0/test"),
+        (lambda d: d["tours"][0].update(id="X1"), "tours/0/id"),
+        (lambda d: d["browser"][0].update(steps=[]), "browser/0/steps"),
+        (
+            lambda d: d["browser"][0].update(start_path="contactus"),
+            "browser/0/start_path",
+        ),
+        (lambda d: d.pop("not_tested"), "(top)"),
+    ],
+)
+def test_invalid_e2e_plans_are_refused(change, where):
+    from columba.schemas import validate_e2e_plan
+
+    data = _load("e2e-plan-sample.json")
+    change(data)
+    with pytest.raises(SchemaError, match=where):
+        validate_e2e_plan(data)
+
+
+@pytest.mark.parametrize(
+    "change, where",
+    [
+        (lambda d: d["cases"][1].update(issue="Jane was shown"), "cases/1/issue"),
+        (lambda d: d["cases"][1].update(note="free text"), "cases/1"),
+        (lambda d: d["cases"][0].update(id="T1.contact"), "cases/0/id"),
+        (lambda d: d.update(dataset="production"), "dataset"),
+        (lambda d: d["setup"].update(upgrade="fine"), "setup/upgrade"),
+    ],
+)
+def test_invalid_cases_are_refused(change, where):
+    from columba.schemas import validate_cases
+
+    data = _load("cases-sample.json")
+    change(data)
+    with pytest.raises(SchemaError, match=where):
+        validate_cases(data)

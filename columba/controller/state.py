@@ -145,6 +145,41 @@ MIGRATIONS = [
     ALTER TABLE jobs ADD COLUMN stop_reason TEXT;
     ALTER TABLE jobs ADD COLUMN superseded_by TEXT;
     """,
+    # 8: how long each phase of a review took (PRD Decisions Log
+    # 2026-11-25), per case for tours and browser checks. Written by the
+    # controller for its own steps and imported from the container's
+    # out/phases.jsonl (columba.controller.phases). Cost per phase is
+    # computed from `calls` in the phase's time window.
+    """
+    CREATE TABLE phases (
+        id          INTEGER PRIMARY KEY,
+        review_id   TEXT    NOT NULL,
+        phase       TEXT    NOT NULL,
+        case_id     TEXT,
+        started_at  TEXT    NOT NULL,
+        finished_at TEXT,
+        outcome     TEXT
+    );
+    CREATE INDEX phases_review ON phases (review_id, started_at);
+    """,
+    # 9: E2E templates on Columba's PostgreSQL (story 2.1). One row per
+    # promotion; the newest approved row of a name is the one in use. The
+    # check report holds counts only, never values.
+    """
+    CREATE TABLE templates (
+        id            INTEGER PRIMARY KEY,
+        name          TEXT    NOT NULL,
+        dataset       TEXT    NOT NULL CHECK (dataset IN ('anonymized', 'fixture')),
+        source        TEXT    NOT NULL,
+        source_sha256 TEXT,
+        state         TEXT    NOT NULL
+                      CHECK (state IN ('approved', 'refused', 'retired')),
+        check_json    TEXT    NOT NULL,
+        created_at    TEXT    NOT NULL,
+        approved_at   TEXT
+    );
+    CREATE INDEX templates_name ON templates (name, approved_at);
+    """,
 ]
 
 
