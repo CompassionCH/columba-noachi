@@ -21,7 +21,6 @@ happened (README, "2.3 -> 2.6").
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -67,14 +66,23 @@ class E2EStart:
     dataset: str | None = None
     blocked: str | None = None  # template_missing | template_too_old
     template_age_days: float | None = None
+    # The approved template's identity (its database OID): the clone must
+    # come from that database, checked again right after it is made.
+    template_oid: int | None = None
 
 
 DISABLED = E2EStart()
 
 
-def decide(cfg: Config, state: Any, template_status: Callable[..., Any]) -> E2EStart:
+def decide(
+    cfg: Config,
+    state: Any,
+    template_status: Callable[..., Any],
+    approved_oid: Callable[..., int | None],
+) -> E2EStart:
     """E2E runs when it is enabled and the template is usable (2.1's
-    `template_status`, the only source of the dataset label)."""
+    `template_status`, the only source of the dataset label). `approved_oid`
+    gives the identity `template_status` checked the live template against."""
     if not cfg.e2e.enabled:
         return DISABLED
     status = template_status(state, cfg)
@@ -82,9 +90,10 @@ def decide(cfg: Config, state: Any, template_status: Callable[..., Any]) -> E2ES
     if not status.usable:
         reason = status.reason if status.reason in BLOCKED else "template_missing"
         return E2EStart(True, False, status.dataset, reason, age)
-    if status.dataset not in DATASETS:
+    oid = approved_oid(state, cfg)
+    if status.dataset not in DATASETS or not isinstance(oid, int):
         return E2EStart(True, False, None, "template_missing", age)
-    return E2EStart(True, True, status.dataset, None, age)
+    return E2EStart(True, True, status.dataset, None, age, oid)
 
 
 def total_minutes(cfg: Config, start: E2EStart) -> int:
@@ -113,11 +122,6 @@ def e2e_json(
         "not_applicable": None if reason else not_applicable,
         "template_age_days": round(age, 1) if isinstance(age, int | float) else None,
     }
-
-
-def clone_name(review_id: str) -> str:
-    """The clone's (and its role's) name, as 2.1's `pg.py` makes it."""
-    return "cr_" + hashlib.sha256(review_id.encode()).hexdigest()[:16]
 
 
 def odoo_conf(cfg: Config, db: Any, addons_path: str, admin_password: str) -> str:
@@ -172,17 +176,38 @@ class PhaseAFrozen:
 def timed(
     db: sqlite3.Connection | None, review_id: str, phase: str
 ) -> Iterator[int | None]:
-    """`phases.timed`, or nothing when there is no state to record in."""
-    if db is None:
-        yield None
-        return
-    with phases.timed(db, review_id, phase) as row:
+    """`phases.timed`, best effort: a timing row that cannot be written is
+    logged and never stops the step it times (nor its cleanup)."""
+    row = start(db, review_id, phase)
+    try:
         yield row
+    except BaseException:
+        finish(db, row, "failed")
+        raise
+    finish(db, row, "ok")
+
+
+def start(db: sqlite3.Connection | None, review_id: str, phase: str) -> int | None:
+    if db is None:
+        return None
+    try:
+        return phases.record(db, review_id, phases.Event(phase, phases.now()))
+    except Exception as error:  # noqa: BLE001 - timing never blocks a step
+        log.warning("review %s: %s not timed (%s)", review_id, phase, _kind(error))
+        return None
 
 
 def finish(db: sqlite3.Connection | None, row: int | None, outcome: str) -> None:
-    if db is not None and row is not None:
+    if db is None or row is None:
+        return
+    try:
         phases.finish(db, row, outcome)
+    except Exception as error:  # noqa: BLE001 - timing never blocks a step
+        log.warning("phase row %d not finished (%s)", row, _kind(error))
+
+
+def _kind(error: BaseException) -> str:
+    return type(error).__name__
 
 
 @dataclass
@@ -269,6 +294,12 @@ class Handover:
         with timed(self.db, self.review_id, "clone"):
             self.clone_attempted = True
             review_db = self.pg.create_review_db(self.review_id)
+            # The clone must come from the approved template: a promotion
+            # between the decision and the clone would change its data and
+            # its dataset label.
+            oid = self.pg.database_oid(self.cfg.e2e.template)
+            if oid is None or oid != self.start.template_oid:
+                raise HandoverError("the template changed before the clone")
         if self.stopped():
             return self._abort("phase_b_interrupted")
         # 4. What phase B needs, for the container's uid only.
@@ -366,12 +397,14 @@ def outcome_after_run(
     if ended == "stopped" or exit_code not in (0, None):
         return "phase_b_interrupted"
     setup = _setup(cases)
-    upgrade = setup.get("upgrade")
-    if upgrade == "failed":
-        return "upgrade_failed"
+    upgrade, server = setup.get("upgrade"), setup.get("server")
+    if upgrade is None:
+        return None  # no readable cases.json: 2.6's check says results_invalid
     if upgrade == "timeout":
         return "upgrade_timeout"
-    if setup.get("server") in ("failed", "timeout"):
+    if upgrade != "ok":  # failed, or never got to run
+        return "upgrade_failed"
+    if server != "ok":
         return "server_failed"
     return None
 
@@ -407,28 +440,29 @@ def import_events(db: sqlite3.Connection, review_id: str, path: Path | None) -> 
     container = [e for e in events if e.phase in phases.CONTAINER_PHASES]
     refused = len(problems) + len(events) - len(container)
     for event in container:
-        phases.record(db, review_id, event)
+        try:
+            phases.record(db, review_id, event)
+        except Exception as error:  # noqa: BLE001 - timing never fails a review
+            log.warning(
+                "review %s: phase events not imported (%s)", review_id, _kind(error)
+            )
+            return 0
     if refused:
         log.warning("review %s: %d phase events refused", review_id, refused)
     return len(container)
 
 
-def drop_orphans(pg: Any, running_review_ids: set[str], known: set[str]) -> list[str]:
-    """FR31, on controller start: drop the clones of reviews not running.
-    `known` holds review IDs from the state, to find a clone's review by
-    its name; a clone no known review explains is left and reported."""
-    orphans = set(pg.orphan_review_dbs(running_review_ids))
-    by_name = {clone_name(rid): rid for rid in known - running_review_ids}
+def drop_orphans(pg: Any, running_review_ids: set[str]) -> list[str]:
+    """FR31: drop the clones (databases and roles) of reviews not running,
+    by the names 2.1's `orphan_review_dbs` lists."""
     dropped = []
-    for name in sorted(orphans):
-        review_id = by_name.get(name)
-        if review_id is None:
-            log.warning("orphan clone %s: no known review; left in place", name)
-            continue
+    for name in pg.orphan_review_dbs(running_review_ids):
         try:
-            pg.drop_review_db(review_id)
+            pg.drop_clone(name)
         except Exception as error:  # noqa: BLE001 - tried again next start
-            log.error("orphan clone %s not dropped (%s)", name, type(error).__name__)
+            log.error("orphan clone %s not dropped (%s)", name, _kind(error))
             continue
         dropped.append(name)
+    if dropped:
+        log.info("dropped %d orphan clones", len(dropped))
     return dropped

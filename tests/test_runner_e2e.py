@@ -506,3 +506,55 @@ def test_odoo_gets_no_review_credential(monkeypatch):
         monkeypatch.setenv(name, "x")
     env = e2e.odoo_env()
     assert not {"ANTHROPIC_AUTH_TOKEN", "GH_TOKEN", "CONTEXT7_API_KEY"} & set(env)
+
+
+def test_a_recorded_case_survives_the_cutoff_written_first(paths, odoo):
+    deadline = datetime.now(UTC) + timedelta(seconds=e2e.CASES_MARGIN_SECONDS + 2)
+    ctx = odoo(deadline=deadline)
+    seen = {}
+    cut = ctx.cut
+
+    def checked_cut():
+        seen["written"] = (paths.out / "cases.json").exists()
+        cut()
+
+    ctx.cut = checked_cut
+
+    def tours(ctx):
+        ctx.record(
+            {"id": "T1.test_a", "plan_id": "T1", "layer": "tour", "outcome": "pass"}
+        )
+        time.sleep(30)
+        return []
+
+    data = e2e.run(ctx, tours_run=tours, browser_run=lambda c: [])
+    assert seen == {"written": True}  # the snapshot before stopping anything
+    assert outcomes(data) == {
+        "T1.test_a": "pass",
+        "T1.test_b": "blocked",
+        "B1": "blocked",
+    }
+    assert data == cases_json(paths)
+
+
+def test_an_upgrade_that_cannot_start_is_failed(paths, odoo):
+    ctx = odoo()
+    ctx.python = "/nonexistent/python"
+    data = e2e.run(ctx)
+    assert data["setup"]["upgrade"] == "failed"
+    assert events(paths) == [("upgrade", "failed")]
+
+
+def test_a_server_that_cannot_start_is_failed(paths, odoo):
+    no_module = {
+        "schema_version": 1,
+        "head_sha": HEAD,
+        "upgrade": [],
+        "install": [],
+        "tours": {},
+    }
+    ctx = odoo(expected=no_module)
+    ctx.python = "/nonexistent/python"
+    data = e2e.run(ctx)
+    assert (data["setup"]["upgrade"], data["setup"]["server"]) == ("ok", "failed")
+    assert events(paths)[-1] == ("odoo_start", "failed")

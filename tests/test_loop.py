@@ -3,6 +3,7 @@ No Docker, no network, never GitHub or Anthropic."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import re
@@ -286,6 +287,26 @@ class Launches:
                 self.running -= 1
 
 
+class OrphanPg:
+    """Columba's PostgreSQL for the orphan sweep (story 2.3 D8)."""
+
+    def __init__(self, reachable=True, orphans=()):
+        self.answers = reachable
+        self.orphans = list(orphans)
+        self.running = None
+        self.dropped = []
+
+    def reachable(self):
+        return self.answers
+
+    def orphan_review_dbs(self, running):
+        self.running = set(running)
+        return self.orphans
+
+    def drop_clone(self, name):
+        self.dropped.append(name)
+
+
 class FakeProxy:
     started = 0
 
@@ -356,6 +377,7 @@ class Harness:
     def controller(self, **kwargs) -> Controller:
         kwargs.setdefault("launch", self.launches)
         kwargs.setdefault("proxy_factory", FakeProxy)
+        kwargs.setdefault("postgres_factory", lambda cfg: OrphanPg(reachable=False))
         return Controller(
             self.cfg,
             self.app,
@@ -827,6 +849,29 @@ def test_the_launch_gets_the_state_for_timing_and_e2e(h):
         cycle(c)
         (call,) = h.launches.calls
         assert isinstance(call["state"], State)
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_orphan_clones_are_dropped_at_start_e2e_enabled_or_not(h, enabled):
+    h.cfg = dataclasses.replace(
+        h.cfg, e2e=dataclasses.replace(h.cfg.e2e, enabled=enabled)
+    )
+    orphans = OrphanPg(orphans=["cr_0123456789abcdef"])
+    c = h.started(postgres_factory=lambda cfg: orphans)
+    try:
+        assert orphans.dropped == ["cr_0123456789abcdef"]
+        assert orphans.running == set()
+    finally:
+        c.close()
+
+
+def test_an_unreachable_postgres_skips_the_sweep(h):
+    orphans = OrphanPg(reachable=False, orphans=["cr_0123456789abcdef"])
+    c = h.started(postgres_factory=lambda cfg: orphans)
+    try:
+        assert orphans.dropped == [] and orphans.running is None
     finally:
         c.close()
 
