@@ -66,6 +66,17 @@ ahead of production's database: story 2.7. Phases: review 2.5 min,
 clone 35 s, upgrade 26 s, tours 4.5 min, browser 3.8 min; 12.5 min and
 1.27 $ in all (`columba stats`).
 
+**Re-run after 2.7, c8c3801:** the catch-up of the 12 modules behind the
+18.0 branch failed on the copy in `partner_communication_compassion`'s
+18.0.1.0.7 end-migration (CompassionCH/compassion-modules#2224): with no
+child to prepare, `with_delay_sh(..., split=50)` delays an empty job group
+and queue_job raises `ValueError: Expecting jobs`. The review said so as
+the environment's failure ("not caused by this PR"), blocked the cases and
+kept "Changes requested" from the must-fix finding. E2E on this copy waits
+for that migration to get a guard (or for the stack to follow production's
+deployed revisions). Follow-up: the collapsed list's title says "brought
+up" even when the catch-up failed.
+
 Wave 1 builds 2.1, 2.2, 2.3 and 2.6 in parallel; 2.3 codes against the
 interfaces below with fakes and merges main once 2.1 and 2.2 are in. Wave 2
 builds 2.4 and 2.5. Landed on main first (the contracts): the `e2e` config
