@@ -162,7 +162,7 @@ class FakePg:
         self.dropped.append(name)
 
 
-def status(usable=True, reason=None, dataset="anonymized", age=3.24):
+def status(usable=True, reason=None, dataset="anonymized", age=3.24, oid=4242):
     def template_status(state, cfg):
         return SimpleNamespace(
             usable=usable,
@@ -170,6 +170,7 @@ def status(usable=True, reason=None, dataset="anonymized", age=3.24):
             dataset=dataset,
             approved_at="2026-11-22T10:00:00+00:00",
             age_days=age,
+            oid=oid,
         )
 
     return template_status
@@ -180,7 +181,6 @@ def deps(pg, template_status=None, paths=None):
         pg,
         template_status or status(),
         paths or addons_path,
-        lambda state, cfg: 4242,
     )
 
 
@@ -661,12 +661,26 @@ def test_a_template_swapped_before_the_clone_aborts(world):
 
 
 def test_no_approved_oid_blocks_e2e(config):
-    def no_oid(state, cfg):
-        return None
-
-    e2e_deps = launcher.E2EDeps(None, status(), addons_path, no_oid)
+    e2e_deps = launcher.E2EDeps(None, status(oid=None), addons_path)
     start = launcher.decide_e2e(config, object(), e2e_deps)
     assert (start.runs, start.blocked) == (False, "template_missing")
+
+
+def test_the_oid_comes_from_the_status_in_one_lookup(config):
+    """The label, the age and the identity are read from one approved row:
+    a promotion in between cannot pair an old label with a new OID."""
+    calls = []
+
+    def template_status(state, cfg):
+        calls.append(1)
+        return status(dataset="fixture", oid=77)(state, cfg)
+
+    start = launcher.decide_e2e(
+        config, object(), launcher.E2EDeps(None, template_status, addons_path)
+    )
+    assert (start.runs, start.dataset, start.template_oid) == (True, "fixture", 77)
+    assert calls == [1]
+    assert not hasattr(launcher.E2EDeps, "approved_oid")
 
 
 def test_timing_failures_never_skip_the_cleanup(world, monkeypatch, caplog):
@@ -847,9 +861,14 @@ def test_outcome_reads_only_the_setup_enums(tmp_path):
 
     assert blocked({"upgrade": "SECRET", "server": "failed"}) is None
     assert blocked({"upgrade": "ok", "server": "SECRET"}) == "server_failed"
-    # A step that never got to run (it could not even start) is a failure.
-    assert blocked({"upgrade": "not_run", "server": "not_run"}) == "upgrade_failed"
-    assert blocked({"upgrade": "ok", "server": "not_run"}) == "server_failed"
+    assert blocked({"upgrade": "failed", "server": "not_run"}) == "upgrade_failed"
+    assert blocked({"upgrade": "timeout", "server": "not_run"}) == "upgrade_timeout"
+    assert blocked({"upgrade": "ok", "server": "timeout"}) == "server_failed"
+    # A step never reached is an incomplete run, not that step's failure.
+    assert blocked({"upgrade": "not_run", "server": "not_run"}) == (
+        "phase_b_interrupted"
+    )
+    assert blocked({"upgrade": "ok", "server": "not_run"}) == "phase_b_interrupted"
     cases.write_text("not json")
     assert (
         handover.outcome_after_run(h, ended="exited", exit_code=0, cases=cases) is None
@@ -858,6 +877,34 @@ def test_outcome_reads_only_the_setup_enums(tmp_path):
         handover.outcome_after_run(h, ended="exited", exit_code=137, cases=cases)
         == "phase_b_interrupted"
     )
+
+
+@pytest.mark.parametrize(
+    ("e2e", "expected"),
+    [
+        ("cutoff", "phase_b_timeout"),
+        ("go", "phase_b_interrupted"),
+        (None, "phase_b_interrupted"),
+    ],
+)
+def test_a_server_never_reached_after_the_cutoff_is_a_timeout(tmp_path, e2e, expected):
+    cases, run = tmp_path / "cases.json", tmp_path / "run.json"
+    cases.write_text(json.dumps({"setup": {"upgrade": "ok", "server": "not_run"}}))
+    run.write_text(json.dumps({"e2e": e2e}) if e2e else "not json")
+    h = SimpleNamespace(blocked=None, go=True)
+    found = handover.outcome_after_run(
+        h, ended="exited", exit_code=0, cases=cases, run=run
+    )
+    assert found == expected
+
+
+def test_the_launcher_reports_a_cutoff_as_phase_b_timeout(world, remote):
+    phase_b = default_phase_b(remote, "ok", "not_run")
+    phase_b["run.json"] = {"outcome": "ok", "e2e": "cutoff"}
+    world.docker.phase_b = phase_b
+    result = world.launch()
+    assert result.outcome == "ok"
+    assert frozen(result, "e2e.json")["blocked"] == "phase_b_timeout"
 
 
 def test_a_multiline_config_value_is_refused(config):

@@ -78,11 +78,10 @@ def decide(
     cfg: Config,
     state: Any,
     template_status: Callable[..., Any],
-    approved_oid: Callable[..., int | None],
 ) -> E2EStart:
     """E2E runs when it is enabled and the template is usable (2.1's
-    `template_status`, the only source of the dataset label). `approved_oid`
-    gives the identity `template_status` checked the live template against."""
+    `template_status`, the only source of the dataset label). The template's
+    identity (OID) comes from the same approved row as its label and age."""
     if not cfg.e2e.enabled:
         return DISABLED
     status = template_status(state, cfg)
@@ -90,8 +89,8 @@ def decide(
     if not status.usable:
         reason = status.reason if status.reason in BLOCKED else "template_missing"
         return E2EStart(True, False, status.dataset, reason, age)
-    oid = approved_oid(state, cfg)
-    if status.dataset not in DATASETS or not isinstance(oid, int):
+    oid = getattr(status, "oid", None)
+    if status.dataset not in DATASETS or type(oid) is not int:
         return E2EStart(True, False, None, "template_missing", age)
     return E2EStart(True, True, status.dataset, None, age, oid)
 
@@ -387,9 +386,13 @@ def outcome_after_run(
     ended: str,
     exit_code: int | None,
     cases: Path | None,
+    run: Path | None = None,
 ) -> str | None:
     """The `blocked` value of a run that was handed over (D7): what the
-    controller saw first, then the setup steps `cases.json` reports."""
+    controller saw first, then the setup steps `cases.json` reports. A step
+    never reached (`not_run`) is an incomplete run, not a failure of that
+    step: `phase_b_timeout` when the runner's cutoff fired (`run.json`
+    says so), else `phase_b_interrupted`."""
     if handover is None or handover.blocked is not None or not handover.go:
         return handover.blocked if handover else None
     if ended == "timeout":
@@ -400,13 +403,29 @@ def outcome_after_run(
     upgrade, server = setup.get("upgrade"), setup.get("server")
     if upgrade is None:
         return None  # no readable cases.json: 2.6's check says results_invalid
+    incomplete = "phase_b_timeout" if _cut_off(run) else "phase_b_interrupted"
     if upgrade == "timeout":
         return "upgrade_timeout"
-    if upgrade != "ok":  # failed, or never got to run
+    if upgrade == "failed":
         return "upgrade_failed"
-    if server != "ok":
-        return "server_failed"
-    return None
+    if upgrade != "ok":
+        return incomplete  # never reached
+    if server == "ok":
+        return None
+    if server == "not_run":
+        return incomplete  # never reached: the tours used the time
+    return "server_failed"  # an observed start failure or start timeout
+
+
+def _cut_off(run: Path | None) -> bool:
+    """run.json's `e2e` enum says the deadline cutoff fired."""
+    if run is None:
+        return False
+    try:
+        data = json.loads(run.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and data.get("e2e") == "cutoff"
 
 
 def _setup(cases: Path | None) -> dict[str, Any]:
