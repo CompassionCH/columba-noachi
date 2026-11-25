@@ -72,9 +72,9 @@ clone 35 s, upgrade 26 s, tours 4.5 min, browser 3.8 min; 12.5 min and
 child to prepare, `with_delay_sh(..., split=50)` delays an empty job group
 and queue_job raises `ValueError: Expecting jobs`. The review said so as
 the environment's failure ("not caused by this PR"), blocked the cases and
-kept "Changes requested" from the must-fix finding. E2E on this copy waits
-for that migration to get a guard (or for the stack to follow production's
-deployed revisions). Follow-up: the collapsed list's title says "brought
+kept "Changes requested" from the must-fix finding. The guard is merged
+(CompassionCH/compassion-modules#2227) and the pin bumped in
+addons-compassion-base (8a3922e); run 3 on head d2295e4 is next. Follow-up: the collapsed list's title says "brought
 up" even when the catch-up failed.
 
 Wave 1 builds 2.1, 2.2, 2.3 and 2.6 in parallel; 2.3 codes against the
