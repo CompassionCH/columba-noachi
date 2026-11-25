@@ -364,6 +364,10 @@ from the code) (spec r3 Q1).
   deletes the Connect key, client, secret and delivery-service key from its
   template; phase B uses the fake Connect. How E2E reaches staging Connect
   (FR27) is decided with E4.4.
+- 2026-11-25 — (Build) **Columba's copy holds no payment provider API
+  credentials either.** For the same reason, Columba's import wiring clears
+  the payment providers' API credentials, whatever the copy holds; the
+  staging payment provider for E2E (FR27) comes with E4.4.
 - 2026-11-25 — (Build) **The anonymizer is the only place that cleans
   data.** Gaps found in the anonymized copy are fixed by PRs to
   the team's anonymizer (`CompassionCH/tools`), so the pipeline stays

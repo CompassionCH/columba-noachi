@@ -121,7 +121,8 @@ CREATE TABLE ir_attachment (
   id serial PRIMARY KEY, access_token varchar, public boolean, url varchar,
   res_model varchar, res_id int, create_uid int);
 CREATE TABLE iap_account (id serial PRIMARY KEY, account_token varchar);
-CREATE TABLE payment_provider (id serial PRIMARY KEY, state varchar);
+CREATE TABLE payment_provider (id serial PRIMARY KEY, state varchar,
+  postfinance_api_application_key varchar, postfinance_api_user_id varchar);
 CREATE TABLE ir_cron (id serial PRIMARY KEY, active boolean);
 CREATE TABLE ir_mail_server (id serial PRIMARY KEY, active boolean);
 CREATE TABLE res_users (
@@ -151,7 +152,8 @@ INSERT INTO ir_attachment (public, url, res_model, res_id, create_uid) VALUES
   (true, '/web/assets/1/web.assets_frontend.min.css', 'ir.ui.view', 0, 1),
   (true, '/web/image/42', 'ir.ui.view', 0, 1),
   (false, NULL, 'res.partner', 3, 2);
-INSERT INTO payment_provider (state) VALUES ('test'), ('disabled');
+INSERT INTO payment_provider (state, postfinance_api_application_key,
+  postfinance_api_user_id) VALUES ('test', NULL, NULL), ('disabled', 'prod-key', '42');
 INSERT INTO ir_cron (active) VALUES (true), (true), (false);
 INSERT INTO ir_mail_server (active) VALUES (true);
 INSERT INTO res_users (login, active) VALUES
@@ -342,6 +344,7 @@ def test_clean_dump_is_approved_wired_and_promoted(cfg, state, pg):
         "url_parameters": 1,
         "recaptcha_keys_deleted": 2,
         "connect_credentials_deleted": 2,
+        "payment_credentials_cleared": 1,
         "crons_disabled": 2,
         "mail_servers_disabled": 1,
         "asset_bundles_deleted": 1,
