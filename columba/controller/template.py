@@ -80,11 +80,23 @@ CHECKS: tuple[Item, ...] = (
         ("calendar_token", "calendar_rtoken"),
         f"{_non_empty('calendar_token')} OR {_non_empty('calendar_rtoken')}",
     ),
-    # Odoo regenerates these on demand. survey_user_input is left out: its
-    # token is required and regenerated, not cleared.
+    # Odoo 18 keeps the Google Calendar tokens here (cleared by
+    # CompassionCH/tools#36); google_calendar_credentials is the legacy table.
+    Item(
+        "res_users_settings.google_calendar_tokens",
+        "res_users_settings",
+        ("google_calendar_token", "google_calendar_rtoken"),
+        f"{_non_empty('google_calendar_token')}"
+        f" OR {_non_empty('google_calendar_rtoken')}",
+    ),
+    # Odoo regenerates these on demand. Tokens the anonymizer rotates rather
+    # than clears (survey_user_input, calendar_attendee, mail_tracking_email,
+    # rating_rating) cannot be told from production's and are not checked.
     _access_token("account_move"),
     _access_token("sale_order"),
     _access_token("ir_attachment"),
+    _access_token("calendar_event"),
+    _access_token("project_task"),
     Item(
         "iap_account.account_token",
         "iap_account",

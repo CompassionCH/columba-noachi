@@ -309,7 +309,7 @@ def test_an_absent_sanity_table_refuses(cfg):
 
 def test_the_check_list_is_one_structure_of_counts():
     keys = [item.key for item in template.CHECKS]
-    assert len(keys) == len(set(keys)) == 9
+    assert len(keys) == len(set(keys)) == 12
     assert all(item.expect == 0 for item in template.CHECKS)
     assert template.SANITY.expect == 1
     tables = {item.table for item in template.CHECKS}
