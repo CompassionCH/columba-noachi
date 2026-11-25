@@ -25,12 +25,13 @@ from datetime import timedelta
 from importlib.resources import files
 from typing import Any
 
-from columba.runner.e2e import PhaseB, odoo_env
+from columba.runner.e2e import SERVER_TIMEOUT_SECONDS, PhaseB, odoo_env
 
 TEMPLATE = "e2e-browser.md"
 STOP_MARGIN_SECONDS = 5 * 60  # D5: the session ends this long before the deadline
 INTERRUPT_SECONDS = 30
-PASSWORD_TIMEOUT_SECONDS = 120
+# `odoo-bin shell` loads the same registry as the server: the same budget.
+PASSWORD_TIMEOUT_SECONDS = SERVER_TIMEOUT_SECONDS
 ADMIN_LOGIN = "admin"  # base.user_admin on the template (story 2.1)
 PASSWORD_ENV = "COLUMBA_ADMIN_PASSWORD"
 # Run by `odoo-bin shell` from its stdin: Odoo hashes the password its own way.
@@ -305,7 +306,8 @@ def message(ctx: PhaseB, password: str | None) -> str:
     block = json.dumps(planned, indent=2, ensure_ascii=False).replace("</", "<\\/")
     if password is None:
         login = (
-            "no login is available on this copy. A case that needs the back "
+            "no back-office login is available on this copy: setting up the "
+            "admin login failed or timed out. A case that needs the back "
             "office is `blocked` at its first step there."
         )
     else:
