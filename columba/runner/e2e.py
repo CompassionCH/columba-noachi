@@ -117,6 +117,11 @@ class PhaseB:
     def handover(self) -> Path:
         return self.paths.review / "handover"
 
+    @property
+    def cut_off(self) -> bool:
+        """The deadline cutoff fired: whatever had not run was cut short."""
+        return self._cut
+
     def remaining(self) -> float:
         """Seconds left before cases.json must be written."""
         left = (self.deadline - self.clock()).total_seconds()

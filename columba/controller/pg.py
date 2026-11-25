@@ -296,6 +296,9 @@ class TemplateStatus:
     dataset: str | None
     approved_at: str | None
     age_days: float | None
+    # The approved row's database OID, read with its dataset and age: a
+    # review checks its clone came from this database (story 2.3).
+    oid: int | None = None
 
 
 def current_template(state: State, name: str) -> sqlite3.Row | None:
@@ -328,6 +331,8 @@ def template_status(
     except PgError:
         oid = None
     approved_oid = json.loads(row["check_json"]).get("oid")
+    if not isinstance(approved_oid, int) or isinstance(approved_oid, bool):
+        approved_oid = None
     reason = None
     if oid is None or oid != approved_oid:
         reason = "template_missing"
@@ -339,4 +344,5 @@ def template_status(
         dataset=row["dataset"],
         approved_at=row["approved_at"],
         age_days=age,
+        oid=approved_oid,
     )
