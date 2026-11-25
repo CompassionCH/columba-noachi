@@ -358,6 +358,10 @@ from the code) (spec r3 Q1).
 
 ## Decisions Log
 
+- 2026-11-25 — (Build) **Record ids stay unchanged in the test
+  copies.** Changed ids would break tests against staging Connect.
+  Columba's own copy holds no Connect credentials (entry below) and phase B
+  uses the fake Connect.
 - 2026-11-25 — (Build) **Columba's own copy holds no staging Connect
   credentials.** A review agent can read its own clone, and no credential
   for an outside service may be readable there, so Columba's import wiring
