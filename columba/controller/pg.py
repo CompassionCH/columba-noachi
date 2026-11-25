@@ -16,6 +16,7 @@ nothing else.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -36,6 +37,10 @@ BUILD_PASSWORD_FILE = "columba-build.password"
 _NAME = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 _SEP = "\x1f"
 _SQLSTATE = re.compile(r"ERROR:\s+([0-9A-Z]{5})")
+# One advisory lock key for every script Columba runs on the server.
+LOCK_KEY = 0x636F6C756D6261  # "columba"
+_LOCK = f"DO $$BEGIN PERFORM pg_advisory_lock({LOCK_KEY}); END$$;"
+_UNLOCK = f"DO $$BEGIN PERFORM pg_advisory_unlock({LOCK_KEY}); END$$;"
 
 
 class PgError(RuntimeError):
@@ -101,7 +106,13 @@ class Postgres:
     def psql(
         self, script: str, *, db: str = "postgres", what: str = "SQL"
     ) -> list[list[str]]:
-        """Run a script on `db` as the superuser; the rows it printed."""
+        """Run a script on `db` as the superuser; the rows it printed.
+
+        Each script holds the server lock while it runs (released when it
+        ends, or when psql exits on an error): two sessions changing
+        database ACLs or owners at once fail with "tuple concurrently
+        updated". Advisory locks are per database, so every change to
+        `pg_database` runs in `postgres`."""
         out = self.exec(
             [
                 "psql",
@@ -122,7 +133,7 @@ class Postgres:
                 db,
             ],
             what=what,
-            stdin=script,
+            stdin=f"{_LOCK}\n{script}\n{_UNLOCK}\n",
         )
         return [line.split(_SEP) for line in out.splitlines() if line]
 
@@ -138,6 +149,13 @@ class Postgres:
             what="look up a database",
         )
         return bool(rows)
+
+    def database_oid(self, name: str) -> int | None:
+        rows = self.psql(
+            f"SELECT oid FROM pg_database WHERE datname = {literal(name)};",
+            what="look up a database",
+        )
+        return int(rows[0][0]) if rows else None
 
     def drop_database(self, name: str) -> None:
         """Drop a database, template or not; nothing if it is gone."""
@@ -297,18 +315,21 @@ def template_status(
     pg: Postgres | None = None,
 ) -> TemplateStatus:
     """Whether reviews may clone `cfg.e2e.template` now. The age counts from
-    the source's `created_at`, never from the import."""
+    the source's `created_at`, never from the import. The live database must
+    be the one the row approved (same OID): a template swapped in whose row
+    was never written is not taken for an older row's."""
     row = current_template(state, cfg.e2e.template)
     if row is None:
         return TemplateStatus(False, "template_missing", None, None, None)
     now = now or datetime.now(UTC)
     age = (now - datetime.fromisoformat(row["created_at"])).total_seconds() / 86400
     try:
-        exists = (pg or Postgres(cfg)).database_exists(cfg.e2e.template)
+        oid = (pg or Postgres(cfg)).database_oid(cfg.e2e.template)
     except PgError:
-        exists = False
+        oid = None
+    approved_oid = json.loads(row["check_json"]).get("oid")
     reason = None
-    if not exists:
+    if oid is None or oid != approved_oid:
         reason = "template_missing"
     elif age > cfg.e2e.template_max_age_days:
         reason = "template_too_old"

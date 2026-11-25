@@ -310,37 +310,46 @@ WITH host AS (
 def promote(pg: Postgres, db: str, name: str, owner_role: str) -> None:
     """Give every object to the clone's future owner, freeze `db` as a
     template and swap it in as `name` (the current one becomes `_prev`)."""
-    role, r = literal(owner_role), ident(owner_role)
-    # REASSIGN OWNED also reassigns the role's databases: keep the others
-    # (a fixture under construction) out of it, in the same transaction.
-    pg.psql(
-        f"""
+    role, r, d = literal(owner_role), ident(owner_role), ident(db)
+    # REASSIGN OWNED also reassigns the role's databases. Every change to
+    # pg_database happens here, under the server lock (pg.py), so the role
+    # owns no database while REASSIGN runs in `db`: the others (a fixture
+    # under construction) go to the superuser and come back after.
+    kept = [
+        row[0]
+        for row in pg.psql(
+            f"""
 BEGIN;
 CREATE TEMP TABLE kept ON COMMIT DROP AS
   SELECT datname FROM pg_database
    WHERE datdba = (SELECT oid FROM pg_roles WHERE rolname = {role})
-     AND datname <> current_database();
+     AND datname <> {literal(db)};
 DO $$DECLARE d name;
 BEGIN
   FOR d IN SELECT datname FROM kept LOOP
     EXECUTE format('ALTER DATABASE %I OWNER TO {SUPERUSER}', d);
   END LOOP;
 END$$;
-ALTER DATABASE {ident(db)} OWNER TO {SUPERUSER};
-REASSIGN OWNED BY {r} TO pg_database_owner;
-DO $$DECLARE d name;
-BEGIN
-  FOR d IN SELECT datname FROM kept LOOP
-    EXECUTE format('ALTER DATABASE %I OWNER TO %I', d, {role});
-  END LOOP;
-END$$;
+ALTER DATABASE {d} OWNER TO {SUPERUSER};
+SELECT datname FROM kept;
 COMMIT;
-ANALYZE;
 """,
-        db=db,
-        what="hand the objects to the clone owner",
-    )
-    d, n, prev = ident(db), ident(name), f"{name}_prev"
+            what="take the databases from the owner role",
+        )
+    ]
+    try:
+        pg.psql(
+            f"REASSIGN OWNED BY {r} TO pg_database_owner;\nANALYZE;\n",
+            db=db,
+            what="hand the objects to the clone owner",
+        )
+    finally:
+        if kept:
+            pg.psql(
+                "".join(f"ALTER DATABASE {ident(k)} OWNER TO {r};\n" for k in kept),
+                what="give the owner role its databases back",
+            )
+    n, prev = ident(name), f"{name}_prev"
     pg.psql(
         f"""
 REVOKE CONNECT ON DATABASE {d} FROM PUBLIC;
@@ -508,15 +517,19 @@ def import_dump(
     pg.ensure_server()
     candidate = f"{name}_cand_{now:%Y%m%d%H%M}"
     c = ident(candidate)
-    pg.psql(
+    ((oid,),) = pg.psql(
         f"""
 CREATE DATABASE {c} OWNER {ident(pg.import_role)} TEMPLATE template0
-  ENCODING 'UTF8';
+  ENCODING 'UTF8' ALLOW_CONNECTIONS false;
 REVOKE CONNECT ON DATABASE {c} FROM PUBLIC;
+ALTER DATABASE {c} ALLOW_CONNECTIONS true;
+SELECT oid FROM pg_database WHERE datname = {literal(candidate)};
 """,
         what="create the candidate",
     )
-    report: dict = {}
+    # The row names the database it approved: a template swapped in without
+    # its row (a crash in between) is not taken for this row's (pg.py).
+    report: dict = {"oid": int(oid)}
     try:
         with timer("restore"):
             pg.exec(
@@ -585,9 +598,19 @@ def promote_fixture(
     now = now or _now()
     timer = _Timer()
     pg.ensure_server()
-    if not pg.database_exists(db):
+    found = pg.psql(
+        "SELECT oid, pg_get_userbyid(datdba) FROM pg_database"
+        f" WHERE datname = {literal(db)} AND NOT datistemplate;",
+        what="look up the fixture",
+    )
+    if not found:
         raise TemplateError(f"no database {db} on the server")
-    report: dict = {}
+    # Only what the build role made is a fixture: never a review clone, a
+    # candidate or anything else on the server.
+    ((oid, owner),) = found
+    if owner != pg.build_role:
+        raise TemplateError(f"{db} is not owned by {pg.build_role}")
+    report: dict = {"oid": int(oid)}
     try:
         with timer("check"):
             passed, report["check"] = check(pg, db, (SANITY,), matviews=False)

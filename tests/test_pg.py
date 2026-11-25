@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from columba import cli, config
+from columba.controller import pg as pg_mod
 from columba.controller import template
 from columba.controller.pg import (
     PgError,
@@ -25,6 +26,7 @@ from columba.controller.state import State
 from tests.conftest import BASE_CONFIG
 
 NOW = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+LOCK, UNLOCK = pg_mod._LOCK, pg_mod._UNLOCK
 
 
 class FakeDocker:
@@ -37,6 +39,9 @@ class FakeDocker:
 
     def __call__(self, argv, *, input, capture_output, text, check):
         assert capture_output and text and not check
+        if "psql" in argv:  # every script holds the server lock
+            assert input.startswith(LOCK + "\n") and input.endswith(UNLOCK + "\n")
+            input = input[len(LOCK) + 1 : -len(UNLOCK) - 1].strip("\n")
         self.calls.append((argv, input))
         rc, out, err = self.answer(argv, input) or (0, "", "")
         return subprocess.CompletedProcess(argv, rc, out, err)
@@ -192,7 +197,8 @@ def test_orphans_are_clones_whose_review_is_not_running(cfg):
 def _approved(state, *, created_at, dataset="anonymized", name="columba_template"):
     state.db.execute(
         "INSERT INTO templates (name, dataset, source, state, check_json,"
-        " created_at, approved_at) VALUES (?, ?, 'x.dump', 'approved', '{}', ?, ?)",
+        " created_at, approved_at)"
+        """ VALUES (?, ?, 'x.dump', 'approved', '{"oid": 42}', ?, ?)""",
         (name, dataset, created_at, NOW.isoformat()),
     )
     state.db.commit()
@@ -209,19 +215,21 @@ def test_status_without_an_approved_row_is_template_missing(cfg, state):
 
 
 @pytest.mark.parametrize(
-    ("age", "exists", "usable", "reason"),
+    ("age", "live_oid", "usable", "reason"),
     [
-        (3, True, True, None),
-        (28, True, True, None),
-        (29, True, False, "template_too_old"),
-        (3, False, False, "template_missing"),
+        (3, 42, True, None),
+        (28, 42, True, None),
+        (29, 42, False, "template_too_old"),
+        (3, None, False, "template_missing"),
+        # swapped in by an import whose row was never written
+        (3, 43, False, "template_missing"),
     ],
 )
 def test_status_age_counts_from_the_source_time(
-    cfg, state, age, exists, usable, reason
+    cfg, state, age, live_oid, usable, reason
 ):
     _approved(state, created_at=(NOW - timedelta(days=age)).isoformat())
-    answer = rows((1,)) if exists else ""
+    answer = rows((live_oid,)) if live_oid else ""
     pg = Postgres(cfg, run=FakeDocker(lambda argv, stdin: (0, answer, "")))
 
     status = template_status(state, cfg, NOW, pg=pg)
@@ -367,6 +375,8 @@ def test_a_failed_restore_drops_the_candidate_and_keeps_the_template(cfg, state)
     def answer(argv, stdin):
         if "pg_restore" in argv:
             return 1, "", "pg_restore: error: COPY failed: line 1: secret-value"
+        if "CREATE DATABASE" in stdin:
+            return 0, rows((7,)), ""
         return None
 
     fake = FakeDocker(answer)
@@ -377,7 +387,7 @@ def test_a_failed_restore_drops_the_candidate_and_keeps_the_template(cfg, state)
     )
 
     assert not outcome.approved
-    assert outcome.report == {"error": "restore the dump failed"}
+    assert outcome.report == {"oid": 7, "error": "restore the dump failed"}
     restore = next(argv for argv, _ in fake.calls if "pg_restore" in argv)
     assert restore[4:] == [
         "pg_restore",
@@ -392,11 +402,14 @@ def test_a_failed_restore_drops_the_candidate_and_keeps_the_template(cfg, state)
         "columba_template_cand_202611251200",
         "/import/anon.dump",
     ]
-    assert any(
-        'CREATE DATABASE "columba_template_cand_202611251200"'
-        ' OWNER "columba_import"' in s
-        for s in fake.scripts
-    )
+    create = next(s for s in fake.scripts if "CREATE DATABASE" in s)
+    cand = '"columba_template_cand_202611251200"'
+    assert [line for line in create.splitlines() if line and "SELECT" not in line] == [
+        f'CREATE DATABASE {cand} OWNER "columba_import" TEMPLATE template0',
+        "  ENCODING 'UTF8' ALLOW_CONNECTIONS false;",
+        f"REVOKE CONNECT ON DATABASE {cand} FROM PUBLIC;",
+        f"ALTER DATABASE {cand} ALLOW_CONNECTIONS true;",
+    ]
     assert (
         'DROP DATABASE IF EXISTS "columba_template_cand_202611251200"'
         in (fake.scripts[-1])
@@ -424,11 +437,11 @@ def test_cli_status_shows_name_dataset_age_and_counts(cfg, state, monkeypatch, c
     _approved(state, created_at=(datetime.now(UTC) - timedelta(days=2)).isoformat())
     state.db.execute(
         "UPDATE templates SET check_json = ?",
-        (json.dumps({"check": {"mycompassion_device_token": 0}}),),
+        (json.dumps({"oid": 42, "check": {"mycompassion_device_token": 0}}),),
     )
     state.db.commit()
     monkeypatch.setattr(config, "load", lambda path: cfg)
-    monkeypatch.setattr(Postgres, "database_exists", lambda self, name: True)
+    monkeypatch.setattr(Postgres, "database_oid", lambda self, name: 42)
 
     assert cli.main(["template", "status"]) == 0
 
@@ -473,7 +486,7 @@ def test_check_setup_reports_the_server_and_the_template(cfg, state, monkeypatch
     cfg.postgres_password_path.chmod(0o600)
     _approved(state, created_at=(datetime.now(UTC) - timedelta(days=1)).isoformat())
     monkeypatch.setattr(Postgres, "reachable", lambda self: True)
-    monkeypatch.setattr(Postgres, "database_exists", lambda self, name: True)
+    monkeypatch.setattr(Postgres, "database_oid", lambda self, name: 42)
 
     lines = cli._check_postgres(cfg)
 
@@ -484,3 +497,33 @@ def test_check_setup_reports_the_server_and_the_template(cfg, state, monkeypatch
     ]
     monkeypatch.setattr(Postgres, "reachable", lambda self: False)
     assert cli._check_postgres(cfg)[-1] == (False, "columba-pg not reachable")
+
+
+@pytest.mark.parametrize("owner", ["cr_0123456789abcdef", "columba", "columba_import"])
+def test_promote_refuses_a_database_the_build_role_does_not_own(cfg, state, owner):
+    def answer(argv, stdin):
+        if "pg_get_userbyid(datdba)" in stdin:
+            return 0, rows((5, owner)), ""
+        return None
+
+    fake = FakeDocker(answer)
+
+    with pytest.raises(template.TemplateError, match="not owned by columba_build"):
+        template.promote_fixture(
+            cfg, state, "somedb", name="tpl", pg=Postgres(cfg, run=fake)
+        )
+
+    assert not any("REASSIGN" in s or "wire" in s for s in fake.scripts)
+    assert state.db.execute("SELECT count(*) FROM templates").fetchone()[0] == 0
+
+
+def test_every_script_holds_the_server_lock(cfg):
+    fake = FakeDocker()  # asserts the lock wraps each psql script
+    pg = Postgres(cfg, run=fake)
+
+    pg.create_review_db("r1")
+    pg.drop_review_db("r1")
+    template.promote(pg, "cand", "tpl", "columba_import")
+
+    assert len(fake.calls) >= 6
+    assert "pg_advisory_lock" in LOCK and "pg_advisory_unlock" in UNLOCK

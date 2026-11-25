@@ -1,13 +1,15 @@
 """Story 2.1 against the real columba-pg (`pytest -m e2e`).
 
-Every database and role here is named t21_*, and all are dropped at the end.
-The dumps are copied into the container (/tmp/t21_import) instead of the
+Every database and role here is named t21_<run>_*, <run> random per test run
+so overlapping runs never touch each other's, and all are dropped at the end.
+The dumps are copied into the container (/tmp/<run>_import) instead of the
 read-only /import mount, so nothing outside this test's tmp dir is written.
 """
 
 from __future__ import annotations
 
 import json
+import secrets
 import subprocess
 from datetime import UTC, datetime, timedelta
 
@@ -23,8 +25,11 @@ from tests.conftest import BASE_CONFIG
 pytestmark = pytest.mark.e2e
 
 CONTAINER = "columba-pg"
-IN_CONTAINER = "/tmp/t21_import"
-TPL = "t21_tpl"
+RUN = f"t21_{secrets.token_hex(3)}"
+IN_CONTAINER = f"/tmp/{RUN}_import"
+TPL, SRC, SRC2 = f"{RUN}_tpl", f"{RUN}_src", f"{RUN}_src2"
+FIX, FIX_OTHER, BUILD = f"{RUN}_fix", f"{RUN}_fix_other", f"{RUN}_build"
+LIKE_RUN = RUN.replace("_", r"\_") + r"\_%"
 NOW = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
 SOURCE_TIME = NOW - timedelta(days=3)
 
@@ -46,20 +51,20 @@ if not _server_up():
 
 
 class T21Postgres(Postgres):
-    clone_prefix = "t21_cr_"
-    import_role = "t21_import"
-    build_role = "t21_build"
+    clone_prefix = f"{RUN}_cr_"
+    import_role = f"{RUN}_import"
+    build_role = BUILD
 
 
 def _cleanup() -> None:
     admin = T21Postgres(config.parse(BASE_CONFIG))
     for (db,) in admin.psql(
-        r"SELECT datname FROM pg_database WHERE datname LIKE 't21\_%';",
+        f"SELECT datname FROM pg_database WHERE datname LIKE '{LIKE_RUN}';",
         what="cleanup databases",
     ):
         admin.drop_database(db)
     for (role,) in admin.psql(
-        r"SELECT rolname FROM pg_roles WHERE rolname LIKE 't21\_%';",
+        f"SELECT rolname FROM pg_roles WHERE rolname LIKE '{LIKE_RUN}';",
         what="cleanup roles",
     ):
         admin.psql(f'DROP OWNED BY "{role}"; DROP ROLE "{role}";', what="drop role")
@@ -215,7 +220,7 @@ def _databases(pg: Postgres) -> set[str]:
     return {
         row[0]
         for row in pg.psql(
-            r"SELECT datname FROM pg_database WHERE datname LIKE 't21\_%';"
+            f"SELECT datname FROM pg_database WHERE datname LIKE '{LIKE_RUN}';"
         )
     }
 
@@ -258,25 +263,25 @@ def _as_role(db_user: str, password: str, db: str, sql: str = "SELECT 1"):
 def test_no_provenance_or_failed_audit_is_refused_before_restoring(
     cfg, state, pg, audit, error
 ):
-    outcome = _import(cfg, state, pg, "t21_src", audit=audit)
+    outcome = _import(cfg, state, pg, SRC, audit=audit)
 
     assert not outcome.approved
     assert outcome.report == {"error": error}
-    assert _databases(pg) == {"t21_src"}  # no candidate was made
+    assert _databases(pg) == {SRC}  # no candidate was made
     (row,) = _rows(state)
     assert row["state"] == "refused"
     assert row["source_sha256"] is None
 
 
 def test_planted_value_is_refused_and_current_template_kept(cfg, state, pg):
-    first = _import(cfg, state, pg, "t21_src")
+    first = _import(cfg, state, pg, SRC)
     assert first.approved, first.report
 
     planted = _import(
         cfg,
         state,
         pg,
-        "t21_src2",
+        SRC2,
         "UPDATE ir_config_parameter SET value = 'planted'"
         " WHERE key = 'my_compassion.fcm_service_account';",
         now=NOW + timedelta(minutes=5),
@@ -286,7 +291,7 @@ def test_planted_value_is_refused_and_current_template_kept(cfg, state, pg):
     check = planted.report["check"]
     assert check["ir_config_parameter:my_compassion.fcm_service_account"] == 1
     assert "planted" not in json.dumps(planted.report)
-    assert _databases(pg) == {"t21_src", "t21_src2", TPL}  # candidate dropped
+    assert _databases(pg) == {SRC, SRC2, TPL}  # candidate dropped
     approved, refused = _rows(state)
     assert (approved["state"], refused["state"]) == ("approved", "refused")
     assert "planted" not in refused["check_json"]
@@ -296,10 +301,10 @@ def test_planted_value_is_refused_and_current_template_kept(cfg, state, pg):
 def test_stale_materialized_view_is_refused(pg):
     # pg_restore refreshes every materialized view, so a dump cannot carry a
     # stale one: the check is shown on a database directly.
-    _source(pg, "t21_src", "UPDATE res_partner SET name = 'anonymized';")
+    _source(pg, SRC, "UPDATE res_partner SET name = 'anonymized';")
 
     passed, report = template.check(
-        pg, "t21_src", (*template.CHECKS, template.SANITY), matviews=True
+        pg, SRC, (*template.CHECKS, template.SANITY), matviews=True
     )
 
     assert not passed
@@ -309,7 +314,7 @@ def test_stale_materialized_view_is_refused(pg):
 
 def test_dropped_checked_column_is_refused(cfg, state, pg):
     outcome = _import(
-        cfg, state, pg, "t21_src", "ALTER TABLE account_move DROP COLUMN access_token;"
+        cfg, state, pg, SRC, "ALTER TABLE account_move DROP COLUMN access_token;"
     )
 
     assert not outcome.approved
@@ -320,7 +325,7 @@ def test_dropped_checked_column_is_refused(cfg, state, pg):
 
 
 def test_clean_dump_is_approved_wired_and_promoted(cfg, state, pg):
-    outcome = _import(cfg, state, pg, "t21_src")
+    outcome = _import(cfg, state, pg, SRC)
 
     assert outcome.approved, outcome.report
     check = outcome.report["check"]
@@ -344,7 +349,7 @@ def test_clean_dump_is_approved_wired_and_promoted(cfg, state, pg):
     (row,) = _rows(state)
     assert row["state"] == "approved"
     assert row["dataset"] == "anonymized"
-    assert row["source"] == "t21_src.dump"
+    assert row["source"] == f"{SRC}.dump"
     assert len(row["source_sha256"]) == 64
     assert row["created_at"] == SOURCE_TIME.isoformat()
 
@@ -391,21 +396,21 @@ def test_clean_dump_is_approved_wired_and_promoted(cfg, state, pg):
     assert values["database.secret"] != "old-secret"
 
     # Importing again keeps the replaced template as _prev.
-    again = _import(cfg, state, pg, "t21_src2", now=NOW + timedelta(minutes=5))
+    again = _import(cfg, state, pg, SRC2, now=NOW + timedelta(minutes=5))
     assert again.approved, again.report
     assert {TPL, f"{TPL}_prev"} <= _databases(pg)
     assert [r["state"] for r in _rows(state)] == ["retired", "approved"]
 
 
 def test_wiring_is_idempotent(pg):
-    _source(pg, "t21_src")
-    first = template.wire(pg, "t21_src", 8069)
-    second = template.wire(pg, "t21_src", 8069)
+    _source(pg, SRC)
+    first = template.wire(pg, SRC, 8069)
+    second = template.wire(pg, SRC, 8069)
 
     assert first["websites"] == second["websites"] == 3
     assert second["url_parameters"] == 0
     assert second["crons_disabled"] == 0
-    domains = pg.psql("SELECT domain FROM website ORDER BY id;", db="t21_src")
+    domains = pg.psql("SELECT domain FROM website ORDER BY id;", db=SRC)
     assert domains[0] == ["http://erp-example-org.localhost:8069"]
 
 
@@ -413,18 +418,18 @@ def test_wiring_is_idempotent(pg):
 
 
 def test_clone_role_owns_its_clone_and_reaches_nothing_else(cfg, state, pg):
-    assert _import(cfg, state, pg, "t21_src").approved
+    assert _import(cfg, state, pg, SRC).approved
     assert _import(
-        cfg, state, pg, "t21_src2", now=NOW + timedelta(minutes=5)
+        cfg, state, pg, SRC2, now=NOW + timedelta(minutes=5)
     ).approved  # now there is a _prev
-    pg.psql('CREATE DATABASE "t21_tpl_cand_202611251300";')
+    pg.psql(f'CREATE DATABASE "{TPL}_cand_202611251300";')
     pg._ensured = False
     pg.ensure_server()  # revokes PUBLIC's CONNECT on the new database
 
     review = pg.create_review_db("review-1")
     other = pg.create_review_db("review-2")
 
-    assert review.dbname == pg_mod.clone_name("review-1", "t21_cr_")
+    assert review.dbname == pg_mod.clone_name("review-1", f"{RUN}_cr_")
     assert review.user == review.dbname
     assert review.password not in repr(review)
     ok = _as_role(
@@ -441,7 +446,7 @@ def test_clone_role_owns_its_clone_and_reaches_nothing_else(cfg, state, pg):
     for db in (
         TPL,
         f"{TPL}_prev",
-        "t21_tpl_cand_202611251300",
+        f"{TPL}_cand_202611251300",
         other.dbname,
         "columba",
         "template1",
@@ -453,7 +458,7 @@ def test_clone_role_owns_its_clone_and_reaches_nothing_else(cfg, state, pg):
 
 
 def test_drop_is_idempotent_and_orphans_are_listed(cfg, state, pg):
-    assert _import(cfg, state, pg, "t21_src").approved
+    assert _import(cfg, state, pg, SRC).approved
     a = pg.create_review_db("a")
     b = pg.create_review_db("b")
 
@@ -462,35 +467,37 @@ def test_drop_is_idempotent_and_orphans_are_listed(cfg, state, pg):
     pg.drop_review_db("b")
     assert pg.orphan_review_dbs({"a"}) == []
     assert pg.orphan_review_dbs(set()) == [a.dbname]
-    roles = pg.psql(r"SELECT rolname FROM pg_roles WHERE rolname LIKE 't21\_cr\_%';")
+    roles = pg.psql(
+        f"SELECT rolname FROM pg_roles WHERE rolname LIKE '{LIKE_RUN[:-1]}cr\\_%';"
+    )
     assert roles == [[a.user]]
     with pytest.raises(PgError):
-        pg.drop_clone("t21_src")
+        pg.drop_clone(SRC)
 
 
 def test_fixture_built_as_build_role_promotes_and_clones(cfg, state, pg):
     pg.ensure_server()
     pg.psql(
-        'CREATE DATABASE "t21_fix" OWNER "t21_build";'
-        ' CREATE DATABASE "t21_fix_other" OWNER "t21_build";'
+        f'CREATE DATABASE "{FIX}" OWNER "{BUILD}";'
+        f' CREATE DATABASE "{FIX_OTHER}" OWNER "{BUILD}";'
     )
-    pg.psql("SET ROLE t21_build;\n" + SCHEMA, db="t21_fix", what="build fixture")
+    pg.psql(f"SET ROLE {BUILD};\n" + SCHEMA, db=FIX, what="build fixture")
 
-    outcome = template.promote_fixture(cfg, state, "t21_fix", name=TPL, pg=pg)
+    outcome = template.promote_fixture(cfg, state, FIX, name=TPL, pg=pg)
 
     assert outcome.approved, outcome.report
     assert outcome.report["check"] == {"ir_module_module:base_18_installed": 1}
     (row,) = _rows(state)
     assert (row["dataset"], row["source"], row["source_sha256"]) == (
         "fixture",
-        "t21_fix",
+        FIX,
         None,
     )
     owners = pg.psql(
         r"SELECT datname, pg_get_userbyid(datdba) FROM pg_database"
-        r" WHERE datname LIKE 't21\_%' ORDER BY 1;"
+        f" WHERE datname LIKE '{LIKE_RUN}' ORDER BY 1;"
     )
-    assert owners == [["t21_fix_other", "t21_build"], [TPL, "columba"]]
+    assert owners == [[FIX_OTHER, BUILD], [TPL, "columba"]]
     status = template_status(state, cfg, NOW, pg=pg)
     assert status.usable and status.dataset == "fixture"
 
@@ -506,10 +513,10 @@ def test_fixture_built_as_build_role_promotes_and_clones(cfg, state, pg):
 
 def test_fixture_without_base_18_is_refused(cfg, state, pg):
     pg.ensure_server()
-    pg.psql('CREATE DATABASE "t21_fix" OWNER "t21_build";')
-    pg.psql("CREATE TABLE ir_module_module (name varchar);", db="t21_fix")
+    pg.psql(f'CREATE DATABASE "{FIX}" OWNER "{BUILD}";')
+    pg.psql("CREATE TABLE ir_module_module (name varchar);", db=FIX)
 
-    outcome = template.promote_fixture(cfg, state, "t21_fix", name=TPL, pg=pg)
+    outcome = template.promote_fixture(cfg, state, FIX, name=TPL, pg=pg)
 
     assert not outcome.approved
     assert outcome.report["check"] == {
@@ -519,7 +526,7 @@ def test_fixture_without_base_18_is_refused(cfg, state, pg):
 
 
 def test_status_age_counts_from_the_source(cfg, state, pg):
-    assert _import(cfg, state, pg, "t21_src").approved
+    assert _import(cfg, state, pg, SRC).approved
 
     fresh = template_status(state, cfg, NOW, pg=pg)
     old = template_status(state, cfg, SOURCE_TIME + timedelta(days=29), pg=pg)
@@ -530,3 +537,35 @@ def test_status_age_counts_from_the_source(cfg, state, pg):
     assert (old.usable, old.reason) == (False, "template_too_old")
     pg.drop_database(TPL)
     assert template_status(state, cfg, NOW, pg=pg).reason == "template_missing"
+    # A database swapped in under the name without its row (a crash between
+    # the swap and the SQLite write) is not the approved one.
+    pg.psql(f'CREATE DATABASE "{TPL}";')
+    assert template_status(state, cfg, NOW, pg=pg).reason == "template_missing"
+
+
+def test_promote_refuses_what_the_build_role_did_not_make(cfg, state, pg):
+    assert _import(cfg, state, pg, SRC).approved
+    review = pg.create_review_db("not-a-fixture")
+
+    for db in (review.dbname, SRC):
+        with pytest.raises(template.TemplateError, match="not owned by"):
+            template.promote_fixture(cfg, state, db, name=f"{RUN}_x", pg=pg)
+
+    assert [r["state"] for r in _rows(state)] == ["approved"]
+
+
+def test_concurrent_acl_changes_are_serialized(cfg, state, pg):
+    from concurrent.futures import ThreadPoolExecutor
+
+    assert _import(cfg, state, pg, SRC).approved
+
+    def churn(i: int) -> None:
+        own = T21Postgres(cfg)  # a fresh instance runs ensure_server again
+        own.create_review_db(f"c{i}")
+        own.ensure_server()
+        own.drop_review_db(f"c{i}")
+
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(churn, range(12)))  # XX000 would raise here
+
+    assert pg.orphan_review_dbs(set()) == []
