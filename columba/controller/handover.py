@@ -141,6 +141,10 @@ def odoo_conf(cfg: Config, db: Any, addons_path: str, admin_password: str) -> st
         "server_wide_modules": "base,web",
         "limit_time_cpu": "0",  # 0: no limit
         "limit_time_real": "0",
+        # RLIMIT_AS crashes Python under Rosetta, and the soft limit keeps
+        # restarting the server (story 2.2): the container's --memory applies.
+        "limit_memory_hard": "0",
+        "limit_memory_soft": "0",
         "connect_fake": "True",
         "log_level": "info",
     }
