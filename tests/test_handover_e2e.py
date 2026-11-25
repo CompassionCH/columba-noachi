@@ -330,10 +330,14 @@ def test_one_review_through_phase_a_the_hand_over_and_phase_b(
         "head_sha": head_sha,
         "upgrade": [MODULE],
         "install": [],
+        "catch_up": [],
+        "not_installed": [],
+        "missing_in_stack": [],
         "tours": {"T1": {}},
     }
     cases = json.loads(result.frozen.files["cases.json"].read_text())
     assert cases["setup"] == {
+        "catch_up": "ok",  # a fresh fixture is the stack: nothing to catch up
         "upgrade": "ok",
         "server": "ok",
         "modules_upgraded": [MODULE],
@@ -367,6 +371,7 @@ def test_one_review_through_phase_a_the_hand_over_and_phase_b(
         "review",
         "handover",
         "clone",
+        "catch_up",  # skipped
         "upgrade",
         "tours",  # skipped: T1's class does not exist
         "odoo_start",
