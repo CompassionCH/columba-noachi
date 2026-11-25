@@ -226,6 +226,16 @@ import http.server, json, os, sys, time
 args = sys.argv[1:]
 with open(os.environ["FAKE_CALLS"], "a") as f:
     f.write(json.dumps({"args": args, "secret": "GH_TOKEN" in os.environ}) + "\n")
+if "--test-enable" in args:  # the tours (2.4): every selected method passes
+    log = "2026-11-25 10:00:0%d,000 7 INFO db %s: %s"
+    print(log % (0, "odoo.service.server", "Starting post tests"))
+    tags = args[args.index("--test-tags") + 1].split(",")
+    for tag in tags:
+        module, test = tag[1:].split(":")
+        logger = f"odoo.addons.{module}.tests.test_x"
+        print(log % (1, logger, f"Starting {test} ..."))
+    print(log % (2, "odoo.service.server", f"{len(tags)} post-tests in 2.00s"))
+    sys.exit(0)
 if "--stop-after-init" in args:
     mode = os.environ.get("FAKE_UPGRADE", "ok")
     if mode == "sleep":
@@ -338,11 +348,12 @@ def test_phase_b_upgrades_runs_the_stubs_and_starts_the_server(paths, odoo):
     }
     assert data["dataset"] == "anonymized" and data["head_sha"] == HEAD
     assert outcomes(data) == {
-        "T1.test_a": "skipped",
+        "T1.test_a": "pass",
         "T1.test_b": "skipped",
         "B1": "skipped",
     }
-    upgrade, server = odoo.calls()
+    upgrade, tour, server = odoo.calls()
+    assert "/my_compassion:TestContactUs.test_a" in tour["args"]
     conf = str(paths.review / "handover" / "odoo.conf")
     assert upgrade["args"] == [
         "-c",
@@ -357,11 +368,16 @@ def test_phase_b_upgrades_runs_the_stubs_and_starts_the_server(paths, odoo):
         "new_module",
     ]
     assert server["args"] == ["-c", conf, "-d", "cr_0123456789abcdef"]
-    assert not upgrade["secret"] and not server["secret"]  # no credential
+    assert not any(c["secret"] for c in (upgrade, tour, server))  # no credential
     psql = odoo.psql()
     assert "UPDATE ir_cron SET active = false WHERE active" in psql
     assert "PGPASSWORD=set" in psql and "role-pw" not in psql
-    assert events(paths) == [("upgrade", "ok"), ("odoo_start", "ok")]
+    assert events(paths) == [
+        ("upgrade", "ok"),
+        ("tour", "pass"),
+        ("tours", "ok"),
+        ("odoo_start", "ok"),
+    ]
     # The server was stopped.
     with pytest.raises(OSError), socket.create_connection(("127.0.0.1", odoo.port), 1):
         pass
@@ -420,7 +436,7 @@ def test_a_server_that_does_not_start_blocks_the_browser_cases(
     data = e2e.run(odoo())
     assert data["setup"]["server"] == "failed"
     assert outcomes(data)["B1"] == "blocked"
-    assert outcomes(data)["T1.test_a"] == "skipped"  # the tours ran before
+    assert outcomes(data)["T1.test_a"] == "pass"  # the tours ran before
     assert events(paths)[-1] == ("odoo_start", "failed")
 
 
@@ -487,7 +503,7 @@ def test_the_stubs_report_every_planned_case(paths, odoo):
         expected={**odoo().expected, "tours": {"T1": {"test_a": "expected"}, "T2": {}}}
     )
     assert [(c["id"], c["outcome"]) for c in tours.run(ctx)] == [
-        ("T1.test_a", "skipped"),
+        ("T1.test_a", "pass"),  # the real tours (2.4), on the fake Odoo
         ("T2", "missing"),
     ]
     assert [(c["id"], c["outcome"]) for c in browser.run(ctx)] == [("B1", "skipped")]

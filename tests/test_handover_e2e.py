@@ -364,6 +364,7 @@ def test_one_review_through_phase_a_the_hand_over_and_phase_b(
         "handover",
         "clone",
         "upgrade",
+        "tours",  # skipped: T1's class does not exist
         "odoo_start",
     ]
     assert rows[-1][0] == "cleanup"
