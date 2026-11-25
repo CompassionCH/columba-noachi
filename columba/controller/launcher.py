@@ -1280,8 +1280,6 @@ class E2EDeps:
     pg: Any  # columba.controller.pg.Postgres
     template_status: Callable[..., Any]  # pg.template_status
     addons_path: Callable[[Config, str], str]  # stack.addons_path
-    # The OID the template's approved row holds (what template_status checks).
-    approved_oid: Callable[..., int | None]
 
 
 def default_e2e_deps(cfg: Config, postgres: Any = None) -> E2EDeps:
@@ -1292,12 +1290,7 @@ def default_e2e_deps(cfg: Config, postgres: Any = None) -> E2EDeps:
     def template_status(state: Any, cfg: Config) -> Any:
         return pg.template_status(state, cfg, pg=postgres)
 
-    def approved_oid(state: Any, cfg: Config) -> int | None:
-        row = pg.current_template(state, cfg.e2e.template)
-        oid = json.loads(row["check_json"]).get("oid") if row is not None else None
-        return oid if isinstance(oid, int) else None
-
-    return E2EDeps(postgres, template_status, stack.addons_path, approved_oid)
+    return E2EDeps(postgres, template_status, stack.addons_path)
 
 
 def decide_e2e(cfg: Config, state: Any, deps: E2EDeps | None) -> E2EStart:
@@ -1308,7 +1301,7 @@ def decide_e2e(cfg: Config, state: Any, deps: E2EDeps | None) -> E2EStart:
     if state is None or deps is None:
         raise LaunchError("E2E is enabled: the launch needs the state")
     try:
-        return handovers.decide(cfg, state, deps.template_status, deps.approved_oid)
+        return handovers.decide(cfg, state, deps.template_status)
     except Exception as error:  # noqa: BLE001 - logged by type only
         log.warning("template status unreadable (%s)", type(error).__name__)
         return E2EStart(enabled=True, blocked="template_missing")

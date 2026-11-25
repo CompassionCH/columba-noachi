@@ -162,7 +162,7 @@ class FakePg:
         self.dropped.append(name)
 
 
-def status(usable=True, reason=None, dataset="anonymized", age=3.24):
+def status(usable=True, reason=None, dataset="anonymized", age=3.24, oid=4242):
     def template_status(state, cfg):
         return SimpleNamespace(
             usable=usable,
@@ -170,6 +170,7 @@ def status(usable=True, reason=None, dataset="anonymized", age=3.24):
             dataset=dataset,
             approved_at="2026-11-22T10:00:00+00:00",
             age_days=age,
+            oid=oid,
         )
 
     return template_status
@@ -180,7 +181,6 @@ def deps(pg, template_status=None, paths=None):
         pg,
         template_status or status(),
         paths or addons_path,
-        lambda state, cfg: 4242,
     )
 
 
@@ -661,12 +661,26 @@ def test_a_template_swapped_before_the_clone_aborts(world):
 
 
 def test_no_approved_oid_blocks_e2e(config):
-    def no_oid(state, cfg):
-        return None
-
-    e2e_deps = launcher.E2EDeps(None, status(), addons_path, no_oid)
+    e2e_deps = launcher.E2EDeps(None, status(oid=None), addons_path)
     start = launcher.decide_e2e(config, object(), e2e_deps)
     assert (start.runs, start.blocked) == (False, "template_missing")
+
+
+def test_the_oid_comes_from_the_status_in_one_lookup(config):
+    """The label, the age and the identity are read from one approved row:
+    a promotion in between cannot pair an old label with a new OID."""
+    calls = []
+
+    def template_status(state, cfg):
+        calls.append(1)
+        return status(dataset="fixture", oid=77)(state, cfg)
+
+    start = launcher.decide_e2e(
+        config, object(), launcher.E2EDeps(None, template_status, addons_path)
+    )
+    assert (start.runs, start.dataset, start.template_oid) == (True, "fixture", 77)
+    assert calls == [1]
+    assert not hasattr(launcher.E2EDeps, "approved_oid")
 
 
 def test_timing_failures_never_skip_the_cleanup(world, monkeypatch, caplog):
