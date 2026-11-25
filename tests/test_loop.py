@@ -216,6 +216,7 @@ class Launches:
         self.during = None  # called inside the run, with the claim's kwargs
         self.spend = False
         self.latch = False
+        self.handed_over = False
         self.lock = threading.Lock()
         self.running = 0
         self.most = 0
@@ -262,7 +263,9 @@ class Launches:
             frozen = launcher.Frozen(frozen_dir, files, {}, ())
             kw["tokens"].revoke(review_id)
             stopped = kw["should_stop"]()
-            outcome = "stopped" if stopped and self.outcome == "ok" else self.outcome
+            outcome = self.outcome
+            if stopped and outcome == "ok" and not self.handed_over:
+                outcome = "stopped"  # after a hand-over, phase A's result stands
             return launcher.RunResult(
                 review_id,
                 outcome,
@@ -272,6 +275,7 @@ class Launches:
                 self.tmp_path / "session",
                 self.cleanup,
                 secrets=("sekret-proxy-token",),
+                handed_over=self.handed_over,
             )
         finally:
             with self.lock:
@@ -793,6 +797,32 @@ def test_a_latched_review_with_outcome_ok_pauses_and_publishes_nothing(h):
         assert "its next model call could have taken it past 3×" in h.world.body(1)
         cycle(c)  # no second budget
         assert len(h.launches.calls) == 1 and h.job(1).state == JobState.PAUSED
+    finally:
+        c.close()
+
+
+def test_a_latch_after_the_hand_over_publishes_phase_a(h):
+    """Story 2.3 D8: phase A was frozen at the hand-over; a latch in phase B
+    ends phase B only, and the review publishes."""
+    h.world.add(1)
+    h.launches.latch = True
+    h.launches.handed_over = True
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert len(h.world.reviews[1]) == 1
+    finally:
+        c.close()
+
+
+def test_the_launch_gets_the_state_for_timing_and_e2e(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        cycle(c)
+        (call,) = h.launches.calls
+        assert isinstance(call["state"], State)
     finally:
         c.close()
 
