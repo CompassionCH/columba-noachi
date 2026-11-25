@@ -90,6 +90,33 @@ def _check_anthropic(cfg: Config) -> tuple[bool, str]:
     return True, f"key works, runs in workspace {workspace}"
 
 
+def _check_postgres(cfg: Config) -> list[tuple[bool, str]]:
+    """The server, its password file and the template in use (story 2.1)."""
+    from columba.controller.pg import Postgres, template_status
+
+    lines = []
+    try:
+        read_secret(cfg.postgres_password_path)
+        lines.append((True, f"{cfg.postgres_password_path.name} present"))
+    except SecretFileError as e:
+        lines.append((False, str(e)))
+    pg = Postgres(cfg)
+    if not pg.reachable():
+        return [*lines, (False, f"{cfg.e2e.postgres_container} not reachable")]
+    lines.append((True, f"{cfg.e2e.postgres_container} reachable"))
+    status = template_status(State(cfg.db_path), cfg, pg=pg)
+    name = cfg.e2e.template
+    if status.dataset is None:
+        text = f"template {name}: none approved"
+    else:
+        text = f"template {name}: {status.dataset}, {status.age_days:.1f} days old"
+    if status.reason:
+        text += f" ({status.reason})"
+    # Without E2E no review clones a template: a missing one is no problem.
+    lines.append((status.usable or not cfg.e2e.enabled, text))
+    return lines
+
+
 def cmd_check_setup(cfg: Config) -> int:
     """Check the one-time setup without printing any secret."""
     problems = 0
@@ -109,6 +136,10 @@ def cmd_check_setup(cfg: Config) -> int:
 
     print("Anthropic:")
     report(*_check_anthropic(cfg))
+
+    print("Columba's PostgreSQL (end-to-end tests):")
+    for ok, text in _check_postgres(cfg):
+        report(ok, text)
 
     http = new_http_client()
     try:
@@ -601,6 +632,31 @@ def cmd_queue(cfg: Config) -> int:
     return 0
 
 
+def cmd_stats(cfg: Config, review: str | None, last: int) -> int:
+    """Where reviews spend time and money, per phase (story 2.6). Reads only."""
+    import sqlite3
+    from contextlib import closing
+
+    from columba.controller import stats
+
+    if not cfg.db_path.is_file():
+        print("No phases recorded yet.")
+        return 0
+    uri = cfg.db_path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        try:
+            if review is not None:
+                lines = stats.review_report(conn, review)
+            else:
+                lines = stats.summary(conn, last)
+        except sqlite3.OperationalError:
+            print("The state database is older than this Columba: run it once first.")
+            return 1
+    for line in lines:
+        print(line)
+    return 0
+
+
 def cmd_image_build(cfg: Config) -> int:
     from columba.controller.image import ImageBuildError, build_image
 
@@ -611,6 +667,84 @@ def cmd_image_build(cfg: Config) -> int:
         return 1
     print(f"Built {cfg.review.image}")
     return 0
+
+
+def cmd_template(cfg: Config, args: argparse.Namespace) -> int:
+    """Import, promote or show the E2E template (story 2.1)."""
+    import json
+    from pathlib import Path
+
+    from columba.controller.pg import PgError, current_template, template_status
+    from columba.controller.template import (
+        TemplateError,
+        import_dump,
+        promote_fixture,
+    )
+
+    state = State(cfg.db_path)
+    if args.action == "status":
+        status = template_status(state, cfg)
+        row = current_template(state, cfg.e2e.template)
+        print(f"Template {cfg.e2e.template}:")
+        if row is None:
+            print("  none approved")
+            return 1
+        print(f"  dataset   {row['dataset']}")
+        print(f"  source    {row['source']} (made {row['created_at']})")
+        print(f"  approved  {row['approved_at']}")
+        print(f"  age       {status.age_days:.1f} days")
+        print(f"  usable    {'yes' if status.usable else status.reason}")
+        print(
+            "  report    "
+            + json.dumps(json.loads(row["check_json"]), indent=2).replace(
+                "\n", "\n            "
+            )
+        )
+        return 0 if status.usable else 1
+    try:
+        if args.action == "import":
+            name = args.name or cfg.e2e.template
+            outcome = import_dump(cfg, state, Path(args.dump), name=name)
+        else:
+            name = args.as_name
+            outcome = promote_fixture(cfg, state, args.db, name=name)
+    except (TemplateError, PgError) as e:
+        log.error("%s", e)
+        return 1
+    print(json.dumps(outcome.report, indent=2, sort_keys=True))
+    if outcome.approved:
+        print(f"Approved and promoted as {name}.")
+        return 0
+    print("Refused; the current template stays in use.")
+    return 1
+
+
+def cmd_stack_sync(cfg: Config) -> int:
+    """Clone or fetch the Odoo stack the E2E tests run on (story 2.2)."""
+    from columba.controller import stack
+
+    started = time.monotonic()
+    try:
+        app = GitHubApp.from_config(cfg, new_http_client())
+        found = stack.sync(cfg, app, on_step=lambda step: print(f"  ... {step}"))
+    except (SecretFileError, GitHubError, stack.StackError, OSError) as e:
+        log.error("stack sync failed: %s", e)
+        return 1
+    print(
+        f"Stack in {cfg.e2e.stack_dir}: {len(found)} trees and submodules, "
+        f"{time.monotonic() - started:.0f}s"
+    )
+    return 0
+
+
+def cmd_odoo_run(cfg: Config, args: argparse.Namespace) -> int:
+    from columba.controller import odoo_run
+
+    try:
+        return odoo_run.run(cfg, odoo_run.Request.from_args(args))
+    except odoo_run.OdooRunError as e:
+        log.error("%s", e)
+        return 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -639,8 +773,47 @@ def main(argv: list[str] | None = None) -> int:
         "--once", action="store_true", help="one iteration, its reviews, then exit"
     )
     sub.add_parser("queue", help="show unfinished review jobs")
+    stats = sub.add_parser("stats", help="time and cost of each review phase")
+    stats.add_argument("--review", metavar="ID", help="one review's phases")
+    stats.add_argument(
+        "--last", type=int, default=10, metavar="N", help="reviews summarized"
+    )
     sub.add_parser(
         "image-build", help="build the review image and record tool versions"
+    )
+    template = sub.add_parser("template", help="the E2E template database")
+    actions = template.add_subparsers(dest="action", required=True)
+    imp = actions.add_parser(
+        "import", help="check, wire and promote a dump of the anonymized copy"
+    )
+    imp.add_argument("dump", help="a pg_dump -Fc file inside <state_dir>/pg-import")
+    imp.add_argument("--name", help="template name (default: e2e.template)")
+    imp.add_argument("--dataset", choices=["anonymized"], default="anonymized")
+    prom = actions.add_parser(
+        "promote", help="check, wire and promote a fixture database on the server"
+    )
+    prom.add_argument("db", help="the database built with odoo-run")
+    prom.add_argument("--as", dest="as_name", required=True, help="template name")
+    prom.add_argument("--dataset", choices=["fixture"], required=True)
+    actions.add_parser("status", help="the template in use: dataset, age, counts")
+    stack_cmd = sub.add_parser("stack", help="Columba's checkout of the Odoo stack")
+    stack_sub = stack_cmd.add_subparsers(dest="stack_command", required=True)
+    stack_sub.add_parser("sync", help="clone or fetch odoo and the addon repos")
+    odoo = sub.add_parser(
+        "odoo-run",
+        help="run Odoo in the review image on a dev or fixture database",
+    )
+    odoo.add_argument("--db", required=True, help="database on Columba's PostgreSQL")
+    odoo.add_argument("--create", action="store_true", help="create the database")
+    odoo.add_argument("--init", metavar="M,..", help="modules to install")
+    odoo.add_argument("--update", metavar="M,..", help="modules to upgrade")
+    odoo.add_argument("--test-tags", metavar="SEL", help="run these tests")
+    odoo.add_argument("--serve", action="store_true", help="start the server")
+    odoo.add_argument(
+        "--screenshot", metavar="PATH", help="with --serve: PNG of /web/login"
+    )
+    odoo.add_argument(
+        "--pr-head", metavar="DIR", help="mounted read-only at /review/pr"
     )
     args = parser.parse_args(argv)
 
@@ -664,8 +837,16 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_run(cfg, args.once)
     if args.command == "queue":
         return cmd_queue(cfg)
+    if args.command == "stats":
+        return cmd_stats(cfg, args.review, args.last)
     if args.command == "image-build":
         return cmd_image_build(cfg)
+    if args.command == "template":
+        return cmd_template(cfg, args)
+    if args.command == "stack":
+        return cmd_stack_sync(cfg)
+    if args.command == "odoo-run":
+        return cmd_odoo_run(cfg, args)
     return cmd_check_setup(cfg)
 
 

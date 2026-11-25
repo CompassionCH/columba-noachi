@@ -56,3 +56,79 @@ uv run columba spend    # model spend per review this month
 A review held by the large-review gate waits for a comment
 `/columba go <full head sha>` on the PR from an account in
 `github.gate_approvers`.
+
+## The end-to-end test database
+
+Reviews with E2E clone a template on Columba's own PostgreSQL, the
+`columba-pg` container of [`deploy/compose.yaml`](../deploy/compose.yaml). It
+holds only checked templates and review clones, publishes no host port, and
+the controller reaches it through `docker exec`. Start it once:
+
+```sh
+umask 077; openssl rand -hex 24 > ~/.config/columba/columba-pg.password
+docker compose -f deploy/compose.yaml up -d
+uv run columba check-setup   # server reachable, template, dataset, age
+```
+
+Columba creates the roles it needs on first use: `columba_import` (owns
+candidates only) and `columba_build` (builds fixtures; its password is
+`columba-build.password`, next to the superuser's).
+
+A template comes from a `pg_dump -Fc` of the anonymized copy, put in
+`var/pg-import/` with its provenance file `<dump>.json`, written on the
+trusted side: `{"created_at": ..., "anonymizer": ..., "audit": "passed"}`.
+
+```sh
+uv run columba template import var/pg-import/<dump>   # check, wire, promote
+uv run columba template status                        # dataset, age, counts
+uv run columba template promote <db> --as <name> --dataset fixture
+```
+
+The import restores the dump into a candidate database and counts what the
+anonymizer must have cleared (`CHECKS` in `columba/controller/template.py`);
+it never cleans anything itself. Any count above 0, a checked column gone
+from the schema, a missing or failed audit: the candidate is dropped, the
+refusal is recorded, and the current template stays in use. A passing
+candidate gets its test wiring (local URLs, crons, mail servers and queue
+jobs off, `admin` login) and becomes the template; the one it replaces is
+kept as `<name>_prev`. Reviews refuse a template older than
+`e2e.template_max_age_days`, counted from the dump's `created_at`.
+
+## The Odoo stack and odoo-run (E2E)
+
+The end-to-end tests run Odoo 18 in the review image on Columba's own
+checkout of the stack: `odoo/` and the two parent repos
+`addons-compassion-base` and `addons-compassion-switzerland` with their
+submodules, in `e2e.stack_dir`.
+
+```sh
+uv run columba stack sync    # clone or fetch the stack at e2e.stack_branch
+```
+
+The trees are shallow; the submodules are at the SHAs the parents pin.
+CompassionCH repos are read with a short-lived read-only App token, revoked
+at the end. `revisions.json` in the stack records each tree's and submodule's
+SHA. **The stack follows the branch for now**, not production's deployed
+revisions: sync before a test session. Sync only when no review runs: a
+sync changes the trees under a running review, and a failed one leaves no
+`revisions.json`.
+
+`columba odoo-run` runs Odoo in the review image, hardened as a review
+container, on a database of Columba's PostgreSQL without real data (a dev or
+fixture database; it refuses review clones and the template). It connects as
+`columba_build`, whose password is `columba-build.password` in the secrets
+directory:
+
+```sh
+uv run columba odoo-run --db dev_web --create --init website_crm_request
+uv run columba odoo-run --db dev_web --test-tags /website:TestUi.test_04_website_navbar_menu
+uv run columba odoo-run --db dev_web --serve --screenshot login.png
+uv run columba odoo-run --db dev_web --update my_module --pr-head ../my-checkout
+```
+
+The tour run ends with `0 failed, 0 error(s) of 1 tests` in Odoo's log.
+On a Linux host the container's uid 1000 must be able to read the 0600
+password file; setting that up is part of the dedicated machine's setup.
+`--pr-head DIR` replaces the first watched repo's submodule with `DIR`.
+Each step prints how long it took. Drop a database you no longer need with
+`docker exec columba-pg dropdb -U columba NAME`.
