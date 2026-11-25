@@ -358,6 +358,18 @@ from the code) (spec r3 Q1).
 
 ## Decisions Log
 
+- 2026-11-25 — (Build) **The anonymizer is the only place that cleans
+  data.** Gaps found in the anonymized copy are fixed by PRs to
+  the team's anonymizer (`CompassionCH/tools`), so the pipeline stays
+  reproducible. Columba's import step only checks the result and fails
+  closed, then wires the copy for tests (crons off, queued jobs cancelled,
+  stored asset bundles cleared so pages render from the PR's code). Keep the
+  Google Maps and geocoding keys; drop the Firebase push credentials and
+  device tokens (no staging Firebase). (Noé).
+- 2026-11-25 — (Build) **Every review records how long each phase took.**
+  Queue wait, clone, Odoo start and upgrade, each tour case, browser checks,
+  the agent's code review and publication are stored with their duration and
+  cost, so tests, models and budgets can be tuned from data (Noé).
 - 2026-11-23 — (Build) **Preview on real PRs before E6.** After the E1
   acceptance, Columba posts code reviews (no E2E yet) on four open pilot PRs
   (compassion-website #448, #444, #440, #433), listed in `live_prs`, with
