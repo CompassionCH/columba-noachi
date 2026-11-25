@@ -13,6 +13,7 @@ from itertools import chain
 from typing import Any
 
 from columba.controller.diff import Diff
+from columba.controller.e2e import CASES_INCOMPLETE, E2E, Case
 from columba.controller.sanitize import code_span, sanitize
 
 REVIEW_EVENT = "COMMENT"
@@ -50,6 +51,54 @@ class Reason(StrEnum):
     NOT_ELIGIBLE = "the PR is no longer eligible"  # draft, base or author
     REVIEW_FAILED = "review failed"
     PUBLICATION_FAILED = "publication failed"
+    # FR8, story 2.6: E2E enabled but it did not fully run.
+    E2E_TEMPLATE_MISSING = (
+        "the end-to-end tests did not run (no test database is ready)"
+    )
+    E2E_TEMPLATE_TOO_OLD = (
+        "the end-to-end tests did not run (the test database is too old)"
+    )
+    E2E_FINDINGS_INVALID = (
+        "the end-to-end tests did not run (the code review's result was invalid)"
+    )
+    E2E_PLAN_INVALID = "the end-to-end tests did not run (the test plan was invalid)"
+    E2E_HANDOVER_FAILED = (
+        "the end-to-end tests did not run (Columba could not prepare the test database)"
+    )
+    E2E_UPGRADE_FAILED = (
+        "the end-to-end tests did not run (the PR's modules failed to upgrade)"
+    )
+    E2E_UPGRADE_TIMEOUT = (
+        "the end-to-end tests did not run (the upgrade of the PR's modules timed out)"
+    )
+    E2E_SERVER_FAILED = (
+        "the end-to-end tests did not run (the Odoo server did not start)"
+    )
+    E2E_PHASE_B_TIMEOUT = "the end-to-end tests did not finish (they ran out of time)"
+    E2E_PHASE_B_INTERRUPTED = (
+        "the end-to-end tests did not finish (they were interrupted)"
+    )
+    E2E_RESULTS_INVALID = (
+        "the end-to-end results were refused (they did not match the test plan)"
+    )
+    E2E_CASES_INCOMPLETE = "some end-to-end tests did not run"
+
+
+# Why E2E kept a review from a verdict (E2E.incomplete()), in plain words.
+E2E_REASONS = {
+    "template_missing": Reason.E2E_TEMPLATE_MISSING,
+    "template_too_old": Reason.E2E_TEMPLATE_TOO_OLD,
+    "findings_invalid": Reason.E2E_FINDINGS_INVALID,
+    "plan_invalid": Reason.E2E_PLAN_INVALID,
+    "handover_failed": Reason.E2E_HANDOVER_FAILED,
+    "upgrade_failed": Reason.E2E_UPGRADE_FAILED,
+    "upgrade_timeout": Reason.E2E_UPGRADE_TIMEOUT,
+    "server_failed": Reason.E2E_SERVER_FAILED,
+    "phase_b_timeout": Reason.E2E_PHASE_B_TIMEOUT,
+    "phase_b_interrupted": Reason.E2E_PHASE_B_INTERRUPTED,
+    "results_invalid": Reason.E2E_RESULTS_INVALID,
+    CASES_INCOMPLETE: Reason.E2E_CASES_INCOMPLETE,
+}
 
 
 class PauseReason(StrEnum):
@@ -117,14 +166,80 @@ def verdict_reason(blockers: Collection[object]) -> Reason:
     return Reason.REQUIRED_CHECKS_INCOMPLETE if blockers else Reason.COVERAGE_INCOMPLETE
 
 
-def verdict_title(result: Verdict | None, reason: Reason | None = None) -> str:
+@dataclass(frozen=True)
+class Decision:
+    """A review's verdict, or its absence and why. Computed once, stored
+    with the job's frozen results, and used for every later post (D2)."""
+
+    verdict: Verdict | None
+    reason: Reasons | None = None  # every reason there is no verdict
+
+    def to_json(self) -> dict[str, Any]:
+        reason: Any = self.reason
+        if isinstance(reason, tuple):
+            reason = [str(item) for item in reason]
+        elif reason is not None:
+            reason = str(reason)
+        verdict = None if self.verdict is None else str(self.verdict)
+        return {"verdict": verdict, "reason": reason}
+
+    @classmethod
+    def from_json(cls, data: Any) -> Decision | None:
+        """The stored decision, or None if it is not one."""
+        try:
+            raw = data["reason"]
+            if isinstance(raw, list):
+                reason: Reasons | None = tuple(Reason(item) for item in raw)
+                if len(reason) < 2:
+                    return None
+            else:
+                reason = None if raw is None else Reason(raw)
+            found = cls(
+                None if data["verdict"] is None else Verdict(data["verdict"]), reason
+            )
+        except (TypeError, KeyError, ValueError):
+            return None
+        return found if (found.verdict is None) != (found.reason is None) else None
+
+
+def decide(
+    findings: dict[str, Any], blockers: Collection[object] = (), e2e: E2E | None = None
+) -> Decision:
+    """FR8: changes requested on a must-fix finding or a failed case; no
+    verdict when the code review gives none or E2E did not fully run."""
+    if e2e is not None and e2e.failed:
+        return Decision(Verdict.CHANGES_REQUESTED)
+    found = verdict(findings, blockers)
+    if found == Verdict.CHANGES_REQUESTED:
+        return Decision(found)
+    reasons = [] if found is not None else [verdict_reason(blockers)]
+    if e2e is not None and (missing := e2e.incomplete()) is not None:
+        reasons.append(E2E_REASONS[missing])
+    if not reasons:
+        return Decision(found)
+    return Decision(None, reasons[0] if len(reasons) == 1 else tuple(reasons))
+
+
+Reasons = Reason | tuple[Reason, ...]
+
+
+def reason_text(reason: Reasons) -> str:
+    """One reason, or several joined (story 2.6: coverage and E2E)."""
+    if isinstance(reason, tuple):
+        if not reason:
+            raise ValueError("a controller reason is required")
+        return "; ".join(str(Reason(item)) for item in reason)
+    return str(Reason(reason))
+
+
+def verdict_title(result: Verdict | None, reason: Reasons | None = None) -> str:
     match result:
         case Verdict.CHANGES_REQUESTED:
             return "Changes requested"
         case Verdict.NO_BLOCKING_ISSUES:
             return "No blocking issues"
         case None if reason is not None:
-            return f"No verdict: {Reason(reason)}"
+            return f"No verdict: {reason_text(reason)}"
         case _:
             raise ValueError("a verdict or a controller reason is required")
 
@@ -146,11 +261,31 @@ def _model_name(model: str) -> str:
 
 
 def done_by_line(
-    models: Iterable[str], effort: str, version: str | None, cost: str
+    models: Iterable[str],
+    effort: str,
+    version: str | None,
+    cost: str,
+    wall: str | None = None,
 ) -> str:
     names = _fit(" + ".join(_model_name(model) for model in models), 2000)
     harness = f"Claude Code {version}" if version else "Claude Code"
-    return f"Done by: {names} · {effort} effort · {harness} · {cost}"
+    line = f"Done by: {names} · {effort} effort · {harness} · {cost}"
+    return f"{line} · {wall}" if wall else line
+
+
+def duration_text(seconds: float) -> str:
+    """41 s, 1 min 35 s, 14 min, 1 h 5 min."""
+    whole = round(seconds)
+    if whole < 60:
+        return f"{max(whole, 0)} s"
+    minutes, rest = divmod(whole, 60)
+    if minutes < 10:
+        return f"{minutes} min {rest} s" if rest else f"{minutes} min"
+    minutes = round(seconds / 60)
+    if minutes < 60:
+        return f"{minutes} min"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min" if minutes else f"{hours} h"
 
 
 def started_is_final(body: str) -> bool:
@@ -172,7 +307,7 @@ def started_body(
     *,
     gate_ratio: float,
     position: int | None = None,
-    reason: Reason | None = None,
+    reason: Reasons | None = None,
     new_sha: str | None = None,
     verdict: Verdict | None = None,
     review_url: str | None = None,
@@ -317,13 +452,17 @@ def _coverage_row(area: dict[str, Any]) -> str:
 
 
 def _human_review(
-    findings: dict[str, Any], no_verdict: Reason | None, *, limit: int | None = None
+    findings: dict[str, Any], no_verdict: Reasons | None, *, limit: int | None = None
 ) -> list[str]:
     heading = "**Human review needed before merge:**"
     reasons = findings.get("human_needed", [])
     questions = findings.get("questions", [])
     total = len(reasons) + len(questions)
-    extra = f"Columba could not reach a verdict: {no_verdict}" if no_verdict else ""
+    extra = (
+        f"Columba could not reach a verdict: {reason_text(no_verdict)}"
+        if no_verdict
+        else ""
+    )
     rows = chain(
         (_fit(item["reason"], 1500) for item in reasons),
         (
@@ -368,6 +507,115 @@ def _optional(
             break
         rows.append(line)
     return rows
+
+
+OUTCOME_MARKS = {"pass": "✓", "fail": "✗"}
+OUTCOME_WORDS = {
+    "pass": "passed",
+    "fail": "failed",
+    "missing": "missing",
+    "blocked": "blocked",
+    "skipped": "skipped",
+    "not_run": "not run",
+}
+ISSUE_WORDS = {
+    "crash": "server error",
+    "wrong_result": "wrong result",
+    "stuck": "could not go on",
+    "layout": "broken page",
+    "console_error": "JavaScript errors",
+    "access": "access problem",
+    "slow": "too slow",
+    "other": "other problem",
+}
+UPGRADE_NOT_DONE = {
+    "failed": "the upgrade failed",
+    "timeout": "the upgrade timed out",
+}
+E2E_CASES_LIMIT = 12_000
+NOT_APPLICABLE_TEXT = (
+    "Not applicable: the change touches no Odoo module and needs no browser check."
+)
+
+
+def _sentence(text: str) -> str:
+    return f"{text[:1].upper()}{text[1:]}."
+
+
+def _age(days: float | None) -> str:
+    if days is None:
+        return ""
+    if days < 1:
+        return " (less than a day old)"
+    whole = round(days)
+    return f" ({whole} day{'s' if whole != 1 else ''} old)"
+
+
+def _data_line(e2e: E2E) -> str:
+    if e2e.dataset == "fixture":
+        line = "On a fixture database (fresh install, no production data)"
+    else:
+        line = f"On an anonymized copy of production{_age(e2e.age_days)}"
+    line += f", with this PR's code (`{e2e.head_sha[:7]}`)"
+    done = e2e.upgrade == "ok"
+    for label, modules in (
+        ("modules upgraded" if done else "modules to upgrade", e2e.upgraded),
+        ("modules installed" if done else "modules to install", e2e.installed),
+    ):
+        if modules:
+            line += f"; {label}: " + ", ".join(code_span(name) for name in modules)
+    if not done and (e2e.upgraded or e2e.installed):
+        line += f" ({UPGRADE_NOT_DONE.get(e2e.upgrade, 'the upgrade did not run')})"
+    return line + "."
+
+
+def _case_line(case: Case) -> str:
+    mark = OUTCOME_MARKS.get(case.outcome, "–")
+    tour = case.layer == "tour"
+    name = code_span(case.name) if tour else _fit(case.name, 120)
+    detail = OUTCOME_WORDS[case.outcome]
+    if case.not_found:
+        detail += " (the test class was not found)"
+    elif case.skipped_in_base:
+        detail += " (already skipped on the base branch)"
+    if case.failed_step is not None and case.step_text is not None:
+        detail += f" at step {case.failed_step}, {_fit(case.step_text, 120)}"
+    if case.issue in ISSUE_WORDS:
+        detail += f" ({ISSUE_WORDS[case.issue]})"
+    if case.duration_s is not None:
+        detail += f" · {duration_text(case.duration_s)}"
+    return f"- {mark} {case.plan_id} {name}: {detail}"
+
+
+def e2e_section(e2e: E2E | None) -> list[str]:
+    """D3: what ran, on which data, and what came out; nothing when E2E is
+    off. Names come from the trusted inputs (columba.controller.e2e)."""
+    if e2e is None or not e2e.enabled:
+        return []
+    lines = ["", "### End-to-end tests", ""]
+    if e2e.not_applicable:
+        lines.append(NOT_APPLICABLE_TEXT)
+    else:
+        if e2e.ran or e2e.cases:
+            lines.append(_data_line(e2e))
+        if e2e.blocked:
+            lines.append(_sentence(E2E_REASONS[e2e.blocked]))
+        if e2e.cases:
+            lines.append("")
+        remaining = E2E_CASES_LIMIT
+        for index, case in enumerate(e2e.cases):
+            line = _case_line(case)
+            remaining -= _wire_size(line)
+            if remaining < 0:
+                lines.append(f"- {len(e2e.cases) - index} more cases omitted.")
+                break
+            lines.append(line)
+    if e2e.not_tested:
+        lines.extend(("", "Still for a human tester:"))
+        lines.extend(
+            f"- {_fit(what, 200)} — {_fit(why, 300)}" for what, why in e2e.not_tested
+        )
+    return lines
 
 
 @dataclass(frozen=True)
@@ -450,11 +698,14 @@ def render_review(
     blockers: Collection[object] = (),
     inline: bool = True,
     done_by: str | None = None,
+    e2e: E2E | None = None,
+    decision: Decision | None = None,
 ) -> dict[str, Any]:
     sha = findings["head_sha"]
-    result = verdict(findings, blockers)
-    reason = verdict_reason(blockers) if result is None else None
-    label = verdict_title(result, reason)
+    if decision is None:
+        decision = decide(findings, blockers, e2e)
+    reason = decision.reason
+    label = verdict_title(decision.verdict, reason)
     summary = _fit(findings["summary"], 3000, lambda value: sanitize(value, block=True))
     headline = [f"**Columba review of `{sha[:7]}`: {label}**", ""]
     common = [*headline, *_human_review(findings, reason), summary]
@@ -465,6 +716,7 @@ def render_review(
             _coverage_row,
             header=("| Area | Status | Files |", "|---|---|---|"),
         ),
+        *e2e_section(e2e),
         "",
         *([done_by] if done_by else []),
         review_marker(sha),

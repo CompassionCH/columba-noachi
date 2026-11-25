@@ -600,6 +600,31 @@ def cmd_queue(cfg: Config) -> int:
     return 0
 
 
+def cmd_stats(cfg: Config, review: str | None, last: int) -> int:
+    """Where reviews spend time and money, per phase (story 2.6). Reads only."""
+    import sqlite3
+    from contextlib import closing
+
+    from columba.controller import stats
+
+    if not cfg.db_path.is_file():
+        print("No phases recorded yet.")
+        return 0
+    uri = cfg.db_path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        try:
+            if review is not None:
+                lines = stats.review_report(conn, review)
+            else:
+                lines = stats.summary(conn, last)
+        except sqlite3.OperationalError:
+            print("The state database is older than this Columba: run it once first.")
+            return 1
+    for line in lines:
+        print(line)
+    return 0
+
+
 def cmd_image_build(cfg: Config) -> int:
     from columba.controller.image import ImageBuildError, build_image
 
@@ -638,6 +663,11 @@ def main(argv: list[str] | None = None) -> int:
         "--once", action="store_true", help="one iteration, its reviews, then exit"
     )
     sub.add_parser("queue", help="show unfinished review jobs")
+    stats = sub.add_parser("stats", help="time and cost of each review phase")
+    stats.add_argument("--review", metavar="ID", help="one review's phases")
+    stats.add_argument(
+        "--last", type=int, default=10, metavar="N", help="reviews summarized"
+    )
     sub.add_parser(
         "image-build", help="build the review image and record tool versions"
     )
@@ -663,6 +693,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_run(cfg, args.once)
     if args.command == "queue":
         return cmd_queue(cfg)
+    if args.command == "stats":
+        return cmd_stats(cfg, args.review, args.last)
     if args.command == "image-build":
         return cmd_image_build(cfg)
     return cmd_check_setup(cfg)
