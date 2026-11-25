@@ -72,22 +72,33 @@ the schemas `e2e-plan` and `cases` with samples, the plan section of
    reach GitHub (ADR 0006). `/stack` (the Odoo stack) is mounted read-only
    so it can find tours in other modules.
 2. **Hand-over** (controller). When the runner says phase A is done, the
-   controller freezes `findings.json` and `e2e-plan.json`, clones the
-   template into a database owned by a new role for this review only,
-   writes the Odoo config and the database access into `/review/handover/`,
-   revokes the review's GitHub token, connects the container to the
-   `columba-e2e` network (only now can it reach PostgreSQL), and says go.
+   controller freezes `findings.json` and `e2e-plan.json`, computes on the
+   host, from the code, the trusted inventory (the modules to upgrade or
+   install and the expected tour methods), clones the template into a
+   database owned by a new role for this review only, writes the Odoo
+   config, the database access, the inventory and the deadline into
+   `/review/handover/`, revokes the review's GitHub token, connects the
+   container to the `columba-e2e` network (only now can it reach
+   PostgreSQL), and says go.
 3. **Phase B** (runner, in the same container). Code, not the agent, does
-   the deterministic steps: upgrade the PR's modules (install new ones),
-   run the planned tours and record each method's result and time, start
-   the Odoo server. Then the same agent session continues and runs its
+   the deterministic steps: upgrade the PR's modules (install new ones)
+   from `/review/pr`, a read-only checkout of the head (phase A may have
+   changed `/review/head`, for example with pre-commit fixers), run the
+   planned tours and record each method's result and time, start the Odoo
+   server. Then the same agent session continues and runs its
    planned browser checks with `agent-browser`, recording each outcome
    through a tool. The runner writes `out/cases.json` (IDs, enums and
    numbers only) and `out/phases.jsonl`.
-4. **Check and publish** (controller). Cases are checked against the frozen
-   plan; the review gets an E2E section and the FR8 verdict rule; the clone
-   and the role are dropped. Screenshots, logs and transcripts stay on the
-   machine.
+4. **Check and publish** (controller). After the hand-over the controller
+   collects only phase B's files: the frozen phase A files are never
+   replaced. Cases are checked against the frozen plan and the trusted
+   inventory, and names shown on GitHub come from those, not from
+   `cases.json`; the review gets an E2E section and the FR8 verdict rule;
+   the clone and the role are dropped. Screenshots, logs and transcripts
+   stay on the machine.
+
+A PR that changes no module and plans no case needs no hand-over: its E2E
+section says "not applicable" and why (FR7).
 
 Rules that hold everywhere:
 
@@ -99,7 +110,12 @@ Rules that hold everywhere:
 - **Nothing seen in phase B reaches GitHub.** GitHub gets plan text written
   in phase A, module and test names from the code, enums and numbers.
 - The review container never gets the PostgreSQL superuser password; it
-  gets one role that can reach only its own clone.
+  gets one role that owns its own clone. That role can connect to its clone
+  and to the empty `postgres` database (Odoo checks there that the database
+  exists), and to nothing else: no template, candidate, `_prev`, other clone
+  or the `columba` database.
+- What the template holds (`anonymized` or `fixture`) comes only from its
+  `templates` row (`template_status(...).dataset`), never from config.
 - **Tests:** unit tests with fakes for logic; integration tests against
   `columba-pg` are marked `e2e` (`pytest -m e2e`, skipped when the container
   is not running) and use databases named after the story (`t21_*`,
@@ -113,27 +129,36 @@ Rules that hold everywhere:
 ```python
 @dataclass(frozen=True)
 class ReviewDb:
-    dbname: str     # e.g. "cr_<16 hex of sha256(review_id)>"
-    user: str       # the review's role, LOGIN, no other rights
-    password: str   # random; never logged, never in an exception message
-    host: str       # cfg.e2e.postgres_host
-    port: int       # cfg.e2e.postgres_port
+    dbname: str  # e.g. "cr_<16 hex of sha256(review_id)>"
+    user: str  # the review's role, LOGIN, no other rights
+    password: str  # random; never logged, never in an exception message
+    host: str  # cfg.e2e.postgres_host
+    port: int  # cfg.e2e.postgres_port
+
 
 class Postgres:
-    def __init__(self, cfg: Config, run: Callable[..., CompletedProcess] | None = None): ...
+    def __init__(
+        self, cfg: Config, run: Callable[..., CompletedProcess] | None = None
+    ): ...
     def create_review_db(self, review_id: str) -> ReviewDb: ...
-    def drop_review_db(self, review_id: str) -> None: ...          # idempotent
-    def orphan_review_dbs(self, running: set[str]) -> list[str]: ... # names, for cleanup
+    def drop_review_db(self, review_id: str) -> None: ...  # idempotent
+    def orphan_review_dbs(
+        self, running: set[str]
+    ) -> list[str]: ...  # names, for cleanup
+
 
 @dataclass(frozen=True)
 class TemplateStatus:
     usable: bool
-    reason: str | None   # "template_missing" | "template_too_old"
+    reason: str | None  # "template_missing" | "template_too_old"
     dataset: str | None
     approved_at: str | None
     age_days: float | None
 
-def template_status(state: State, cfg: Config, now: datetime | None = None) -> TemplateStatus: ...
+
+def template_status(
+    state: State, cfg: Config, now: datetime | None = None
+) -> TemplateStatus: ...
 ```
 
 **2.2 → 2.3** `columba/controller/stack.py`:
@@ -141,7 +166,7 @@ def template_status(state: State, cfg: Config, now: datetime | None = None) -> T
 ```python
 def addons_path(cfg: Config, pr_repo: str) -> str:
     """Odoo's addons_path as the container sees it: /stack/... entries, with
-    the PR repo's submodule replaced by /review/head."""
+    the PR repo's submodule replaced by /review/pr (the read-only head)."""
 def revisions(cfg: Config) -> dict[str, str]:  # path in the stack -> SHA
 ```
 
@@ -157,10 +182,14 @@ browser.run(ctx: PhaseB) -> list[dict]   # columba/runner/browser.py (2.5)
 ```
 
 `PhaseB` (defined by 2.3) carries the job, the frozen plan (read from
-`/review/handover/plan.json`, never from `out/`), the paths, the Odoo
-config path, the HTTP port, the modules upgraded and installed, a
-`phase(name, case_id)` context manager that appends to `out/phases.jsonl`,
-and, for 2.5, the agent session to continue. Each returns case objects of
+`/review/handover/plan.json`, never from `out/`), the trusted inventory
+(`/review/handover/expected.json`: the modules to upgrade and install, and
+for each planned tour the expected methods with `expected` or
+`skipped_in_base`), the paths, the Odoo config path, the clone's name, the
+HTTP port, the absolute deadline (`/review/handover/deadline`: the runner
+writes `cases.json` before it), a `phase(name, case_id)` context manager
+that appends to `out/phases.jsonl`, and, for 2.5, the agent session to
+continue. Each returns case objects of
 `cases.schema.json`. 2.3 ships stubs that report every planned case as
 `skipped`; 2.4 and 2.5 replace them.
 
@@ -168,14 +197,18 @@ and, for 2.5, the agent session to continue. Each returns case objects of
 controller after the run:
 
 ```json
-{"enabled": true, "blocked": null, "template_age_days": 3.2}
+{"enabled": true, "dataset": "anonymized", "blocked": null,
+ "not_applicable": null, "template_age_days": 3.2}
 ```
 
 `blocked` is null or one of: `template_missing`, `template_too_old`,
 `findings_invalid`, `plan_invalid`, `handover_failed`,
 `upgrade_failed`, `upgrade_timeout`, `server_failed`, `phase_b_timeout`,
-`phase_b_interrupted`, `results_invalid`. With E2E disabled the file says
-`{"enabled": false}` and the review is an E1 review.
+`phase_b_interrupted`, `results_invalid`. `not_applicable` is null or
+`no_module_no_case` (nothing to upgrade, nothing planned). With E2E
+disabled the file says `{"enabled": false}` and the review is an E1 review.
+2.3 also writes `frozen/expected.json`, the trusted inventory, which 2.6
+checks the cases against.
 
 **Phases** (`columba/phases.py`): 2.3 times `prepare`, `review`,
 `handover`, `clone`, `cleanup` and writes the container's `upgrade`,

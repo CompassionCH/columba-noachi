@@ -91,7 +91,6 @@ review:
 # planned tours and browser checks.
 e2e:
   enabled: false
-  dataset: anonymized # what the template holds: anonymized or fixture (FR7)
   template: columba_template
   template_max_age_days: 28 # FR30
   postgres_container: columba-pg
