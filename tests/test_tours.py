@@ -203,10 +203,38 @@ def test_a_timeout_cut_blocks_what_did_not_finish():
     assert result["T4"] == ("missing", None)
 
 
-def test_odoo_dying_in_a_test_fails_it():
+def test_odoo_dying_in_a_test_blocks_it_and_the_rest():
     result = settled([POST, *PASS, *FAIL[:2]])
+    assert result["T1.test_contact_us"] == ("pass", 41.2)  # finished: kept
+    assert result["T2.test_donate"] == ("blocked", None)  # no failure seen
+    assert result["T2.test_never"] == ("blocked", None)  # not missing
+
+
+def test_a_failure_seen_before_odoo_died_is_kept():
+    result = settled([POST, *PASS, *FAIL])
     assert result["T2.test_donate"] == ("fail", 7.8)
-    assert result["T2.test_never"] == ("missing", None)
+    assert result["T2.test_never"] == ("blocked", None)
+
+
+def test_post_tests_without_their_end_line_block_what_is_unresolved():
+    # For example an import error at discovery: Odoo stops after the start.
+    error = line("10:00:00,500", "odoo.tests.loader", "Can not import", "ERROR")
+    result = settled([POST, error])
+    assert result["T1.test_contact_us"] == ("blocked", None)
+    assert result["T2.test_old"] == ("skipped", None)
+    assert result["T4"] == ("missing", None)
+
+
+def test_a_tear_down_class_error_fails_the_class_last_method():
+    teardown = line(
+        "10:00:42,000",
+        "odoo.tests.suite",
+        "ERROR: tearDownClass (odoo.addons.my_compassion.tests.test_x.TestContactUs)",
+        "ERROR",
+    )
+    result = settled([POST, *PASS, teardown, *FAIL, *END])
+    assert result["T1.test_contact_us"] == ("fail", 41.2)
+    assert result["T2.test_donate"] == ("fail", 27.8)
 
 
 def test_odoo_dying_before_the_post_tests_blocks_everything():
@@ -431,6 +459,16 @@ def test_an_odoo_that_never_reaches_the_post_tests_fails_the_step(phase_b, monke
         "blocked"
     }
     assert [e.outcome for e in events(phase_b.review)] == ["failed"]
+
+
+def test_a_run_ending_without_the_post_tests_line_fails_the_step(phase_b):
+    cases = tours.run(phase_b([POST, *PASS, *FAIL[:1]]), poll=0.05)
+    outcome = {c["id"]: c["outcome"] for c in cases}
+    assert outcome["T1.test_contact_us"] == "pass"
+    assert outcome["T2.test_donate"] == "blocked"
+    assert outcome["T2.test_never"] == "blocked"
+    found = [(e.phase, e.outcome) for e in events(phase_b.review)]
+    assert found[-1] == ("tours", "failed")
 
 
 def test_phase_b_writes_the_tour_results_to_cases_json(phase_b, monkeypatch):
