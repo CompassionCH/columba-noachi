@@ -1,0 +1,386 @@
+# Odoo 18's Python dependencies for the review image (story 2.2), installed
+# in its own virtualenv /opt/odoo, apart from Columba's.
+#
+# Copied on 2026-11-25 from the team's local image,
+# local-infra/requirements.merged.txt (Odoo 18's requirements.txt merged with
+# the stack's), unchanged down to the "Added for the review image" block at
+# the end of this file. Refresh it from there when the stack's needs change.
+#
+# The officially supported versions of the following packages are their
+# python3-* equivalent distributed in Ubuntu 24.04 and Debian 12
+asn1crypto==1.4.0 ; python_version < '3.11'
+asn1crypto==1.5.1 ; python_version >= '3.11'
+Babel==2.9.1 ; python_version < '3.11'  # min version = 2.6.0 (Focal with security backports)
+Babel==2.10.3 ; python_version >= '3.11' and python_version < '3.13'
+Babel==2.17.0 ; python_version >= '3.13'
+cbor2==5.4.2.post1 ; python_version < '3.11'  # (Jammy)
+cbor2==5.4.6 ; python_version >= '3.11' and python_version < '3.12'  # (Bookworm)
+cbor2==5.6.2 ; python_version >= '3.12'
+chardet==4.0.0 ; python_version < '3.11'  # (Jammy)
+chardet==5.2.0 ; python_version >= '3.11'
+cryptography==3.4.8; python_version < '3.12'  # incompatibility between pyopenssl 19.0.0 and cryptography>=37.0.0
+cryptography==42.0.8 ; python_version >= '3.12'  # (Noble) min 41.0.7, pinning 42.0.8 for security fixes
+decorator==4.4.2  ; python_version < '3.11'  # (Jammy)
+decorator==5.1.1  ; python_version >= '3.11'
+docutils==0.17 ; python_version < '3.11'  # (Jammy)
+docutils==0.20.1 ; python_version >= '3.11'
+freezegun==1.1.0 ; python_version < '3.11'  # (Jammy)
+freezegun==1.2.1 ; python_version >= '3.11' and python_version < '3.13'
+freezegun==1.5.1 ; python_version >= '3.13'
+geoip2==2.9.0
+gevent==21.8.0 ; sys_platform != 'win32' and python_version == '3.10'  # (Jammy)
+gevent==22.10.2; sys_platform != 'win32' and python_version > '3.10' and python_version < '3.12'
+gevent==24.2.1 ; sys_platform != 'win32' and python_version >= '3.12' and python_version < '3.13'  # (Noble)
+gevent==24.11.1 ; sys_platform != 'win32' and python_version >= '3.13'  # (Trixie)
+greenlet==1.1.2 ; sys_platform != 'win32' and python_version == '3.10'  # (Jammy)
+greenlet==2.0.2 ; sys_platform != 'win32' and python_version > '3.10' and python_version < '3.12'
+greenlet==3.0.3 ; sys_platform != 'win32' and python_version >= '3.12' and python_version < '3.13' # (Noble)
+greenlet==3.1.1 ; sys_platform != 'win32' and python_version >= '3.13' and python_version < '3.14'  # (Trixie)
+greenlet==3.3.2 ; sys_platform != 'win32' and python_version >= '3.14'  # (Resolute)
+idna==2.10 ; python_version < '3.12'  # requests 2.25.1 depends on idna<3 and >=2.5
+idna==3.6 ; python_version >= '3.12'
+Jinja2==3.0.3 ; python_version <= '3.10'
+Jinja2==3.1.2 ; python_version > '3.10'
+libsass==0.20.1 ; python_version < '3.11'
+libsass==0.22.0 ; python_version >= '3.11'  # (Noble) Mostly to have a wheel package
+lxml==4.8.0 ; python_version <= '3.10'
+lxml==4.9.3 ; python_version > '3.10' and python_version < '3.12' # min 4.9.2, pinning 4.9.3 because of missing wheels for darwin in 4.9.3
+lxml==5.2.1; python_version >= '3.12' and python_version < '3.13'  # (Noble - removed html clean)
+lxml==5.4.0; python_version >= '3.13' and python_version < '3.14'  # (Trixie)
+lxml==6.0.2; python_version >= '3.14'  # (Resolute)
+lxml-html-clean; python_version >= '3.12' # (Noble - removed from lxml, unpinned for futur security patches)
+MarkupSafe==2.0.1 ; python_version <= '3.10'
+MarkupSafe==2.1.2 ; python_version > '3.10' and python_version < '3.12'
+MarkupSafe==2.1.5 ; python_version >= '3.12'  # (Noble) Mostly to have a wheel package
+num2words==0.5.10 ; python_version < '3.12'  # (Jammy / Bookworm)
+num2words==0.5.13 ; python_version >= '3.12' 
+ofxparse==0.21
+openpyxl==3.0.9 ; python_version < '3.12'
+openpyxl==3.1.2 ; python_version >= '3.12'
+passlib==1.7.4 # min version = 1.7.2 (Focal with security backports)
+Pillow==9.0.1 ; python_version <= '3.10'
+Pillow==9.4.0 ; python_version > '3.10' and python_version < '3.12'
+Pillow==10.2.0 ; python_version >= '3.12' and python_version < '3.13'  # (Noble) Mostly to have a wheel package
+Pillow==11.1.0 ; python_version >= '3.13' and python_version < '3.14'  # (Trixie)
+Pillow==12.1.1 ; python_version >= '3.14'  # (Resolute)
+polib==1.1.1
+psutil==5.9.0 ; python_version <= '3.10' 
+psutil==5.9.4 ; python_version > '3.10' and python_version < '3.12' 
+psutil==5.9.8 ; python_version >= '3.12' # (Noble) Mostly to have a wheel package
+psycopg2==2.9.2 ; python_version == '3.10' # (Jammy)
+psycopg2==2.9.5 ; python_version == '3.11'
+psycopg2==2.9.9 ; python_version >= '3.12' and python_version < '3.13' # (Noble)
+psycopg2==2.9.10 ; python_version >= '3.13' # (Trixie)
+pyopenssl==21.0.0 ; python_version < '3.12'
+pyopenssl==24.1.0 ; python_version >= '3.12' # (Noble) min 23.2.0, pinned for compatibility with cryptography==42.0.8 and security patches
+PyPDF2==1.26.0 ; python_version <= '3.10'
+PyPDF2==2.12.1 ; python_version > '3.10' and python_version < '3.13' # (Noble and below)
+PyPDF==5.4.0 ; python_version >= '3.13' # (Trixie)
+pypiwin32 ; sys_platform == 'win32'
+pyserial==3.5
+python-dateutil==2.8.1 ; python_version < '3.11'
+python-dateutil==2.8.2 ; python_version >= '3.11'
+python-ldap==3.4.0 ; sys_platform != 'win32' and python_version < '3.12' # min version = 3.2.0 (Focal with security backports)
+python-ldap==3.4.4 ; sys_platform != 'win32' and python_version >= '3.12'  # (Noble) Mostly to have a wheel package
+python-stdnum==1.17 ; python_version < '3.11'  # (jammy)
+python-stdnum==1.19 ; python_version >= '3.11' and python_version < '3.14'
+python-stdnum==2.2 ; python_version >= '3.14'  # (Resolute)
+pytz  # no version pinning to avoid OS perturbations
+pyusb==1.2.1
+qrcode==7.3.1 ; python_version < '3.11'  # (jammy)
+qrcode==7.4.2 ; python_version >= '3.11'
+reportlab==3.6.8 ; python_version <= '3.10'
+reportlab==3.6.12 ; python_version > '3.10' and python_version < '3.12'
+reportlab==4.1.0 ; python_version >= '3.12' # (Noble) Mostly to have a wheel package
+requests==2.25.1 ;  python_version < '3.11' # versions < 2.25 aren't compatible w/ urllib3 1.26. Bullseye = 2.25.1. min version = 2.22.0 (Focal)
+requests==2.31.0 ; python_version >= '3.11' # (Noble)
+rjsmin==1.1.0 ; python_version < '3.11'  # (jammy)
+rjsmin==1.2.0 ; python_version >= '3.11'
+rl-renderPM==4.0.3 ; sys_platform == 'win32' and python_version >= '3.12'  # Needed by reportlab 4.1.0 but included in deb package
+urllib3==1.26.5 ; python_version < '3.12' # indirect / min version = 1.25.8 (Focal with security backports)
+urllib3==2.0.7  ; python_version >= '3.12'  # (Noble) Compatibility with cryptography
+vobject==0.9.6.1 ; python_version < '3.14'
+vobject==0.9.9 ; python_version >= '3.14'  # (Resolute)
+Werkzeug==2.0.2 ; python_version <= '3.10' 
+Werkzeug==2.2.2 ; python_version > '3.10' and python_version < '3.12'
+Werkzeug==3.0.1 ; python_version >= '3.12'  # (Noble) Avoid deprecation warnings
+xlrd==1.2.0 ; python_version < '3.12'  # (jammy)
+xlrd==2.0.1 ; python_version >= '3.12'
+XlsxWriter==3.0.2 ; python_version < '3.12'  # (jammy)
+XlsxWriter==3.1.9 ; python_version >= '3.12'
+xlwt==1.3.0
+zeep==4.1.0 ; python_version < '3.11'  # (jammy)
+zeep==4.2.1 ; python_version >= '3.11' and python_version < '3.13'
+zeep==4.3.1 ; python_version >= '3.13'
+
+#
+# 
+#    pip install --upgrade pip
+#    pip install -r requirements-dev.txt
+#    pip install -r requirements.txt
+#    python3 -c "import requests, cryptography, qrcode; print('All dependencies installed successfully')"
+#    python3 -m venv venv
+#    python3 odoo17_compatibility_audit.py
+#    source venv/bin/activate
+#    sudo apt-get install postgresql postgresql-contrib python3-dev libpq-dev
+#    sudo apt-get install wkhtmltopdf nodejs npm
+#    sudo apt-get update
+# - All dependencies are pinned to specific version ranges for security
+# - babel>=2.12.0     # Internationalization
+# - Check for updates regularly: pip list --outdated
+# - Consider using Celery for async webhook processing
+# - lxml>=4.9.0       # XML processing
+# - Maintain compatibility with Odoo 17 CE release cycle
+# - Maintain compatibility with Odoo 17 CE release cycleunittest-xml-reporting
+# - Monitor memory usage with large transaction volumes
+# - Monitor security advisories for all dependencies
+# - node.js           # JavaScript runtime (for asset compilation)
+# - npm               # Node package manager
+# - odoo>=17.0,<18.0  # Odoo 17 CE
+# - Optimize PostgreSQL configuration for payment workloads
+# - postgresql-client  # PostgreSQL client tools
+# - psycopg2>=2.9.0   # PostgreSQL adapter
+# - Regular security updates should be applied
+# - Subscribe to security advisories for critical dependencies
+# - Test updates in staging environment before production deployment
+# - Use `pip-audit` to check for known vulnerabilities
+# - Use Redis for caching in production environments
+# - werkzeug>=2.3.0   # WSGI utilities
+# - wkhtmltopdf       # PDF generation (if using reports)
+# ==============
+# =================
+# ===================
+# ======================
+# =======================
+# ========================
+# =========================
+# ============================
+# ==================================
+# | 15.0 CE      | Not supported  | -      | -          | ❌ No   |
+# | 16.0 CE      | Not supported  | -      | -          | ❌ No   |
+# | 17.0 CE      | 1.0.0+        | 3.8+   | 12+        | ✅ Full |
+# | Odoo Version | Module Version | Python | PostgreSQL | Status |
+# |--------------|----------------|--------|------------|--------|
+# 1. Install system dependencies first:
+# 2. Create virtual environment:
+# 3. Install Python dependencies:
+# 4. For development environment, also install:
+# 5. Verify installation:
+# 6. Run compatibility check:
+# Additional backup tools can be added here
+# Additional packages for data anonymization if needed
+# Additional packages for production environments
+# Additional security packages for production
+# Backup and Recovery
+# bandit>=1.7.0,<2.0.0
+# black>=23.7.0,<24.0.0
+# Caching (Redis)
+# celery>=5.3.0,<6.0.0
+# certbot>=2.6.0  # Install via system package manager
+# Code formatting and linting
+# Core Dependencies
+# CPU profiling  
+# Cryptography for secure credential storage and webhook validation
+# Database query optimization
+# Date and time utilities
+# Development Dependencies (Optional)
+# Documentation generation
+# Environment Configuration
+# flake8>=6.0.0,<7.0.0
+# flask-limiter>=3.4.0,<4.0.0  # If using Flask components
+# For managing environment variables and configuration
+# GDPR compliance tools
+# generated from manifests external_dependencies
+# hmac  # Built into Python standard library
+# HTTP requests and API communication
+# Image processing for QR codes and payment icons
+# IP address validation
+# ipaddress  # Built into Python 3.3+
+# isort>=5.12.0,<6.0.0
+# JSON Web Token handling (if needed for advanced auth)
+# Memory profiling
+# memory-profiler>=0.61.0,<1.0.0
+# Message queuing (if using Celery for async tasks)
+# Monitoring and logging
+# mypy>=1.5.0,<2.0.0
+# nginx>=1.20.0  # Install via system package manager
+# Notes for Installation
+# Odoo Dependencies
+# Packages for performance monitoring and optimization
+# Performance monitoring
+# Performance Notes  
+# Performance Optimization
+# pg_dump and pg_restore are included with PostgreSQL
+# Phone number validation and formatting
+# Process management
+# Production Deployment Dependencies
+# prometheus-client>=0.17.0,<1.0.0
+# psutil>=5.9.0,<6.0.0
+# py-spy>=0.3.0,<1.0.0
+# pytest-cov>=4.1.0,<5.0.0
+# pytest-mock>=3.11.0,<4.0.0
+# pytest>=7.4.0,<8.0.0
+# python-dotenv>=1.0.0,<2.0.0
+# QR code generation for POS payments
+# Rate limiting
+# redis>=4.6.0,<5.0.0
+# Requirements file for production deployment
+# Reverse proxy and load balancing
+# safety>=2.3.0,<3.0.0
+# Security and Compliance
+# Security Notes
+# Security scanning
+# sphinx-rtd-theme>=1.3.0,<2.0.0
+# sphinx>=7.1.0,<8.0.0
+# sqlparse>=0.4.0,<1.0.0
+# SSL/TLS certificate management
+# structlog>=23.1.0,<24.0.0
+# supervisor>=4.2.0,<5.0.0
+# Support and Updates
+# System Dependencies
+# Testing framework
+# These are automatically handled by Odoo, listed for reference:
+# These must be installed at the system level:
+# Tools for database backup and disaster recovery
+# Type checking
+# Uncomment for development environment
+# URL parsing and validation
+# Version Compatibility Matrix
+# Vipps/MobilePay Payment Integration for Odoo 17 CE
+# Webhook signature validation (already covered by cryptography)
+a2wsgi>=1.10.6
+altcha
+altcha>=2.0.0
+apispec
+babel
+beautifulsoup4
+bokeh==3.6.3
+boto3
+bs4
+cachetools
+cairosvg
+cairosvg==2.7.0
+cerberus
+contextvars
+cryptography
+cssselect
+dataclasses
+dateparser
+ebilling_postfinance
+email_validator
+email-validator
+extendable-pydantic>=1.2.0
+extendable>=0.0.4
+extract_msg
+factur-x
+fastapi>=0.110.0
+fintech
+firebase-admin
+freezegun
+fsspec[s3]
+fsspec>=2024.5.0
+fsspec>=2025.0.0
+fsspec>=2025.3.0
+gender_guesser
+geojson
+iso639-lang
+itsdangerous
+langdetect
+lottie
+lxml
+mailchimp_marketing
+mock
+mpld3==0.5.10
+msgraphfs
+netsgiro
+num2words
+numpy
+numpy-financial<=1.0.0
+numpy>=1.15
+oauthlib
+odoo_test_helper
+odoorpc
+ofxparse
+openpyxl
+openpyxl>=3.1.0
+openupgradelib
+ovh
+pandas
+pandas>=3.0.0
+paramiko
+paramiko<4.0.0
+parse-accept-language
+pdf2image
+phonenumbers
+phonenumbers>=8.13.0,<9.0.0
+Pillow>=10.0.0,<11.0.0
+plaid-python
+postfinancecheckout==5.2.2
+premailer
+py3o.formats
+py3o.template
+pycountry
+pycups
+pydantic>=2.0.0
+pyftpdlib
+pygount
+pyjwt
+PyJWT>=2.8.0,<3.0.0
+pyminizip
+pymupdf
+pypdf
+pypdf>=3.1.0
+PyPDF2
+pypng
+pyqrcode
+pyquery
+pyquerystring
+pysaml2
+pysftp
+pytesseract
+python_slugify
+python-dateutil
+python-dateutil>=2.8.0,<3.0.0
+python-jose
+python-multipart
+python-slugify
+python-telegram-bot
+pytz
+pyyaml
+PyYAML
+pyzbar
+qrcode[pil]>=7.4.0,<8.0.0
+regex
+requests
+requests_toolbelt
+requests-oauthlib
+requests>=2.31.0,<3.0.0
+responses
+rlpycairo
+schwifty==2024.4.0
+sentry_sdk>=2.0.0,<=2.22.0
+shapely
+timezonefinder
+typing-extensions
+ujson
+unidecode
+unittest-xml-reporting
+urllib3>=2.0.0,<3.0.0
+wbgapi
+webdav4[fsspec]
+xlrd
+xmltodict
+zeep
+paramiko<4.0
+libsass
+
+# --- Added for the review image (story 2.2) ---------------------------------
+# Without it Odoo's ChromeBrowser raises SkipTest: every tour is skipped.
+websocket-client==1.8.0
+# paid-addons/odoo_connect_spreadsheet imports apiclient; its manifest lists
+# these under external_dependencies "python3" (not "python"), so the merged
+# file missed them. Every other manifest's external_dependencies "python" in
+# the stack is covered above (checked 2026-11-25).
+google-api-python-client
+google-auth-httplib2
+google-auth-oauthlib

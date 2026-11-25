@@ -1,0 +1,571 @@
+"""Story 2.1 against the real columba-pg (`pytest -m e2e`).
+
+Every database and role here is named t21_<run>_*, <run> random per test run
+so overlapping runs never touch each other's, and all are dropped at the end.
+The dumps are copied into the container (/tmp/<run>_import) instead of the
+read-only /import mount, so nothing outside this test's tmp dir is written.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import subprocess
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from columba import config
+from columba.controller import pg as pg_mod
+from columba.controller import template
+from columba.controller.pg import PgError, Postgres, template_status
+from columba.controller.state import State
+from tests.conftest import BASE_CONFIG
+
+pytestmark = pytest.mark.e2e
+
+CONTAINER = "columba-pg"
+RUN = f"t21_{secrets.token_hex(3)}"
+IN_CONTAINER = f"/tmp/{RUN}_import"
+TPL, SRC, SRC2 = f"{RUN}_tpl", f"{RUN}_src", f"{RUN}_src2"
+FIX, FIX_OTHER, BUILD = f"{RUN}_fix", f"{RUN}_fix_other", f"{RUN}_build"
+LIKE_RUN = RUN.replace("_", r"\_") + r"\_%"
+NOW = datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+SOURCE_TIME = NOW - timedelta(days=3)
+
+
+def _server_up() -> bool:
+    try:
+        result = subprocess.run(
+            ["docker", "exec", CONTAINER, "pg_isready", "-U", "columba"],
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+if not _server_up():
+    pytest.skip("columba-pg is not running", allow_module_level=True)
+
+
+class T21Postgres(Postgres):
+    clone_prefix = f"{RUN}_cr_"
+    import_role = f"{RUN}_import"
+    build_role = BUILD
+
+
+def _cleanup() -> None:
+    admin = T21Postgres(config.parse(BASE_CONFIG))
+    for (db,) in admin.psql(
+        f"SELECT datname FROM pg_database WHERE datname LIKE '{LIKE_RUN}';",
+        what="cleanup databases",
+    ):
+        admin.drop_database(db)
+    for (role,) in admin.psql(
+        f"SELECT rolname FROM pg_roles WHERE rolname LIKE '{LIKE_RUN}';",
+        what="cleanup roles",
+    ):
+        admin.psql(f'DROP OWNED BY "{role}"; DROP ROLE "{role}";', what="drop role")
+    subprocess.run(["docker", "exec", CONTAINER, "rm", "-rf", IN_CONTAINER], check=True)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def clean_server():
+    _cleanup()
+    yield
+    _cleanup()
+
+
+@pytest.fixture(autouse=True)
+def clean_templates(monkeypatch):
+    monkeypatch.setattr(template, "IMPORT_MOUNT", IN_CONTAINER)
+    yield
+    _cleanup()
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    data = {
+        **BASE_CONFIG,
+        "state_dir": str(tmp_path / "var"),
+        "e2e": {"template": TPL, "http_port": 8069},
+    }
+    cfg = config.parse(data, secrets_dir=str(tmp_path / "secrets"))
+    (cfg.state_dir / "pg-import").mkdir(parents=True)
+    return cfg
+
+
+@pytest.fixture
+def pg(cfg):
+    return T21Postgres(cfg)
+
+
+@pytest.fixture
+def state(cfg):
+    return State(cfg.db_path)
+
+
+SCHEMA = """
+CREATE TABLE ir_config_parameter (
+  id serial PRIMARY KEY, key varchar NOT NULL UNIQUE, value text NOT NULL);
+CREATE TABLE ir_module_module (
+  id serial PRIMARY KEY, name varchar, state varchar, latest_version varchar);
+CREATE TABLE mycompassion_device_token (id serial PRIMARY KEY, token varchar);
+CREATE TABLE google_calendar_credentials (
+  id serial PRIMARY KEY, calendar_token varchar, calendar_rtoken varchar);
+CREATE TABLE account_move (id serial PRIMARY KEY, access_token varchar);
+CREATE TABLE sale_order (id serial PRIMARY KEY, access_token varchar);
+CREATE TABLE ir_attachment (
+  id serial PRIMARY KEY, access_token varchar, public boolean, url varchar,
+  res_model varchar, res_id int, create_uid int);
+CREATE TABLE iap_account (id serial PRIMARY KEY, account_token varchar);
+CREATE TABLE payment_provider (id serial PRIMARY KEY, state varchar);
+CREATE TABLE ir_cron (id serial PRIMARY KEY, active boolean);
+CREATE TABLE ir_mail_server (id serial PRIMARY KEY, active boolean);
+CREATE TABLE res_users (
+  id serial PRIMARY KEY, login varchar NOT NULL UNIQUE, active boolean);
+CREATE TABLE ir_model_data (
+  id serial PRIMARY KEY, module varchar, name varchar, model varchar, res_id int);
+CREATE TABLE website (id serial PRIMARY KEY, domain varchar);
+CREATE TABLE queue_job (id serial PRIMARY KEY, state varchar);
+CREATE TABLE res_partner (id serial PRIMARY KEY, name varchar);
+
+INSERT INTO ir_module_module (name, state, latest_version)
+  VALUES ('base', 'installed', '18.0.1.3'), ('sale', 'installed', '18.0.1.0');
+INSERT INTO ir_config_parameter (key, value) VALUES
+  ('web.base.url', 'https://erp.example.org'),
+  ('database.secret', 'old-secret'),
+  ('my_compassion.fcm_service_account', ''),
+  ('payment.return_url', 'https://pay.example.org/return'),
+  ('report.url', 'http://localhost:8069'),
+  ('recaptcha_public_key', 'k1'),
+  ('recaptcha_private_key', 'k2');
+INSERT INTO google_calendar_credentials (calendar_token) VALUES (NULL);
+INSERT INTO account_move (access_token) VALUES (NULL), ('');
+INSERT INTO ir_attachment (public, url, res_model, res_id, create_uid) VALUES
+  (true, '/web/assets/1/web.assets_frontend.min.css', 'ir.ui.view', 0, 1),
+  (true, '/web/image/42', 'ir.ui.view', 0, 1),
+  (false, NULL, 'res.partner', 3, 2);
+INSERT INTO payment_provider (state) VALUES ('test'), ('disabled');
+INSERT INTO ir_cron (active) VALUES (true), (true), (false);
+INSERT INTO ir_mail_server (active) VALUES (true);
+INSERT INTO res_users (login, active) VALUES
+  ('__system__', false), ('someone@example.org', false);
+INSERT INTO ir_model_data (module, name, model, res_id)
+  VALUES ('base', 'user_admin', 'res.users', 2);
+INSERT INTO website (domain) VALUES
+  ('https://erp.example.org'), ('https://my.example.org/'), (NULL);
+INSERT INTO queue_job (state) VALUES ('pending'), ('started'), ('done');
+INSERT INTO res_partner (name) VALUES ('A'), ('B');
+CREATE MATERIALIZED VIEW partner_names AS SELECT id, name FROM res_partner;
+CREATE MATERIALIZED VIEW partners_today AS
+  SELECT id, now()::date AS day FROM res_partner;
+"""
+
+
+def _source(pg: Postgres, db: str, extra: str = "") -> None:
+    pg.psql(f'CREATE DATABASE "{db}";', what="create source")
+    pg.psql(SCHEMA + extra, db=db, what="fill source")
+
+
+def _dump(pg: Postgres, cfg, db: str, *, audit: str | None = "passed") -> str:
+    """Dump `db` into the import dir and the container; returns the path."""
+    data = subprocess.run(
+        ["docker", "exec", CONTAINER, "pg_dump", "-U", "columba", "-Fc", "-d", db],
+        capture_output=True,
+        check=True,
+    ).stdout
+    name = f"{db}.dump"
+    path = cfg.state_dir / "pg-import" / name
+    path.write_bytes(data)
+    if audit is not None:
+        path.with_name(name + ".json").write_text(
+            json.dumps(
+                {
+                    "created_at": SOURCE_TIME.isoformat(),
+                    "anonymizer": "abc1234",
+                    "audit": audit,
+                }
+            )
+        )
+    subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-i",
+            CONTAINER,
+            "sh",
+            "-c",
+            f'mkdir -p {IN_CONTAINER} && cat > "{IN_CONTAINER}/$1"',
+            "sh",
+            name,
+        ],
+        input=data,
+        check=True,
+    )
+    return str(path)
+
+
+def _import(cfg, state, pg, db: str, extra: str = "", *, now=NOW, **kw):
+    _source(pg, db, extra)
+    path = _dump(pg, cfg, db, **kw)
+    from pathlib import Path
+
+    return template.import_dump(cfg, state, Path(path), pg=pg, now=now)
+
+
+def _databases(pg: Postgres) -> set[str]:
+    return {
+        row[0]
+        for row in pg.psql(
+            f"SELECT datname FROM pg_database WHERE datname LIKE '{LIKE_RUN}';"
+        )
+    }
+
+
+def _rows(state):
+    return [dict(r) for r in state.db.execute("SELECT * FROM templates ORDER BY id")]
+
+
+def _as_role(db_user: str, password: str, db: str, sql: str = "SELECT 1"):
+    """psql over TCP with the role's password (on stdin, never in argv)."""
+    return subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-i",
+            CONTAINER,
+            "sh",
+            "-c",
+            "IFS= read -r PGPASSWORD; export PGPASSWORD; exec psql -X -At "
+            '-v ON_ERROR_STOP=1 -h "$(hostname -i | cut -d" " -f1)" '
+            '-U "$1" -d "$2" -c "$3"',
+            "sh",
+            db_user,
+            db,
+            sql,
+        ],
+        input=password + "\n",
+        capture_output=True,
+        text=True,
+    )
+
+
+# -- refusals ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("audit", "error"),
+    [(None, "provenance_missing"), ("failed", "audit_not_passed")],
+)
+def test_no_provenance_or_failed_audit_is_refused_before_restoring(
+    cfg, state, pg, audit, error
+):
+    outcome = _import(cfg, state, pg, SRC, audit=audit)
+
+    assert not outcome.approved
+    assert outcome.report == {"error": error}
+    assert _databases(pg) == {SRC}  # no candidate was made
+    (row,) = _rows(state)
+    assert row["state"] == "refused"
+    assert row["source_sha256"] is None
+
+
+def test_planted_value_is_refused_and_current_template_kept(cfg, state, pg):
+    first = _import(cfg, state, pg, SRC)
+    assert first.approved, first.report
+
+    planted = _import(
+        cfg,
+        state,
+        pg,
+        SRC2,
+        "UPDATE ir_config_parameter SET value = 'planted'"
+        " WHERE key = 'my_compassion.fcm_service_account';",
+        now=NOW + timedelta(minutes=5),
+    )
+
+    assert not planted.approved
+    check = planted.report["check"]
+    assert check["ir_config_parameter:my_compassion.fcm_service_account"] == 1
+    assert "planted" not in json.dumps(planted.report)
+    assert _databases(pg) == {SRC, SRC2, TPL}  # candidate dropped
+    approved, refused = _rows(state)
+    assert (approved["state"], refused["state"]) == ("approved", "refused")
+    assert "planted" not in refused["check_json"]
+    assert template_status(state, cfg, NOW, pg=pg).usable
+
+
+def test_stale_materialized_view_is_refused(pg):
+    # pg_restore refreshes every materialized view, so a dump cannot carry a
+    # stale one: the check is shown on a database directly.
+    _source(pg, SRC, "UPDATE res_partner SET name = 'anonymized';")
+
+    passed, report = template.check(
+        pg, SRC, (*template.CHECKS, template.SANITY), matviews=True
+    )
+
+    assert not passed
+    assert report["matview:public.partner_names"] == 2
+    assert report["matview_reads_clock:public.partners_today"] == 0
+
+
+def test_dropped_checked_column_is_refused(cfg, state, pg):
+    outcome = _import(
+        cfg, state, pg, SRC, "ALTER TABLE account_move DROP COLUMN access_token;"
+    )
+
+    assert not outcome.approved
+    assert outcome.report["check"]["account_move.access_token"] == "column_missing"
+
+
+# -- approval, wiring, promotion -------------------------------------------
+
+
+def test_clean_dump_is_approved_wired_and_promoted(cfg, state, pg):
+    outcome = _import(cfg, state, pg, SRC)
+
+    assert outcome.approved, outcome.report
+    check = outcome.report["check"]
+    assert check["mycompassion_device_token"] == 0
+    assert check["iap_account.account_token"] == 0
+    assert check["sale_order.access_token"] == 0
+    assert check["ir_module_module:base_18_installed"] == 1
+    assert check["matview:public.partner_names"] == 0
+    assert "matview_reads_clock:public.partners_today" in check
+    assert outcome.report["wiring"] == {
+        "url_parameters": 1,
+        "recaptcha_keys_deleted": 2,
+        "crons_disabled": 2,
+        "mail_servers_disabled": 1,
+        "asset_bundles_deleted": 1,
+        "admin_user": 1,
+        "queue_jobs_cancelled": 2,
+        "websites": 3,
+    }
+    assert set(outcome.seconds) >= {"restore", "check", "wire", "promote"}
+    (row,) = _rows(state)
+    assert row["state"] == "approved"
+    assert row["dataset"] == "anonymized"
+    assert row["source"] == f"{SRC}.dump"
+    assert len(row["source_sha256"]) == 64
+    assert row["created_at"] == SOURCE_TIME.isoformat()
+
+    flags = pg.psql(
+        f"SELECT datistemplate, datallowconn, has_database_privilege('public', oid,"
+        f" 'CONNECT') FROM pg_database WHERE datname = '{TPL}';"
+    )
+    assert flags == [["t", "f", "f"]]
+
+    # What a clone sees (read here as the superuser, on synthetic data).
+    review = pg.create_review_db("wired")
+    values = dict(
+        pg.psql(
+            "SELECT key, value FROM ir_config_parameter WHERE key IN"
+            " ('web.base.url', 'web.base.url.freeze', 'payment.return_url',"
+            " 'report.url', 'database.secret')"
+            " UNION ALL SELECT 'recaptcha', count(*)::text FROM ir_config_parameter"
+            " WHERE key LIKE 'recaptcha%'"
+            " UNION ALL SELECT 'domains', string_agg(domain, ' ' ORDER BY id)"
+            " FROM website"
+            " UNION ALL SELECT 'crons', count(*)::text FROM ir_cron WHERE active"
+            " UNION ALL SELECT 'jobs', string_agg(state, ' ' ORDER BY id)"
+            " FROM queue_job"
+            " UNION ALL SELECT 'assets', count(*)::text FROM ir_attachment"
+            " UNION ALL SELECT 'admin', login || ' ' || active FROM res_users"
+            " WHERE id = 2;",
+            db=review.dbname,
+        )
+    )
+    assert values == {
+        "web.base.url": "http://localhost:8069",
+        "web.base.url.freeze": "True",
+        "payment.return_url": "http://localhost:8069",
+        "report.url": "http://localhost:8069",
+        "database.secret": values["database.secret"],
+        "recaptcha": "0",
+        "domains": "http://erp-example-org.localhost:8069"
+        " http://my-example-org.localhost:8069 http://website-3.localhost:8069",
+        "crons": "0",
+        "jobs": "cancelled cancelled done",
+        "assets": "2",
+        "admin": "admin true",
+    }
+    assert values["database.secret"] != "old-secret"
+
+    # Importing again keeps the replaced template as _prev.
+    again = _import(cfg, state, pg, SRC2, now=NOW + timedelta(minutes=5))
+    assert again.approved, again.report
+    assert {TPL, f"{TPL}_prev"} <= _databases(pg)
+    assert [r["state"] for r in _rows(state)] == ["retired", "approved"]
+
+
+def test_wiring_is_idempotent(pg):
+    _source(pg, SRC)
+    first = template.wire(pg, SRC, 8069)
+    second = template.wire(pg, SRC, 8069)
+
+    assert first["websites"] == second["websites"] == 3
+    assert second["url_parameters"] == 0
+    assert second["crons_disabled"] == 0
+    domains = pg.psql("SELECT domain FROM website ORDER BY id;", db=SRC)
+    assert domains[0] == ["http://erp-example-org.localhost:8069"]
+
+
+# -- clones -------------------------------------------------------------------
+
+
+def test_clone_role_owns_its_clone_and_reaches_nothing_else(cfg, state, pg):
+    assert _import(cfg, state, pg, SRC).approved
+    assert _import(
+        cfg, state, pg, SRC2, now=NOW + timedelta(minutes=5)
+    ).approved  # now there is a _prev
+    pg.psql(f'CREATE DATABASE "{TPL}_cand_202611251300";')
+    pg._ensured = False
+    pg.ensure_server()  # revokes PUBLIC's CONNECT on the new database
+
+    review = pg.create_review_db("review-1")
+    other = pg.create_review_db("review-2")
+
+    assert review.dbname == pg_mod.clone_name("review-1", f"{RUN}_cr_")
+    assert review.user == review.dbname
+    assert review.password not in repr(review)
+    ok = _as_role(
+        review.user,
+        review.password,
+        review.dbname,
+        "ALTER TABLE res_partner ADD COLUMN t21 int;"
+        " CREATE INDEX t21_idx ON res_partner (name);"
+        " ALTER TABLE ir_cron ALTER COLUMN active SET DEFAULT true;"
+        " REFRESH MATERIALIZED VIEW partner_names;",
+    )
+    assert ok.returncode == 0, ok.stderr
+    assert _as_role(review.user, review.password, "postgres").returncode == 0
+    for db in (
+        TPL,
+        f"{TPL}_prev",
+        f"{TPL}_cand_202611251300",
+        other.dbname,
+        "columba",
+        "template1",
+    ):
+        denied = _as_role(review.user, review.password, db)
+        assert denied.returncode != 0, db
+    wrong = _as_role(review.user, "not-the-password", review.dbname)
+    assert wrong.returncode != 0
+
+
+def test_drop_is_idempotent_and_orphans_are_listed(cfg, state, pg):
+    assert _import(cfg, state, pg, SRC).approved
+    a = pg.create_review_db("a")
+    b = pg.create_review_db("b")
+
+    assert pg.orphan_review_dbs({"a"}) == [b.dbname]
+    pg.drop_review_db("b")
+    pg.drop_review_db("b")
+    assert pg.orphan_review_dbs({"a"}) == []
+    assert pg.orphan_review_dbs(set()) == [a.dbname]
+    roles = pg.psql(
+        f"SELECT rolname FROM pg_roles WHERE rolname LIKE '{LIKE_RUN[:-1]}cr\\_%';"
+    )
+    assert roles == [[a.user]]
+    with pytest.raises(PgError):
+        pg.drop_clone(SRC)
+
+
+def test_fixture_built_as_build_role_promotes_and_clones(cfg, state, pg):
+    pg.ensure_server()
+    pg.psql(
+        f'CREATE DATABASE "{FIX}" OWNER "{BUILD}";'
+        f' CREATE DATABASE "{FIX_OTHER}" OWNER "{BUILD}";'
+    )
+    pg.psql(f"SET ROLE {BUILD};\n" + SCHEMA, db=FIX, what="build fixture")
+
+    outcome = template.promote_fixture(cfg, state, FIX, name=TPL, pg=pg)
+
+    assert outcome.approved, outcome.report
+    assert outcome.report["check"] == {"ir_module_module:base_18_installed": 1}
+    (row,) = _rows(state)
+    assert (row["dataset"], row["source"], row["source_sha256"]) == (
+        "fixture",
+        FIX,
+        None,
+    )
+    owners = pg.psql(
+        r"SELECT datname, pg_get_userbyid(datdba) FROM pg_database"
+        f" WHERE datname LIKE '{LIKE_RUN}' ORDER BY 1;"
+    )
+    assert owners == [[FIX_OTHER, BUILD], [TPL, "columba"]]
+    status = template_status(state, cfg, NOW, pg=pg)
+    assert status.usable and status.dataset == "fixture"
+
+    review = pg.create_review_db("fixture-review")
+    ok = _as_role(
+        review.user,
+        review.password,
+        review.dbname,
+        "ALTER TABLE res_users ADD COLUMN t21 int; CREATE INDEX ON website (domain);",
+    )
+    assert ok.returncode == 0, ok.stderr
+
+
+def test_fixture_without_base_18_is_refused(cfg, state, pg):
+    pg.ensure_server()
+    pg.psql(f'CREATE DATABASE "{FIX}" OWNER "{BUILD}";')
+    pg.psql("CREATE TABLE ir_module_module (name varchar);", db=FIX)
+
+    outcome = template.promote_fixture(cfg, state, FIX, name=TPL, pg=pg)
+
+    assert not outcome.approved
+    assert outcome.report["check"] == {
+        "ir_module_module:base_18_installed": "column_missing"
+    }
+    assert TPL not in _databases(pg)
+
+
+def test_status_age_counts_from_the_source(cfg, state, pg):
+    assert _import(cfg, state, pg, SRC).approved
+
+    fresh = template_status(state, cfg, NOW, pg=pg)
+    old = template_status(state, cfg, SOURCE_TIME + timedelta(days=29), pg=pg)
+
+    assert fresh.usable and fresh.dataset == "anonymized"
+    assert fresh.age_days == pytest.approx(3)
+    assert fresh.approved_at == NOW.isoformat(timespec="seconds")
+    assert (old.usable, old.reason) == (False, "template_too_old")
+    pg.drop_database(TPL)
+    assert template_status(state, cfg, NOW, pg=pg).reason == "template_missing"
+    # A database swapped in under the name without its row (a crash between
+    # the swap and the SQLite write) is not the approved one.
+    pg.psql(f'CREATE DATABASE "{TPL}";')
+    assert template_status(state, cfg, NOW, pg=pg).reason == "template_missing"
+
+
+def test_promote_refuses_what_the_build_role_did_not_make(cfg, state, pg):
+    assert _import(cfg, state, pg, SRC).approved
+    review = pg.create_review_db("not-a-fixture")
+
+    for db in (review.dbname, SRC):
+        with pytest.raises(template.TemplateError, match="not owned by"):
+            template.promote_fixture(cfg, state, db, name=f"{RUN}_x", pg=pg)
+
+    assert [r["state"] for r in _rows(state)] == ["approved"]
+
+
+def test_concurrent_acl_changes_are_serialized(cfg, state, pg):
+    from concurrent.futures import ThreadPoolExecutor
+
+    assert _import(cfg, state, pg, SRC).approved
+
+    def churn(i: int) -> None:
+        own = T21Postgres(cfg)  # a fresh instance runs ensure_server again
+        own.create_review_db(f"c{i}")
+        own.ensure_server()
+        own.drop_review_db(f"c{i}")
+
+    with ThreadPoolExecutor(6) as pool:
+        list(pool.map(churn, range(12)))  # XX000 would raise here
+
+    assert pg.orphan_review_dbs(set()) == []

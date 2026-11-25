@@ -190,7 +190,9 @@ HTTP port, the absolute deadline (`/review/handover/deadline`: the runner
 writes `cases.json` before it), a `phase(name, case_id)` context manager
 that appends to `out/phases.jsonl`, and, for 2.5, the agent session to
 continue. Each returns case objects of
-`cases.schema.json`. 2.3 ships stubs that report every planned case as
+`cases.schema.json`, and also records each case the moment it is
+finished with `ctx.record(case)`, so a cutoff at the deadline keeps the
+cases already done. 2.3 ships stubs that report every planned case as
 `skipped`; 2.4 and 2.5 replace them.
 
 **2.3 → 2.6** the run's E2E status, `frozen/e2e.json` written by the
@@ -207,8 +209,20 @@ controller after the run:
 `phase_b_interrupted`, `results_invalid`. `not_applicable` is null or
 `no_module_no_case` (nothing to upgrade, nothing planned). With E2E
 disabled the file says `{"enabled": false}` and the review is an E1 review.
-2.3 also writes `frozen/expected.json`, the trusted inventory, which 2.6
-checks the cases against.
+2.3 also writes `frozen/expected.json` (and the same file as
+`handover/expected.json`), the trusted inventory, which 2.4 maps results
+onto and 2.6 checks the cases against:
+
+```json
+{"schema_version": 1, "head_sha": "<40 hex>",
+ "upgrade": ["website_crm_request"], "install": [],
+ "tours": {"T1": {"test_contact_us": "expected", "test_old": "skipped_in_base"},
+           "T2": {}}}
+```
+
+Every planned tour ID is a key of `tours`. `{}` means the class was not
+found: the case is `T2` alone, expected `missing`. A method is `expected`
+or `skipped_in_base`.
 
 **Phases** (`columba/phases.py`): 2.3 times `prepare`, `review`,
 `handover`, `clone`, `cleanup` and writes the container's `upgrade`,

@@ -46,3 +46,13 @@ def validate_e2e_plan(data: Any) -> None:
 
 def validate_cases(data: Any) -> None:
     validate("cases", data)
+
+
+def error_paths(name: str, data: Any) -> list[str]:
+    """Where `data` breaks schema `name`: field paths only, never values (for
+    logs about files a review container wrote)."""
+    paths = {
+        "/".join(map(str, e.path)) or "(top)"
+        for e in _validator(name).iter_errors(data)
+    }
+    return sorted(paths)[:20]

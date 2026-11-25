@@ -1700,3 +1700,62 @@ def test_set_check_writes_nothing_when_current_or_completed(setup, fake):
     writes = len(publication_requests(fake))
     pub.set_check(head, Status.QUEUED, position=1)
     assert len(publication_requests(fake)) == writes
+
+
+# --- story 2.6: the E2E plan's prose goes through the same guard -----------------
+
+
+@pytest.mark.parametrize(
+    "where", ["title", "step", "why", "not_tested"], ids=lambda where: where
+)
+def test_guard_holds_a_review_whose_plan_prose_names_a_person(
+    setup, fake, tmp_path, where
+):
+    from columba.controller import e2e
+    from tests.test_e2e_section import frozen, plan
+
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+    the_plan = plan()
+    leak = "write to person@hidden.test"
+    match where:
+        case "title":
+            the_plan["browser"][0]["title"] = leak
+        case "step":
+            the_plan["browser"][0]["steps"][1] = leak
+        case "why":
+            the_plan["tours"][0]["why"] = leak
+        case "not_tested":
+            the_plan["not_tested"][0]["why"] = leak
+    checked = e2e.load(frozen(tmp_path, plan_data=the_plan), SHA)
+    assert pub.publish_review(head, result(), secrets=(), e2e=checked) == (Outcome.HELD)
+    assert not fake.calls("POST", REVIEWS)
+    assert remote.checks[0]["output"]["title"] == "No verdict: result held"
+
+
+def test_the_decision_is_archived_with_the_findings(setup, tmp_path):
+    from columba.controller.render import Decision
+
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+    decision = Decision(None, Reason.E2E_SERVER_FAILED)
+    assert pub.archived_decision(head) is None
+    assert (
+        pub.publish_review(head, result(), secrets=(), decision=decision)
+        == Outcome.PUBLISHED
+    )
+    assert pub.archived_decision(head) == decision
+
+
+def test_the_check_title_carries_every_reason(setup):
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+    both = (Reason.COVERAGE_INCOMPLETE, Reason.E2E_SERVER_FAILED)
+    pub.finalize(head, None, both, status=Status.DONE)
+    assert remote.checks[0]["output"]["title"] == f"No verdict: {'; '.join(both)}"
+    assert "; ".join(both) in remote.comments[1][0]["body"]
