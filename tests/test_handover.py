@@ -861,9 +861,14 @@ def test_outcome_reads_only_the_setup_enums(tmp_path):
 
     assert blocked({"upgrade": "SECRET", "server": "failed"}) is None
     assert blocked({"upgrade": "ok", "server": "SECRET"}) == "server_failed"
-    # A step that never got to run (it could not even start) is a failure.
-    assert blocked({"upgrade": "not_run", "server": "not_run"}) == "upgrade_failed"
-    assert blocked({"upgrade": "ok", "server": "not_run"}) == "server_failed"
+    assert blocked({"upgrade": "failed", "server": "not_run"}) == "upgrade_failed"
+    assert blocked({"upgrade": "timeout", "server": "not_run"}) == "upgrade_timeout"
+    assert blocked({"upgrade": "ok", "server": "timeout"}) == "server_failed"
+    # A step never reached is an incomplete run, not that step's failure.
+    assert blocked({"upgrade": "not_run", "server": "not_run"}) == (
+        "phase_b_interrupted"
+    )
+    assert blocked({"upgrade": "ok", "server": "not_run"}) == "phase_b_interrupted"
     cases.write_text("not json")
     assert (
         handover.outcome_after_run(h, ended="exited", exit_code=0, cases=cases) is None
@@ -872,6 +877,34 @@ def test_outcome_reads_only_the_setup_enums(tmp_path):
         handover.outcome_after_run(h, ended="exited", exit_code=137, cases=cases)
         == "phase_b_interrupted"
     )
+
+
+@pytest.mark.parametrize(
+    ("e2e", "expected"),
+    [
+        ("cutoff", "phase_b_timeout"),
+        ("go", "phase_b_interrupted"),
+        (None, "phase_b_interrupted"),
+    ],
+)
+def test_a_server_never_reached_after_the_cutoff_is_a_timeout(tmp_path, e2e, expected):
+    cases, run = tmp_path / "cases.json", tmp_path / "run.json"
+    cases.write_text(json.dumps({"setup": {"upgrade": "ok", "server": "not_run"}}))
+    run.write_text(json.dumps({"e2e": e2e}) if e2e else "not json")
+    h = SimpleNamespace(blocked=None, go=True)
+    found = handover.outcome_after_run(
+        h, ended="exited", exit_code=0, cases=cases, run=run
+    )
+    assert found == expected
+
+
+def test_the_launcher_reports_a_cutoff_as_phase_b_timeout(world, remote):
+    phase_b = default_phase_b(remote, "ok", "not_run")
+    phase_b["run.json"] = {"outcome": "ok", "e2e": "cutoff"}
+    world.docker.phase_b = phase_b
+    result = world.launch()
+    assert result.outcome == "ok"
+    assert frozen(result, "e2e.json")["blocked"] == "phase_b_timeout"
 
 
 def test_a_multiline_config_value_is_refused(config):

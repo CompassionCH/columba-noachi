@@ -386,9 +386,13 @@ def outcome_after_run(
     ended: str,
     exit_code: int | None,
     cases: Path | None,
+    run: Path | None = None,
 ) -> str | None:
     """The `blocked` value of a run that was handed over (D7): what the
-    controller saw first, then the setup steps `cases.json` reports."""
+    controller saw first, then the setup steps `cases.json` reports. A step
+    never reached (`not_run`) is an incomplete run, not a failure of that
+    step: `phase_b_timeout` when the runner's cutoff fired (`run.json`
+    says so), else `phase_b_interrupted`."""
     if handover is None or handover.blocked is not None or not handover.go:
         return handover.blocked if handover else None
     if ended == "timeout":
@@ -399,13 +403,29 @@ def outcome_after_run(
     upgrade, server = setup.get("upgrade"), setup.get("server")
     if upgrade is None:
         return None  # no readable cases.json: 2.6's check says results_invalid
+    incomplete = "phase_b_timeout" if _cut_off(run) else "phase_b_interrupted"
     if upgrade == "timeout":
         return "upgrade_timeout"
-    if upgrade != "ok":  # failed, or never got to run
+    if upgrade == "failed":
         return "upgrade_failed"
-    if server != "ok":
-        return "server_failed"
-    return None
+    if upgrade != "ok":
+        return incomplete  # never reached
+    if server == "ok":
+        return None
+    if server == "not_run":
+        return incomplete  # never reached: the tours used the time
+    return "server_failed"  # an observed start failure or start timeout
+
+
+def _cut_off(run: Path | None) -> bool:
+    """run.json's `e2e` enum says the deadline cutoff fired."""
+    if run is None:
+        return False
+    try:
+        data = json.loads(run.read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and data.get("e2e") == "cutoff"
 
 
 def _setup(cases: Path | None) -> dict[str, Any]:
