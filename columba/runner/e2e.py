@@ -44,7 +44,9 @@ from columba.schemas import SchemaError, validate_cases
 ODOO_PYTHON = "/opt/odoo/bin/python"
 ODOO_BIN = "/stack/odoo/odoo-bin"
 ODOO_CONF = "odoo.conf"
-HANDOVER_WAIT_SECONDS = 600  # D3: the runner waits this long for go or abort
+# D3: the runner waits this long for go or abort (the clone of a
+# production-sized template, after waiting for the server's lock).
+HANDOVER_WAIT_SECONDS = 20 * 60
 UPGRADE_TIMEOUT_SECONDS = 25 * 60
 SERVER_TIMEOUT_SECONDS = 5 * 60
 CASES_MARGIN_SECONDS = 3 * 60
@@ -108,6 +110,8 @@ class PhaseB:
         the deadline keeps it (README, "2.3 -> 2.4, 2.5")."""
         if self._results is not None and isinstance(case, dict):
             self._results.update([case], str(case.get("layer")))
+            with contextlib.suppress(OSError):
+                self._results.checkpoint()
 
     @property
     def evidence(self) -> Path:
@@ -372,7 +376,8 @@ def _case(case_id: str, plan_id: str, layer: str, outcome: str) -> dict[str, Any
 class Results:
     """out/cases.json. Every planned case starts `blocked` (a class not found
     `missing`), and a step's results replace them: a case cut by the
-    deadline stays blocked. Written once."""
+    deadline stays blocked. Checkpointed after each recorded case, so a
+    kill keeps what was confirmed; the final write happens once."""
 
     def __init__(self, ctx: PhaseB):
         self.ctx = ctx
@@ -425,6 +430,13 @@ class Results:
             return False
         return True
 
+    def checkpoint(self) -> None:
+        """What is known so far, the cases not run yet `blocked`; nothing
+        once the final write is done."""
+        with self._lock:
+            if not self._written:
+                self._dump(self.document())
+
     def write(self) -> dict[str, Any] | None:
         """Atomic, once: the first call wins (the deadline or the end)."""
         with self._lock:
@@ -432,6 +444,10 @@ class Results:
                 return None
             self._written = True
             data = self.document()
+            self._dump(data)
+        return data
+
+    def _dump(self, data: dict[str, Any]) -> None:
         out = self.ctx.paths.out
         fd, tmp = tempfile.mkstemp(prefix=".cases.", suffix=".tmp", dir=out)
         try:
@@ -443,7 +459,6 @@ class Results:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             raise
-        return data
 
 
 # --- the steps -------------------------------------------------------------------
