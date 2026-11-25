@@ -115,18 +115,13 @@ CHECKS: tuple[Item, ...] = (
     ),
     # Odoo regenerates these on demand. Tokens the anonymizer rotates rather
     # than clears (survey_user_input, calendar_attendee, mail_tracking_email,
-    # rating_rating) cannot be told from production's and are not checked.
+    # rating_rating, iap_account) cannot be told from production's and are
+    # not checked.
     _access_token("account_move"),
     _access_token("sale_order"),
     _access_token("ir_attachment"),
     _access_token("calendar_event"),
     _access_token("project_task"),
-    Item(
-        "iap_account.account_token",
-        "iap_account",
-        ("account_token",),
-        _non_empty("account_token"),
-    ),
     Item(
         "payment_provider.enabled",
         "payment_provider",
@@ -601,8 +596,11 @@ SELECT oid FROM pg_database WHERE datname = {literal(candidate)};
                 with suppress(PgError):
                     pg.exec(["rm", "-f", listing], what="remove the restore list")
         with timer("check"):
+            # pg_dump stores no rows for a materialized view, only its
+            # REFRESH: the restore recomputed every view from the checked
+            # tables, so comparing them here could only report noise.
             passed, report["check"] = check(
-                pg, candidate, (*CHECKS, SANITY), matviews=True
+                pg, candidate, (*CHECKS, SANITY), matviews=False
             )
         if not passed:
             pg.drop_database(candidate)

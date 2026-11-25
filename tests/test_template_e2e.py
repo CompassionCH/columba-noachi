@@ -330,11 +330,11 @@ def test_clean_dump_is_approved_wired_and_promoted(cfg, state, pg):
     assert outcome.approved, outcome.report
     check = outcome.report["check"]
     assert check["mycompassion_device_token"] == 0
-    assert check["iap_account.account_token"] == 0
     assert check["sale_order.access_token"] == 0
     assert check["ir_module_module:base_18_installed"] == 1
-    assert check["matview:public.partner_names"] == 0
-    assert "matview_reads_clock:public.partners_today" in check
+    # The restore recomputes every materialized view: the import does not
+    # compare them (template.py).
+    assert not any(key.startswith("matview") for key in check)
     assert outcome.report["wiring"] == {
         "url_parameters": 1,
         "recaptcha_keys_deleted": 2,
