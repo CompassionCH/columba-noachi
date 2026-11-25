@@ -48,12 +48,23 @@ how long each phase took. Acceptance on compassion-website#456.
 
 | Story | Builder | Status | Depends on |
 |---|---|---|---|
-| [2.1 Columba's PostgreSQL and the template import](2.1-template-import.md) | Opus 5.5 high | — | contracts |
-| [2.2 Odoo and Chrome in the review image, the stack](2.2-odoo-image-stack.md) | Opus 5.5 medium | — | contracts |
-| [2.3 Hand-over and phase B](2.3-handover-phase-b.md) | Opus 5.5 high | — | 2.1, 2.2 (interfaces below) |
-| [2.4 Tours](2.4-tours.md) | Opus 5.5 medium | — | 2.3 |
-| [2.5 Browser checks](2.5-browser-checks.md) | Opus 5.5 medium | — | 2.3 |
-| [2.6 E2E section, verdict and timing](2.6-e2e-section-timing.md) | Opus 5.5 medium | — | contracts |
+| [2.1 Columba's PostgreSQL and the template import](2.1-template-import.md) | Opus 5.5 high | Done (dd879b4) | contracts |
+| [2.2 Odoo and Chrome in the review image, the stack](2.2-odoo-image-stack.md) | Opus 5.5 medium | Done (a23f6cd) | contracts |
+| [2.3 Hand-over and phase B](2.3-handover-phase-b.md) | Opus 5.5 high | Done (b3b8e9b, 26e5fd5) | 2.1, 2.2 (interfaces below) |
+| [2.4 Tours](2.4-tours.md) | Opus 5.5 medium | Done (3cb9452) | 2.3 |
+| [2.5 Browser checks](2.5-browser-checks.md) | Opus 5.5 medium | Done (12e55dc) | 2.3 |
+| [2.6 E2E section, verdict and timing](2.6-e2e-section-timing.md) | Opus 5.5 medium | Done (423b335) | contracts |
+| [2.7 Bring the clone up to the stack](2.7-catch-up-upgrade.md) | Opus 5.5 medium | Ready | 2.1–2.6 |
+
+**Acceptance run, 2026-11-25, compassion-website#456 at a0c2126** (milestone
+fixes 699133d, template from the anonymized copy of 2026-11-11): one COMMENT
+review, "Changes requested", with an E2E section. Both browser checks
+confirmed the planted bugs (a visitor can choose the request's
+responsible; a bad `assign_to` gives a server error). The tour
+`TestContactUs` failed in the back office because the stack (18.0 branch) is
+ahead of production's database: story 2.7. Phases: review 2.5 min,
+clone 35 s, upgrade 26 s, tours 4.5 min, browser 3.8 min; 12.5 min and
+1.27 $ in all (`columba stats`).
 
 Wave 1 builds 2.1, 2.2, 2.3 and 2.6 in parallel; 2.3 codes against the
 interfaces below with fakes and merges main once 2.1 and 2.2 are in. Wave 2
