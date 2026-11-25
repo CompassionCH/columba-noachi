@@ -190,6 +190,18 @@ def test_no_answer_ends_phase_a(paths):
     assert record(paths)["e2e"] == "no_answer"
 
 
+def test_the_runner_waits_twenty_minutes_for_the_hand_over(tmp_path):
+    now = [0.0]
+
+    def monotonic():
+        now[0] += 60  # a minute per look
+        return now[0]
+
+    answer = asyncio.run(e2e.wait_for_handover(tmp_path, poll=0, monotonic=monotonic))
+    assert answer == "no_answer"
+    assert now[0] - 60 >= 20 * 60  # the clone of a production-sized template
+
+
 def test_go_runs_phase_b_on_the_frozen_plan(paths):
     handed = hand_over(paths, port=8123)
     (paths.review / "handover" / "go").write_text("")
@@ -550,6 +562,36 @@ def test_a_recorded_case_survives_the_cutoff_written_first(paths, odoo):
         "T1.test_b": "blocked",
         "B1": "blocked",
     }
+    assert data == cases_json(paths)
+
+
+def test_each_recorded_case_is_checkpointed_to_cases_json(paths, odoo):
+    ctx = odoo()
+    seen = []
+
+    def tours(ctx):
+        ctx.record(
+            {
+                "id": "T1.test_a",
+                "plan_id": "T1",
+                "layer": "tour",
+                "outcome": "fail",
+                "failed_step": 2,
+                "issue": "wrong_result",
+            }
+        )
+        seen.append(cases_json(paths))  # a kill here keeps the failure
+        assert not list(paths.out.glob(".cases.*"))  # renamed into place
+        return []
+
+    data = e2e.run(ctx, tours_run=tours, browser_run=lambda c: [])
+    assert outcomes(seen[0]) == {
+        "T1.test_a": "fail",
+        "T1.test_b": "blocked",
+        "B1": "blocked",
+    }
+    assert data == cases_json(paths)  # the final write replaces it
+    ctx._results.checkpoint()  # nothing once the final write is done
     assert data == cases_json(paths)
 
 

@@ -45,6 +45,9 @@ record each outcome with the tools below.
 - This copy has no filestore: images uploaded through Odoo and the
   websites' custom colours are missing. Empty image boxes and a default
   theme are expected, not a failure.
+- Queued jobs do not run on this copy: there is no job runner. A step
+  whose result comes from a queued job (an invoice generated later, a
+  synchronisation) is `blocked` at that step, never `fail`.
 - Use invented values in forms, such as `example.org` e-mail addresses.
   Never send real e-mail or make a real payment. Outgoing mail is off and
   Connect is faked.
