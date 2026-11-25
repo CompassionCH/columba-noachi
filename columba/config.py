@@ -142,10 +142,9 @@ class E2EConfig:
     """
 
     enabled: bool = False
-    # What the template holds, shown in the E2E section (FR7).
-    dataset: Literal["anonymized", "fixture"] = "anonymized"
     # The approved template database each review clones (story 2.1 imports
-    # it, 2.2 can build a fixture one).
+    # it, 2.2 can build a fixture one). What it holds (anonymized or
+    # fixture) is recorded with it in the `templates` table, not here.
     template: str = "columba_template"
     template_max_age_days: int = 28  # FR30
     postgres_container: str = "columba-pg"
@@ -428,16 +427,12 @@ _E2E_INT = ("template_max_age_days", "postgres_port", "timeout_minutes", "http_p
 
 
 def _e2e(data: dict[str, Any]) -> E2EConfig:
-    data = _take(data, "e2e", {"enabled", "dataset", "stack_dir", *_E2E_STR, *_E2E_INT})
+    data = _take(data, "e2e", {"enabled", "stack_dir", *_E2E_STR, *_E2E_INT})
     kwargs: dict[str, Any] = {}
     if "enabled" in data:
         if not isinstance(data["enabled"], bool):
             raise ConfigError("e2e.enabled must be true or false")
         kwargs["enabled"] = data["enabled"]
-    if "dataset" in data:
-        if data["dataset"] not in ("anonymized", "fixture"):
-            raise ConfigError("e2e.dataset must be anonymized or fixture")
-        kwargs["dataset"] = data["dataset"]
     for key in _E2E_STR:
         if key in data:
             kwargs[key] = str(data[key])
