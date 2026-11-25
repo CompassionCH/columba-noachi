@@ -177,10 +177,15 @@ def test_sync_revokes_its_token_when_git_fails(cfg, tmp_path, monkeypatch):
         return git
 
     monkeypatch.setattr(stack, "_run_git", run_git)
+    (tmp_path / "stack").mkdir()
+    (tmp_path / "stack" / "revisions.json").write_text('{"odoo": "old"}')
     app = FakeApp()
     with pytest.raises(StackError):
         stack.sync(cfg, app, on_step=lambda _: None)
     assert app.revoked == ["ghs_token"]
+    # a failed sync leaves no revisions: revisions() then raises
+    with pytest.raises(StackError):
+        stack.revisions(cfg)
     scope = app.minted[0]
     assert scope["permissions"] == {"contents": "read", "metadata": "read"}
     assert calls[0][:2] == ["clone", "--quiet"]

@@ -263,6 +263,8 @@ def sync(cfg: Config, app, *, on_step: Callable[[str], None] = print) -> dict[st
     state = cfg.state_dir.resolve()
     state.mkdir(parents=True, exist_ok=True)
     base_env = _git_env(state)
+    # Until this sync completes, the stack has no recorded revisions.
+    (root / REVISIONS).unlink(missing_ok=True)
     token = app.mint(_scope(cfg))
     try:
         git = _run_git(_auth_env(base_env, org, token))
