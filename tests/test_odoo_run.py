@@ -79,6 +79,7 @@ def test_odoo_conf(run_cfg):
     assert lines["list_db"] == "False"
     assert lines["workers"] == "0"
     assert lines["max_cron_threads"] == "0"
+    assert lines["limit_memory_hard"] == lines["limit_memory_soft"] == "0"
     assert lines["without_demo"] == "all"
     assert lines["connect_fake"] == "True"
     assert lines["http_interface"] == "127.0.0.1"
@@ -99,6 +100,7 @@ def _args(cfg, req, tmp_path):
         req,
         conf=tmp_path / "odoo.conf",
         password=odoo_run.password_path(cfg),
+        data_dir=tmp_path / "data",
         shot_dir=tmp_path / "shot" if req.serve else None,
         name="columba-odoo-t22_dev-abc",
     )
@@ -124,9 +126,11 @@ def test_docker_args_hardening_and_no_secret(run_cfg, tmp_path):
         "/stack",
         odoo_run.CONF_IN,
         odoo_run.PASSWORD_IN,
+        odoo_run.DATA_DIR,
         "/review/pr",
     }
-    assert all(m.endswith(",readonly") for m in mounts)
+    writable = [t for t, m in by_target.items() if not m.endswith(",readonly")]
+    assert writable == [odoo_run.DATA_DIR]
     image = args.index(run_cfg.review.image)
     assert args[image + 1 : image + 2] == ["sh"]
     assert args[image + 4 :] == [
