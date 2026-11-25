@@ -190,7 +190,9 @@ HTTP port, the absolute deadline (`/review/handover/deadline`: the runner
 writes `cases.json` before it), a `phase(name, case_id)` context manager
 that appends to `out/phases.jsonl`, and, for 2.5, the agent session to
 continue. Each returns case objects of
-`cases.schema.json`. 2.3 ships stubs that report every planned case as
+`cases.schema.json`, and also records each case the moment it is
+finished with `ctx.record(case)`, so a cutoff at the deadline keeps the
+cases already done. 2.3 ships stubs that report every planned case as
 `skipped`; 2.4 and 2.5 replace them.
 
 **2.3 → 2.6** the run's E2E status, `frozen/e2e.json` written by the
