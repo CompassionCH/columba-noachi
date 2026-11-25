@@ -612,6 +612,34 @@ def cmd_image_build(cfg: Config) -> int:
     return 0
 
 
+def cmd_stack_sync(cfg: Config) -> int:
+    """Clone or fetch the Odoo stack the E2E tests run on (story 2.2)."""
+    from columba.controller import stack
+
+    started = time.monotonic()
+    try:
+        app = GitHubApp.from_config(cfg, new_http_client())
+        found = stack.sync(cfg, app, on_step=lambda step: print(f"  ... {step}"))
+    except (SecretFileError, GitHubError, stack.StackError, OSError) as e:
+        log.error("stack sync failed: %s", e)
+        return 1
+    print(
+        f"Stack in {cfg.e2e.stack_dir}: {len(found)} trees and submodules, "
+        f"{time.monotonic() - started:.0f}s"
+    )
+    return 0
+
+
+def cmd_odoo_run(cfg: Config, args: argparse.Namespace) -> int:
+    from columba.controller import odoo_run
+
+    try:
+        return odoo_run.run(cfg, odoo_run.Request.from_args(args))
+    except odoo_run.OdooRunError as e:
+        log.error("%s", e)
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="columba")
     parser.add_argument("--config", default="config/columba.yaml")
@@ -641,6 +669,25 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser(
         "image-build", help="build the review image and record tool versions"
     )
+    stack_cmd = sub.add_parser("stack", help="Columba's checkout of the Odoo stack")
+    stack_sub = stack_cmd.add_subparsers(dest="stack_command", required=True)
+    stack_sub.add_parser("sync", help="clone or fetch odoo and the addon repos")
+    odoo = sub.add_parser(
+        "odoo-run",
+        help="run Odoo in the review image on a dev or fixture database",
+    )
+    odoo.add_argument("--db", required=True, help="database on Columba's PostgreSQL")
+    odoo.add_argument("--create", action="store_true", help="create the database")
+    odoo.add_argument("--init", metavar="M,..", help="modules to install")
+    odoo.add_argument("--update", metavar="M,..", help="modules to upgrade")
+    odoo.add_argument("--test-tags", metavar="SEL", help="run these tests")
+    odoo.add_argument("--serve", action="store_true", help="start the server")
+    odoo.add_argument(
+        "--screenshot", metavar="PATH", help="with --serve: PNG of /web/login"
+    )
+    odoo.add_argument(
+        "--pr-head", metavar="DIR", help="mounted read-only at /review/pr"
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -665,6 +712,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_queue(cfg)
     if args.command == "image-build":
         return cmd_image_build(cfg)
+    if args.command == "stack":
+        return cmd_stack_sync(cfg)
+    if args.command == "odoo-run":
+        return cmd_odoo_run(cfg, args)
     return cmd_check_setup(cfg)
 
 
