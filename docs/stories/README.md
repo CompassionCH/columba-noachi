@@ -215,10 +215,13 @@ controller after the run:
 ```
 
 `blocked` is null or one of: `template_missing`, `template_too_old`,
-`findings_invalid`, `plan_invalid`, `handover_failed`,
-`upgrade_failed`, `upgrade_timeout`, `server_failed`, `phase_b_timeout`,
+`findings_invalid`, `plan_invalid`, `handover_failed`, `catch_up_failed`
+(2.7: the clone could not be brought up to the stack; the environment's,
+not the PR's), `upgrade_failed`, `upgrade_timeout`, `server_failed`, `phase_b_timeout`,
 `phase_b_interrupted`, `results_invalid`. `not_applicable` is null or
-`no_module_no_case` (nothing to upgrade, nothing planned). With E2E
+`no_module_no_case` (nothing to upgrade, nothing planned) or
+`modules_not_installed` (2.7: every module of the PR is one production has
+not installed, and nothing is planned). With E2E
 disabled the file says `{"enabled": false}` and the review is an E1 review.
 2.3 also writes `frozen/expected.json` (and the same file as
 `handover/expected.json`), the trusted inventory, which 2.4 maps results
@@ -227,9 +230,19 @@ onto and 2.6 checks the cases against:
 ```json
 {"schema_version": 1, "head_sha": "<40 hex>",
  "upgrade": ["website_crm_request"], "install": [],
+ "catch_up": ["hr_switzerland"], "not_installed": [], "missing_in_stack": [],
  "tours": {"T1": {"test_contact_us": "expected", "test_old": "skipped_in_base"},
            "T2": {}}}
 ```
+
+The three lists come from story 2.7, read at the hand-over from what the
+clone has installed (`ir_module_module`: name, state, `latest_version`):
+`catch_up` holds the installed modules the stack (the PR's repo at its
+base) has in a higher version, upgraded in phase B before the PR's
+modules; `not_installed` the PR's modules production has not installed
+(taken out of `upgrade`, not tested); `missing_in_stack` the installed
+modules the stack lacks (reported only). `cases.json`'s `setup` has
+`catch_up` (a step value) next to `upgrade` and `server`.
 
 Every planned tour ID is a key of `tours`. `{}` means the class was not
 found: the case is `T2` alone, expected `missing`. A method is `expected`
@@ -237,5 +250,5 @@ or `skipped_in_base`.
 
 **Phases** (`columba/phases.py`): 2.3 times `prepare`, `review`,
 `handover`, `clone`, `cleanup` and writes the container's `upgrade`,
-`odoo_start`; 2.4 `tours` and each `tour`; 2.5 `browser` and each
+`odoo_start` (2.7 adds `catch_up`, before `upgrade`); 2.4 `tours` and each `tour`; 2.5 `browser` and each
 `browser_case`; 2.6 `queue`, `check`, `publish` and the report.

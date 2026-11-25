@@ -34,6 +34,7 @@ CONTROLLER_PHASES = (
 )
 # Steps the runner times inside the container (phase B).
 CONTAINER_PHASES = (
+    "catch_up",  # odoo-bin -u of the installed modules behind the stack (2.7)
     "upgrade",  # odoo-bin -u/-i of the PR's modules, --stop-after-init
     "tours",  # the whole tour run
     "tour",  # one tour test method (case_id T<n>.<method>)

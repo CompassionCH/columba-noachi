@@ -109,6 +109,26 @@ def test_names_are_checked_before_they_reach_sql(cfg):
 # -- the server and the clones ------------------------------------------------
 
 
+def test_installed_modules_reads_only_module_metadata(cfg):
+    out = rows(("base", "18.0.1.3"), ("hr_switzerland", "18.0.1.0.3"), ("x", ""))
+    fake = FakeDocker(lambda argv, stdin: (0, out, ""))
+    pg = Postgres(cfg, run=fake)
+
+    assert pg.installed_modules("cr_0123456789abcdef") == {
+        "base": "18.0.1.3",
+        "hr_switzerland": "18.0.1.0.3",
+        "x": None,
+    }
+    ((argv, stdin),) = fake.calls
+    assert argv[argv.index("-d") + 1] == "cr_0123456789abcdef"
+    assert stdin == (
+        "SELECT name, coalesce(latest_version, '') FROM ir_module_module"
+        " WHERE state IN ('installed', 'to upgrade', 'to remove');"
+    )
+    with pytest.raises(PgError):
+        pg.installed_modules("bad name")
+
+
 def test_ensure_server_makes_roles_and_revokes_public_connect(cfg):
     fake = FakeDocker()
     pg = Postgres(cfg, run=fake)

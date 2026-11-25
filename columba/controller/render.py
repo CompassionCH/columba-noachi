@@ -65,6 +65,11 @@ class Reason(StrEnum):
     E2E_HANDOVER_FAILED = (
         "the end-to-end tests did not run (Columba could not prepare the test database)"
     )
+    # Story 2.7 D5: the environment's failure, not the PR's.
+    E2E_CATCH_UP_FAILED = (
+        "the test copy could not be brought up to the 18.0 branch before testing"
+        " (not caused by this PR)"
+    )
     E2E_UPGRADE_FAILED = (
         "the end-to-end tests did not run (the PR's modules failed to upgrade)"
     )
@@ -91,6 +96,7 @@ E2E_REASONS = {
     "findings_invalid": Reason.E2E_FINDINGS_INVALID,
     "plan_invalid": Reason.E2E_PLAN_INVALID,
     "handover_failed": Reason.E2E_HANDOVER_FAILED,
+    "catch_up_failed": Reason.E2E_CATCH_UP_FAILED,
     "upgrade_failed": Reason.E2E_UPGRADE_FAILED,
     "upgrade_timeout": Reason.E2E_UPGRADE_TIMEOUT,
     "server_failed": Reason.E2E_SERVER_FAILED,
@@ -536,6 +542,14 @@ E2E_CASES_LIMIT = 12_000
 NOT_APPLICABLE_TEXT = (
     "Not applicable: the change touches no Odoo module and needs no browser check."
 )
+NOT_INSTALLED_TEXT = (
+    "Not applicable: the modules this PR changes are not installed on this copy"
+    " of production, so not tested here"
+)
+# The stack follows this branch (config `e2e.stack_branch`).
+STACK_BRANCH = "18.0"
+CATCH_UP_INLINE = 5  # more names than this go in a collapsed list
+CATCH_UP_LISTED = 100
 
 
 def _sentence(text: str) -> str:
@@ -566,7 +580,40 @@ def _data_line(e2e: E2E) -> str:
             line += f"; {label}: " + ", ".join(code_span(name) for name in modules)
     if not done and (e2e.upgraded or e2e.installed):
         line += f" ({UPGRADE_NOT_DONE.get(e2e.upgrade, 'the upgrade did not run')})"
+    if e2e.caught_up:
+        label = (
+            f"first brought up to the {STACK_BRANCH} branch"
+            if e2e.catch_up == "ok"
+            else f"to bring up to the {STACK_BRANCH} branch first"
+        )
+        line += f"; {label}: "
+        if len(e2e.caught_up) > CATCH_UP_INLINE:
+            line += f"{len(e2e.caught_up)} modules"
+        else:
+            line += ", ".join(code_span(name) for name in e2e.caught_up)
+    if e2e.not_installed:
+        line += "; not installed on this copy of production, not tested: "
+        line += ", ".join(code_span(name) for name in e2e.not_installed)
     return line + "."
+
+
+def _caught_up_list(e2e: E2E) -> list[str]:
+    """The modules brought up to the stack, collapsed, when there are many."""
+    names = e2e.caught_up
+    if len(names) <= CATCH_UP_INLINE:
+        return []
+    shown = ", ".join(code_span(name) for name in names[:CATCH_UP_LISTED])
+    if len(names) > CATCH_UP_LISTED:
+        shown += f" and {len(names) - CATCH_UP_LISTED} more"
+    return [
+        "",
+        f"<details><summary>Modules brought up to the {STACK_BRANCH} branch</summary>",
+        "",
+        shown,
+        "",
+        "</details>",
+        "",
+    ]
 
 
 def _case_line(case: Case) -> str:
@@ -593,11 +640,15 @@ def e2e_section(e2e: E2E | None) -> list[str]:
     if e2e is None or not e2e.enabled:
         return []
     lines = ["", "### End-to-end tests", ""]
-    if e2e.not_applicable:
+    if e2e.not_applicable == "modules_not_installed":
+        names = ", ".join(code_span(name) for name in e2e.not_installed)
+        lines.append(NOT_INSTALLED_TEXT + (f": {names}." if names else "."))
+    elif e2e.not_applicable:
         lines.append(NOT_APPLICABLE_TEXT)
     else:
         if e2e.ran or e2e.cases:
             lines.append(_data_line(e2e))
+            lines.extend(_caught_up_list(e2e))
         if e2e.blocked:
             lines.append(_sentence(E2E_REASONS[e2e.blocked]))
         if e2e.cases:

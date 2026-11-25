@@ -157,6 +157,18 @@ class Postgres:
         )
         return int(rows[0][0]) if rows else None
 
+    def installed_modules(self, db: str) -> dict[str, str | None]:
+        """Story 2.7 D1: the installed Odoo modules of `db` and their
+        `latest_version` (module metadata only, no personal data)."""
+        ident(db)
+        rows = self.psql(
+            "SELECT name, coalesce(latest_version, '') FROM ir_module_module"
+            " WHERE state IN ('installed', 'to upgrade', 'to remove');",
+            db=db,
+            what="read the installed modules",
+        )
+        return {row[0]: row[1] or None for row in rows if len(row) == 2}
+
     def drop_database(self, name: str) -> None:
         """Drop a database, template or not; nothing if it is gone."""
         n = ident(name)

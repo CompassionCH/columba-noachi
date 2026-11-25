@@ -5,6 +5,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from columba.controller import inventory
 
 HEAD = "a" * 40
@@ -277,6 +279,9 @@ def test_expected_json_has_the_readme_shape(tmp_path):
         "head_sha": HEAD,
         "upgrade": ["web_x"],
         "install": [],
+        "catch_up": [],
+        "not_installed": [],
+        "missing_in_stack": [],
         "tours": {"T1": {"test_a": "skipped_in_base"}, "T2": {}},
     }
 
@@ -288,5 +293,103 @@ def test_expected_json_with_nothing_planned(tmp_path):
         "head_sha": HEAD,
         "upgrade": [],
         "install": [],
+        "catch_up": [],
+        "not_installed": [],
+        "missing_in_stack": [],
         "tours": {},
     }
+
+
+# Story 2.7 D1, D2: the catch-up list
+
+
+def versioned(name, version=None):
+    text = "{'name': 'x'}\n" if version is None else f"{{'version': '{version}'}}\n"
+    return {f"{name}/__manifest__.py": text}
+
+
+@pytest.fixture
+def tree(tmp_path):
+    """A stack (Odoo's addons, base's and one parent repo's submodule) and
+    the PR repo's base and head."""
+    stack, base, head = tmp_path / "stack", tmp_path / "base", tmp_path / "head"
+    write(stack / "odoo" / "addons", versioned("web", "18.0.1.0"))
+    write(stack / "odoo" / "odoo" / "addons", versioned("base", "1.3"))
+    sub = stack / "addons-compassion-switzerland" / "hr"
+    write(sub, {**versioned("hr_switzerland", "18.0.1.2.0"), **versioned("hr_x")})
+    write(sub, versioned("hr_older", "18.0.1.0.0"))
+    # The PR repo as the stack holds it: a newer version than its base.
+    site = stack / "addons-compassion-switzerland" / "site"
+    write(site, {**versioned("site_a", "18.0.9.0"), **versioned("site_pr", "9.0")})
+    write(base, {**versioned("site_a", "18.0.1.1"), **versioned("site_pr", "1.0")})
+    write(base, versioned("site_off", "1.0"))
+    write(head, {**versioned("site_a", "18.0.1.1"), **versioned("site_pr", "2.0")})
+    write(head, {**versioned("site_off", "1.1"), **versioned("site_new")})
+    return stack, base, head
+
+
+def catch_up(tree, installed, changed=("site_pr/x.py",)):
+    stack, base, head = tree
+    inv = inventory.build(plan(), list(changed), base=base, head=head, stack=stack)
+    inventory.catch_up(inv, installed, base=base, stack=stack, series="18.0")
+    return inv
+
+
+def test_catch_up_takes_the_installed_modules_behind_the_stack(tree):
+    inv = catch_up(
+        tree,
+        {
+            "web": "18.0.1.0",  # equal
+            "base": "18.0.1.2",  # stack 1.3, prefixed with the series
+            "hr_switzerland": "18.0.1.0.3",  # behind
+            "hr_older": "18.0.1.0.1",  # ahead of the stack: never downgraded
+            "hr_x": "18.0.0.9",  # no version in the manifest: 18.0.1.0
+            "site_a": "18.0.1.0",  # the PR's repo, read at its base: 1.1
+            "site_pr": "18.0.0.5",  # the PR's own module: upgraded by itself
+        },
+    )
+    assert inv.catch_up == ["base", "hr_switzerland", "hr_x", "site_a"]
+    assert inv.upgrade == ["site_pr"]
+    assert inv.not_installed == inv.missing_in_stack == []
+
+
+def test_the_base_version_of_the_prs_repo_not_the_stacks(tree):
+    inv = catch_up(tree, {"site_a": "18.0.1.1", "site_pr": "18.0.1.0"})
+    assert inv.catch_up == []  # the stack has 9.0, the base 1.1: up to date
+
+
+def test_installed_modules_missing_from_the_stack(tree):
+    inv = catch_up(tree, {"site_pr": "18.0.1.0", "gone_module": "18.0.1.0"})
+    assert inv.missing_in_stack == ["gone_module"]
+    assert inv.catch_up == []
+
+
+def test_a_module_production_has_not_installed(tree):
+    changed = ("site_pr/x.py", "site_off/x.py", "site_new/__manifest__.py")
+    inv = catch_up(tree, {"site_pr": "18.0.1.0"}, changed)
+    assert inv.upgrade == ["site_pr"]
+    assert inv.not_installed == ["site_off"]
+    assert inv.install == ["site_new"]  # new in the PR: still installed
+    assert inv.to_json()["not_installed"] == ["site_off"]
+    assert "site_off" not in inv.catch_up
+
+
+def test_an_unset_latest_version_is_behind(tree):
+    assert catch_up(tree, {"hr_x": None, "site_pr": "1"}).catch_up == ["hr_x"]
+
+
+@pytest.mark.parametrize(
+    ("low", "high"),
+    [
+        ("18.0.1.0.3", "18.0.1.2.0"),
+        ("18.0.1.9", "18.0.1.10"),
+        ("18.0.2.0-rc1", "18.0.2.0"),
+        ("", "18.0.1.0"),
+    ],
+)
+def test_versions_compare_the_way_odoo_does(low, high):
+    assert inventory.parse_version(low) < inventory.parse_version(high)
+
+
+def test_trailing_zeros_do_not_count():
+    assert inventory.parse_version("18.0.1.0") == inventory.parse_version("18.0.1")

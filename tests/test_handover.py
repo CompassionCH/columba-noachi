@@ -133,6 +133,13 @@ class FakePg:
         self.dropped: list[str] = []
         self.dirs = None
         self.oids = [4242]  # the template's OID, one answer per question
+        # What production has installed (2.7): the PR's module, at the
+        # base's version (no catch-up).
+        self.installed = {"website_crm_request": "18.0.1.0"}
+
+    def installed_modules(self, db):
+        self.events.append("modules")
+        return dict(self.installed)
 
     def create_review_db(self, review_id):
         self.events.append("clone")
@@ -357,7 +364,7 @@ def test_the_hand_over_in_order_and_phase_b_collected(world, remote, config, sta
     assert (result.outcome, result.error) == ("ok", None)
     assert result.handed_over
     # Clone, then the files, revocation and network, then go; dropped after.
-    assert world.events == ["clone", "connect", "phase B", "drop"]
+    assert world.events == ["clone", "modules", "connect", "phase B", "drop"]
     assert world.pg.created == world.pg.dropped == [result.review_id]
     assert world.docker.connected[0][0] == "columba-e2e"
     assert len(world.revoked) == 1  # at the hand-over, not again at the end
@@ -380,6 +387,9 @@ def test_the_hand_over_in_order_and_phase_b_collected(world, remote, config, sta
         "head_sha": remote.head_sha,
         "upgrade": ["website_crm_request"],
         "install": ["new_module"],
+        "catch_up": [],
+        "not_installed": [],
+        "missing_in_stack": [],
         "tours": {"T1": {"test_request": "expected"}, "T2": {}},
     }
     # handover/plan.json is the frozen plan.
@@ -587,6 +597,60 @@ def test_no_module_and_no_case_is_not_applicable(world, remote, config, app, sta
     assert ("handover", None, "skipped") in phase_rows(state, result.review_id)
 
 
+def test_the_catch_up_list_in_the_inventory(world, config):
+    # Production runs an older hr_switzerland than the stack's 18.0 branch,
+    # and has a module the stack no longer holds.
+    sub = config.e2e.stack_dir / "addons-compassion-switzerland" / "hr"
+    (sub / "hr_switzerland").mkdir(parents=True)
+    (sub / "hr_switzerland" / "__manifest__.py").write_text("{'version': '1.2.0'}")
+    world.pg.installed.update(hr_switzerland="18.0.1.0.3", old_module="18.0.1.0")
+    result = world.launch()
+    expected = frozen(result, "expected.json")
+    assert expected["catch_up"] == ["hr_switzerland"]
+    assert expected["missing_in_stack"] == ["old_module"]
+    assert expected["upgrade"] == ["website_crm_request"]
+    root = result.frozen.dir.parent
+    assert json.loads((root / "handover" / "expected.json").read_text()) == expected
+
+
+def test_modules_not_installed_in_production_are_not_applicable(world, remote, state):
+    # The PR changes only a module production has not installed, and plans
+    # nothing: no test on this copy.
+    world.docker.phase_a = {
+        "findings.json": findings(remote),
+        "e2e-plan.json": plan(remote, tours=[], browser=[]),
+    }
+    world.pg.installed = {}
+    original = handover.inventory.changed_paths
+    handover.inventory.changed_paths = lambda *a: ["website_crm_request/x.py"]
+    try:
+        result = world.launch()
+    finally:
+        handover.inventory.changed_paths = original
+    assert result.outcome == "ok"
+    e2e = frozen(result, "e2e.json")
+    assert (e2e["blocked"], e2e["not_applicable"]) == (None, "modules_not_installed")
+    expected = frozen(result, "expected.json")
+    assert (expected["upgrade"], expected["not_installed"]) == (
+        [],
+        ["website_crm_request"],
+    )
+    assert world.events[:3] == ["clone", "modules", "drop"]
+    assert "connect" not in world.events and "phase B" not in world.events
+    assert (result.frozen.dir.parent / "handover" / "abort").exists()
+    assert ("handover", None, "skipped") in phase_rows(state, result.review_id)
+
+
+def test_a_module_not_installed_with_cases_planned_still_runs(world, remote):
+    world.pg.installed = {}
+    result = world.launch()
+    expected = frozen(result, "expected.json")
+    assert expected["not_installed"] == ["website_crm_request"]
+    assert expected["upgrade"] == [] and expected["install"] == ["new_module"]
+    assert frozen(result, "e2e.json")["not_applicable"] is None
+    assert "phase B" in world.events
+
+
 def test_no_hand_over_asked_means_the_plan_was_invalid(world, remote):
     world.docker.phase_a = {"findings.json": findings(remote)}
 
@@ -609,12 +673,16 @@ def test_no_hand_over_asked_means_the_plan_was_invalid(world, remote):
     [
         ("failed", "not_run", "upgrade_failed"),
         ("timeout", "not_run", "upgrade_timeout"),
+        ("catch_up_failed", "not_run", "catch_up_failed"),
         ("ok", "failed", "server_failed"),
         ("ok", "ok", None),
     ],
 )
 def test_setup_failures_from_cases_json(world, remote, upgrade, server, blocked):
     world.docker.phase_b = default_phase_b(remote, upgrade, server)
+    if upgrade == "catch_up_failed":
+        setup = world.docker.phase_b["cases.json"]["setup"]
+        setup.update(catch_up="failed", upgrade="not_run")
     result = world.launch()
     assert result.outcome == "ok"
     assert frozen(result, "e2e.json")["blocked"] == blocked
@@ -883,6 +951,12 @@ def test_outcome_reads_only_the_setup_enums(tmp_path):
         "phase_b_interrupted"
     )
     assert blocked({"upgrade": "ok", "server": "not_run"}) == "phase_b_interrupted"
+    # Story 2.7: the catch-up's failure is the environment's.
+    for step in ("failed", "timeout"):
+        setup = {"catch_up": step, "upgrade": "not_run", "server": "not_run"}
+        assert blocked(setup) == "catch_up_failed"
+    setup = {"catch_up": "ok", "upgrade": "failed", "server": "not_run"}
+    assert blocked(setup) == "upgrade_failed"
     cases.write_text("not json")
     assert (
         handover.outcome_after_run(h, ended="exited", exit_code=0, cases=cases) is None
