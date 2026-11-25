@@ -33,6 +33,16 @@ IMPORT_MOUNT = "/import"
 # the tests need. Any other extension the role cannot create still fails the
 # restore, so the import refuses it.
 SKIPPED_EXTENSIONS = ("pg_stat_statements",)
+# API credentials of payment providers, cleared by the wiring (wire()).
+PAYMENT_SECRETS = (
+    "postfinance_api_application_key",
+    "postfinance_api_space_id",
+    "postfinance_api_spaceid",
+    "postfinance_api_user_id",
+    "postfinance_api_userid",
+    "payu_gpo_client_secret",
+    "payu_gpo_second_key",
+)
 
 
 def restore_list(toc: str) -> str:
@@ -243,6 +253,21 @@ def wire(pg: Postgres, db: str, port: int) -> dict[str, int]:
         "(SELECT res_id FROM ir_model_data"
         " WHERE module = 'base' AND name = 'user_admin')"
     )
+    # Payment providers' API credentials: the providers are disabled, but a
+    # review agent reads its own clone, and a copy can still hold
+    # production's (2026-11-25: the neutralization missed v18's PostFinance
+    # columns). Phase B needs none of them.
+    payment_columns = [
+        row[0]
+        for row in pg.psql(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_schema = 'public' AND table_name = 'payment_provider'"
+            f" AND column_name IN ({', '.join(literal(c) for c in PAYMENT_SECRETS)})"
+            " ORDER BY column_name;",
+            db=db,
+            what="read the payment provider columns",
+        )
+    ]
 
     def counted(label: str, statement: str) -> str:
         return (
@@ -287,6 +312,22 @@ INSERT INTO ir_config_parameter (key, value)
             " 'message_center_compassion.connect_client',"
             " 'message_center_compassion.connect_secret',"
             " 'message_center_compassion.delivery_service_api_key')",
+        ),
+        *(
+            [
+                counted(
+                    "payment_credentials_cleared",
+                    "UPDATE payment_provider SET "
+                    + ", ".join(f"{ident(c)} = NULL" for c in payment_columns)
+                    + " WHERE "
+                    + " OR ".join(
+                        f"({ident(c)} IS NOT NULL AND {ident(c)}::text <> '')"
+                        for c in payment_columns
+                    ),
+                )
+            ]
+            if payment_columns
+            else []
         ),
         counted("crons_disabled", "UPDATE ir_cron SET active = false WHERE active"),
         counted(

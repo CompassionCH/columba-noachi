@@ -366,6 +366,13 @@ from the code) (spec r3 Q1).
   own clone, so Columba's import wiring deletes the Connect key, client,
   secret and delivery-service key from its template; phase B uses the fake
   Connect. How E2E reaches staging Connect (FR27) is decided with E4.4.
+- 2026-11-25 — (Build) **Columba's copy holds no payment provider API
+  credentials either.** The copies built today still carried production's
+  PostFinance user, space and key (the neutralization script missed v18's
+  columns; the tools orchestrator fixed the script, staging values are for
+  Noé to fill in). The providers are disabled, but a review agent reads its
+  own clone, so Columba's import wiring clears the payment providers' API
+  credentials; the staging payment provider for E2E (FR27) comes with E4.4.
 - 2026-11-25 — (Build) **The anonymizer is the only place that cleans
   data.** Gaps found in the anonymized copy (production secrets and tokens,
   personal data in derived views and free-text fields) are fixed by PRs to
