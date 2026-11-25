@@ -11,14 +11,19 @@ the trusted files, never from `cases.json`.
 `expected.json` (written by the hand-over, story 2.3):
 
     {"upgrade": ["website_crm_request"], "install": [],
+     "catch_up": ["hr_switzerland"], "not_installed": [],
+     "missing_in_stack": [],
      "tours": {"T1": {"test_contact_us": "expected",
                       "test_old_flow": "skipped_in_base"},
                "T2": {}}}
 
 One entry per planned tour: its expected methods, each `expected` or
 `skipped_in_base`; an empty object when the class was not found (the case is
-then `T<n>` alone, expected `missing`). `schema_version` and `head_sha` may
-be present; a `head_sha` must be the reviewed head.
+then `T<n>` alone, expected `missing`). The three lists of story 2.7 (the
+modules first brought up to the stack, the PR's modules production has not
+installed, the installed modules the stack lacks) may be absent.
+`schema_version` and `head_sha` may be present; a `head_sha` must be the
+reviewed head.
 """
 
 from __future__ import annotations
@@ -46,6 +51,7 @@ BLOCKED = (
     "findings_invalid",
     "plan_invalid",
     "handover_failed",
+    "catch_up_failed",
     "upgrade_failed",
     "upgrade_timeout",
     "server_failed",
@@ -63,7 +69,8 @@ BLOCKED_BEFORE_RUN = frozenset(
         "handover_failed",
     }
 )
-NOT_APPLICABLE = ("no_module_no_case",)
+NOT_APPLICABLE = ("no_module_no_case", "modules_not_installed")
+CATCH_UP_LISTS = ("catch_up", "not_installed", "missing_in_stack")
 DATASETS = ("anonymized", "fixture")
 # Why the E2E part keeps a review from a verdict: a `blocked` value or this.
 CASES_INCOMPLETE = "cases_incomplete"
@@ -104,6 +111,12 @@ class E2E:
     not_applicable: str | None = None
     upgraded: tuple[str, ...] = ()
     installed: tuple[str, ...] = ()
+    # story 2.7: brought up to the stack first; the PR's modules not
+    # installed in production; installed modules the stack lacks
+    caught_up: tuple[str, ...] = ()
+    not_installed: tuple[str, ...] = ()
+    missing_in_stack: tuple[str, ...] = ()
+    catch_up: str | None = None  # setup.catch_up from cases.json
     upgrade: str | None = None  # setup.upgrade from cases.json
     server: str | None = None  # setup.server from cases.json
     cases: tuple[Case, ...] = ()
@@ -118,12 +131,19 @@ class E2E:
 
     def incomplete(self) -> str | None:
         """Why E2E did not fully run (FR8): a `blocked` value,
-        `upgrade_failed`, `upgrade_timeout` or `server_failed` from the setup,
-        `cases_incomplete`, or None when it ran or does not apply."""
+        `catch_up_failed`, `upgrade_failed`, `upgrade_timeout` or
+        `server_failed` from the setup, `cases_incomplete`, or None when it
+        ran or does not apply."""
         if not self.enabled or self.not_applicable:
             return None
         if self.blocked:
             return self.blocked
+        # A catch-up planned but not reported ok (failed, or skipped by an
+        # image older than story 2.7) leaves the clone behind the stack.
+        if self.catch_up in ("failed", "timeout") or (
+            self.caught_up and self.catch_up != "ok"
+        ):
+            return "catch_up_failed"
         if self.upgrade != "ok":
             return "upgrade_timeout" if self.upgrade == "timeout" else "upgrade_failed"
         if self.server != "ok":
@@ -207,6 +227,7 @@ def _expected(data: Any, head_sha: str, plan: dict[str, Any]) -> dict[str, Any] 
     if "head_sha" in data and data["head_sha"] != head_sha:
         return None
     modules = [data.get("upgrade"), data.get("install")]
+    modules += [data.get(key, []) for key in CATCH_UP_LISTS]
     if not all(
         isinstance(names, list)
         and all(isinstance(n, str) and _MODULE.fullmatch(n) for n in names)
@@ -280,6 +301,9 @@ def check_cases(
         problems.append("head_sha: not the reviewed head")
     if cases["dataset"] != dataset:
         problems.append("dataset: not the template's")
+    # A failed catch-up blocks every case, a tour class not found included.
+    catch_up_failed = cases["setup"].get("catch_up") in ("failed", "timeout")
+    not_found_outcomes = ("missing", "blocked") if catch_up_failed else ("missing",)
     seen: set[str] = set()
     for index, case in enumerate(cases["cases"]):
         where = f"cases/{index}"
@@ -295,7 +319,7 @@ def check_cases(
             problems.append(f"{where}/plan_id: not the case's plan entry")
         if case["layer"] != slot["layer"]:
             problems.append(f"{where}/layer: not the planned layer")
-        if slot.get("not_found") and case["outcome"] != "missing":
+        if slot.get("not_found") and case["outcome"] not in not_found_outcomes:
             problems.append(f"{where}/outcome: the class was not found, not missing")
         step = _int(case.get("failed_step"))
         if step is not None and step > len(slot.get("steps", ())):
@@ -365,6 +389,10 @@ def load(frozen: Path, head_sha: str) -> E2E:
             (item["what"], item["why"]) for item in plan["not_tested"]
         )
         base["prose"] = _prose(plan)
+    if base["not_applicable"] == "modules_not_installed" and plan is not None:
+        expected = _expected(_read(frozen / EXPECTED_FILE), head_sha, plan)
+        if expected is not None:
+            base["not_installed"] = tuple(expected.get("not_installed", ()))
     if base["not_applicable"] or base["blocked"] in BLOCKED_BEFORE_RUN:
         return E2E(**base)
     if plan is None:
@@ -380,6 +408,9 @@ def load(frozen: Path, head_sha: str) -> E2E:
         return invalid([f"{EXPECTED_FILE}: not an inventory"])
     base["upgraded"] = tuple(expected["upgrade"])
     base["installed"] = tuple(expected["install"])
+    base["caught_up"] = tuple(expected.get("catch_up", ()))
+    base["not_installed"] = tuple(expected.get("not_installed", ()))
+    base["missing_in_stack"] = tuple(expected.get("missing_in_stack", ()))
     cases = _read(frozen / CASES_FILE)
     slots = _slots(plan, expected)
     if cases is MISSING and base["blocked"]:
@@ -394,6 +425,7 @@ def load(frozen: Path, head_sha: str) -> E2E:
         return invalid(problems)
     return E2E(
         **base,
+        catch_up=cases["setup"].get("catch_up"),
         upgrade=cases["setup"]["upgrade"],
         server=cases["setup"]["server"],
         cases=_rows(slots, cases["cases"]),

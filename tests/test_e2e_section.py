@@ -492,3 +492,126 @@ def test_a_whole_float_step_is_an_integer(tmp_path):
     browser = checked.cases[1]
     assert browser.failed_step == 3 and isinstance(browser.failed_step, int)
     assert "failed at step 3, check" in section(checked)
+
+
+# --- story 2.7: the catch-up ----------------------------------------------------------
+
+
+def test_the_modules_brought_up_first_are_named_when_few(tmp_path):
+    expected = {**EXPECTED, "catch_up": ["hr_switzerland"], "missing_in_stack": ["x"]}
+    checked = load(tmp_path, expected=expected, found=cases(*ALL_PASS))
+    assert checked.caught_up == ("hr_switzerland",) and checked.catch_up == "ok"
+    assert checked.missing_in_stack == ("x",)
+    assert (
+        "modules upgraded: `website_crm_request`; first brought up to the 18.0"
+        " branch: `hr_switzerland`." in section(checked)
+    )
+    assert "<details>" not in section(checked)
+
+
+def test_many_modules_brought_up_first_go_in_a_collapsed_list(tmp_path):
+    names = [f"module_{n}" for n in range(7)]
+    checked = load(
+        tmp_path, expected={**EXPECTED, "catch_up": names}, found=cases(*ALL_PASS)
+    )
+    text = section(checked)
+    assert "; first brought up to the 18.0 branch: 7 modules." in text
+    assert (
+        "<details><summary>Modules brought up to the 18.0 branch</summary>\n\n"
+        "`module_0`, `module_1`, `module_2`, `module_3`, `module_4`, `module_5`,"
+        " `module_6`\n\n</details>\n" in text
+    )
+
+
+def test_modules_not_installed_are_said_untested(tmp_path):
+    expected = {**EXPECTED, "not_installed": ["website_event_compassion"]}
+    checked = load(tmp_path, expected=expected, found=cases(*ALL_PASS))
+    assert (
+        "; not installed on this copy of production, not tested:"
+        " `website_event_compassion`." in section(checked)
+    )
+
+
+def test_every_module_not_installed_is_not_applicable(tmp_path):
+    expected = {
+        **EXPECTED,
+        "upgrade": [],
+        "tours": {},
+        "not_installed": ["website_event_compassion"],
+    }
+    checked = load(
+        tmp_path,
+        status={**STATUS, "not_applicable": "modules_not_installed"},
+        plan_data={**plan(), "tours": [], "browser": []},
+        expected=expected,
+        found=...,
+    )
+    assert decide(result(), (), checked) == Decision(Verdict.NO_BLOCKING_ISSUES)
+    assert (
+        "Not applicable: the modules this PR changes are not installed on this copy"
+        " of production, so not tested here: `website_event_compassion`."
+        in section(checked)
+    )
+
+
+def test_a_failed_catch_up_is_the_environments_not_the_prs(tmp_path):
+    found = cases(
+        (0, {"outcome": "blocked", "duration_s": None}),
+        (1, {"outcome": "blocked", "failed_step": None, "issue": None}),
+        setup={"catch_up": "failed", "upgrade": "not_run", "server": "not_run"},
+    )
+    checked = load(
+        tmp_path,
+        status={**STATUS, "blocked": "catch_up_failed"},
+        expected={**EXPECTED, "catch_up": ["hr_switzerland"]},
+        found=found,
+    )
+    assert checked.incomplete() == "catch_up_failed"
+    assert decide(result(), (), checked) == Decision(None, Reason.E2E_CATCH_UP_FAILED)
+    text = section(checked)
+    assert (
+        "The test copy could not be brought up to the 18.0 branch before testing"
+        " (not caused by this PR)." in text
+    )
+    assert "to bring up to the 18.0 branch first: `hr_switzerland`" in text
+    # Without the controller's status, the setup still says so.
+    unblocked = load(
+        tmp_path, expected={**EXPECTED, "catch_up": ["hr_switzerland"]}, found=found
+    )
+    assert unblocked.incomplete() == "catch_up_failed"
+
+
+@pytest.mark.parametrize("step", [None, "not_run"])
+def test_a_planned_catch_up_not_reported_ok_is_incomplete(tmp_path, step):
+    # An image older than 2.7 skips the catch-up without a word.
+    found = cases(*ALL_PASS)
+    found["setup"].pop("catch_up")
+    if step:
+        found["setup"]["catch_up"] = step
+    checked = load(
+        tmp_path, expected={**EXPECTED, "catch_up": ["hr_switzerland"]}, found=found
+    )
+    assert checked.ran and checked.incomplete() == "catch_up_failed"
+    # An older inventory without the list stays as it was.
+    assert load(tmp_path, found=found).incomplete() is None
+
+
+@pytest.mark.parametrize(("catch_up", "valid"), [("failed", True), ("ok", False)])
+def test_a_class_not_found_is_blocked_only_after_a_failed_catch_up(
+    tmp_path, catch_up, valid
+):
+    the_plan = plan()
+    the_plan["tours"].append({"id": "T2", "test": "/website:TestGone", "why": "y"})
+    found = cases(*ALL_PASS, setup={"catch_up": catch_up})
+    found["cases"].append(
+        {"id": "T2", "plan_id": "T2", "layer": "tour", "outcome": "blocked"}
+    )
+    expected = {**EXPECTED, "tours": {**EXPECTED["tours"], "T2": {}}}
+    checked = load(tmp_path, plan_data=the_plan, expected=expected, found=found)
+    assert (checked.blocked != "results_invalid") is valid
+
+
+@pytest.mark.parametrize("key", ["catch_up", "not_installed", "missing_in_stack"])
+def test_a_bad_catch_up_list_refuses_the_inventory(tmp_path, key):
+    checked = load(tmp_path, expected={**EXPECTED, key: ["Bad Name"]})
+    assert checked.blocked == "results_invalid"

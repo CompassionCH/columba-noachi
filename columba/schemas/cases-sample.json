@@ -3,6 +3,7 @@
   "head_sha": "0123456789abcdef0123456789abcdef01234567",
   "dataset": "anonymized",
   "setup": {
+    "catch_up": "ok",
     "upgrade": "ok",
     "server": "ok",
     "modules_upgraded": ["website_crm_request"],
