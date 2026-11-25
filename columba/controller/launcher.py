@@ -268,6 +268,13 @@ def prepare(
         raise LaunchError(f"base {head.base} is not an approved branch")
     if e2e.runs and not cfg.e2e.stack_dir.resolve().is_dir():
         raise LaunchError("the Odoo stack is missing: run columba stack sync")
+    if e2e.runs:
+        from columba.controller import stack
+
+        try:  # a partial sync leaves no revisions.json: mixed revisions
+            stack.revisions(cfg)
+        except stack.StackError as error:
+            raise LaunchError(str(error)) from None
     state = cfg.state_dir.resolve()
     reviews = state / "reviews"
     reviews.mkdir(parents=True, exist_ok=True)

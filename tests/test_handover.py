@@ -95,6 +95,7 @@ def remote(tmp_path_factory):
 def config(cfg, tmp_path):
     stack = tmp_path / "stack"
     (stack / "odoo").mkdir(parents=True)
+    (stack / "revisions.json").write_text('{"odoo": "abc"}')
     e2e = dataclasses.replace(cfg.e2e, enabled=True, stack_dir=stack)
     return dataclasses.replace(cfg, state_dir=tmp_path / "state", e2e=e2e)
 
@@ -824,6 +825,13 @@ def test_a_missing_stack_stops_before_issuance(remote, config, app, state):  # n
     )
     with pytest.raises(launcher.LaunchError) as raised:
         do_launch(remote, gone, app, state, FakeDocker(), FakePg(Events()))
+    assert raised.value.before_issuance
+
+
+def test_a_partially_synced_stack_stops_before_issuance(remote, config, app, state):  # noqa: F811
+    (config.e2e.stack_dir / "revisions.json").unlink()  # the sync failed midway
+    with pytest.raises(launcher.LaunchError, match="revisions.json") as raised:
+        do_launch(remote, config, app, state, FakeDocker(), FakePg(Events()))
     assert raised.value.before_issuance
 
 
