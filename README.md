@@ -48,8 +48,11 @@ has to decide something, such as a business rule, a public donation or
 sponsorship flow, or a question only the team can answer. The findings
 follow, ranked **Must fix**, **Should fix** and **Suggestion**, each written
 on the exact line it is about and explaining what is wrong, why it matters
-and how to fix it. The last line says who did the work and what it cost,
-for example `Done by: Claude Opus 5.5 · high effort · Claude Code 2.1.330 · 0.68 $`.
+and how to fix it. When end-to-end tests are on, a section
+before the last line says what ran, on which data and what came out, and
+what is still for a human tester. The last line says who did the work, what
+it cost and how long it took, for example
+`Done by: Claude Opus 5.5 · high effort · Claude Code 2.1.330 · 0.68 $ · 14 min`.
 
 Columba never approves, never merges and never uses GitHub's "request
 changes" state, so people stay in charge of the merge. A new push replaces

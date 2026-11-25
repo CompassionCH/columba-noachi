@@ -1,0 +1,389 @@
+"""Check phase B's results against the trusted inputs (story 2.6, D1).
+
+The controller trusts three frozen files: `e2e.json` (what happened, written
+by the controller), `e2e-plan.json` (phase A's plan, frozen before any
+database existed) and `expected.json` (the inventory the controller computed
+from the code). `cases.json` comes from a directory the container could
+write, so it is checked against them, and every name the review shows
+(modules, tour selectors and methods, browser titles and steps) is taken from
+the trusted files, never from `cases.json`.
+
+`expected.json` (written by the hand-over, story 2.3):
+
+    {"upgrade": ["website_crm_request"], "install": [],
+     "tours": {"T1": {"test_contact_us": "expected",
+                      "test_old_flow": "skipped_in_base"},
+               "T2": {}}}
+
+One entry per planned tour: its expected methods, each `expected` or
+`skipped_in_base`; an empty object when the class was not found (the case is
+then `T<n>` alone, expected `missing`). `schema_version` and `head_sha` may
+be present; a `head_sha` must be the reviewed head.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from columba.schemas import SchemaError, error_paths, validate_e2e_plan
+
+log = logging.getLogger(__name__)
+
+E2E_FILE = "e2e.json"
+PLAN_FILE = "e2e-plan.json"
+EXPECTED_FILE = "expected.json"
+CASES_FILE = "cases.json"
+MAX_FILE = 1024 * 1024
+
+BLOCKED = (
+    "template_missing",
+    "template_too_old",
+    "findings_invalid",
+    "plan_invalid",
+    "handover_failed",
+    "upgrade_failed",
+    "upgrade_timeout",
+    "server_failed",
+    "phase_b_timeout",
+    "phase_b_interrupted",
+    "results_invalid",
+)
+# Blocked before phase B ran: no results to read.
+BLOCKED_BEFORE_RUN = frozenset(
+    {
+        "template_missing",
+        "template_too_old",
+        "findings_invalid",
+        "plan_invalid",
+        "handover_failed",
+    }
+)
+NOT_APPLICABLE = ("no_module_no_case",)
+DATASETS = ("anonymized", "fixture")
+# Why the E2E part keeps a review from a verdict: a `blocked` value or this.
+CASES_INCOMPLETE = "cases_incomplete"
+
+_MODULE = re.compile(r"[a-z0-9_]{1,80}")
+_METHOD = re.compile(r"test_[A-Za-z0-9_]{1,80}")
+_TOUR_ID = re.compile(r"T[0-9]{1,2}")
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+@dataclass(frozen=True)
+class Case:
+    """One row of the E2E section. Every name comes from the trusted inputs;
+    `cases.json` gives only the outcome, the step number, the issue and the
+    duration."""
+
+    plan_id: str
+    layer: str  # tour | browser
+    name: str  # a tour's selector with its method, or a browser check's title
+    outcome: str  # pass | fail | missing | blocked | skipped
+    skipped_in_base: bool = False
+    not_found: bool = False  # a planned tour class the inventory did not find
+    failed_step: int | None = None
+    step_text: str | None = None  # the plan's text of failed_step
+    issue: str | None = None
+    duration_s: float | None = None
+
+
+@dataclass(frozen=True)
+class E2E:
+    """The E2E part of one review, checked."""
+
+    enabled: bool
+    head_sha: str
+    dataset: str | None = None
+    age_days: float | None = None
+    blocked: str | None = None
+    not_applicable: str | None = None
+    upgraded: tuple[str, ...] = ()
+    installed: tuple[str, ...] = ()
+    upgrade: str | None = None  # setup.upgrade from cases.json
+    server: str | None = None  # setup.server from cases.json
+    cases: tuple[Case, ...] = ()
+    ran: bool = False  # cases.json was read, checked and used
+    not_tested: tuple[tuple[str, str], ...] = ()
+    # the plan's prose by field path, for the publication guard
+    prose: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def failed(self) -> bool:
+        return any(case.outcome == "fail" for case in self.cases)
+
+    def incomplete(self) -> str | None:
+        """Why E2E did not fully run (FR8): a `blocked` value,
+        `upgrade_failed`, `upgrade_timeout` or `server_failed` from the setup,
+        `cases_incomplete`, or None when it ran or does not apply."""
+        if not self.enabled or self.not_applicable:
+            return None
+        if self.blocked:
+            return self.blocked
+        if self.upgrade != "ok":
+            return "upgrade_timeout" if self.upgrade == "timeout" else "upgrade_failed"
+        if self.server != "ok":
+            return "server_failed"
+        if any(
+            case.outcome in ("missing", "blocked", "skipped")
+            and not case.skipped_in_base
+            for case in self.cases
+        ):
+            return CASES_INCOMPLETE
+        return None
+
+
+class _Missing:
+    pass
+
+
+MISSING = _Missing()
+
+
+def _read(path: Path) -> Any:
+    """The parsed file, MISSING when absent, None when unreadable."""
+    try:
+        if path.stat().st_size > MAX_FILE:
+            return None
+        return json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return MISSING
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _plan(frozen: Path, head_sha: str) -> dict[str, Any] | None:
+    plan = _read(frozen / PLAN_FILE)
+    try:
+        validate_e2e_plan(plan)
+    except (SchemaError, RecursionError):
+        return None
+    return plan if plan["head_sha"] == head_sha else None
+
+
+def _prose(plan: dict[str, Any]) -> dict[str, str]:
+    prose = {}
+    for index, tour in enumerate(plan["tours"]):
+        prose[f"plan/tours/{index}/why"] = tour["why"]
+    for index, check in enumerate(plan["browser"]):
+        prose[f"plan/browser/{index}/title"] = check["title"]
+        prose[f"plan/browser/{index}/why"] = check["why"]
+        for number, step in enumerate(check["steps"]):
+            prose[f"plan/browser/{index}/steps/{number}"] = step
+    for index, item in enumerate(plan["not_tested"]):
+        prose[f"plan/not_tested/{index}/what"] = item["what"]
+        prose[f"plan/not_tested/{index}/why"] = item["why"]
+    return prose
+
+
+def _status(data: Any) -> dict[str, Any] | None:
+    if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+        return None
+    if not data["enabled"]:
+        return data
+    age = data.get("template_age_days")
+    if (
+        data.get("dataset") not in (*DATASETS, None)
+        or data.get("blocked") not in (*BLOCKED, None)
+        or data.get("not_applicable") not in (*NOT_APPLICABLE, None)
+        or (
+            age is not None
+            and (isinstance(age, bool) or not isinstance(age, int | float) or age < 0)
+        )
+    ):
+        return None
+    return data
+
+
+def _expected(data: Any, head_sha: str, plan: dict[str, Any]) -> dict[str, Any] | None:
+    """The inventory, or None if it is not one (it is the controller's own
+    file: a bad one is a bug, and the results are not trusted)."""
+    if not isinstance(data, dict):
+        return None
+    if "head_sha" in data and data["head_sha"] != head_sha:
+        return None
+    modules = [data.get("upgrade"), data.get("install")]
+    if not all(
+        isinstance(names, list)
+        and all(isinstance(n, str) and _MODULE.fullmatch(n) for n in names)
+        for names in modules
+    ):
+        return None
+    tours = data.get("tours")
+    planned = {tour["id"] for tour in plan["tours"]}
+    if not isinstance(tours, dict) or not set(tours) <= planned:
+        return None
+    for methods in tours.values():
+        if not isinstance(methods, dict) or not all(
+            isinstance(m, str)
+            and _METHOD.fullmatch(m)
+            and status in ("expected", "skipped_in_base")
+            for m, status in methods.items()
+        ):
+            return None
+    return data
+
+
+def _selector(test: str, method: str | None) -> str:
+    if method is None or "." in test.split(":", 1)[1]:
+        return test
+    return f"{test}.{method}"
+
+
+def _slots(plan: dict[str, Any], expected: dict[str, Any]) -> dict[str, dict]:
+    """Every case the review expects, by case ID, in plan order."""
+    slots: dict[str, dict] = {}
+    for tour in plan["tours"]:
+        methods = expected["tours"].get(tour["id"], {})
+        if not methods:
+            slots[tour["id"]] = {
+                "plan_id": tour["id"],
+                "layer": "tour",
+                "name": tour["test"],
+                "not_found": True,
+            }
+        for method, status in methods.items():
+            slots[f"{tour['id']}.{method}"] = {
+                "plan_id": tour["id"],
+                "layer": "tour",
+                "name": _selector(tour["test"], method),
+                "skipped_in_base": status == "skipped_in_base",
+            }
+    for check in plan["browser"]:
+        slots[check["id"]] = {
+            "plan_id": check["id"],
+            "layer": "browser",
+            "name": check["title"],
+            "steps": check["steps"],
+        }
+    return slots
+
+
+def check_cases(
+    cases: Any,
+    *,
+    head_sha: str,
+    dataset: str | None,
+    slots: dict[str, dict],
+) -> list[str]:
+    """D1: every problem of `cases.json`, as field paths and words, never a
+    value from the file."""
+    paths = error_paths("cases", cases)
+    if paths:
+        return [f"{path}: does not match the schema" for path in paths]
+    problems = []
+    if cases["head_sha"] != head_sha:
+        problems.append("head_sha: not the reviewed head")
+    if cases["dataset"] != dataset:
+        problems.append("dataset: not the template's")
+    seen: set[str] = set()
+    for index, case in enumerate(cases["cases"]):
+        where = f"cases/{index}"
+        if case["id"] in seen:
+            problems.append(f"{where}/id: duplicate")
+            continue
+        seen.add(case["id"])
+        slot = slots.get(case["id"])
+        if slot is None:
+            problems.append(f"{where}/id: not an expected or planned case")
+            continue
+        if case["plan_id"] != slot["plan_id"]:
+            problems.append(f"{where}/plan_id: not the case's plan entry")
+        if case["layer"] != slot["layer"]:
+            problems.append(f"{where}/layer: not the planned layer")
+        step = case.get("failed_step")
+        if step is not None and step > len(slot.get("steps", ())):
+            problems.append(f"{where}/failed_step: beyond the planned steps")
+    return problems
+
+
+def _rows(slots: dict[str, dict], cases: list[dict]) -> tuple[Case, ...]:
+    by_id = {case["id"]: case for case in cases}
+    rows = []
+    for case_id, slot in slots.items():
+        found = by_id.get(case_id, {})
+        step = found.get("failed_step")
+        steps = slot.get("steps", ())
+        rows.append(
+            Case(
+                plan_id=slot["plan_id"],
+                layer=slot["layer"],
+                name=slot["name"],
+                outcome=found.get("outcome", "missing"),
+                skipped_in_base=slot.get("skipped_in_base", False),
+                not_found=slot.get("not_found", False),
+                failed_step=step,
+                step_text=steps[step - 1]
+                if step and slot["layer"] == "browser"
+                else None,
+                issue=found.get("issue") if slot["layer"] == "browser" else None,
+                duration_s=found.get("duration_s"),
+            )
+        )
+    return tuple(rows)
+
+
+def load(frozen: Path, head_sha: str) -> E2E:
+    """The checked E2E part of a review from its frozen files. No `e2e.json`:
+    E2E was off (an E1 review)."""
+    raw = _read(frozen / E2E_FILE)
+    if raw is MISSING:
+        return E2E(enabled=False, head_sha=head_sha)
+    status = _status(raw)
+    if status is None:
+        log.warning("E2E status invalid: %s", E2E_FILE)
+        return E2E(enabled=True, head_sha=head_sha, blocked="results_invalid")
+    if not status["enabled"]:
+        return E2E(enabled=False, head_sha=head_sha)
+
+    plan = _plan(frozen, head_sha)
+    base = {
+        "enabled": True,
+        "head_sha": head_sha,
+        "dataset": status.get("dataset"),
+        "age_days": status.get("template_age_days"),
+        "blocked": status.get("blocked"),
+        "not_applicable": status.get("not_applicable"),
+    }
+    if plan is not None:
+        base["not_tested"] = tuple(
+            (item["what"], item["why"]) for item in plan["not_tested"]
+        )
+        base["prose"] = _prose(plan)
+    if base["not_applicable"] or base["blocked"] in BLOCKED_BEFORE_RUN:
+        return E2E(**base)
+    if plan is None:
+        log.warning("E2E plan invalid: %s", PLAN_FILE)
+        return E2E(**{**base, "blocked": base["blocked"] or "plan_invalid"})
+
+    def invalid(problems: list[str]) -> E2E:
+        log.warning("E2E results invalid: %s", "; ".join(problems))
+        return E2E(**{**base, "blocked": base["blocked"] or "results_invalid"})
+
+    expected = _expected(_read(frozen / EXPECTED_FILE), head_sha, plan)
+    if expected is None:
+        return invalid([f"{EXPECTED_FILE}: not an inventory"])
+    base["upgraded"] = tuple(expected["upgrade"])
+    base["installed"] = tuple(expected["install"])
+    cases = _read(frozen / CASES_FILE)
+    if cases is MISSING and base["blocked"]:
+        return E2E(**base)
+    if cases is MISSING or cases is None:
+        return invalid([f"{CASES_FILE}: missing or not JSON"])
+    slots = _slots(plan, expected)
+    problems = check_cases(
+        cases, head_sha=head_sha, dataset=base["dataset"], slots=slots
+    )
+    if problems:
+        return invalid(problems)
+    return E2E(
+        **base,
+        upgrade=cases["setup"]["upgrade"],
+        server=cases["setup"]["server"],
+        cases=_rows(slots, cases["cases"]),
+        ran=True,
+    )

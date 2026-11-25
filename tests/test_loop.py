@@ -4,6 +4,7 @@ No Docker, no network, never GitHub or Anthropic."""
 from __future__ import annotations
 
 import json
+import re
 import logging
 import signal
 import sqlite3
@@ -1065,10 +1066,10 @@ def test_published_review_credits_its_metered_calls_and_recorded_run(
     else:
         (review,) = h.world.reviews[1]
         body = review["body"]
-    assert body.splitlines()[-2:] == [
-        f"Done by: {expected}",
-        f"<!-- columba:head={SHA} -->",
-    ]
+    done_by, marker = body.splitlines()[-2:]
+    assert marker == f"<!-- columba:head={SHA} -->"
+    # D5 (story 2.6): the wall time from claim to publication ends the line
+    assert re.fullmatch(re.escape(f"Done by: {expected} · ") + r"[0-9]+ s", done_by)
 
 
 @pytest.mark.parametrize("confirmed", [True, False], ids=["confirmed", "fallback"])
@@ -1125,8 +1126,8 @@ def test_done_by_includes_a_reservation_still_pending_at_publication(h):
     h.launches.during = reserve_call
     assert h.controller().run(once=True) == 0
     (review,) = h.world.reviews[1]
-    assert review["body"].splitlines()[-2] == (
-        "Done by: sonnet · high effort · Claude Code · at most 0.12 $"
+    assert review["body"].splitlines()[-2].startswith(
+        "Done by: sonnet · high effort · Claude Code · at most 0.12 $ · "
     )
 
     state = State(h.cfg.db_path)
