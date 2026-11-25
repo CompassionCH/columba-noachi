@@ -150,15 +150,17 @@ def catch_up(
     base: Path,
     stack: Path | None,
     series: str,
+    pr_in_stack: tuple[Path, ...] = (),
 ) -> None:
     """Story 2.7 D1, D2: what the next deployment of the base branch would
     upgrade, from production's installed modules and their `latest_version`
     (`installed`) and the manifests of the stack, the PR's repo read at its
-    base (the PR's own change is not part of the catch-up)."""
+    base only (the PR's own change is not part of the catch-up; the stack's
+    pinned copy of that repo, `pr_in_stack`, is not what Odoo sees)."""
     inventory.not_installed = [m for m in inventory.upgrade if m not in installed]
     inventory.upgrade = [m for m in inventory.upgrade if m in installed]
     pr_modules = {*inventory.upgrade, *inventory.install, *inventory.not_installed}
-    where = _stack_modules(stack) if stack is not None else {}
+    where = _stack_modules(stack, skip=pr_in_stack) if stack is not None else {}
     for name in sorted(installed):
         if name in pr_modules or not MODULE.fullmatch(name):
             continue
@@ -173,7 +175,7 @@ def catch_up(
             inventory.catch_up.append(name)
 
 
-def _stack_modules(stack: Path) -> dict[str, Path]:
+def _stack_modules(stack: Path, skip: tuple[Path, ...] = ()) -> dict[str, Path]:
     """Every module of the stack by name, first found wins (the order of
     `_stack_module`)."""
     roots = [stack / "odoo" / "addons", stack / "odoo" / "odoo" / "addons"]
@@ -183,7 +185,7 @@ def _stack_modules(stack: Path) -> dict[str, Path]:
         parents = []
     for parent in parents:
         try:
-            roots += sorted(s for s in parent.iterdir() if _is_dir(s))
+            roots += sorted(s for s in parent.iterdir() if _is_dir(s) and s not in skip)
         except OSError:
             continue
     found: dict[str, Path] = {}

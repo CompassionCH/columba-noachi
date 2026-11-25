@@ -312,6 +312,7 @@ def odoo(paths, tmp_path, monkeypatch):
                 "tours": {"T1": {"test_a": "expected", "test_b": "skipped_in_base"}},
             },
             odoo_conf=paths.review / "handover" / "odoo.conf",
+            catch_up_conf=paths.review / "handover" / "odoo-catch-up.conf",
             db_name="cr_0123456789abcdef",
             http_port=port,
             deadline=deadline or datetime.now(UTC) + timedelta(hours=1),
@@ -461,6 +462,10 @@ def test_the_catch_up_runs_before_the_prs_upgrade(paths, odoo):
         "hr_switzerland,website_sale",
     ]
     assert "website_crm_request" in upgrade["args"]
+    # The catch-up on base code, the PR's upgrade on the head's config.
+    handover = paths.review / "handover"
+    assert catch_up["args"][:2] == ["-c", str(handover / "odoo-catch-up.conf")]
+    assert upgrade["args"][:2] == ["-c", str(handover / "odoo.conf")]
     assert not catch_up["secret"]
     # The crons off after each step.
     assert odoo.psql().count("UPDATE ir_cron") == 2
@@ -472,7 +477,8 @@ def test_the_catch_up_runs_before_the_prs_upgrade(paths, odoo):
 def test_a_failed_catch_up_blocks_everything(paths, odoo, monkeypatch, mode):
     monkeypatch.setenv("FAKE_CATCH_UP", mode)
     monkeypatch.setattr(e2e, "UPGRADE_TIMEOUT_SECONDS", 1)
-    ctx = odoo(expected={**odoo().expected, "catch_up": CATCH_UP})
+    tours = {"T1": {"test_a": "expected"}, "T2": {}}
+    ctx = odoo(expected={**odoo().expected, "catch_up": CATCH_UP, "tours": tours})
     data = e2e.run(ctx)
     step = "failed" if mode == "fail" else "timeout"
     assert data["setup"]["catch_up"] == step
@@ -481,6 +487,7 @@ def test_a_failed_catch_up_blocks_everything(paths, odoo, monkeypatch, mode):
         "not_run",
     )
     assert set(outcomes(data).values()) == {"blocked"}
+    assert outcomes(data)["T2"] == "blocked"  # not found, but nothing ran
     assert len(odoo.calls()) == 1  # the PR's upgrade never ran
     assert events(paths) == [("catch_up", step)]
 
@@ -576,6 +583,7 @@ def test_the_steps_report_every_planned_case(paths, odoo):
 def test_load_reads_the_hand_over(paths):
     hand_over(paths, port=8077)
     ctx = e2e.load(runner.load_job(paths.job), paths)
+    assert ctx.catch_up_conf == paths.review / "handover" / "odoo-catch-up.conf"
     assert ctx.http_port == 8077 and ctx.db["password"] == "role-pw"
     assert ctx.deadline.tzinfo is not None
     assert "role-pw" not in repr(ctx)

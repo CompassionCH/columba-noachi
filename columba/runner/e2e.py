@@ -47,6 +47,10 @@ from columba.schemas import SchemaError, validate_cases
 ODOO_PYTHON = "/opt/odoo/bin/python"
 ODOO_BIN = "/stack/odoo/odoo-bin"
 ODOO_CONF = "odoo.conf"
+# Story 2.7: the same config with the PR repo's addons-path entry on the
+# base (/review/base): the catch-up runs on base code only, so its failure
+# is never the PR's.
+CATCH_UP_CONF = "odoo-catch-up.conf"
 # D3: the runner waits this long for go or abort (the clone of a
 # production-sized template, after waiting for the server's lock).
 HANDOVER_WAIT_SECONDS = 20 * 60
@@ -95,6 +99,7 @@ class PhaseB:
     http_port: int
     deadline: datetime  # absolute; cases.json is written before it
     db: dict[str, Any] = field(repr=False, default_factory=dict)  # db.json
+    catch_up_conf: Path | None = None  # CATCH_UP_CONF
     agent: AgentSession | None = field(repr=False, default=None)
     python: str = ODOO_PYTHON
     odoo_bin: str = ODOO_BIN
@@ -134,13 +139,14 @@ class PhaseB:
         left = (self.deadline - self.clock()).total_seconds()
         return left - CASES_MARGIN_SECONDS
 
-    def odoo_args(self, *extra: str) -> list[str]:
-        """Every odoo-bin call: the hand-over's config and the clone."""
+    def odoo_args(self, *extra: str, conf: Path | None = None) -> list[str]:
+        """Every odoo-bin call: the hand-over's config (or `conf`) and the
+        clone."""
         return [
             self.python,
             self.odoo_bin,
             "-c",
-            str(self.odoo_conf),
+            str(conf or self.odoo_conf),
             "-d",
             self.db_name,
             *extra,
@@ -340,6 +346,7 @@ def load(job: Any, paths: Any, agent: AgentSession | None = None) -> PhaseB:
         plan=plan,
         expected=expected,
         odoo_conf=handover / ODOO_CONF,
+        catch_up_conf=handover / CATCH_UP_CONF,
         db_name=str(db["dbname"]),
         http_port=conf.getint("options", "http_port"),
         deadline=deadline,
@@ -399,6 +406,11 @@ class Results:
             self.cases[case["id"]] = _case(case["id"], case["id"], "browser", "blocked")
         self._lock = threading.Lock()
         self._written = False
+
+    def block_all(self) -> None:
+        with self._lock:
+            for case in self.cases.values():
+                case["outcome"] = "blocked"
 
     def update(self, returned: Any, layer: str) -> None:
         """A step's cases; any not planned for that layer, or not valid, is
@@ -509,7 +521,10 @@ def _steps(
 ) -> None:
     catch_up(ctx, results)
     if results.setup["catch_up"] != "ok":
-        return  # the environment's failure: every planned case stays blocked
+        # The environment's failure: every planned case is blocked, a tour
+        # class not found included (nothing was tested on this copy).
+        results.block_all()
+        return
     upgrade(ctx, results)
     if results.setup["upgrade"] != "ok":
         return  # every planned case stays blocked
@@ -534,7 +549,18 @@ def catch_up(ctx: PhaseB, results: Results) -> None:
             results.setup["catch_up"] = "ok"
             step.outcome = "skipped"
             return
-        args = ctx.odoo_args("--stop-after-init", "--no-http", "-u", ",".join(modules))
+        if ctx.catch_up_conf is None:
+            results.setup["catch_up"] = step.outcome = "failed"
+            return
+        # On base code: the PR's upgrade that follows then upgrades the PR's
+        # modules from base to head, as a deployment of the PR would.
+        args = ctx.odoo_args(
+            "--stop-after-init",
+            "--no-http",
+            "-u",
+            ",".join(modules),
+            conf=ctx.catch_up_conf,
+        )
         results.setup["catch_up"] = step.outcome = _odoo_step(
             ctx, args, ctx.evidence / "catch_up.log"
         )
