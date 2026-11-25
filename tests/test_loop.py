@@ -4,8 +4,8 @@ No Docker, no network, never GitHub or Anthropic."""
 from __future__ import annotations
 
 import json
-import re
 import logging
+import re
 import signal
 import sqlite3
 import threading
@@ -210,6 +210,7 @@ class Launches:
         self.outcome = outcome
         self.findings = findings
         self.run_record = None
+        self.extra: dict[str, object] = {}  # more frozen files, e.g. E2E (2.6)
         self.cleanup = cleanup
         self.calls: list[dict] = []
         self.entered = threading.Event()
@@ -260,6 +261,8 @@ class Launches:
                 run_path = frozen_dir / "run.json"
                 run_path.write_text(json.dumps(self.run_record))
                 files["run.json"] = run_path
+            for name, data in self.extra.items():
+                (frozen_dir / name).write_text(json.dumps(data))
             frozen = launcher.Frozen(frozen_dir, files, {}, ())
             kw["tokens"].revoke(review_id)
             stopped = kw["should_stop"]()
@@ -1126,8 +1129,10 @@ def test_done_by_includes_a_reservation_still_pending_at_publication(h):
     h.launches.during = reserve_call
     assert h.controller().run(once=True) == 0
     (review,) = h.world.reviews[1]
-    assert review["body"].splitlines()[-2].startswith(
-        "Done by: sonnet · high effort · Claude Code · at most 0.12 $ · "
+    assert (
+        review["body"]
+        .splitlines()[-2]
+        .startswith("Done by: sonnet · high effort · Claude Code · at most 0.12 $ · ")
     )
 
     state = State(h.cfg.db_path)
@@ -1824,5 +1829,109 @@ def test_gate_r2_a_transient_proof_read_fails_the_poll_and_changes_nothing(h):
                 "SELECT ok, error FROM polls ORDER BY id DESC LIMIT 1"
             ).fetchone()
         assert row["ok"] == 0 and "push history unreadable" in row["error"]
+    finally:
+        c.close()
+
+
+# --- story 2.6: the stored verdict, the E2E section and the phase timing ----------
+
+
+def e2e_files(**status):
+    from tests.test_e2e_section import EXPECTED, STATUS, cases, plan
+
+    return {
+        "e2e.json": {**STATUS, **status},
+        "e2e-plan.json": plan(),
+        "expected.json": EXPECTED,
+        "cases.json": cases(),  # B1 fails
+    }
+
+
+def test_an_e2e_review_publishes_its_section_and_stores_its_verdict(h):
+    h.world.add(1)
+    h.launches.findings = result()  # no finding: only the failed case decides
+    h.launches.extra = e2e_files()
+    assert h.controller().run(once=True) == 0
+    (review,) = h.world.reviews[1]
+    assert review["body"].startswith(
+        "**Columba review of `aaaaaaa`: Changes requested**"
+    )
+    assert "- ✗ B1 A visitor cannot choose" in review["body"]
+    assert h.world.check()["conclusion"] == "failure"
+    review_id = h.job(1).review_id
+    stored = h.tmp_path / "frozen" / review_id / "verdict.json"
+    assert json.loads(stored.read_text()) == {
+        "verdict": "changes_requested",
+        "reason": None,
+    }
+    archived = h.cfg.state_dir / "findings" / "site" / "1" / SHA / "verdict.json"
+    assert json.loads(archived.read_text()) == json.loads(stored.read_text())
+
+
+def test_an_e2e_review_that_did_not_run_says_why_everywhere(h):
+    h.world.add(1)
+    h.launches.findings = result()
+    h.launches.extra = {**e2e_files(blocked="upgrade_failed")}
+    del h.launches.extra["cases.json"]
+    assert h.controller().run(once=True) == 0
+    why = "the end-to-end tests did not run (the PR's modules failed to upgrade)"
+    (review,) = h.world.reviews[1]
+    assert f"Columba could not reach a verdict: {why}" in review["body"]
+    check = h.world.check()
+    assert check["conclusion"] == "neutral"
+    assert check["output"]["summary"] == f"No verdict: {why}"
+    assert why in h.world.body(1)
+
+
+def test_phase_rows_and_the_wall_time(h):
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    job = h.job(1)
+    state = State(h.cfg.db_path)
+    with closing(state.db):
+        found = state.db.execute(
+            "SELECT phase, started_at, finished_at, outcome FROM phases"
+            " WHERE review_id = ? ORDER BY id",
+            (job.review_id,),
+        ).fetchall()
+    assert [(row[0], row[3]) for row in found] == [
+        ("queue", "ok"),
+        ("check", "ok"),
+        ("publish", "ok"),
+    ]
+    assert (found[0][1], found[0][2]) == (job.enqueued_at, job.started_at)
+    (review,) = h.world.reviews[1]
+    assert re.search(r" · [0-9]+ s$", review["body"].splitlines()[-2])
+
+
+@kills
+def test_a_restart_finalizes_with_the_stored_verdict(h, monkeypatch):
+    h.world.add(1)
+    h.launches.spend = True
+    h.launches.findings = result()  # recomputed from findings: no blocking issues
+    h.launches.extra = e2e_files()  # stored: changes requested (B1 failed)
+    real = Scheduler._finish
+
+    def killed(self, queue, claim, result=None, **kw):
+        raise Killed
+
+    monkeypatch.setattr(Scheduler, "_finish", killed)
+    monkeypatch.setattr(
+        Publisher, "finalize", lambda self, *a, **k: (_ for _ in ()).throw(Killed())
+    )
+    c = h.started()
+    cycle(c)
+    assert h.job(1).state == JobState.RUNNING
+    assert len(h.world.reviews[1]) == 1
+    monkeypatch.setattr(Scheduler, "_finish", real)
+    monkeypatch.undo()
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    c = restart(h, c)
+    try:
+        assert h.job(1).state == JobState.DONE
+        assert h.world.body(1).startswith(
+            "Columba finished reviewing `aaaaaaa`: changes requested"
+        )
+        assert h.world.check()["conclusion"] == "failure"
     finally:
         c.close()

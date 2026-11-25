@@ -100,12 +100,12 @@ def review_report(db: sqlite3.Connection, review_id: str) -> list[str]:
         return [f"No phases recorded for review {review_id}."]
     lines = [
         f"Review {review_id} (UTC)",
-        f"  {'phase':<22} {'start':<8} {'duration':>10} {'outcome':<8} {'cost':>10}",
+        f"  {'phase':<30} {'start':<8} {'duration':>10} {'outcome':<8} {'cost':>10}",
     ]
     for row in _ordered(found):
         name = row.phase if row.case_id is None else f"  {row.phase} {row.case_id}"
         lines.append(
-            f"  {name:<22} {row.started:%H:%M:%S} {_seconds(row.seconds):>10}"
+            f"  {name:<30} {row.started:%H:%M:%S} {_seconds(row.seconds):>10}"
             f" {row.outcome or '-':<8} {_usd(row.cost):>10}"
         )
     start = min(row.started for row in found)
@@ -113,7 +113,7 @@ def review_report(db: sqlite3.Connection, review_id: str) -> list[str]:
     wall = (max(ends) - start).total_seconds() if ends else None
     total = sum(amount for _, amount in _calls(db, review_id))
     lines.append(
-        f"  {'total':<22} {start:%H:%M:%S} {_seconds(wall):>10} {'':<8}"
+        f"  {'total':<30} {start:%H:%M:%S} {_seconds(wall):>10} {'':<8}"
         f" {_usd(total):>10}"
     )
     return lines
