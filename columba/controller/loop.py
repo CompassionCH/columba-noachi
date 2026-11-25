@@ -29,7 +29,7 @@ from typing import Any
 import httpx
 
 from columba.config import REVIEW_EFFORTS, Config
-from columba.controller import image, launcher, money
+from columba.controller import handover, image, launcher, money
 from columba.controller.eligibility import PullHead, recheck
 from columba.controller.github import GitHubApp, GitHubError, Role
 from columba.controller.guard import scan
@@ -246,9 +246,28 @@ class Controller:
         except BaseException:
             self.close()
             raise
+        if self.cfg.e2e.enabled:
+            self._step("orphan clones", self.drop_orphan_clones)
         self._step("reconciliation", self.reconcile)
         self._step("status display", self.display, NO_POLL)
         return True
+
+    def drop_orphan_clones(self) -> list[str]:
+        """FR31, on start (story 2.3 D8): no review is resumed into phase B,
+        so the clone of every review not running is dropped."""
+        from columba.controller import pg
+
+        rows = self.state.db.execute(
+            "SELECT review_id, state FROM jobs WHERE review_id IS NOT NULL"
+        ).fetchall()
+        running = {rid for rid, state in rows if state == JobState.RUNNING}
+        # A claim's clone is recorded in `phases`, also after a new claim
+        # replaced the job's review id.
+        cloned = self.state.db.execute(
+            "SELECT DISTINCT review_id FROM phases WHERE phase = 'clone'"
+        ).fetchall()
+        known = {rid for rid, _ in rows} | {rid for (rid,) in cloned}
+        return handover.drop_orphans(pg.Postgres(self.cfg), running, known)
 
     def close(self) -> None:
         """Wait for the workers, release the lease, stop the proxy."""
@@ -673,6 +692,7 @@ class _Worker:
                 triage=claim.triage,
                 budget_usd=Decimal(str(claim.budget_usd)),
                 should_stop=self.stop,
+                state=self.state,
             )
         finally:
             try:
@@ -739,7 +759,7 @@ class _Worker:
             return Ending(JobState.FAILED, result.error, result)
         if self.scheduler_stop() is not None:
             return Ending(JobState.FAILED, result.error, result)  # the stop applies
-        if _latched(self.cfg, self.review_id):
+        if self._pauses(result):
             return self.paused(head, result)
         match result.outcome:
             case "ok":
@@ -748,6 +768,14 @@ class _Worker:
                 return Ending(JobState.FAILED, INVALID_FINDINGS, result)
             case _:
                 return Ending(JobState.FAILED, result.error or result.outcome, result)
+
+    def _pauses(self, result: launcher.RunResult) -> bool:
+        """The latch pauses the review, except after the hand-over: it then
+        ends phase B only, and phase A's frozen results publish with
+        phase_b_interrupted (story 2.3 D8)."""
+        if result.handed_over and result.outcome == "ok":
+            return False
+        return _latched(self.cfg, self.review_id)
 
     def paused(self, head: PullHead, result: launcher.RunResult) -> Ending:
         pause = money.pause_reason(self.claim, self.cfg)
@@ -886,7 +914,7 @@ class _Worker:
                     )
             if self.scheduler_stop() is not None:
                 return Ending(JobState.FAILED, "stopped before publication", result)
-            if _latched(self.cfg, self.review_id):
+            if self._pauses(result):
                 return self.paused(head, result)
             outcome = publisher.publish_review(
                 head, findings, secrets=result.secrets, done_by=self._done_by(result)

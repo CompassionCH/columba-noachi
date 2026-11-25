@@ -10,6 +10,11 @@ is removed by its id and the proxy token revoked.
 Nothing the container writes is trusted: out/ files are opened without
 following links, must be regular files under a size limit, are copied into
 frozen/ (never mounted) and checked there.
+
+With E2E (story 2.3), one container run has two phases: when the runner says
+phase A is done, the hand-over (`handover.py`) freezes phase A's files, and
+only then gives the container its clone. After the run, only phase B's files
+are collected: the frozen phase A copies are never replaced.
 """
 
 from __future__ import annotations
@@ -40,11 +45,14 @@ from typing import Any, Protocol
 
 import httpx
 
+from columba import phases
 from columba.config import Config
+from columba.controller import handover as handovers
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubError
+from columba.controller.handover import DISABLED, E2EStart, Handover, PhaseAFrozen
 from columba.controller.jobs import Job
-from columba.schemas import SchemaError, validate_findings
+from columba.schemas import SchemaError, validate_e2e_plan, validate_findings
 
 log = logging.getLogger(__name__)
 
@@ -69,7 +77,13 @@ LIMITS = {
     "findings.json": 1024 * 1024,
     "run.json": 64 * 1024,
     "progress.jsonl": 2 * 1024 * 1024,
+    "e2e-plan.json": 64 * 1024,
+    "cases.json": 256 * 1024,
+    "phases.jsonl": phases.MAX_EVENTS * (phases.MAX_LINE_BYTES + 1),
 }
+E1_FILES = ("findings.json", "run.json", "progress.jsonl")
+PHASE_A_FILES = ("findings.json", "e2e-plan.json")  # frozen at the hand-over
+PHASE_B_FILES = ("run.json", "progress.jsonl", "cases.json", "phases.jsonl")
 EXIT_INVALID_FINDINGS = 3  # the runner's exit codes: 0 ok, 3 invalid, 4 error
 PROGRESS_LINE_MAX = 1024
 PROGRESS_MAX_LINES = 10_000
@@ -115,6 +129,7 @@ class ReviewDirs:
     root: Path
     pull: PullHead
     cfg: Config = field(repr=False)
+    e2e: E2EStart = DISABLED
 
     @property
     def base(self) -> Path:
@@ -139,6 +154,24 @@ class ReviewDirs:
     @property
     def frozen(self) -> Path:
         return self.root / "frozen"
+
+    # With E2E only (story 2.3 D2).
+    @property
+    def pr(self) -> Path:
+        """A second clone of the head, read-only to the container."""
+        return self.root / "pr"
+
+    @property
+    def handover(self) -> Path:
+        return self.root / "handover"
+
+    @property
+    def evidence(self) -> Path:
+        return self.root / "evidence"
+
+    @property
+    def odoo_data(self) -> Path:
+        return self.root / "odoo-data"
 
 
 @dataclass(frozen=True)
@@ -171,6 +204,9 @@ class RunResult:
     # Every secret issued to this review, for the publisher's credential
     # check. Never logged or stored.
     secrets: tuple[str, ...] = field(default=(), repr=False)
+    # Phase A's results were frozen at the hand-over: they stand whatever
+    # phase B did (a stop after it still publishes them, story 2.3 D8).
+    handed_over: bool = False
 
 
 class TokenIssuer(Protocol):
@@ -213,14 +249,18 @@ def prepare(
     nonce: str | None = None,
     review_id: str | None = None,
     triage: dict[str, Any] | None = None,
+    e2e: E2EStart = DISABLED,
 ) -> ReviewDirs:
-    """Lay out a private directory for one launch attempt."""
+    """Lay out a private directory for one launch attempt. With E2E, also
+    the read-only head for phase B and the hand-over directories (D2)."""
     try:
         repo = cfg.repo(head.repo)
     except KeyError:
         raise LaunchError(f"{head.repo} is not a watched repo") from None
     if head.base not in repo.base_branches:
         raise LaunchError(f"base {head.base} is not an approved branch")
+    if e2e.runs and not cfg.e2e.stack_dir.resolve().is_dir():
+        raise LaunchError("the Odoo stack is missing: run columba stack sync")
     state = cfg.state_dir.resolve()
     reviews = state / "reviews"
     reviews.mkdir(parents=True, exist_ok=True)
@@ -237,7 +277,7 @@ def prepare(
         root.mkdir(mode=0o700)  # fails if it exists: one directory per launch
     else:
         root = Path(tempfile.mkdtemp(prefix=f"{review_id}-", dir=reviews))
-    dirs = ReviewDirs(review_id, root, head, cfg)
+    dirs = ReviewDirs(review_id, root, head, cfg, e2e)
 
     url = remote_url or f"https://github.com/{cfg.github.org}/{head.repo}.git"
     mirror = state / "mirrors" / f"{head.repo}.git"
@@ -247,8 +287,13 @@ def prepare(
         _verify(mirror, head, env)
         _clone(mirror, dirs.base, head.base_sha, env)
         _clone(mirror, dirs.head, head.head_sha, env)
+        if e2e.runs:
+            _clone(mirror, dirs.pr, head.head_sha, env)
     dirs.out.mkdir()
     dirs.session.mkdir()
+    if e2e.runs:
+        for path in (dirs.handover, dirs.evidence, dirs.odoo_data):
+            path.mkdir(mode=0o700)
 
     plugin_dirs = [f"/columba/plugins/{i}" for i in range(len(cfg.review.plugin_dirs))]
     job = {
@@ -269,6 +314,9 @@ def prepare(
     }
     if triage is not None:
         job["triage"] = triage
+    if e2e.runs:
+        job["e2e"] = True
+        job["dataset"] = e2e.dataset
     dirs.job.write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
     _grant_reviewer(dirs)
     return dirs
@@ -472,10 +520,23 @@ def _grant_reviewer(dirs: ReviewDirs) -> None:
     """
     if os.getuid() == CONTAINER_UID:
         return
-    for tree in (dirs.head, dirs.out, dirs.session):
+    writable = [dirs.head, dirs.out, dirs.session]
+    readable = [dirs.base]
+    if dirs.e2e.runs:
+        writable += [dirs.evidence, dirs.odoo_data]
+        readable += [dirs.pr, dirs.handover]
+    for tree in writable:
         _chmod_tree(tree, dir_bits=0o777, file_bits=0o666)
-    _chmod_tree(dirs.base, dir_bits=0o755, file_bits=0o644)
+    for tree in readable:
+        _chmod_tree(tree, dir_bits=0o755, file_bits=0o644)
     dirs.job.chmod(0o644)
+
+
+def handover_file_mode() -> int:
+    """The hand-over's files: for the container's uid only when the
+    controller runs as that uid, else readable by others under the
+    review's 0700 root, as the other mounted trees (`_grant_reviewer`)."""
+    return 0o600 if os.getuid() == CONTAINER_UID else 0o644
 
 
 def _chmod_tree(tree: Path, *, dir_bits: int, file_bits: int) -> None:
@@ -556,6 +617,16 @@ def container_args(dirs: ReviewDirs) -> list[str]:
     ]
     for i, plugin in enumerate(review.plugin_dirs):
         mounts.append((Path(plugin).resolve(), f"/columba/plugins/{i}", True))
+    memory = review.memory
+    if dirs.e2e.runs:
+        memory = dirs.cfg.e2e.memory
+        mounts += [
+            (dirs.cfg.e2e.stack_dir.resolve(), "/stack", True),
+            (dirs.pr, "/review/pr", True),
+            (dirs.handover, "/review/handover", True),
+            (dirs.evidence, "/review/evidence", False),
+            (dirs.odoo_data, "/review/odoo-data", False),
+        ]
     args = [
         "create",
         "--platform",
@@ -565,7 +636,7 @@ def container_args(dirs: ReviewDirs) -> list[str]:
         "--user",
         f"{CONTAINER_UID}:{CONTAINER_UID}",
         "--memory",
-        review.memory,
+        memory,
         "--cpus",
         f"{float(review.cpus):g}",
         "--pids-limit",
@@ -696,6 +767,11 @@ class Docker:
 
     def kill(self, container_id: str) -> None:
         self._run("kill", container_id)
+
+    def connect(self, network: str, container_id: str) -> None:
+        """Join a network (the hand-over: only now can it reach PostgreSQL)."""
+        if self._run("network", "connect", network, container_id).returncode:
+            raise DockerError("docker network connect failed")
 
     def rm(self, container_id: str) -> None:
         """Ask for removal; only `state` says whether it happened."""
@@ -833,6 +909,8 @@ def run(
     sleep: Callable[[float], None] = time.sleep,
     poll_seconds: float = 1.0,
     should_stop: Callable[[], str | None] | None = None,
+    handover: Handover | None = None,
+    db: Any = None,
 ) -> RunResult:
     """Run the review container, remove it, and only then collect what it
     wrote. A container not confirmed gone is a cleanup error: nothing is
@@ -850,6 +928,8 @@ def run(
             sleep=sleep,
             poll_seconds=poll_seconds,
             stop=stop,
+            handover=handover,
+            db=db,
         )
 
 
@@ -864,6 +944,8 @@ def _run(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     poll_seconds: float = 1.0,
+    handover: Handover | None = None,
+    db: Any = None,
 ) -> RunResult:
     cfg = dirs.cfg
     check_timeout(cfg)
@@ -880,10 +962,19 @@ def _run(
 
     def result(outcome, error, code=None, frozen=None, cleanup=()):
         return RunResult(
-            dirs.review_id, outcome, error, code, frozen, dirs.session, cleanup, issued
+            dirs.review_id,
+            outcome,
+            error,
+            code,
+            frozen,
+            dirs.session,
+            cleanup,
+            issued,
+            handed_over=handover is not None and handover.frozen is not None,
         )
 
     containers = _Containers()
+    review = _ReviewPhase(db, dirs.review_id)
     try:
         try:
             ended = _supervise(
@@ -896,38 +987,138 @@ def _run(
                 sleep,
                 poll_seconds,
                 stop,
+                handover,
+                review,
             )
         finally:
             stop.finish()
         # A Docker wait can return the exit code caused by the monitor's kill.
         ended = stop.check(refresh=False) or ended
     except BaseException as e:
-        problem = _end(docker, dirs.review_id, containers, sleep)
-        if problem:
-            _report_unresolved(e, dirs.review_id, (problem,))
+        review.end("failed")
+        problems = _cleanup(db, docker, dirs.review_id, containers, sleep, handover)
+        if problems:
+            _report_unresolved(e, dirs.review_id, problems)
         raise
-    problem = _end(docker, dirs.review_id, containers, sleep)
-    if problem:
-        return result("error", problem, ended.code, cleanup=(problem,))
+    review.end(_review_outcome(ended))
+    problems = _cleanup(db, docker, dirs.review_id, containers, sleep, handover)
+    if problems and problems[0] in ("container_not_removed", "container_state_unknown"):
+        return result("error", problems[0], ended.code, cleanup=problems)
     if ended.kind == "create_failed":
-        return result("error", "docker_create_failed")
+        return result("error", "docker_create_failed", cleanup=problems)
     if ended.kind == "start_failed":
-        return result("error", "docker_start_failed")
-    frozen = collect(dirs)  # the container is confirmed gone: nothing writes
+        return result("error", "docker_start_failed", cleanup=problems)
+    # The container is confirmed gone: nothing writes.
+    if handover is not None and handover.frozen is not None:
+        # Phase A was frozen at the hand-over: those copies stand, whatever
+        # phase B did; a stop or timeout after it only ends phase B.
+        frozen = collect_after_handover(dirs, handover.frozen)
+        blocked = handovers.outcome_after_run(
+            handover,
+            ended=ended.kind,
+            exit_code=ended.code,
+            cases=frozen.files.get("cases.json"),
+        )
+        _write_e2e(dirs, frozen, handover, blocked)
+        if db is not None and handover.go:
+            handovers.import_events(
+                db, dirs.review_id, frozen.files.get("phases.jsonl")
+            )
+        if frozen.findings_ok:
+            return result("ok", None, ended.code, frozen, problems)
+        return result(
+            "invalid_findings", "findings_invalid", ended.code, frozen, problems
+        )
+    frozen = collect(dirs)
+    _write_e2e(dirs, frozen, handover, _blocked_without_freeze(handover, frozen))
     if ended.kind == "stopped":
-        return result("stopped", ended.reason, frozen=frozen)
+        return result("stopped", ended.reason, frozen=frozen, cleanup=problems)
     if ended.kind == "timeout":
-        return result("error", "timeout", None, frozen)
+        return result("error", "timeout", None, frozen, problems)
     code = ended.code
     # ok needs both the frozen check and a clean exit; the runner's exit
     # code can only make a result worse, never good.
     if frozen.findings_ok and code == 0:
-        return result("ok", None, code, frozen)
+        return result("ok", None, code, frozen, problems)
     if code in (0, EXIT_INVALID_FINDINGS):
-        return result("invalid_findings", "findings_invalid", code, frozen)
+        return result("invalid_findings", "findings_invalid", code, frozen, problems)
     if code == UNKNOWN_EXIT:
-        return result("error", "runner_exit_unknown", None, frozen)
-    return result("error", f"runner_exit_{code}", code, frozen)
+        return result("error", "runner_exit_unknown", None, frozen, problems)
+    return result("error", f"runner_exit_{code}", code, frozen, problems)
+
+
+class _ReviewPhase:
+    """The `review` phase: container start -> phase A done (or its end)."""
+
+    def __init__(self, db: Any, review_id: str):
+        self.db, self.review_id, self.row = db, review_id, None
+
+    def start(self) -> None:
+        if self.db is not None:
+            self.row = phases.record(
+                self.db, self.review_id, phases.Event("review", phases.now())
+            )
+
+    def end(self, outcome: str) -> None:
+        if self.db is not None and self.row is not None:
+            phases.finish(self.db, self.row, outcome)
+
+
+def _review_outcome(ended: _Ended) -> str:
+    if ended.kind == "timeout":
+        return "timeout"
+    return "ok" if ended.kind == "exited" and ended.code == 0 else "failed"
+
+
+def _cleanup(
+    db: Any,
+    docker: Any,
+    review_id: str,
+    containers: _Containers,
+    sleep: Callable[[float], None],
+    handover: Handover | None,
+) -> tuple[str, ...]:
+    """The `cleanup` phase: remove the container, then drop the clone, also
+    when the run failed. Returns what could not be confirmed ended."""
+    with handovers.timed(db, review_id, "cleanup") as row:
+        try:
+            problem = _end(docker, review_id, containers, sleep)
+        finally:
+            clone = handover.cleanup() if handover is not None else None
+        problems = tuple(p for p in (problem, clone) if p)
+        if problems:
+            handovers.finish(db, row, "failed")
+    return problems
+
+
+def _blocked_without_freeze(handover: Handover | None, frozen: Frozen) -> str | None:
+    """E2E ran but nothing was frozen at a hand-over: the runner asks for one
+    only after valid findings and a valid plan (D3)."""
+    if handover is None:
+        return None
+    if handover.blocked is not None:
+        return handover.blocked
+    return "plan_invalid" if frozen.findings_ok else "findings_invalid"
+
+
+def _write_e2e(
+    dirs: ReviewDirs, frozen: Frozen, handover: Handover | None, blocked: str | None
+) -> None:
+    """`frozen/e2e.json` (README, "2.3 -> 2.6"), and the inventory when the
+    hand-over computed it."""
+    data = handovers.e2e_json(
+        dirs.e2e,
+        blocked=blocked,
+        not_applicable=handover.not_applicable if handover else None,
+    )
+    path = frozen.dir / "e2e.json"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(data, indent=2) + "\n")
+    frozen.files["e2e.json"] = path
+    expected = frozen.dir / "expected.json"
+    if handover is not None and expected.is_file():
+        frozen.files["expected.json"] = expected
 
 
 def _supervise(
@@ -940,9 +1131,13 @@ def _supervise(
     sleep: Callable[[float], None],
     poll_seconds: float,
     stop: _StopMonitor,
+    handover: Handover | None = None,
+    review: _ReviewPhase | None = None,
 ) -> _Ended:
     """Create, start and watch the container. Cleanup is the caller's: it
-    finds a container whose id never came back by its review identity."""
+    finds a container whose id never came back by its review identity.
+    With E2E, the runner's `phase A done` step starts the hand-over, after
+    which the run may go on to the whole deadline (phase B)."""
     if (ended := stop.check()) is not None:
         return ended
     try:
@@ -961,14 +1156,28 @@ def _supervise(
     except DockerError:
         return stop.check() or _Ended("start_failed")
     reader = ProgressReader(dirs.out)
-    deadline = clock() + dirs.cfg.review.timeout_minutes * 60
+    started = clock()
+    deadline = started + dirs.cfg.review.timeout_minutes * 60
+    if handover is not None:
+        handover.begin()
+    if review is not None:
+        review.start()
     while True:
         checked_at = clock()
         if (ended := stop.check()) is not None:
             return ended
         code = containers.process.poll()
         for step in reader.read_new():
-            on_progress(step)
+            if step == handovers.PHASE_A_DONE:
+                if handover is not None and not handover.requested:
+                    if review is not None:
+                        review.end("ok")
+                    handover.run(container_id)
+                    if handover.go:
+                        total = handovers.total_minutes(dirs.cfg, dirs.e2e)
+                        deadline = started + total * 60
+            else:
+                on_progress(step)
             if (ended := stop.check(refresh=False)) is not None:
                 return ended
         if code is not None:
@@ -1064,6 +1273,35 @@ def _report_unresolved(error: BaseException, review_id: str, problems: tuple) ->
     error.add_note(f"columba review {review_id}: cleanup unresolved: {text}")
 
 
+@dataclass(frozen=True)
+class E2EDeps:
+    """Stories 2.1 and 2.2, through their README interfaces."""
+
+    pg: Any  # columba.controller.pg.Postgres
+    template_status: Callable[..., Any]  # pg.template_status
+    addons_path: Callable[[Config, str], str]  # stack.addons_path
+
+
+def default_e2e_deps(cfg: Config) -> E2EDeps:
+    from columba.controller import pg, stack
+
+    return E2EDeps(pg.Postgres(cfg), pg.template_status, stack.addons_path)
+
+
+def decide_e2e(cfg: Config, state: Any, deps: E2EDeps | None) -> E2EStart:
+    """D1, before anything is issued. A template status that cannot be read
+    blocks E2E for this review only: the code review still runs."""
+    if not cfg.e2e.enabled:
+        return DISABLED
+    if state is None or deps is None:
+        raise LaunchError("E2E is enabled: the launch needs the state")
+    try:
+        return handovers.decide(cfg, state, deps.template_status)
+    except Exception as error:  # noqa: BLE001 - logged by type only
+        log.warning("template status unreadable (%s)", type(error).__name__)
+        return E2EStart(enabled=True, blocked="template_missing")
+
+
 def launch(
     head: PullHead,
     cfg: Config,
@@ -1080,20 +1318,28 @@ def launch(
     triage: dict[str, Any] | None = None,
     budget_usd: Decimal | float | None = None,
     should_stop: Callable[[], str | None] | None = None,
+    state: Any = None,
+    e2e_deps: E2EDeps | None = None,
     **run_kwargs: Any,
 ) -> RunResult:
     """Prepare, issue this review's credentials, run, and end them all: the
     proxy token and the review's GitHub token are revoked on every path.
-    A claim uses the scheduler's review id, triage, and grant."""
+    A claim uses the scheduler's review id, triage, and grant. With `state`,
+    the review's phases are timed and E2E can run (story 2.3)."""
+    db = state.db if state is not None else None
     try:
         check_timeout(cfg)
         check_agents()
+        if cfg.e2e.enabled and e2e_deps is None and state is not None:
+            e2e_deps = default_e2e_deps(cfg)
+        e2e = decide_e2e(cfg, state, e2e_deps)
     except LaunchError as error:
         error.before_issuance = True
         raise
     stop = _StopMonitor(should_stop, docker or Docker())
     with stop.active():
         stop.check()
+        started = phases.now()
         try:
             dirs = prepare(
                 head,
@@ -1103,10 +1349,15 @@ def launch(
                 remote_url=remote_url,
                 review_id=review_id,
                 triage=triage,
+                e2e=e2e,
             )
         except LaunchError as error:
             error.before_issuance = True
+            if db is not None and review_id is not None:
+                _record(db, review_id, "prepare", started, "failed")
             raise
+        if db is not None:
+            _record(db, dirs.review_id, "prepare", started, "ok")
         return _launch_prepared(
             dirs,
             app=app,
@@ -1117,7 +1368,13 @@ def launch(
             scheduled=review_id is not None,
             stop=stop,
             run_kwargs=run_kwargs,
+            db=db,
+            e2e_deps=e2e_deps,
         )
+
+
+def _record(db: Any, review_id: str, phase: str, started: str, outcome: str) -> None:
+    phases.record(db, review_id, phases.Event(phase, started, phases.now(), outcome))
 
 
 def _launch_prepared(
@@ -1131,11 +1388,28 @@ def _launch_prepared(
     scheduled: bool,
     stop: _StopMonitor,
     run_kwargs: dict[str, Any],
+    db: Any = None,
+    e2e_deps: E2EDeps | None = None,
 ) -> RunResult:
     cfg = dirs.cfg
     sleep = run_kwargs.get("sleep", time.sleep)
     github_token: str | None = None
+    github_revoked = False
     mint_attempted = proxy_attempted = False
+
+    def revoke_github() -> bool:
+        """The hand-over's step 5: phase B gets no GitHub access."""
+        nonlocal github_revoked
+        deferred = _Deferred()
+        assert github_token is not None
+        done = _until_done(
+            lambda: _github_revocation(app, github_token), sleep, deferred
+        )
+        github_revoked = done
+        if deferred.interrupt is not None:
+            raise deferred.interrupt
+        return done
+
     try:
         if stop.check() is None:
             mint_attempted = True
@@ -1153,12 +1427,37 @@ def _launch_prepared(
             )
         else:
             assert github_token is not None
-            ttl = (cfg.review.timeout_minutes + PROXY_TTL_MARGIN_MINUTES) * 60
+            minutes = handovers.total_minutes(cfg, dirs.e2e)
+            ttl = (minutes + PROXY_TTL_MARGIN_MINUTES) * 60
             grant = cfg.review.budget_usd if budget_usd is None else budget_usd
             proxy_attempted = True
             proxy_token = tokens.issue(
                 dirs.review_id, budget_usd=float(grant), ttl_seconds=ttl
             )
+            handover = None
+            if dirs.e2e.runs:
+                assert e2e_deps is not None
+                handover = Handover(
+                    review_id=dirs.review_id,
+                    cfg=cfg,
+                    start=dirs.e2e,
+                    pr_repo=dirs.pull.repo,
+                    base_sha=dirs.pull.base_sha,
+                    head_sha=dirs.pull.head_sha,
+                    base_dir=dirs.base,
+                    pr_dir=dirs.pr,
+                    frozen_dir=dirs.frozen,
+                    handover_dir=dirs.handover,
+                    pg=e2e_deps.pg,
+                    docker=stop.docker,
+                    freeze=lambda: freeze_phase_a(dirs),
+                    revoke_github=revoke_github,
+                    addons_path=e2e_deps.addons_path,
+                    git_env=_git_env(cfg.state_dir.resolve()),
+                    db=db,
+                    file_mode=handover_file_mode(),
+                    stopped=lambda: stop.check(refresh=False) is not None,
+                )
             result = _run(
                 dirs,
                 proxy_token=proxy_token,
@@ -1166,6 +1465,8 @@ def _launch_prepared(
                 context7_key=context7_key,
                 on_progress=on_progress,
                 stop=stop,
+                handover=handover,
+                db=db,
                 **run_kwargs,
             )
     except BaseException as e:
@@ -1177,7 +1478,7 @@ def _launch_prepared(
             app,
             tokens,
             dirs.review_id,
-            github_token,
+            None if github_revoked else github_token,
             sleep,
             revoke_proxy=proxy_attempted,
         )
@@ -1191,7 +1492,12 @@ def _launch_prepared(
             raise
         raise raised from e
     problems, interrupt = _revoke_all(
-        app, tokens, dirs.review_id, github_token, sleep, revoke_proxy=proxy_attempted
+        app,
+        tokens,
+        dirs.review_id,
+        None if github_revoked else github_token,
+        sleep,
+        revoke_proxy=proxy_attempted,
     )
     cleanup = result.cleanup + problems
     if interrupt is not None:
@@ -1363,6 +1669,45 @@ def _step(line: bytes) -> str | None:
 def collect(dirs: ReviewDirs) -> Frozen:
     """Copy out/ into frozen/ through confined reads, then check the findings
     there, whatever run.json claims."""
+    copied = _copy_out(dirs, E1_FILES)
+    if copied is None:
+        return Frozen(dirs.frozen, {}, {"out": "not a directory"}, ("out/ refused",))
+    files, refused = copied
+    problems = _check_frozen(files.get("findings.json"), dirs.pull.head_sha)
+    if "findings.json" in refused:
+        problems = (f"findings.json refused: {refused['findings.json']}",)
+    return Frozen(dirs.frozen, files, refused, problems)
+
+
+def freeze_phase_a(dirs: ReviewDirs) -> PhaseAFrozen:
+    """The hand-over's freeze (D5.1): phase A's findings and plan, copied
+    through the same confined reads and checked. Never copied again."""
+    copied = _copy_out(dirs, PHASE_A_FILES)
+    if copied is None:
+        return PhaseAFrozen({}, ("out/ refused",), ("out/ refused",))
+    files, refused = copied
+    findings = _check_frozen(files.get("findings.json"), dirs.pull.head_sha)
+    if "findings.json" in refused:
+        findings = (f"findings.json refused: {refused['findings.json']}",)
+    plan = _check_plan(files.get("e2e-plan.json"), dirs.pull.head_sha)
+    if "e2e-plan.json" in refused:
+        plan = (f"e2e-plan.json refused: {refused['e2e-plan.json']}",)
+    return PhaseAFrozen(files, findings, plan)
+
+
+def collect_after_handover(dirs: ReviewDirs, phase_a: PhaseAFrozen) -> Frozen:
+    """After a hand-over, only phase B's files (D7): the frozen phase A
+    copies are never replaced, and the result points at them."""
+    copied = _copy_out(dirs, PHASE_B_FILES)
+    files, refused = copied if copied is not None else ({}, {"out": "not a directory"})
+    files = {**files, **phase_a.files}
+    return Frozen(dirs.frozen, files, refused, phase_a.findings_problems)
+
+
+def _copy_out(
+    dirs: ReviewDirs, names: tuple[str, ...]
+) -> tuple[dict[str, Path], dict[str, str]] | None:
+    """out/<name> -> frozen/<name> for each name; None if out/ is refused."""
     frozen_dir = dirs.frozen
     frozen_dir.mkdir(mode=0o700, exist_ok=True)
     files: dict[str, Path] = {}
@@ -1370,25 +1715,23 @@ def collect(dirs: ReviewDirs) -> Frozen:
     try:
         out_fd = _open_out(dirs.out)
     except OSError:
-        return Frozen(frozen_dir, {}, {"out": "not a directory"}, ("out/ refused",))
+        return None
     try:
-        for name, limit in LIMITS.items():
-            data, reason = _read_limited(out_fd, name, limit)
+        for name in names:
+            data, reason = _read_limited(out_fd, name, LIMITS[name])
             if data is None:
                 if reason != "missing":
                     refused[name] = reason or "unreadable"
                 continue
             target = frozen_dir / name
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+            fd = os.open(target, flags, 0o600)
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
             files[name] = target
     finally:
         os.close(out_fd)
-    problems = _check_frozen(files.get("findings.json"), dirs.pull.head_sha)
-    if "findings.json" in refused:
-        problems = (f"findings.json refused: {refused['findings.json']}",)
-    return Frozen(frozen_dir, files, refused, problems)
+    return files, refused
 
 
 def _read_limited(dir_fd: int, name: str, limit: int) -> tuple[bytes | None, str]:
@@ -1425,4 +1768,23 @@ def _check_frozen(path: Path | None, head_sha: str) -> tuple[str, ...]:
         return ("findings.json does not match the schema",)
     if data.get("head_sha") != head_sha:
         return ("findings.json head_sha is not the reviewed head",)
+    return ()
+
+
+def _check_plan(path: Path | None, head_sha: str) -> tuple[str, ...]:
+    if path is None:
+        return ("e2e-plan.json missing",)
+    try:
+        data = json.loads(path.read_bytes())
+    except (ValueError, RecursionError):
+        return ("e2e-plan.json is not valid JSON",)
+    try:
+        validate_e2e_plan(data)
+    except (SchemaError, RecursionError):
+        return ("e2e-plan.json does not match the schema",)
+    if data.get("head_sha") != head_sha:
+        return ("e2e-plan.json head_sha is not the reviewed head",)
+    ids = [c["id"] for c in (*data["tours"], *data["browser"])]
+    if len(ids) != len(set(ids)):
+        return ("e2e-plan.json case ids are not unique",)
     return ()
