@@ -2237,7 +2237,13 @@ def test_dockerignore_admits_only_the_build_inputs():
     ]
     assert lines[0] == "*"
     allowed = {line[1:] for line in lines if line.startswith("!")}
-    assert allowed == {"pyproject.toml", "uv.lock", "README.md", "columba/"}
+    assert allowed == {
+        "pyproject.toml",
+        "uv.lock",
+        "README.md",
+        "columba/",
+        "images/review/odoo-requirements.txt",
+    }
     dockerfile = (root / "images/review/Dockerfile").read_text()
     copies = re.findall(r"^COPY (?!--from)(.+)$", dockerfile, re.M)
     sources = {s for c in copies for s in c.split()[:-1] if not s.startswith("--")}

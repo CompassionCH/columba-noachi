@@ -38,12 +38,16 @@ CONF_IN = "/run/columba/odoo.conf.in"
 PASSWORD_IN = "/run/columba/db-password"
 SHOT_DIR = "/review/shot"
 SHOT_NAME = "login.png"
+# Odoo's data_dir (the filestore and sessions), kept per database on the
+# host: a database without its filestore lacks its attachments and assets.
+DATA_DIR = "/review/odoo-data"
 
 # Run by `sh -c` in the container; Odoo's arguments follow as "$@".
 _PREAMBLE = f"""set -eu
 umask 077
 cp {CONF_IN} /tmp/odoo.conf
 printf 'db_password = %s\\n' "$(cat {PASSWORD_IN})" >> /tmp/odoo.conf
+umask 022
 now() {{ date +%s%N; }}
 took() {{
   echo "columba: $1 took $(awk "BEGIN {{ printf \\"%.1f\\", ($(now) - $2) / 1e9 }}")s"
@@ -141,7 +145,7 @@ def odoo_conf(cfg: Config, req: Request, *, role: str = BUILD_ROLE) -> str:
     e2e = cfg.e2e
     options = {
         "addons_path": stack.addons_path(cfg, pr_repo),
-        "data_dir": "/tmp/odoo-data",
+        "data_dir": DATA_DIR,
         "db_host": e2e.postgres_host,
         "db_port": str(e2e.postgres_port),
         "db_user": role,
@@ -150,6 +154,11 @@ def odoo_conf(cfg: Config, req: Request, *, role: str = BUILD_ROLE) -> str:
         "list_db": "False",
         "workers": "0",
         "max_cron_threads": "0",
+        # The container's --memory bounds Odoo. Odoo's own limits measure
+        # virtual memory: its hard one (RLIMIT_AS) crashes Python under
+        # amd64 emulation, its soft one restarts the server there.
+        "limit_memory_hard": "0",
+        "limit_memory_soft": "0",
         "without_demo": "all",
         "connect_fake": "True",
         "http_interface": "127.0.0.1",
@@ -183,6 +192,7 @@ def docker_args(
     *,
     conf: Path,
     password: Path,
+    data_dir: Path,
     shot_dir: Path | None,
     name: str,
 ) -> list[str]:
@@ -191,6 +201,7 @@ def docker_args(
         (Path(cfg.e2e.stack_dir).resolve(), "/stack", True),
         (conf, CONF_IN, True),
         (password, PASSWORD_IN, True),
+        (data_dir, DATA_DIR, False),
     ]
     if req.pr_head is not None:
         mounts.append((req.pr_head.resolve(), stack.CONTAINER_PR, True))
@@ -229,6 +240,10 @@ def docker_args(
     return args
 
 
+def data_dir(cfg: Config, db: str) -> Path:
+    return cfg.state_dir.resolve() / "odoo-run" / db
+
+
 def create_sql(db: str, role: str) -> str:
     return (
         f'CREATE DATABASE "{db}" OWNER "{role}";\n'
@@ -243,7 +258,7 @@ def run(
     role: str = BUILD_ROLE,
     password: Path | None = None,
     run_cmd: Callable[..., subprocess.CompletedProcess] = subprocess.run,
-    out: Callable[[str], None] = print,
+    out: Callable[[str], None] = lambda line: print(line, flush=True),
 ) -> int:
     """Create the database if asked, run Odoo once (or serve and take the
     screenshot), print how long each step took. Returns Odoo's exit code."""
@@ -277,7 +292,11 @@ def run(
         )
         if done.returncode:
             raise OdooRunError(f"could not create {req.db} (does it exist already?)")
+        shutil.rmtree(data_dir(cfg, req.db), ignore_errors=True)  # an older db's
         out(f"columba: create took {time.monotonic() - t:.1f}s")
+    data = data_dir(cfg, req.db)
+    data.mkdir(parents=True, exist_ok=True)
+    data.chmod(0o777)  # the container's uid writes here
 
     work = Path(tempfile.mkdtemp(prefix="columba-odoo-run-"))
     try:
@@ -291,7 +310,13 @@ def run(
             shot_dir.chmod(0o777)  # the container's uid writes here
         name = f"columba-odoo-{req.db}-{secrets.token_hex(3)}"
         args = docker_args(
-            cfg, req, conf=conf, password=password, shot_dir=shot_dir, name=name
+            cfg,
+            req,
+            conf=conf,
+            password=password,
+            data_dir=data,
+            shot_dir=shot_dir,
+            name=name,
         )
         t = time.monotonic()
         code = run_cmd(["docker", *args]).returncode
