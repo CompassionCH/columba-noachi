@@ -1,0 +1,866 @@
+"""The hand-over and its controller side (story 2.3 D1, D2, D4, D5, D7, D8).
+
+Git runs for real against a local bare repo with an Odoo module; Docker,
+PostgreSQL (2.1's `pg.py`) and the stack (2.2's `stack.py`) are fakes coded
+against the README's interfaces.
+"""
+
+import configparser
+import dataclasses
+import json
+import os
+import subprocess
+from datetime import UTC, datetime, timedelta
+from importlib.resources import files
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from columba import phases
+from columba.controller import handover, launcher
+from columba.controller.pg import clone_name
+from columba.controller.state import State
+from tests.test_launcher import (
+    Clock,
+    FakeDocker,
+    FakeTokens,
+    app,  # noqa: F401 - a fixture, shadowed by its argument below
+    mounts,
+    pull_head,
+)
+
+SAMPLE = json.loads(
+    files("columba.schemas").joinpath("findings-sample.json").read_text()
+)
+PLAN = json.loads(files("columba.schemas").joinpath("e2e-plan-sample.json").read_text())
+TOUR = """
+from odoo.tests import HttpCase
+
+
+class TestCrm(HttpCase):
+    def test_request(self):
+        self.start_tour("/", "crm")
+"""
+
+
+def git(*args, cwd=None):
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def put(root: Path, name: str, text: str) -> None:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+@dataclasses.dataclass
+class Remote:
+    url: str
+    base_sha: str
+    head_sha: str
+
+
+@pytest.fixture(scope="module")
+def remote(tmp_path_factory):
+    """The PR changes the module website_crm_request and adds a new one."""
+    root = tmp_path_factory.mktemp("remote")
+    work, bare = root / "work", root / "site.git"
+    git("init", "-q", "-b", "18.0", str(work))
+    put(work, "website_crm_request/__manifest__.py", "{'name': 'x'}\n")
+    put(work, "website_crm_request/tests/test_tour.py", TOUR)
+    put(work, "README.md", "x\n")
+    git("add", ".", cwd=work)
+    git("commit", "-q", "-m", "base", cwd=work)
+    base_sha = git("rev-parse", "HEAD", cwd=work)
+    git("checkout", "-q", "-b", "feature", cwd=work)
+    put(work, "website_crm_request/models/request.py", "x = 1\n")
+    put(work, "new_module/__manifest__.py", "{'name': 'y'}\n")
+    git("add", ".", cwd=work)
+    git("commit", "-q", "-m", "pr", cwd=work)
+    head_sha = git("rev-parse", "HEAD", cwd=work)
+    git("init", "-q", "--bare", str(bare))
+    git("push", "-q", str(bare), "18.0:refs/heads/18.0", cwd=work)
+    git("push", "-q", str(bare), "feature:refs/pull/7/head", cwd=work)
+    return Remote(str(bare), base_sha, head_sha)
+
+
+@pytest.fixture
+def config(cfg, tmp_path):
+    stack = tmp_path / "stack"
+    (stack / "odoo").mkdir(parents=True)
+    e2e = dataclasses.replace(cfg.e2e, enabled=True, stack_dir=stack)
+    return dataclasses.replace(cfg, state_dir=tmp_path / "state", e2e=e2e)
+
+
+@pytest.fixture
+def state(config):
+    config.state_dir.mkdir(parents=True, exist_ok=True)
+    s = State(config.state_dir / "columba.sqlite")
+    yield s
+    s.db.close()
+
+
+@dataclasses.dataclass(frozen=True)
+class ReviewDb:
+    dbname: str
+    user: str
+    password: str
+    host: str
+    port: int
+
+
+class Events(list):
+    pass
+
+
+class FakePg:
+    """2.1's Postgres: records the order of what happens, checks the
+    container got nothing before the freeze."""
+
+    def __init__(self, events, fail_create=False, fail_drop=False):
+        self.events = events
+        self.fail_create = fail_create
+        self.fail_drop = fail_drop
+        self.created: list[str] = []
+        self.dropped: list[str] = []
+        self.dirs = None
+        self.oids = [4242]  # the template's OID, one answer per question
+
+    def create_review_db(self, review_id):
+        self.events.append("clone")
+        if self.dirs is not None:
+            # Frozen first; the container's hand-over directory still empty.
+            assert (self.dirs.frozen / "findings.json").is_file()
+            assert (self.dirs.frozen / "e2e-plan.json").is_file()
+            assert list(self.dirs.handover.iterdir()) == []
+        if self.fail_create:
+            raise RuntimeError("create failed")
+        self.created.append(review_id)
+        name = clone_name(review_id)
+        return ReviewDb(name, name, "role-secret-pw", "columba-pg", 5432)
+
+    def drop_review_db(self, review_id):
+        self.events.append("drop")
+        if self.fail_drop:
+            raise RuntimeError("drop failed")
+        self.dropped.append(review_id)
+
+    def database_oid(self, name):
+        return self.oids.pop(0) if len(self.oids) > 1 else self.oids[0]
+
+    def orphan_review_dbs(self, running):
+        return self.orphans
+
+    def drop_clone(self, name):
+        self.dropped.append(name)
+
+
+def status(usable=True, reason=None, dataset="anonymized", age=3.24):
+    def template_status(state, cfg):
+        return SimpleNamespace(
+            usable=usable,
+            reason=reason,
+            dataset=dataset,
+            approved_at="2026-11-22T10:00:00+00:00",
+            age_days=age,
+        )
+
+    return template_status
+
+
+def deps(pg, template_status=None, paths=None):
+    return launcher.E2EDeps(
+        pg,
+        template_status or status(),
+        paths or addons_path,
+        lambda state, cfg: 4242,
+    )
+
+
+def addons_path(cfg, pr_repo):
+    return f"/stack/odoo/addons,/review/pr,/stack/x/{pr_repo}-swapped"
+
+
+def plan(remote, **changes):
+    data = {
+        **PLAN,
+        "head_sha": remote.head_sha,
+        "tours": [
+            {"id": "T1", "test": "/website_crm_request:TestCrm", "why": "x"},
+            {"id": "T2", "test": "/website_crm_request:TestGone", "why": "y"},
+        ],
+    }
+    return {**data, **changes}
+
+
+def findings(remote, **changes):
+    return {**SAMPLE, "head_sha": remote.head_sha, **changes}
+
+
+class E2EDocker(FakeDocker):
+    """Plays the container: phase A writes its files and says `phase A
+    done`; after `go`, phase B writes its files and tampers with phase A's."""
+
+    def __init__(self, remote, events, *, phase_a=None, phase_b=None, after=(), **kw):
+        super().__init__(**kw)
+        self.remote = remote
+        self.events = events
+        self.phase_a = phase_a
+        self.phase_b = phase_b
+        self.after = list(after)
+        self.connected = []
+        self.revoked = []
+        self.fail_connect = False
+        self.dirs = None
+
+    def connect(self, network, cid):
+        self.events.append("connect")
+        handover_dir = Path(mounts(self.args)["/review/handover"][0])
+        assert not (handover_dir / "go").exists()
+        assert (handover_dir / "odoo.conf").is_file()
+        assert len(self.revoked) == 1  # the GitHub token goes first
+        if self.fail_connect:
+            raise launcher.DockerError("connect")
+        self.connected.append((network, cid))
+
+    def start(self, cid, log=None):
+        out = Path(mounts(self.args)["/review/out"][0])
+        handover_dir = Path(mounts(self.args)["/review/handover"][0])
+
+        def write_a():
+            a = self.phase_a or {
+                "findings.json": findings(self.remote),
+                "e2e-plan.json": plan(self.remote),
+            }
+            for name, data in a.items():
+                text = data if isinstance(data, str) else json.dumps(data)
+                (out / name).write_text(text)
+            with open(out / "progress.jsonl", "a") as f:
+                f.write(json.dumps({"ts": "x", "step": "phase A done"}) + "\n")
+
+        def write_b():
+            if not (handover_dir / "go").exists():
+                return
+            self.events.append("phase B")
+            # The agent changes phase A's files after go: never published.
+            (out / "findings.json").write_text(
+                json.dumps(findings(self.remote, summary="written after go"))
+            )
+            (out / "e2e-plan.json").write_text("{}")
+            for name, data in (self.phase_b or default_phase_b(self.remote)).items():
+                (out / name).write_text(
+                    data if isinstance(data, str) else json.dumps(data)
+                )
+
+        self.steps = [write_a, write_b, *self.after]
+        return super().start(cid, log)
+
+
+def default_phase_b(remote, upgrade="ok", server="ok"):
+    started = "2026-11-25T10:00:00.000+00:00"
+    return {
+        "cases.json": {
+            "schema_version": 1,
+            "head_sha": remote.head_sha,
+            "dataset": "anonymized",
+            "setup": {"upgrade": upgrade, "server": server},
+            "cases": [],
+        },
+        "phases.jsonl": "".join(
+            phases.event_line(phases.Event(p, started, started, "ok"))
+            for p in ("upgrade", "odoo_start")
+        )
+        + '{"phase":"bogus","started_at":"x"}\n'
+        + phases.event_line(phases.Event("clone", started, started, "ok")),
+        "run.json": {"outcome": "ok", "e2e": "go"},
+    }
+
+
+def do_launch(remote, config, app, state, docker, pg, *, tokens=None, **kw):  # noqa: F811
+    clock = Clock()
+    kw.setdefault("e2e_deps", deps(pg))
+    return launcher.launch(
+        pull_head(remote),
+        config,
+        app=app,
+        tokens=tokens or FakeTokens(),
+        reader_token="reader",
+        context7_key="c7",
+        on_progress=lambda s: None,
+        docker=docker,
+        remote_url=remote.url,
+        clock=clock,
+        sleep=clock.sleep,
+        state=state,
+        **kw,
+    )
+
+
+@pytest.fixture
+def world(remote, config, app, state):  # noqa: F811
+    events = Events()
+    pg = FakePg(events)
+    docker = E2EDocker(remote, events)
+    docker.revoked = app.revoked
+    real_prepare = launcher.prepare
+
+    def prepare(*args, **kwargs):
+        dirs = real_prepare(*args, **kwargs)
+        pg.dirs = dirs
+        docker.dirs = dirs
+        return dirs
+
+    revoke = app.revoked
+
+    class World(SimpleNamespace):
+        def launch(self, **kw):
+            return do_launch(remote, config, app, state, docker, pg, **kw)
+
+    original = launcher.prepare
+    launcher.prepare = prepare
+    try:
+        yield World(events=events, pg=pg, docker=docker, app=app, revoked=revoke)
+    finally:
+        launcher.prepare = original
+
+
+def frozen(result, name):
+    return json.loads(result.frozen.files[name].read_text())
+
+
+def phase_rows(state, review_id):
+    return [
+        (r[0], r[1], r[2])
+        for r in state.db.execute(
+            "SELECT phase, case_id, outcome FROM phases"
+            " WHERE review_id = ? ORDER BY id",
+            (review_id,),
+        )
+    ]
+
+
+# D5: the hand-over, in order
+
+
+def test_the_hand_over_in_order_and_phase_b_collected(world, remote, config, state):
+    result = world.launch()
+    assert (result.outcome, result.error) == ("ok", None)
+    assert result.handed_over
+    # Clone, then the files, revocation and network, then go; dropped after.
+    assert world.events == ["clone", "connect", "phase B", "drop"]
+    assert world.pg.created == world.pg.dropped == [result.review_id]
+    assert world.docker.connected[0][0] == "columba-e2e"
+    assert len(world.revoked) == 1  # at the hand-over, not again at the end
+    # The published results are the frozen copies, not what came after go.
+    assert frozen(result, "findings.json")["summary"] == SAMPLE["summary"]
+    assert frozen(result, "e2e-plan.json") == plan(remote)
+    assert frozen(result, "cases.json")["setup"]["upgrade"] == "ok"
+    assert frozen(result, "e2e.json") == {
+        "enabled": True,
+        "dataset": "anonymized",
+        "blocked": None,
+        "not_applicable": None,
+        "template_age_days": 3.2,
+    }
+    root = result.frozen.dir.parent
+    expected = frozen(result, "expected.json")
+    assert expected == json.loads((root / "handover" / "expected.json").read_text())
+    assert expected == {
+        "schema_version": 1,
+        "head_sha": remote.head_sha,
+        "upgrade": ["website_crm_request"],
+        "install": ["new_module"],
+        "tours": {"T1": {"test_request": "expected"}, "T2": {}},
+    }
+    # handover/plan.json is the frozen plan.
+    handed = json.loads((root / "handover" / "plan.json").read_text())
+    assert handed == plan(remote)
+
+
+def test_the_published_findings_stay_the_frozen_copies(world, remote):
+    result = world.launch()
+    out = result.frozen.dir.parent / "out"
+    # The container rewrote both files after go; nothing replaced the copies.
+    assert "written after go" in (out / "findings.json").read_text()
+    assert (out / "e2e-plan.json").read_text() == "{}"
+    assert result.frozen.files["findings.json"] == result.frozen.dir / "findings.json"
+    assert frozen(result, "findings.json")["summary"] == SAMPLE["summary"]
+    assert frozen(result, "e2e-plan.json")["tours"]
+    assert result.frozen.findings_ok
+
+
+def test_odoo_conf_names_only_the_clone_and_its_role(world, remote, config):
+    result = world.launch()
+    root = result.frozen.dir.parent
+    text = (root / "handover" / "odoo.conf").read_text()
+    conf = configparser.RawConfigParser()
+    conf.read_string(text)
+    options = dict(conf["options"])
+    name = clone_name(result.review_id)
+    admin = options.pop("admin_passwd")
+    assert len(admin) >= 24 and admin != "role-secret-pw"
+    assert options == {
+        "db_host": "columba-pg",
+        "db_port": "5432",
+        "db_user": name,
+        "db_password": "role-secret-pw",
+        "db_name": name,
+        "list_db": "False",
+        "addons_path": "/stack/odoo/addons,/review/pr,/stack/x/site-swapped",
+        "data_dir": "/review/odoo-data",
+        "http_interface": "127.0.0.1",
+        "http_port": "8069",
+        "workers": "0",
+        "max_cron_threads": "0",
+        "without_demo": "all",
+        "server_wide_modules": "base,web",
+        "limit_time_cpu": "0",
+        "limit_time_real": "0",
+        "limit_memory_hard": "0",
+        "limit_memory_soft": "0",
+        "connect_fake": "True",
+        "log_level": "info",
+    }
+    assert "dbfilter" not in text and "columba" not in options["db_user"]
+    assert json.loads((root / "handover" / "db.json").read_text()) == {
+        "host": "columba-pg",
+        "port": 5432,
+        "dbname": name,
+        "user": name,
+        "password": "role-secret-pw",
+    }
+    mode = 0o600 if os.getuid() == launcher.CONTAINER_UID else 0o644
+    for f in ("odoo.conf", "db.json", "plan.json", "expected.json", "deadline", "go"):
+        assert (root / "handover" / f).stat().st_mode & 0o777 == mode
+
+
+def test_the_deadline_and_the_proxy_token_lifetime(world, config):
+    tokens = FakeTokens()
+    before = datetime.now(UTC)
+    result = world.launch(tokens=tokens)
+    after = datetime.now(UTC)
+    minutes = config.review.timeout_minutes + config.e2e.timeout_minutes
+    assert tokens.issued == [(result.review_id, 2.0, (minutes + 15) * 60)]
+    text = (result.frozen.dir.parent / "handover" / "deadline").read_text().strip()
+    deadline = datetime.fromisoformat(text)
+    span = timedelta(minutes=minutes)
+    assert before + span - timedelta(seconds=1) <= deadline <= after + span
+
+
+def test_e2e_mounts_memory_and_job(world, remote, config):
+    result = world.launch()
+    args = world.docker.args
+    root = result.frozen.dir.parent
+    assert args[args.index("--memory") + 1] == "12g"
+    found = mounts(args)
+    assert found["/stack"] == (str(config.e2e.stack_dir.resolve()), True)
+    assert found["/review/pr"] == (str(root / "pr"), True)
+    assert found["/review/handover"] == (str(root / "handover"), True)
+    assert found["/review/evidence"] == (str(root / "evidence"), False)
+    assert found["/review/odoo-data"] == (str(root / "odoo-data"), False)
+    job = json.loads((root / "job.json").read_text())
+    assert job["e2e"] is True and job["dataset"] == "anonymized"
+    # The read-only head is the PR's head, independent of head/.
+    assert git("rev-parse", "HEAD", cwd=root / "pr") == remote.head_sha
+    assert not (root / "pr" / ".git" / "objects" / "info" / "alternates").exists()
+
+
+def test_the_phase_timeline(world, state):
+    result = world.launch()
+    rows = phase_rows(state, result.review_id)
+    assert rows == [
+        ("prepare", None, "ok"),
+        ("review", None, "ok"),
+        ("handover", None, "ok"),
+        ("clone", None, "ok"),
+        ("cleanup", None, "ok"),
+        ("upgrade", None, "ok"),
+        ("odoo_start", None, "ok"),
+    ]
+    # The bogus line and the controller phase from the container are refused.
+    times = state.db.execute(
+        "SELECT started_at, finished_at FROM phases WHERE review_id = ?"
+        " AND phase IN ('prepare', 'review', 'handover', 'clone', 'cleanup')",
+        (result.review_id,),
+    ).fetchall()
+    assert all(s and f and s <= f for s, f in times)
+
+
+# D5: every failure path
+
+
+@pytest.mark.parametrize("step", ["clone", "addons_path", "revoke", "connect"])
+def test_a_failed_hand_over_step_aborts_and_drops_the_clone(
+    world, remote, config, fake, step
+):
+    kw = {}
+    if step == "clone":
+        world.pg.fail_create = True
+    elif step == "addons_path":
+
+        def broken(cfg, repo):
+            raise RuntimeError("no stack")
+
+        kw["e2e_deps"] = deps(world.pg, paths=broken)
+    elif step == "revoke":
+        fake.on("DELETE", "/installation/token", 403)
+    elif step == "connect":
+        world.docker.fail_connect = True
+    result = world.launch(**kw)
+    root = result.frozen.dir.parent
+    assert (root / "handover" / "abort").exists()
+    assert not (root / "handover" / "go").exists()
+    assert "phase B" not in world.events
+    assert result.handed_over
+    if step == "revoke":  # still not revocable at the end
+        assert "github_token_not_revoked" in result.cleanup
+    else:
+        assert result.outcome == "ok"
+    assert frozen(result, "e2e.json")["blocked"] == "handover_failed"
+    assert world.events[-1] == "drop"  # the clone is dropped on every path
+    if step != "connect":
+        assert world.docker.connected == []
+    if step == "clone":
+        assert world.pg.created == []
+
+
+def test_invalid_findings_at_the_freeze(world, remote):
+    world.docker.phase_a = {
+        "findings.json": findings(remote, head_sha="c" * 40),
+        "e2e-plan.json": plan(remote),
+    }
+    result = world.launch()
+    assert (result.outcome, result.error) == ("invalid_findings", "findings_invalid")
+    assert frozen(result, "e2e.json")["blocked"] == "findings_invalid"
+    assert world.events == []  # no clone
+    assert (result.frozen.dir.parent / "handover" / "abort").exists()
+
+
+def test_an_invalid_plan_at_the_freeze(world, remote):
+    world.docker.phase_a = {
+        "findings.json": findings(remote),
+        "e2e-plan.json": plan(remote, head_sha="c" * 40),
+    }
+    result = world.launch()
+    assert result.outcome == "ok"
+    assert frozen(result, "e2e.json")["blocked"] == "plan_invalid"
+    assert world.events == []
+
+
+def test_no_module_and_no_case_is_not_applicable(world, remote, config, app, state):  # noqa: F811
+    # The README-only change of an earlier commit: no module, nothing planned.
+    world.docker.phase_a = {
+        "findings.json": findings(remote),
+        "e2e-plan.json": plan(remote, tours=[], browser=[]),
+    }
+    original = handover.inventory.changed_paths
+    handover.inventory.changed_paths = lambda *a: ["README.md"]
+    try:
+        result = world.launch()
+    finally:
+        handover.inventory.changed_paths = original
+    assert result.outcome == "ok"
+    assert frozen(result, "e2e.json") == {
+        "enabled": True,
+        "dataset": "anonymized",
+        "blocked": None,
+        "not_applicable": "no_module_no_case",
+        "template_age_days": 3.2,
+    }
+    assert world.events == []
+    root = result.frozen.dir.parent
+    assert (root / "handover" / "abort").exists()
+    assert ("handover", None, "skipped") in phase_rows(state, result.review_id)
+
+
+def test_no_hand_over_asked_means_the_plan_was_invalid(world, remote):
+    world.docker.phase_a = {"findings.json": findings(remote)}
+
+    def no_ask(self, cid, log=None):
+        out = Path(mounts(self.args)["/review/out"][0])
+        self.steps = [
+            lambda: (out / "findings.json").write_text(json.dumps(findings(remote)))
+        ]
+        return FakeDocker.start(self, cid, log)
+
+    world.docker.start = no_ask.__get__(world.docker)
+    result = world.launch()
+    assert (result.outcome, result.handed_over) == ("ok", False)
+    assert frozen(result, "e2e.json")["blocked"] == "plan_invalid"
+    assert world.events == []
+
+
+@pytest.mark.parametrize(
+    ("upgrade", "server", "blocked"),
+    [
+        ("failed", "not_run", "upgrade_failed"),
+        ("timeout", "not_run", "upgrade_timeout"),
+        ("ok", "failed", "server_failed"),
+        ("ok", "ok", None),
+    ],
+)
+def test_setup_failures_from_cases_json(world, remote, upgrade, server, blocked):
+    world.docker.phase_b = default_phase_b(remote, upgrade, server)
+    result = world.launch()
+    assert result.outcome == "ok"
+    assert frozen(result, "e2e.json")["blocked"] == blocked
+
+
+def test_the_total_deadline_after_go_is_phase_b_timeout(world, config):
+    world.docker.after = [None] * 100_000  # the container never exits
+    result = world.launch()
+    assert (result.outcome, result.error) == ("ok", None)
+    assert frozen(result, "e2e.json")["blocked"] == "phase_b_timeout"
+    assert world.events[-1] == "drop"
+
+
+def test_phase_a_keeps_its_own_timeout(world, config):
+    def never(self, cid, log=None):
+        self.steps = [None] * 100_000
+        return FakeDocker.start(self, cid, log)
+
+    world.docker.start = never.__get__(world.docker)
+    result = world.launch()
+    assert (result.outcome, result.error) == ("error", "timeout")
+    assert world.events == []
+
+
+def test_a_stop_after_go_publishes_phase_a_with_interrupted(world):
+    def should_stop():
+        return "exhausted" if "phase B" in world.events else None
+
+    world.docker.after = [None] * 50
+    result = world.launch(should_stop=should_stop)
+    assert (result.outcome, result.handed_over) == ("ok", True)
+    assert frozen(result, "e2e.json")["blocked"] == "phase_b_interrupted"
+    assert world.events[-1] == "drop"
+
+
+def test_ctrl_c_after_go_still_drops_the_clone(world):
+    world.docker.after = [KeyboardInterrupt()]
+    with pytest.raises(KeyboardInterrupt):
+        world.launch()
+    assert world.events[-1] == "drop"
+    assert world.docker.live == {}
+
+
+def test_a_template_swapped_before_the_clone_aborts(world):
+    world.pg.oids = [9999]  # not the approved template's OID
+    result = world.launch()
+    assert frozen(result, "e2e.json")["blocked"] == "handover_failed"
+    assert world.events[:2] == ["clone", "drop"] and "connect" not in world.events
+    assert not (result.frozen.dir.parent / "handover" / "go").exists()
+    assert not (result.frozen.dir.parent / "handover" / "db.json").exists()
+
+
+def test_no_approved_oid_blocks_e2e(config):
+    def no_oid(state, cfg):
+        return None
+
+    e2e_deps = launcher.E2EDeps(None, status(), addons_path, no_oid)
+    start = launcher.decide_e2e(config, object(), e2e_deps)
+    assert (start.runs, start.blocked) == (False, "template_missing")
+
+
+def test_timing_failures_never_skip_the_cleanup(world, monkeypatch, caplog):
+    def broken(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(phases, "record", broken)
+    monkeypatch.setattr(phases, "finish", broken)
+    result = world.launch()
+    assert result.outcome == "ok"
+    assert world.events[-1] == "drop"
+    assert world.docker.live == {}
+    assert "not timed" in caplog.text
+
+
+def test_a_clone_not_dropped_is_reported(world):
+    world.pg.fail_drop = True
+    result = world.launch()
+    assert result.outcome == "ok"
+    assert result.cleanup == ("clone_not_dropped",)
+
+
+# D1: when E2E runs
+
+
+@pytest.mark.parametrize("reason", ["template_missing", "template_too_old"])
+def test_an_unusable_template_runs_the_e1_review(world, remote, config, reason):
+    tokens = FakeTokens()
+    e2e_deps = deps(world.pg, status(False, reason, None, 40.0))
+    docker = FakeDocker()
+
+    def start(cid, log=None):
+        out = Path(mounts(docker.args)["/review/out"][0])
+        docker.steps = [
+            lambda: (out / "findings.json").write_text(json.dumps(findings(remote)))
+        ]
+        return FakeDocker.start(docker, cid, log)
+
+    docker.start = start
+    result = launcher.launch(
+        pull_head(remote),
+        config,
+        app=world.app,
+        tokens=tokens,
+        reader_token="reader",
+        context7_key="c7",
+        on_progress=lambda s: None,
+        docker=docker,
+        remote_url=remote.url,
+        clock=Clock(),
+        sleep=lambda s: None,
+        state=SimpleNamespace(db=None),
+        e2e_deps=e2e_deps,
+    )
+    assert result.outcome == "ok"
+    assert frozen(result, "e2e.json") == {
+        "enabled": True,
+        "dataset": None,
+        "blocked": reason,
+        "not_applicable": None,
+        "template_age_days": 40.0,
+    }
+    found = mounts(docker.args)
+    assert "/stack" not in found and "/review/handover" not in found
+    assert docker.args[docker.args.index("--memory") + 1] == config.review.memory
+    job = json.loads((result.frozen.dir.parent / "job.json").read_text())
+    assert "e2e" not in job
+    assert tokens.issued[0][2] == (config.review.timeout_minutes + 15) * 60
+
+
+def test_e2e_disabled_is_e1_with_a_disabled_status(world, remote, config):
+    off = dataclasses.replace(
+        config, e2e=dataclasses.replace(config.e2e, enabled=False)
+    )
+    docker = FakeDocker()
+
+    def start(cid, log=None):
+        out = Path(mounts(docker.args)["/review/out"][0])
+        docker.steps = [
+            lambda: (out / "findings.json").write_text(json.dumps(findings(remote)))
+        ]
+        return FakeDocker.start(docker, cid, log)
+
+    docker.start = start
+    result = launcher.launch(
+        pull_head(remote),
+        off,
+        app=world.app,
+        tokens=FakeTokens(),
+        reader_token="reader",
+        context7_key="c7",
+        on_progress=lambda s: None,
+        docker=docker,
+        remote_url=remote.url,
+        clock=Clock(),
+        sleep=lambda s: None,
+    )
+    assert result.outcome == "ok"
+    assert frozen(result, "e2e.json") == {"enabled": False}
+    assert set(result.frozen.files) == {"findings.json", "e2e.json"}
+
+
+def test_e2e_enabled_without_a_state_refuses_before_issuance(remote, config, app):  # noqa: F811
+    with pytest.raises(launcher.LaunchError) as raised:
+        launcher.launch(
+            pull_head(remote),
+            config,
+            app=app,
+            tokens=FakeTokens(),
+            reader_token="reader",
+            context7_key="c7",
+            on_progress=lambda s: None,
+            docker=FakeDocker(),
+            remote_url=remote.url,
+            e2e_deps=deps(None),
+        )
+    assert raised.value.before_issuance
+
+
+def test_a_template_status_that_fails_blocks_e2e_only(config):
+    def broken(state, cfg):
+        raise RuntimeError("docker exec failed")
+
+    start = launcher.decide_e2e(config, object(), deps(None, broken))
+    assert (start.enabled, start.runs, start.blocked) == (
+        True,
+        False,
+        "template_missing",
+    )
+
+
+def test_a_missing_stack_stops_before_issuance(remote, config, app, state):  # noqa: F811
+    gone = dataclasses.replace(
+        config, e2e=dataclasses.replace(config.e2e, stack_dir=Path("/no/stack"))
+    )
+    with pytest.raises(launcher.LaunchError) as raised:
+        do_launch(remote, gone, app, state, FakeDocker(), FakePg(Events()))
+    assert raised.value.before_issuance
+
+
+# D7 and D8: events, orphans
+
+
+def test_import_events_counts_refused_lines(state, tmp_path, caplog):
+    path = tmp_path / "phases.jsonl"
+    t = "2026-11-25T10:00:00.000+00:00"
+    path.write_text(
+        phases.event_line(phases.Event("tour", t, t, "pass", "T1.test_a"))
+        + '{"phase": "tour", "started_at": "SECRET VALUE"}\n'
+        + phases.event_line(phases.Event("publish", t, t, "ok"))
+    )
+    assert handover.import_events(state.db, "r1", path) == 1
+    assert "2 phase events refused" in caplog.text
+    assert "SECRET" not in caplog.text
+
+
+def test_drop_orphans_drops_what_postgres_lists(caplog):
+    class Pg(FakePg):
+        def drop_clone(self, name):
+            if name == "cr_bad":
+                raise RuntimeError("busy")
+            super().drop_clone(name)
+
+    pg = Pg(Events())
+    pg.orphans = ["cr_old", "cr_bad"]
+    assert handover.drop_orphans(pg, {"live"}) == ["cr_old"]
+    assert pg.dropped == ["cr_old"]
+    assert "cr_bad not dropped" in caplog.text
+
+
+def test_outcome_reads_only_the_setup_enums(tmp_path):
+    cases = tmp_path / "cases.json"
+    h = SimpleNamespace(blocked=None, go=True)
+
+    def blocked(setup):
+        cases.write_text(json.dumps({"setup": setup}))
+        return handover.outcome_after_run(h, ended="exited", exit_code=0, cases=cases)
+
+    assert blocked({"upgrade": "SECRET", "server": "failed"}) is None
+    assert blocked({"upgrade": "ok", "server": "SECRET"}) == "server_failed"
+    # A step that never got to run (it could not even start) is a failure.
+    assert blocked({"upgrade": "not_run", "server": "not_run"}) == "upgrade_failed"
+    assert blocked({"upgrade": "ok", "server": "not_run"}) == "server_failed"
+    cases.write_text("not json")
+    assert (
+        handover.outcome_after_run(h, ended="exited", exit_code=0, cases=cases) is None
+    )
+    assert (
+        handover.outcome_after_run(h, ended="exited", exit_code=137, cases=cases)
+        == "phase_b_interrupted"
+    )
+
+
+def test_a_multiline_config_value_is_refused(config):
+    db = ReviewDb("cr_x", "cr_x", "pw\nworkers = 8", "h", 1)
+    with pytest.raises(handover.HandoverError):
+        handover.odoo_conf(config, db, "/stack", "admin")

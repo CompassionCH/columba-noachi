@@ -533,6 +533,7 @@ def _review_local(
                 triage=claim.triage,
                 budget_usd=Decimal(str(claim.budget_usd)),
                 should_stop=should_stop,
+                state=worker,
             )
         finally:
             worker.db.close()
