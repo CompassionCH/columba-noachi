@@ -5,7 +5,7 @@ stubs; then the clone is gone.
 
 Needs `columba-pg`, a synced stack (`columba stack sync`) and a review
 image built from this branch (COLUMBA_TEST_IMAGE, default
-`columba-review:t23`): the runner code is baked into the image. Every
+`columba-review:dev`): the runner code is baked into the image. Every
 database and role is named t23_<run>_*, <run> random per test run so
 overlapping runs never touch each other's, and dropped at the end; the
 template row lives in this test's own state.
@@ -34,7 +34,7 @@ from columba.controller.state import State
 
 pytestmark = pytest.mark.e2e
 
-IMAGE = os.environ.get("COLUMBA_TEST_IMAGE", "columba-review:t23")
+IMAGE = os.environ.get("COLUMBA_TEST_IMAGE", "columba-review:dev")
 PG = "columba-pg"
 RUN = f"t23_{secrets.token_hex(3)}"
 LIKE_RUN = RUN.replace("_", r"\_") + r"\_%"
