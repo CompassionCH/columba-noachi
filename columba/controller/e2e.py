@@ -83,7 +83,7 @@ class Case:
     plan_id: str
     layer: str  # tour | browser
     name: str  # a tour's selector with its method, or a browser check's title
-    outcome: str  # pass | fail | missing | blocked | skipped
+    outcome: str  # pass | fail | missing | blocked | skipped | not_run
     skipped_in_base: bool = False
     not_found: bool = False  # a planned tour class the inventory did not find
     failed_step: int | None = None
@@ -129,7 +129,7 @@ class E2E:
         if self.server != "ok":
             return "server_failed"
         if any(
-            case.outcome in ("missing", "blocked", "skipped")
+            case.outcome in ("missing", "blocked", "skipped", "not_run")
             and not case.skipped_in_base
             for case in self.cases
         ):
@@ -295,25 +295,36 @@ def check_cases(
             problems.append(f"{where}/plan_id: not the case's plan entry")
         if case["layer"] != slot["layer"]:
             problems.append(f"{where}/layer: not the planned layer")
-        step = case.get("failed_step")
+        if slot.get("not_found") and case["outcome"] != "missing":
+            problems.append(f"{where}/outcome: the class was not found, not missing")
+        step = _int(case.get("failed_step"))
         if step is not None and step > len(slot.get("steps", ())):
             problems.append(f"{where}/failed_step: beyond the planned steps")
     return problems
 
 
-def _rows(slots: dict[str, dict], cases: list[dict]) -> tuple[Case, ...]:
+def _int(value: Any) -> int | None:
+    """A schema-checked integer as an int (JSON allows 3.0 for 3)."""
+    return None if value is None else int(value)
+
+
+def _rows(
+    slots: dict[str, dict], cases: list[dict], missing: str = "missing"
+) -> tuple[Case, ...]:
+    """One row per expected case; `missing` is the outcome of a case
+    `cases` does not report."""
     by_id = {case["id"]: case for case in cases}
     rows = []
     for case_id, slot in slots.items():
         found = by_id.get(case_id, {})
-        step = found.get("failed_step")
+        step = _int(found.get("failed_step"))
         steps = slot.get("steps", ())
         rows.append(
             Case(
                 plan_id=slot["plan_id"],
                 layer=slot["layer"],
                 name=slot["name"],
-                outcome=found.get("outcome", "missing"),
+                outcome=found.get("outcome", missing),
                 skipped_in_base=slot.get("skipped_in_base", False),
                 not_found=slot.get("not_found", False),
                 failed_step=step,
@@ -370,11 +381,12 @@ def load(frozen: Path, head_sha: str) -> E2E:
     base["upgraded"] = tuple(expected["upgrade"])
     base["installed"] = tuple(expected["install"])
     cases = _read(frozen / CASES_FILE)
+    slots = _slots(plan, expected)
     if cases is MISSING and base["blocked"]:
-        return E2E(**base)
+        # stopped before phase B wrote its results: show what did not run
+        return E2E(**base, cases=_rows(slots, [], missing="not_run"))
     if cases is MISSING or cases is None:
         return invalid([f"{CASES_FILE}: missing or not JSON"])
-    slots = _slots(plan, expected)
     problems = check_cases(
         cases, head_sha=head_sha, dataset=base["dataset"], slots=slots
     )

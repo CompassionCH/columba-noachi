@@ -38,6 +38,10 @@ def _time(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
+def _second(value: datetime) -> datetime:
+    return value.replace(microsecond=0)
+
+
 def _calls(db: sqlite3.Connection, review_id: str) -> list[tuple[datetime, float]]:
     rows = db.execute(
         "SELECT started_at, cost_usd FROM calls WHERE review_id = ?"
@@ -57,10 +61,14 @@ def rows(db: sqlite3.Connection, review_id: str) -> list[Row]:
     ):
         started = _time(started_at)
         finished = _time(finished_at) if finished_at else None
+        # calls are stamped to the second, phases to the millisecond: compare
+        # on whole seconds, start inclusive, end exclusive
+        low = _second(started)
+        high = None if finished is None else _second(finished)
         cost = sum(
             amount
             for when, amount in calls
-            if started <= when and (finished is None or when < finished)
+            if low <= _second(when) and (high is None or _second(when) < high)
         )
         found.append(Row(phase, case_id, started, finished, outcome, cost))
     return found

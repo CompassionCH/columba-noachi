@@ -172,21 +172,30 @@ class Decision:
     with the job's frozen results, and used for every later post (D2)."""
 
     verdict: Verdict | None
-    reason: Reason | None = None
+    reason: Reasons | None = None  # every reason there is no verdict
 
-    def to_json(self) -> dict[str, str | None]:
-        return {
-            "verdict": None if self.verdict is None else str(self.verdict),
-            "reason": None if self.reason is None else str(self.reason),
-        }
+    def to_json(self) -> dict[str, Any]:
+        reason: Any = self.reason
+        if isinstance(reason, tuple):
+            reason = [str(item) for item in reason]
+        elif reason is not None:
+            reason = str(reason)
+        verdict = None if self.verdict is None else str(self.verdict)
+        return {"verdict": verdict, "reason": reason}
 
     @classmethod
     def from_json(cls, data: Any) -> Decision | None:
         """The stored decision, or None if it is not one."""
         try:
+            raw = data["reason"]
+            if isinstance(raw, list):
+                reason: Reasons | None = tuple(Reason(item) for item in raw)
+                if len(reason) < 2:
+                    return None
+            else:
+                reason = None if raw is None else Reason(raw)
             found = cls(
-                None if data["verdict"] is None else Verdict(data["verdict"]),
-                None if data["reason"] is None else Reason(data["reason"]),
+                None if data["verdict"] is None else Verdict(data["verdict"]), reason
             )
         except (TypeError, KeyError, ValueError):
             return None
@@ -201,22 +210,36 @@ def decide(
     if e2e is not None and e2e.failed:
         return Decision(Verdict.CHANGES_REQUESTED)
     found = verdict(findings, blockers)
-    if found is None:
-        return Decision(None, verdict_reason(blockers))
-    missing = e2e.incomplete() if e2e is not None else None
-    if found == Verdict.NO_BLOCKING_ISSUES and missing is not None:
-        return Decision(None, E2E_REASONS[missing])
-    return Decision(found)
+    if found == Verdict.CHANGES_REQUESTED:
+        return Decision(found)
+    reasons = [] if found is not None else [verdict_reason(blockers)]
+    if e2e is not None and (missing := e2e.incomplete()) is not None:
+        reasons.append(E2E_REASONS[missing])
+    if not reasons:
+        return Decision(found)
+    return Decision(None, reasons[0] if len(reasons) == 1 else tuple(reasons))
 
 
-def verdict_title(result: Verdict | None, reason: Reason | None = None) -> str:
+Reasons = Reason | tuple[Reason, ...]
+
+
+def reason_text(reason: Reasons) -> str:
+    """One reason, or several joined (story 2.6: coverage and E2E)."""
+    if isinstance(reason, tuple):
+        if not reason:
+            raise ValueError("a controller reason is required")
+        return "; ".join(str(Reason(item)) for item in reason)
+    return str(Reason(reason))
+
+
+def verdict_title(result: Verdict | None, reason: Reasons | None = None) -> str:
     match result:
         case Verdict.CHANGES_REQUESTED:
             return "Changes requested"
         case Verdict.NO_BLOCKING_ISSUES:
             return "No blocking issues"
         case None if reason is not None:
-            return f"No verdict: {Reason(reason)}"
+            return f"No verdict: {reason_text(reason)}"
         case _:
             raise ValueError("a verdict or a controller reason is required")
 
@@ -284,7 +307,7 @@ def started_body(
     *,
     gate_ratio: float,
     position: int | None = None,
-    reason: Reason | None = None,
+    reason: Reasons | None = None,
     new_sha: str | None = None,
     verdict: Verdict | None = None,
     review_url: str | None = None,
@@ -429,13 +452,17 @@ def _coverage_row(area: dict[str, Any]) -> str:
 
 
 def _human_review(
-    findings: dict[str, Any], no_verdict: Reason | None, *, limit: int | None = None
+    findings: dict[str, Any], no_verdict: Reasons | None, *, limit: int | None = None
 ) -> list[str]:
     heading = "**Human review needed before merge:**"
     reasons = findings.get("human_needed", [])
     questions = findings.get("questions", [])
     total = len(reasons) + len(questions)
-    extra = f"Columba could not reach a verdict: {no_verdict}" if no_verdict else ""
+    extra = (
+        f"Columba could not reach a verdict: {reason_text(no_verdict)}"
+        if no_verdict
+        else ""
+    )
     rows = chain(
         (_fit(item["reason"], 1500) for item in reasons),
         (
@@ -489,6 +516,7 @@ OUTCOME_WORDS = {
     "missing": "missing",
     "blocked": "blocked",
     "skipped": "skipped",
+    "not_run": "not run",
 }
 ISSUE_WORDS = {
     "crash": "server error",
@@ -499,6 +527,10 @@ ISSUE_WORDS = {
     "access": "access problem",
     "slow": "too slow",
     "other": "other problem",
+}
+UPGRADE_NOT_DONE = {
+    "failed": "the upgrade failed",
+    "timeout": "the upgrade timed out",
 }
 E2E_CASES_LIMIT = 12_000
 NOT_APPLICABLE_TEXT = (
@@ -525,12 +557,15 @@ def _data_line(e2e: E2E) -> str:
     else:
         line = f"On an anonymized copy of production{_age(e2e.age_days)}"
     line += f", with this PR's code (`{e2e.head_sha[:7]}`)"
+    done = e2e.upgrade == "ok"
     for label, modules in (
-        ("modules upgraded", e2e.upgraded),
-        ("modules installed", e2e.installed),
+        ("modules upgraded" if done else "modules to upgrade", e2e.upgraded),
+        ("modules installed" if done else "modules to install", e2e.installed),
     ):
         if modules:
             line += f"; {label}: " + ", ".join(code_span(name) for name in modules)
+    if not done and (e2e.upgraded or e2e.installed):
+        line += f" ({UPGRADE_NOT_DONE.get(e2e.upgrade, 'the upgrade did not run')})"
     return line + "."
 
 
@@ -561,7 +596,7 @@ def e2e_section(e2e: E2E | None) -> list[str]:
     if e2e.not_applicable:
         lines.append(NOT_APPLICABLE_TEXT)
     else:
-        if e2e.ran:
+        if e2e.ran or e2e.cases:
             lines.append(_data_line(e2e))
         if e2e.blocked:
             lines.append(_sentence(E2E_REASONS[e2e.blocked]))

@@ -1748,3 +1748,14 @@ def test_the_decision_is_archived_with_the_findings(setup, tmp_path):
         == Outcome.PUBLISHED
     )
     assert pub.archived_decision(head) == decision
+
+
+def test_the_check_title_carries_every_reason(setup):
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+    both = (Reason.COVERAGE_INCOMPLETE, Reason.E2E_SERVER_FAILED)
+    pub.finalize(head, None, both, status=Status.DONE)
+    assert remote.checks[0]["output"]["title"] == f"No verdict: {'; '.join(both)}"
+    assert "; ".join(both) in remote.comments[1][0]["body"]
