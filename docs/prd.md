@@ -358,6 +358,14 @@ from the code) (spec r3 Q1).
 
 ## Decisions Log
 
+- 2026-11-25 — (Build) **Real child and supporter ids stay in the
+  anonymized copies.** Noé closed the id scramble (CompassionCH/tools#41):
+  the copies stay with people who already have production access, and
+  scrambled ids break any test that looks a child up on staging Connect.
+  For Columba this is safe because its own copy holds no Connect
+  credentials (entry below) and phase B uses the fake Connect. This
+  replaces the "counts-only check decides" clause of the first 2026-11-25
+  entry.
 - 2026-11-25 — (Build) **Staging Connect credentials stay in the
   anonymized copy; Columba's own copy drops them.** The anonymizer keeps
   them: dev and stage environments need them (Noé). Staging Connect returns
