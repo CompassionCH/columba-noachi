@@ -59,6 +59,7 @@ BLOCKED = (
     "results_invalid",
 )
 NOT_APPLICABLE = "no_module_no_case"
+PR_ADDONS, BASE_ADDONS = "/review/pr", "/review/base"  # as the container sees them
 # Story 2.7 D2: every module of the PR is not installed in production.
 NOT_INSTALLED = "modules_not_installed"
 
@@ -235,6 +236,11 @@ class Handover:
     freeze: Callable[[], PhaseAFrozen] = field(repr=False)
     revoke_github: Callable[[], bool] = field(repr=False)
     addons_path: Callable[[Config, str], str] = field(repr=False)
+    # The stack's pinned copy of the PR's repo (its submodule directory),
+    # which Odoo does not see: /review/pr or /review/base replaces it.
+    pr_in_stack: Callable[[Config, str], tuple[Path, ...]] = field(
+        repr=False, default=lambda cfg, repo: ()
+    )
     git_env: Mapping[str, str] = field(repr=False, default_factory=dict)
     db: sqlite3.Connection | None = field(repr=False, default=None)
     file_mode: int = 0o600
@@ -313,6 +319,7 @@ class Handover:
             base=self.base_dir,
             stack=stack,
             series=self.cfg.e2e.stack_branch,
+            pr_in_stack=self.pr_in_stack(self.cfg, self.pr_repo),
         )
         if found.missing_in_stack:
             log.info(
@@ -332,12 +339,16 @@ class Handover:
             return self._abort("phase_b_interrupted")
         # 4. What phase B needs, for the container's uid only.
         assert self.deadline is not None
-        conf = odoo_conf(
-            self.cfg,
-            review_db,
-            self.addons_path(self.cfg, self.pr_repo),
-            secrets.token_urlsafe(24),
+        addons = self.addons_path(self.cfg, self.pr_repo)
+        admin = secrets.token_urlsafe(24)
+        conf = odoo_conf(self.cfg, review_db, addons, admin)
+        # Story 2.7: the catch-up runs on the PR repo's base, never its head.
+        base_addons = ",".join(
+            BASE_ADDONS if entry == PR_ADDONS else entry for entry in addons.split(",")
         )
+        if base_addons == addons:
+            raise HandoverError("the addons path has no PR entry")
+        catch_up_conf = odoo_conf(self.cfg, review_db, base_addons, admin)
         access = {
             "host": review_db.host,
             "port": review_db.port,
@@ -351,6 +362,7 @@ class Handover:
             "deadline": self.deadline.isoformat(timespec="seconds") + "\n",
             "db.json": json.dumps(access) + "\n",
             "odoo.conf": conf,
+            "odoo-catch-up.conf": catch_up_conf,
         }
         for name, text in files.items():
             _write(self.handover_dir / name, text, self.file_mode)

@@ -358,6 +358,20 @@ def test_the_base_version_of_the_prs_repo_not_the_stacks(tree):
     assert inv.catch_up == []  # the stack has 9.0, the base 1.1: up to date
 
 
+def test_the_stacks_copy_of_the_prs_repo_is_never_read(tree):
+    # site_gone is in the stack's pinned copy of the PR's repo, not in its
+    # base: Odoo sees only the base (or the head), so it is missing.
+    stack, base, head = tree
+    site = stack / "addons-compassion-switzerland" / "site"
+    write(site, versioned("site_gone", "18.0.5.0"))
+    inv = inventory.build(plan(), ["site_pr/x.py"], base=base, head=head, stack=stack)
+    installed = {"site_gone": "18.0.1.0", "site_pr": "18.0.1.0"}
+    inventory.catch_up(
+        inv, installed, base=base, stack=stack, series="18.0", pr_in_stack=(site,)
+    )
+    assert inv.missing_in_stack == ["site_gone"] and inv.catch_up == []
+
+
 def test_installed_modules_missing_from_the_stack(tree):
     inv = catch_up(tree, {"site_pr": "18.0.1.0", "gone_module": "18.0.1.0"})
     assert inv.missing_in_stack == ["gone_module"]

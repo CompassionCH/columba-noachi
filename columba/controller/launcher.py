@@ -1295,6 +1295,8 @@ class E2EDeps:
     pg: Any  # columba.controller.pg.Postgres
     template_status: Callable[..., Any]  # pg.template_status
     addons_path: Callable[[Config, str], str]  # stack.addons_path
+    # stack.pr_in_stack (story 2.7)
+    pr_in_stack: Callable[[Config, str], Any] = lambda cfg, repo: ()
 
 
 def default_e2e_deps(cfg: Config, postgres: Any = None) -> E2EDeps:
@@ -1305,7 +1307,7 @@ def default_e2e_deps(cfg: Config, postgres: Any = None) -> E2EDeps:
     def template_status(state: Any, cfg: Config) -> Any:
         return pg.template_status(state, cfg, pg=postgres)
 
-    return E2EDeps(postgres, template_status, stack.addons_path)
+    return E2EDeps(postgres, template_status, stack.addons_path, stack.pr_in_stack)
 
 
 def decide_e2e(cfg: Config, state: Any, deps: E2EDeps | None) -> E2EStart:
@@ -1480,6 +1482,7 @@ def _launch_prepared(
                     freeze=lambda: freeze_phase_a(dirs),
                     revoke_github=revoke_github,
                     addons_path=e2e_deps.addons_path,
+                    pr_in_stack=e2e_deps.pr_in_stack,
                     git_env=_git_env(cfg.state_dir.resolve()),
                     db=db,
                     file_mode=handover_file_mode(),

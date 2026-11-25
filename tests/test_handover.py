@@ -458,6 +458,25 @@ def test_odoo_conf_names_only_the_clone_and_its_role(world, remote, config):
         assert (root / "handover" / f).stat().st_mode & 0o777 == mode
 
 
+def test_the_catch_up_config_puts_the_base_in_place_of_the_head(world):
+    result = world.launch()
+    handed = result.frozen.dir.parent / "handover"
+    conf, catch_up = configparser.RawConfigParser(), configparser.RawConfigParser()
+    conf.read(handed / "odoo.conf")
+    catch_up.read(handed / "odoo-catch-up.conf")
+    head, base = dict(conf["options"]), dict(catch_up["options"])
+    assert (
+        base.pop("addons_path")
+        == "/stack/odoo/addons,/review/base,/stack/x/site-swapped"
+    )
+    assert (
+        head.pop("addons_path") == "/stack/odoo/addons,/review/pr,/stack/x/site-swapped"
+    )
+    assert base == head  # the clone, its role, the admin password
+    mode = 0o600 if os.getuid() == launcher.CONTAINER_UID else 0o644
+    assert (handed / "odoo-catch-up.conf").stat().st_mode & 0o777 == mode
+
+
 def test_the_deadline_and_the_proxy_token_lifetime(world, config):
     tokens = FakeTokens()
     before = datetime.now(UTC)

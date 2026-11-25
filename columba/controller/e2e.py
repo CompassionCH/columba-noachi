@@ -138,7 +138,11 @@ class E2E:
             return None
         if self.blocked:
             return self.blocked
-        if self.catch_up in ("failed", "timeout"):
+        # A catch-up planned but not reported ok (failed, or skipped by an
+        # image older than story 2.7) leaves the clone behind the stack.
+        if self.catch_up in ("failed", "timeout") or (
+            self.caught_up and self.catch_up != "ok"
+        ):
             return "catch_up_failed"
         if self.upgrade != "ok":
             return "upgrade_timeout" if self.upgrade == "timeout" else "upgrade_failed"
@@ -297,6 +301,9 @@ def check_cases(
         problems.append("head_sha: not the reviewed head")
     if cases["dataset"] != dataset:
         problems.append("dataset: not the template's")
+    # A failed catch-up blocks every case, a tour class not found included.
+    catch_up_failed = cases["setup"].get("catch_up") in ("failed", "timeout")
+    not_found_outcomes = ("missing", "blocked") if catch_up_failed else ("missing",)
     seen: set[str] = set()
     for index, case in enumerate(cases["cases"]):
         where = f"cases/{index}"
@@ -312,7 +319,7 @@ def check_cases(
             problems.append(f"{where}/plan_id: not the case's plan entry")
         if case["layer"] != slot["layer"]:
             problems.append(f"{where}/layer: not the planned layer")
-        if slot.get("not_found") and case["outcome"] != "missing":
+        if slot.get("not_found") and case["outcome"] not in not_found_outcomes:
             problems.append(f"{where}/outcome: the class was not found, not missing")
         step = _int(case.get("failed_step"))
         if step is not None and step > len(slot.get("steps", ())):

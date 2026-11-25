@@ -581,6 +581,36 @@ def test_a_failed_catch_up_is_the_environments_not_the_prs(tmp_path):
     assert unblocked.incomplete() == "catch_up_failed"
 
 
+@pytest.mark.parametrize("step", [None, "not_run"])
+def test_a_planned_catch_up_not_reported_ok_is_incomplete(tmp_path, step):
+    # An image older than 2.7 skips the catch-up without a word.
+    found = cases(*ALL_PASS)
+    found["setup"].pop("catch_up")
+    if step:
+        found["setup"]["catch_up"] = step
+    checked = load(
+        tmp_path, expected={**EXPECTED, "catch_up": ["hr_switzerland"]}, found=found
+    )
+    assert checked.ran and checked.incomplete() == "catch_up_failed"
+    # An older inventory without the list stays as it was.
+    assert load(tmp_path, found=found).incomplete() is None
+
+
+@pytest.mark.parametrize(("catch_up", "valid"), [("failed", True), ("ok", False)])
+def test_a_class_not_found_is_blocked_only_after_a_failed_catch_up(
+    tmp_path, catch_up, valid
+):
+    the_plan = plan()
+    the_plan["tours"].append({"id": "T2", "test": "/website:TestGone", "why": "y"})
+    found = cases(*ALL_PASS, setup={"catch_up": catch_up})
+    found["cases"].append(
+        {"id": "T2", "plan_id": "T2", "layer": "tour", "outcome": "blocked"}
+    )
+    expected = {**EXPECTED, "tours": {**EXPECTED["tours"], "T2": {}}}
+    checked = load(tmp_path, plan_data=the_plan, expected=expected, found=found)
+    assert (checked.blocked != "results_invalid") is valid
+
+
 @pytest.mark.parametrize("key", ["catch_up", "not_installed", "missing_in_stack"])
 def test_a_bad_catch_up_list_refuses_the_inventory(tmp_path, key):
     checked = load(tmp_path, expected={**EXPECTED, key: ["Bad Name"]})
