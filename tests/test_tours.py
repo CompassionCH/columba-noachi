@@ -444,3 +444,21 @@ def test_phase_b_writes_the_tour_results_to_cases_json(phase_b, monkeypatch):
     assert outcome["T2.test_old"] == ("skipped", None)
     assert outcome["T4"] == ("missing", None)
     assert data == json.loads((phase_b.review / "out" / "cases.json").read_text())
+
+
+def test_a_recorded_odoo_18_run_of_a_core_tour():
+    """Lines of evidence/tours.log from the story's e2e run (2026-11-25)."""
+    db = "t24_cr_8ec4539d4ccdf662"
+    recorded = [
+        f"2026-11-25 11:24:05,220 34 INFO {db} odoo.service.server:"
+        " Starting post tests ",
+        f"2026-11-25 11:24:41,196 34 INFO {db} odoo.addons.website.tests.test_ui:"
+        " Starting TestUi.test_04_website_navbar_menu ... ",
+        f"2026-11-25 11:25:22,688 34 INFO {db} odoo.service.server:"
+        " 1 post-tests in 77.47s, 817 queries ",
+    ]
+    plan_ = plan(("T1", "/website:TestUi.test_04_website_navbar_menu"))
+    expected = inventory({"T1": {"test_04_website_navbar_menu": "expected"}})
+    assert settled(recorded, expected=expected, plan_=plan_) == {
+        "T1.test_04_website_navbar_menu": ("pass", 41.5)
+    }

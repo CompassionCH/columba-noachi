@@ -182,6 +182,10 @@ def test_a_planned_core_tour_passes_with_a_duration(
     assert (case["id"], case["outcome"]) == (CASE, "pass"), tail
     assert case["duration_s"] > 0
     print(f"{CASE}: {case['outcome']} in {case['duration_s']} s")
+    marks = ("Starting post tests", "Starting TestUi", "post-tests in", "skipped")
+    for line in log.read_text().splitlines():
+        if any(mark in line for mark in marks):
+            print(line[:200])
 
     rows = state.db.execute(
         "SELECT phase, outcome, case_id, started_at, finished_at FROM phases"
