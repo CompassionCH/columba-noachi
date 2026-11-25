@@ -1,29 +1,412 @@
-"""The agent's browser checks in phase B: story 2.5 replaces this stub.
+"""The agent's browser checks in phase B (story 2.5, FR25).
 
-`run(ctx)` returns one case object of `cases.schema.json` per browser check
-of the frozen plan. The stub runs nothing: every check is `skipped`.
+`run(ctx)` continues the phase A session (resumed by its ID) with one
+message, `agents/e2e-browser.md` filled from the frozen plan, after giving
+the template's admin a random password on the clone. The agent runs its
+planned browser cases with `agent-browser` and reports each through two
+tools of the runner's MCP server, `start_case` and `record_case`: the
+outcomes are enums and numbers only, so nothing it sees reaches GitHub.
+
+A turn that ends with cases not recorded gets one reminder; cases still not
+recorded after it are `missing`. The session is interrupted
+`STOP_MARGIN_SECONDS` before the deadline, and the cases left are `blocked`.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import dataclasses
+import json
+import secrets
+import time
+from collections.abc import Callable
+from datetime import timedelta
+from importlib.resources import files
 from typing import Any
 
-from columba.runner.e2e import PhaseB
+from columba.runner.e2e import PhaseB, odoo_env
+
+TEMPLATE = "e2e-browser.md"
+STOP_MARGIN_SECONDS = 5 * 60  # D5: the session ends this long before the deadline
+INTERRUPT_SECONDS = 30
+PASSWORD_TIMEOUT_SECONDS = 120
+ADMIN_LOGIN = "admin"  # base.user_admin on the template (story 2.1)
+PASSWORD_ENV = "COLUMBA_ADMIN_PASSWORD"
+# Run by `odoo-bin shell` from its stdin: Odoo hashes the password its own way.
+SET_PASSWORD = (
+    "import os\n"
+    f"env.ref('base.user_admin').password = os.environ[{PASSWORD_ENV!r}]\n"
+    "env.cr.commit()\n"
+)
+TOOL_NAMES = ("mcp__columba__start_case", "mcp__columba__record_case")
+OUTCOMES = ("pass", "fail", "blocked")
+
+
+def _issues() -> tuple[str, ...]:
+    schema = json.loads(
+        files("columba.schemas").joinpath("cases.schema.json").read_text()
+    )
+    enum = schema["$defs"]["case"]["properties"]["issue"]["enum"]
+    return tuple(i for i in enum if i is not None)
+
+
+ISSUES = _issues()
+
+
+def _text(text: str, is_error: bool = False) -> dict[str, Any]:
+    result: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+    if is_error:
+        result["is_error"] = True
+    return result
+
+
+class Cases:
+    """The planned browser cases and what the tools recorded. Each recorded
+    case goes to `ctx.record` at once, and ends its `browser_case` event."""
+
+    def __init__(self, ctx: PhaseB, monotonic: Callable[[], float] = time.monotonic):
+        self.ctx = ctx
+        self.monotonic = monotonic
+        self.planned: dict[str, dict[str, Any]] = {
+            case["id"]: case for case in ctx.plan.get("browser") or ()
+        }
+        self.done: dict[str, dict[str, Any]] = {}
+        # The started case: its ID, start time, phase context and step.
+        self.open: tuple[str, float, Any, Any] | None = None
+
+    def unrecorded(self) -> list[str]:
+        return [i for i in self.planned if i not in self.done]
+
+    def _check_id(self, case_id: Any) -> str | None:
+        if not isinstance(case_id, str) or case_id not in self.planned:
+            return "id: not a planned browser case"
+        if case_id in self.done:
+            return "id: this case is already recorded"
+        return None
+
+    def start(self, args: dict[str, Any]) -> dict[str, Any]:
+        case_id = args.get("id")
+        problem = self._check_id(case_id)
+        if problem:
+            return _text(problem, True)
+        if self.open is not None:
+            if self.open[0] == case_id:
+                return _text("id: this case is already started", True)
+            return _text(f"id: record case {self.open[0]} first", True)
+        first = self.unrecorded()[0]
+        if case_id != first:
+            return _text(
+                f"id: the plan's order says {first} next; a case you cannot "
+                "do is recorded blocked",
+                True,
+            )
+        cm = self.ctx.phase("browser_case", case_id)
+        step = cm.__enter__()
+        self.open = (case_id, self.monotonic(), cm, step)
+        return _text(f"Case {case_id} started.")
+
+    def record(self, args: dict[str, Any]) -> dict[str, Any]:
+        case_id = args.get("id")
+        problem = self._check_id(case_id)
+        if problem:
+            return _text(problem, True)
+        if self.open is None or self.open[0] != case_id:
+            return _text("id: call start_case for this case first", True)
+        problems = self._problems(case_id, args)
+        if problems:
+            return _text("; ".join(problems), True)
+        outcome = args["outcome"]
+        failed_step = None if outcome == "pass" else args["failed_step"]
+        self._finish(case_id, outcome, failed_step, args.get("issue"))
+        left = self.unrecorded()
+        return _text(
+            f"Case {case_id} recorded."
+            + (f" Next: {left[0]}." if left else " Every case is recorded.")
+        )
+
+    def _problems(self, case_id: str, args: dict[str, Any]) -> list[str]:
+        """Field names and constraints only, never the value given."""
+        problems = []
+        outcome = args.get("outcome")
+        if outcome not in OUTCOMES:
+            problems.append("outcome: must be one of " + ", ".join(OUTCOMES))
+        steps = len(self.planned[case_id]["steps"])
+        step = args.get("failed_step")
+        if outcome == "pass":
+            if step is not None:
+                problems.append("failed_step: must be null for pass")
+        elif outcome in OUTCOMES and not (
+            isinstance(step, int) and not isinstance(step, bool) and 1 <= step <= steps
+        ):
+            problems.append(f"failed_step: must be a step number from 1 to {steps}")
+        issue = args.get("issue")
+        if issue is not None and (not isinstance(issue, str) or issue not in ISSUES):
+            problems.append("issue: must be one of " + ", ".join(ISSUES))
+        elif outcome == "fail" and issue is None:
+            problems.append("issue: required for fail")
+        elif outcome == "pass" and issue is not None:
+            problems.append("issue: must be null for pass")
+        return problems
+
+    def _finish(
+        self,
+        case_id: str,
+        outcome: str,
+        failed_step: int | None = None,
+        issue: str | None = None,
+    ) -> None:
+        duration = None
+        if self.open is not None and self.open[0] == case_id:
+            _, started, cm, step = self.open
+            self.open = None
+            duration = round(max(0.0, self.monotonic() - started), 3)
+            step.outcome = outcome
+            cm.__exit__(None, None, None)
+        case = {
+            "id": case_id,
+            "plan_id": case_id,
+            "layer": "browser",
+            "outcome": outcome,
+            "failed_step": failed_step,
+            "issue": issue,
+            "duration_s": duration,
+        }
+        self.done[case_id] = case
+        self.ctx.record(case)
+
+    def close(self, outcome: str) -> None:
+        """Every case not recorded gets `outcome` (blocked or missing)."""
+        for case_id in self.unrecorded():
+            self._finish(case_id, outcome)
+
+    def results(self) -> list[dict[str, Any]]:
+        return [self.done[i] for i in self.planned if i in self.done]
+
+
+ID = {"description": "The case ID from the plan, such as B1 (a string)."}
+
+
+def case_tools(cases: Cases) -> list[Any]:
+    """start_case and record_case. Their schemas describe the fields but
+    constrain nothing (not even types): the SDK's own validation errors
+    would quote the value given. `Cases` checks every field."""
+    from claude_agent_sdk import tool
+
+    @tool(
+        "start_case",
+        "Start a planned browser case: its time runs until record_case.",
+        {"type": "object", "properties": {"id": ID}},
+    )
+    async def start_case(args: dict[str, Any]) -> dict[str, Any]:
+        return cases.start(args)
+
+    @tool(
+        "record_case",
+        "Record the outcome of the started browser case.",
+        {
+            "type": "object",
+            "properties": {
+                "id": ID,
+                "outcome": {"description": "pass, fail or blocked (a string)."},
+                "failed_step": {
+                    "description": "The 1-based number of the plan step that "
+                    "failed or where you stopped (an integer); null for pass."
+                },
+                "issue": {
+                    "description": "Required for fail, else null: one of "
+                    + ", ".join(ISSUES)
+                    + "."
+                },
+            },
+        },
+    )
+    async def record_case(args: dict[str, Any]) -> dict[str, Any]:
+        return cases.record(args)
+
+    return [start_case, record_case]
+
+
+def phase_b_options(options: Any, cases: Cases) -> Any:
+    """The runner's options with the case tools as the only tools of its MCP
+    server: no `report_progress`, whose free text could carry what the agent
+    sees on the clone."""
+    from claude_agent_sdk import create_sdk_mcp_server
+
+    from columba.runner import RUNNER_VERSION
+
+    server = create_sdk_mcp_server("columba", RUNNER_VERSION, case_tools(cases))
+    tools = [t for t in options.tools or () if not t.startswith("mcp__columba__")]
+    return dataclasses.replace(
+        options,
+        tools=[*tools, *TOOL_NAMES],
+        mcp_servers={**options.mcp_servers, "columba": server},
+    )
+
+
+# --- the back office's password ---------------------------------------------
+
+
+def time_left(ctx: PhaseB) -> float:
+    """Seconds before the browser session must end (D5)."""
+    stop_at = ctx.deadline - timedelta(seconds=STOP_MARGIN_SECONDS)
+    return (stop_at - ctx.clock()).total_seconds()
+
+
+def set_admin_password(ctx: PhaseB) -> str | None:
+    """D6: a random password for the template's admin, set through Odoo on
+    the clone. It goes to `odoo-bin shell` in its environment, never in its
+    argv or a file. None when it could not be set."""
+    password = secrets.token_urlsafe(18)
+    args = [
+        ctx.python,
+        ctx.odoo_bin,
+        "shell",
+        "-c",
+        str(ctx.odoo_conf),
+        "-d",
+        ctx.db_name,
+        "--no-http",
+    ]
+    env = {**odoo_env(), PASSWORD_ENV: password}
+    timeout = min(PASSWORD_TIMEOUT_SECONDS, time_left(ctx))
+    try:
+        code = ctx.run(
+            args,
+            ctx.evidence / "admin-password.log",
+            timeout,
+            env,
+            SET_PASSWORD.encode(),
+        )
+    except (OSError, RuntimeError):
+        return None
+    return password if code == 0 else None
+
+
+# --- the message ------------------------------------------------------------
+
+DATASETS = {
+    "anonymized": "an anonymized copy of production",
+    "fixture": "a fixture database (test data, not production)",
+}
+CASE_FIELDS = ("id", "title", "website", "start_path", "steps")
+
+
+def message(ctx: PhaseB, password: str | None) -> str:
+    """The template filled with the frozen plan's cases, the port, the
+    dataset and the login; nothing else."""
+    from columba.runner import load_agent
+
+    _, text = load_agent(ctx.paths.agents / TEMPLATE)
+    planned = [
+        {k: case[k] for k in CASE_FIELDS if k in case}
+        for case in ctx.plan.get("browser") or ()
+    ]
+    block = json.dumps(planned, indent=2, ensure_ascii=False).replace("</", "<\\/")
+    if password is None:
+        login = (
+            "no login is available on this copy. A case that needs the back "
+            "office is `blocked` at its first step there."
+        )
+    else:
+        login = (
+            f"log in at `http://localhost:{ctx.http_port}/web/login` with "
+            f"login `{ADMIN_LOGIN}` and password `{password}`."
+        )
+    fields = {
+        "port": str(ctx.http_port),
+        "dataset": DATASETS.get(str(ctx.job.dataset), DATASETS["fixture"]),
+        "login": login,
+        "cases": block,
+    }
+    for name, value in fields.items():
+        text = text.replace("{{" + name + "}}", value)
+    return text
+
+
+def reminder(ids: list[str]) -> str:
+    return (
+        "These planned browser cases are not recorded: "
+        + ", ".join(ids)
+        + ". Record each one now with start_case and record_case: a case you "
+        "cannot finish is blocked at the step where it stopped. Do not run "
+        "anything else."
+    )
+
+
+# --- the session --------------------------------------------------------------
 
 
 def run(ctx: PhaseB) -> list[dict[str, Any]]:
-    cases = [
-        {
-            "id": case["id"],
-            "plan_id": case["id"],
-            "layer": "browser",
-            "outcome": "skipped",
-            "failed_step": None,
-            "issue": None,
-            "duration_s": None,
-        }
-        for case in ctx.plan.get("browser") or ()
-    ]
-    for case in cases:
-        ctx.record(case)  # each case the moment it is finished
-    return cases
+    """The browser checks; returns the cases (each also given to
+    `ctx.record` the moment it is recorded)."""
+    cases = Cases(ctx)
+    if not cases.planned:
+        return []
+    if ctx.agent is None or ctx.agent.session_id is None:
+        cases.close("blocked")
+        return cases.results()
+    with ctx.phase("browser") as step:
+        if time_left(ctx) <= 0:  # past the cutoff: not even the password
+            step.outcome = "timeout"
+            cases.close("blocked")
+            return cases.results()
+        (ctx.evidence / "browser").mkdir(parents=True, exist_ok=True)
+        password = set_admin_password(ctx)
+        try:
+            step.outcome = asyncio.run(session(ctx, cases, message(ctx, password)))
+        except Exception:  # noqa: BLE001 - the cases left are blocked
+            step.outcome = "failed"
+        cases.close("blocked")
+    return cases.results()
+
+
+async def session(ctx: PhaseB, cases: Cases, first: str) -> str:
+    """The phase A session, resumed, with the case tools. Returns the
+    `browser` step's outcome: ok, timeout or failed."""
+    agent = ctx.agent
+    assert agent is not None
+    options = phase_b_options(agent.options(agent.session_id), cases)
+
+    def left() -> float:
+        return time_left(ctx)
+
+    if left() <= 0:
+        return "timeout"
+    async with agent.client_factory(options) as client:
+        outcome = await _turn(client, first, agent.record, left())
+        missing = cases.unrecorded()
+        if outcome != "ok" or not missing:
+            return outcome
+        if left() <= 0:
+            return "timeout"
+        outcome = await _turn(client, reminder(missing), agent.record, left())
+        if outcome == "ok":
+            cases.close("missing")
+    return outcome
+
+
+async def _turn(client: Any, prompt: str, record: Any, timeout: float) -> str:
+    """One message and its response within `timeout` seconds: ok, timeout
+    (the session is then interrupted) or failed (an error result)."""
+    from claude_agent_sdk import ResultMessage, SystemMessage
+
+    failed = False
+
+    async def consume() -> None:
+        nonlocal failed
+        await client.query(prompt)
+        async for message in client.receive_response():
+            if isinstance(message, SystemMessage) and message.subtype == "init":
+                record.on_init(message.data)
+            elif isinstance(message, ResultMessage):
+                record.on_result(message)
+                failed = bool(message.is_error)
+
+    try:
+        await asyncio.wait_for(consume(), timeout=max(0.0, timeout))
+    except TimeoutError:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(client.interrupt(), INTERRUPT_SECONDS)
+        return "timeout"
+    return "failed" if failed else "ok"

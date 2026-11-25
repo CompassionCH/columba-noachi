@@ -525,11 +525,14 @@ class RunRecord:
         self.session_id = _short(data.get("session_id")) or self.session_id
         self.claude_code_version = _short(data.get("claude_code_version"))
         self.model = _short(data.get("model"))
+        # A resumed session reports its servers again: keep the versions
+        # already known, by server name.
+        known = {s["name"]: s["version"] for s in self.mcp_servers}
         self.mcp_servers = [
             {
                 "name": _short(s.get("name")),
                 "status": _short(s.get("status")),
-                "version": None,  # from the MCP status, once connected
+                "version": known.get(_short(s.get("name"))),  # or the MCP status
             }
             for s in data.get("mcp_servers") or ()
             if isinstance(s, dict)

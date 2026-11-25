@@ -340,7 +340,7 @@ def test_phase_b_upgrades_runs_the_stubs_and_starts_the_server(paths, odoo):
     assert outcomes(data) == {
         "T1.test_a": "skipped",
         "T1.test_b": "skipped",
-        "B1": "skipped",
+        "B1": "blocked",  # no agent session to run it
     }
     upgrade, server = odoo.calls()
     conf = str(paths.review / "handover" / "odoo.conf")
@@ -480,7 +480,7 @@ def test_events_never_follow_a_planted_link(paths, odoo, tmp_path):
     assert outside.read_text() == ""
 
 
-def test_the_stubs_report_every_planned_case(paths, odoo):
+def test_the_steps_report_every_planned_case(paths, odoo):
     from columba.runner import browser, tours
 
     ctx = odoo(
@@ -490,7 +490,7 @@ def test_the_stubs_report_every_planned_case(paths, odoo):
         ("T1.test_a", "skipped"),
         ("T2", "missing"),
     ]
-    assert [(c["id"], c["outcome"]) for c in browser.run(ctx)] == [("B1", "skipped")]
+    assert [(c["id"], c["outcome"]) for c in browser.run(ctx)] == [("B1", "blocked")]
 
 
 def test_load_reads_the_hand_over(paths):

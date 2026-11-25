@@ -169,8 +169,15 @@ class PhaseB:
             if _append(self.paths.out / phases.EVENTS_FILE, phases.event_line(event)):
                 self._events += 1
 
-    def spawn(self, args: list[str], log: Path, env: dict[str, str] | None = None):
-        """A child in its own process group, output to a log in evidence/."""
+    def spawn(
+        self,
+        args: list[str],
+        log: Path,
+        env: dict[str, str] | None = None,
+        stdin: bytes | None = None,
+    ):
+        """A child in its own process group, output to a log in evidence/;
+        `stdin`, if given, is written to its input (for `odoo-bin shell`)."""
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
         fd = os.open(log, flags, 0o644)
         try:
@@ -179,7 +186,7 @@ class PhaseB:
                     raise RuntimeError("phase B is over")
                 proc = subprocess.Popen(
                     args,
-                    stdin=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
                     stdout=fd,
                     stderr=subprocess.STDOUT,
                     env=env if env is not None else odoo_env(),
@@ -188,6 +195,11 @@ class PhaseB:
                 self._processes.append(proc)
         finally:
             os.close(fd)
+        if stdin is not None and proc.stdin is not None:
+            with contextlib.suppress(BrokenPipeError):
+                proc.stdin.write(stdin)
+            with contextlib.suppress(BrokenPipeError):
+                proc.stdin.close()
         return proc
 
     def run(
@@ -196,11 +208,12 @@ class PhaseB:
         log: Path,
         timeout: float,
         env: dict[str, str] | None = None,
+        stdin: bytes | None = None,
     ) -> int | None:
         """Run to the end; None when it hit `timeout` (it is then stopped)."""
         if timeout <= 0:
             return None
-        proc = self.spawn(args, log, env)
+        proc = self.spawn(args, log, env, stdin)
         try:
             return proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
