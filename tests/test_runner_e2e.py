@@ -574,3 +574,15 @@ def test_a_server_that_cannot_start_is_failed(paths, odoo):
     data = e2e.run(ctx)
     assert (data["setup"]["upgrade"], data["setup"]["server"]) == ("ok", "failed")
     assert events(paths)[-1] == ("odoo_start", "failed")
+
+
+def test_the_cutoff_is_recorded_in_run_json(paths, monkeypatch):
+    hand_over(paths)
+    (paths.review / "handover" / "go").write_text("")
+
+    def cut(ctx):
+        ctx.cut()  # as the deadline does
+
+    fake = session(paths, [findings()], [plan()])
+    assert run(paths, fake, phase_b=cut) == 0
+    assert record(paths)["e2e"] == "cutoff"
