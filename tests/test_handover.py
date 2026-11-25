@@ -19,6 +19,7 @@ import pytest
 
 from columba import phases
 from columba.controller import handover, launcher
+from columba.controller.pg import clone_name
 from columba.controller.state import State
 from tests.test_launcher import (
     Clock,
@@ -130,6 +131,7 @@ class FakePg:
         self.created: list[str] = []
         self.dropped: list[str] = []
         self.dirs = None
+        self.oids = [4242]  # the template's OID, one answer per question
 
     def create_review_db(self, review_id):
         self.events.append("clone")
@@ -141,7 +143,7 @@ class FakePg:
         if self.fail_create:
             raise RuntimeError("create failed")
         self.created.append(review_id)
-        name = handover.clone_name(review_id)
+        name = clone_name(review_id)
         return ReviewDb(name, name, "role-secret-pw", "columba-pg", 5432)
 
     def drop_review_db(self, review_id):
@@ -150,8 +152,14 @@ class FakePg:
             raise RuntimeError("drop failed")
         self.dropped.append(review_id)
 
+    def database_oid(self, name):
+        return self.oids.pop(0) if len(self.oids) > 1 else self.oids[0]
+
     def orphan_review_dbs(self, running):
         return self.orphans
+
+    def drop_clone(self, name):
+        self.dropped.append(name)
 
 
 def status(usable=True, reason=None, dataset="anonymized", age=3.24):
@@ -165,6 +173,15 @@ def status(usable=True, reason=None, dataset="anonymized", age=3.24):
         )
 
     return template_status
+
+
+def deps(pg, template_status=None, paths=None):
+    return launcher.E2EDeps(
+        pg,
+        template_status or status(),
+        paths or addons_path,
+        lambda state, cfg: 4242,
+    )
 
 
 def addons_path(cfg, pr_repo):
@@ -268,7 +285,7 @@ def default_phase_b(remote, upgrade="ok", server="ok"):
 
 def do_launch(remote, config, app, state, docker, pg, *, tokens=None, **kw):  # noqa: F811
     clock = Clock()
-    kw.setdefault("e2e_deps", launcher.E2EDeps(pg, status(), addons_path))
+    kw.setdefault("e2e_deps", deps(pg))
     return launcher.launch(
         pull_head(remote),
         config,
@@ -386,7 +403,7 @@ def test_odoo_conf_names_only_the_clone_and_its_role(world, remote, config):
     conf = configparser.RawConfigParser()
     conf.read_string(text)
     options = dict(conf["options"])
-    name = handover.clone_name(result.review_id)
+    name = clone_name(result.review_id)
     admin = options.pop("admin_passwd")
     assert len(admin) >= 24 and admin != "role-secret-pw"
     assert options == {
@@ -491,7 +508,7 @@ def test_a_failed_hand_over_step_aborts_and_drops_the_clone(
         def broken(cfg, repo):
             raise RuntimeError("no stack")
 
-        kw["e2e_deps"] = launcher.E2EDeps(world.pg, status(), broken)
+        kw["e2e_deps"] = deps(world.pg, paths=broken)
     elif step == "revoke":
         fake.on("DELETE", "/installation/token", 403)
     elif step == "connect":
@@ -634,6 +651,37 @@ def test_ctrl_c_after_go_still_drops_the_clone(world):
     assert world.docker.live == {}
 
 
+def test_a_template_swapped_before_the_clone_aborts(world):
+    world.pg.oids = [9999]  # not the approved template's OID
+    result = world.launch()
+    assert frozen(result, "e2e.json")["blocked"] == "handover_failed"
+    assert world.events[:2] == ["clone", "drop"] and "connect" not in world.events
+    assert not (result.frozen.dir.parent / "handover" / "go").exists()
+    assert not (result.frozen.dir.parent / "handover" / "db.json").exists()
+
+
+def test_no_approved_oid_blocks_e2e(config):
+    def no_oid(state, cfg):
+        return None
+
+    e2e_deps = launcher.E2EDeps(None, status(), addons_path, no_oid)
+    start = launcher.decide_e2e(config, object(), e2e_deps)
+    assert (start.runs, start.blocked) == (False, "template_missing")
+
+
+def test_timing_failures_never_skip_the_cleanup(world, monkeypatch, caplog):
+    def broken(*args, **kwargs):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(phases, "record", broken)
+    monkeypatch.setattr(phases, "finish", broken)
+    result = world.launch()
+    assert result.outcome == "ok"
+    assert world.events[-1] == "drop"
+    assert world.docker.live == {}
+    assert "not timed" in caplog.text
+
+
 def test_a_clone_not_dropped_is_reported(world):
     world.pg.fail_drop = True
     result = world.launch()
@@ -647,7 +695,7 @@ def test_a_clone_not_dropped_is_reported(world):
 @pytest.mark.parametrize("reason", ["template_missing", "template_too_old"])
 def test_an_unusable_template_runs_the_e1_review(world, remote, config, reason):
     tokens = FakeTokens()
-    deps = launcher.E2EDeps(world.pg, status(False, reason, None, 40.0), addons_path)
+    e2e_deps = deps(world.pg, status(False, reason, None, 40.0))
     docker = FakeDocker()
 
     def start(cid, log=None):
@@ -671,7 +719,7 @@ def test_an_unusable_template_runs_the_e1_review(world, remote, config, reason):
         clock=Clock(),
         sleep=lambda s: None,
         state=SimpleNamespace(db=None),
-        e2e_deps=deps,
+        e2e_deps=e2e_deps,
     )
     assert result.outcome == "ok"
     assert frozen(result, "e2e.json") == {
@@ -733,7 +781,7 @@ def test_e2e_enabled_without_a_state_refuses_before_issuance(remote, config, app
             on_progress=lambda s: None,
             docker=FakeDocker(),
             remote_url=remote.url,
-            e2e_deps=launcher.E2EDeps(None, status(), addons_path),
+            e2e_deps=deps(None),
         )
     assert raised.value.before_issuance
 
@@ -742,8 +790,7 @@ def test_a_template_status_that_fails_blocks_e2e_only(config):
     def broken(state, cfg):
         raise RuntimeError("docker exec failed")
 
-    deps = launcher.E2EDeps(None, broken, addons_path)
-    start = launcher.decide_e2e(config, object(), deps)
+    start = launcher.decide_e2e(config, object(), deps(None, broken))
     assert (start.enabled, start.runs, start.blocked) == (
         True,
         False,
@@ -776,23 +823,33 @@ def test_import_events_counts_refused_lines(state, tmp_path, caplog):
     assert "SECRET" not in caplog.text
 
 
-def test_drop_orphans_drops_known_reviews_not_running(caplog):
-    pg = FakePg(Events())
-    pg.orphans = [handover.clone_name("old"), handover.clone_name("ghost")]
-    dropped = handover.drop_orphans(pg, {"live"}, {"old", "live"})
-    assert dropped == [handover.clone_name("old")]
-    assert pg.dropped == ["old"]
-    assert "no known review" in caplog.text
+def test_drop_orphans_drops_what_postgres_lists(caplog):
+    class Pg(FakePg):
+        def drop_clone(self, name):
+            if name == "cr_bad":
+                raise RuntimeError("busy")
+            super().drop_clone(name)
+
+    pg = Pg(Events())
+    pg.orphans = ["cr_old", "cr_bad"]
+    assert handover.drop_orphans(pg, {"live"}) == ["cr_old"]
+    assert pg.dropped == ["cr_old"]
+    assert "cr_bad not dropped" in caplog.text
 
 
 def test_outcome_reads_only_the_setup_enums(tmp_path):
     cases = tmp_path / "cases.json"
-    cases.write_text(json.dumps({"setup": {"upgrade": "SECRET", "server": "failed"}}))
     h = SimpleNamespace(blocked=None, go=True)
-    assert (
-        handover.outcome_after_run(h, ended="exited", exit_code=0, cases=cases)
-        == "server_failed"
-    )
+
+    def blocked(setup):
+        cases.write_text(json.dumps({"setup": setup}))
+        return handover.outcome_after_run(h, ended="exited", exit_code=0, cases=cases)
+
+    assert blocked({"upgrade": "SECRET", "server": "failed"}) is None
+    assert blocked({"upgrade": "ok", "server": "SECRET"}) == "server_failed"
+    # A step that never got to run (it could not even start) is a failure.
+    assert blocked({"upgrade": "not_run", "server": "not_run"}) == "upgrade_failed"
+    assert blocked({"upgrade": "ok", "server": "not_run"}) == "server_failed"
     cases.write_text("not json")
     assert (
         handover.outcome_after_run(h, ended="exited", exit_code=0, cases=cases) is None

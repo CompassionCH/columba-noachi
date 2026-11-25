@@ -1054,14 +1054,10 @@ class _ReviewPhase:
         self.db, self.review_id, self.row = db, review_id, None
 
     def start(self) -> None:
-        if self.db is not None:
-            self.row = phases.record(
-                self.db, self.review_id, phases.Event("review", phases.now())
-            )
+        self.row = handovers.start(self.db, self.review_id, "review")
 
     def end(self, outcome: str) -> None:
-        if self.db is not None and self.row is not None:
-            phases.finish(self.db, self.row, outcome)
+        handovers.finish(self.db, self.row, outcome)
 
 
 def _review_outcome(ended: _Ended) -> str:
@@ -1080,15 +1076,19 @@ def _cleanup(
 ) -> tuple[str, ...]:
     """The `cleanup` phase: remove the container, then drop the clone, also
     when the run failed. Returns what could not be confirmed ended."""
-    with handovers.timed(db, review_id, "cleanup") as row:
+    row = handovers.start(db, review_id, "cleanup")
+    problem = clone = None
+    ended = False
+    try:
+        problem = _end(docker, review_id, containers, sleep)
+    finally:
         try:
-            problem = _end(docker, review_id, containers, sleep)
-        finally:
             clone = handover.cleanup() if handover is not None else None
-        problems = tuple(p for p in (problem, clone) if p)
-        if problems:
-            handovers.finish(db, row, "failed")
-    return problems
+            ended = True
+        finally:
+            clean = ended and problem is None and clone is None
+            handovers.finish(db, row, "ok" if clean else "failed")
+    return tuple(p for p in (problem, clone) if p)
 
 
 def _blocked_without_freeze(handover: Handover | None, frozen: Frozen) -> str | None:
@@ -1280,12 +1280,24 @@ class E2EDeps:
     pg: Any  # columba.controller.pg.Postgres
     template_status: Callable[..., Any]  # pg.template_status
     addons_path: Callable[[Config, str], str]  # stack.addons_path
+    # The OID the template's approved row holds (what template_status checks).
+    approved_oid: Callable[..., int | None]
 
 
-def default_e2e_deps(cfg: Config) -> E2EDeps:
+def default_e2e_deps(cfg: Config, postgres: Any = None) -> E2EDeps:
     from columba.controller import pg, stack
 
-    return E2EDeps(pg.Postgres(cfg), pg.template_status, stack.addons_path)
+    postgres = postgres or pg.Postgres(cfg)
+
+    def template_status(state: Any, cfg: Config) -> Any:
+        return pg.template_status(state, cfg, pg=postgres)
+
+    def approved_oid(state: Any, cfg: Config) -> int | None:
+        row = pg.current_template(state, cfg.e2e.template)
+        oid = json.loads(row["check_json"]).get("oid") if row is not None else None
+        return oid if isinstance(oid, int) else None
+
+    return E2EDeps(postgres, template_status, stack.addons_path, approved_oid)
 
 
 def decide_e2e(cfg: Config, state: Any, deps: E2EDeps | None) -> E2EStart:
@@ -1296,7 +1308,7 @@ def decide_e2e(cfg: Config, state: Any, deps: E2EDeps | None) -> E2EStart:
     if state is None or deps is None:
         raise LaunchError("E2E is enabled: the launch needs the state")
     try:
-        return handovers.decide(cfg, state, deps.template_status)
+        return handovers.decide(cfg, state, deps.template_status, deps.approved_oid)
     except Exception as error:  # noqa: BLE001 - logged by type only
         log.warning("template status unreadable (%s)", type(error).__name__)
         return E2EStart(enabled=True, blocked="template_missing")
@@ -1374,7 +1386,14 @@ def launch(
 
 
 def _record(db: Any, review_id: str, phase: str, started: str, outcome: str) -> None:
-    phases.record(db, review_id, phases.Event(phase, started, phases.now(), outcome))
+    """A finished phase row, best effort: timing never stops a launch."""
+    event = phases.Event(phase, started, phases.now(), outcome)
+    try:
+        phases.record(db, review_id, event)
+    except Exception as error:  # noqa: BLE001
+        log.warning(
+            "review %s: %s not timed (%s)", review_id, phase, type(error).__name__
+        )
 
 
 def _launch_prepared(

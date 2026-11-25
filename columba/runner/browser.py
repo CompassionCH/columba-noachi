@@ -12,7 +12,7 @@ from columba.runner.e2e import PhaseB
 
 
 def run(ctx: PhaseB) -> list[dict[str, Any]]:
-    return [
+    cases = [
         {
             "id": case["id"],
             "plan_id": case["id"],
@@ -24,3 +24,6 @@ def run(ctx: PhaseB) -> list[dict[str, Any]]:
         }
         for case in ctx.plan.get("browser") or ()
     ]
+    for case in cases:
+        ctx.record(case)  # each case the moment it is finished
+    return cases

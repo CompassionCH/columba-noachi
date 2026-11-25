@@ -101,6 +101,13 @@ class PhaseB:
     )
     _events: int = 0
     _cut: bool = False
+    _results: Results | None = field(repr=False, default=None)
+
+    def record(self, case: dict[str, Any]) -> None:
+        """A layer reports one case the moment it is finished, so a cutoff at
+        the deadline keeps it (README, "2.3 -> 2.4, 2.5")."""
+        if self._results is not None and isinstance(case, dict):
+            self._results.update([case], str(case.get("layer")))
 
     @property
     def evidence(self) -> Path:
@@ -418,6 +425,7 @@ def run(
         tours_run = tours_run or tours.run
         browser_run = browser_run or browser.run
     results = Results(ctx)
+    ctx._results = results
 
     def body() -> None:
         with contextlib.suppress(Exception):  # the cases written say what ran
@@ -426,10 +434,13 @@ def run(
     worker = threading.Thread(target=body, name="phase-b", daemon=True)
     worker.start()
     worker.join(max(0.0, ctx.remaining()))
-    if worker.is_alive():
-        ctx.cut()
-        worker.join(5)
-    return results.write()
+    if not worker.is_alive():
+        return results.write()
+    # The cutoff: the snapshot first, then stop the children and the steps.
+    written = results.write()
+    ctx.cut()
+    worker.join(5)
+    return written
 
 
 def _steps(
@@ -468,7 +479,11 @@ def upgrade(ctx: PhaseB, results: Results) -> None:
         if installed:
             args += ["-i", ",".join(installed)]
         timeout = min(UPGRADE_TIMEOUT_SECONDS, ctx.remaining())
-        code = ctx.run(args, ctx.evidence / "upgrade.log", timeout)
+        try:
+            code = ctx.run(args, ctx.evidence / "upgrade.log", timeout)
+        except Exception:  # noqa: BLE001 - it could not even start
+            results.setup["upgrade"] = step.outcome = "failed"
+            return
         if code is None:
             results.setup["upgrade"] = step.outcome = "timeout"
             return
@@ -512,7 +527,11 @@ def crons_off(ctx: PhaseB) -> bool:
 def start_server(ctx: PhaseB, results: Results) -> subprocess.Popen | None:
     """D6.3: the server in the background, until /web/login answers 200."""
     with ctx.phase("odoo_start") as step:
-        proc = ctx.spawn(ctx.odoo_args(), ctx.evidence / "odoo.log")
+        try:
+            proc = ctx.spawn(ctx.odoo_args(), ctx.evidence / "odoo.log")
+        except Exception:  # noqa: BLE001 - it could not even start
+            results.setup["server"] = step.outcome = "failed"
+            return None
         timeout = min(SERVER_TIMEOUT_SECONDS, ctx.remaining())
         if wait_login(ctx, proc, timeout):
             results.setup["server"] = "ok"

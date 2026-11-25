@@ -13,7 +13,7 @@ from columba.runner.e2e import PhaseB, expected_cases
 
 
 def run(ctx: PhaseB) -> list[dict[str, Any]]:
-    return [
+    cases = [
         {
             "id": case_id,
             "plan_id": plan_id,
@@ -25,3 +25,6 @@ def run(ctx: PhaseB) -> list[dict[str, Any]]:
         }
         for case_id, plan_id, status in expected_cases(ctx.expected)
     ]
+    for case in cases:
+        ctx.record(case)  # each case the moment it is finished
+    return cases
