@@ -72,7 +72,9 @@ The trees are shallow; the submodules are at the SHAs the parents pin.
 CompassionCH repos are read with a short-lived read-only App token, revoked
 at the end. `revisions.json` in the stack records each tree's and submodule's
 SHA. **The stack follows the branch for now**, not production's deployed
-revisions: sync before a test session.
+revisions: sync before a test session. Sync only when no review runs: a
+sync changes the trees under a running review, and a failed one leaves no
+`revisions.json`.
 
 `columba odoo-run` runs Odoo in the review image, hardened as a review
 container, on a database of Columba's PostgreSQL without real data (a dev or
@@ -82,11 +84,14 @@ directory:
 
 ```sh
 uv run columba odoo-run --db dev_web --create --init website_crm_request
-uv run columba odoo-run --db dev_web --test-tags /web:WebSuite.test_js
+uv run columba odoo-run --db dev_web --test-tags /website:TestUi.test_04_website_navbar_menu
 uv run columba odoo-run --db dev_web --serve --screenshot login.png
 uv run columba odoo-run --db dev_web --update my_module --pr-head ../my-checkout
 ```
 
+The tour run ends with `0 failed, 0 error(s) of 1 tests` in Odoo's log.
+On a Linux host the container's uid 1000 must be able to read the 0600
+password file; setting that up is part of the dedicated machine's setup.
 `--pr-head DIR` replaces the first watched repo's submodule with `DIR`.
 Each step prints how long it took. Drop a database you no longer need with
 `docker exec columba-pg dropdb -U columba NAME`.

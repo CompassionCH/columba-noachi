@@ -186,3 +186,46 @@ def test_run_refuses_before_anything_runs(run_cfg):
 
     with pytest.raises(OdooRunError):
         odoo_run.run(run_cfg, Request(db="cr_abc", create=True), run_cmd=fake)
+
+
+def test_create_sql_opens_connections_only_after_the_revoke():
+    sql = odoo_run.create_sql("t22_dev", "columba_build").splitlines()
+    assert sql == [
+        'CREATE DATABASE "t22_dev" OWNER "columba_build" ALLOW_CONNECTIONS false;',
+        'REVOKE CONNECT ON DATABASE "t22_dev" FROM PUBLIC;',
+        'ALTER DATABASE "t22_dev" ALLOW_CONNECTIONS true;',
+    ]
+
+
+def test_serve_script_has_a_readiness_deadline_and_checks_the_password(run_cfg):
+    req = Request(db="t22_dev", serve=True, screenshot=Path("x.png"))
+    script = odoo_run.script(run_cfg, req)
+    assert "--max-time 10" in script
+    assert f"+ {odoo_run.READY_SECONDS} ))" in script
+    assert "exit 5" in script
+    assert "cannot read the database password file" in script
+
+
+def test_password_check_stops_on_an_unreadable_file(tmp_path):
+    preamble = odoo_run._PREAMBLE.replace(odoo_run.PASSWORD_IN, str(tmp_path / "no"))
+    preamble = preamble.replace(odoo_run.CONF_IN, "/dev/null").replace(
+        "/tmp/odoo.conf", str(tmp_path / "odoo.conf")
+    )
+    done = subprocess.run(["sh", "-c", preamble], capture_output=True, text=True)
+    assert done.returncode == 4
+    assert not (tmp_path / "odoo.conf").read_text()
+
+
+def test_copy_confined_refuses_a_planted_symlink(tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_text("host file")
+    shots = tmp_path / "shot"
+    shots.mkdir()
+    (shots / "login.png").symlink_to(secret)
+    dest = tmp_path / "out.png"
+    assert odoo_run.copy_confined(shots, "login.png", dest) == "a symlink"
+    assert not dest.exists()
+    (shots / "login.png").unlink()
+    (shots / "login.png").write_bytes(b"\x89PNG")
+    assert odoo_run.copy_confined(shots, "login.png", dest) is None
+    assert dest.read_bytes() == b"\x89PNG"

@@ -12,6 +12,7 @@ The controller never reads it, and it is never in argv or the environment.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import secrets
 import shutil
@@ -24,7 +25,7 @@ from pathlib import Path
 
 from columba.config import Config
 from columba.controller import stack
-from columba.controller.launcher import CONTAINER_UID
+from columba.controller.launcher import CONTAINER_UID, _open_confined
 
 BUILD_ROLE = "columba_build"  # LOGIN CREATEDB, nothing else (story 2.1)
 BUILD_PASSWORD_FILE = "columba-build.password"
@@ -41,12 +42,18 @@ SHOT_NAME = "login.png"
 # Odoo's data_dir (the filestore and sessions), kept per database on the
 # host: a database without its filestore lacks its attachments and assets.
 DATA_DIR = "/review/odoo-data"
+READY_SECONDS = 300  # how long --serve waits for /web/login
 
 # Run by `sh -c` in the container; Odoo's arguments follow as "$@".
 _PREAMBLE = f"""set -eu
 umask 077
 cp {CONF_IN} /tmp/odoo.conf
-printf 'db_password = %s\\n' "$(cat {PASSWORD_IN})" >> /tmp/odoo.conf
+if ! pw=$(cat {PASSWORD_IN} 2>/dev/null) || [ -z "$pw" ]; then
+  echo "columba: cannot read the database password file" >&2
+  exit 4
+fi
+printf 'db_password = %s\\n' "$pw" >> /tmp/odoo.conf
+unset pw
 umask 022
 now() {{ date +%s%N; }}
 took() {{
@@ -65,8 +72,14 @@ exit $rc
 _SERVE = """t=$(now)
 odoo "$@" &
 pid=$!
-until curl -fsS -o /dev/null "http://127.0.0.1:{port}/web/login"; do
+deadline=$(( $(date +%s) + {ready_seconds} ))
+until curl -fsS --max-time 10 -o /dev/null "http://127.0.0.1:{port}/web/login"; do
   if ! kill -0 $pid 2>/dev/null; then echo "columba: Odoo stopped"; exit 3; fi
+  if [ "$(date +%s)" -ge "$deadline" ]; then
+    echo "columba: /web/login not ready after {ready_seconds}s"
+    kill $pid
+    exit 5
+  fi
   sleep 1
 done
 took server_start $t
@@ -180,7 +193,11 @@ def odoo_args(req: Request) -> list[str]:
 
 def script(cfg: Config, req: Request) -> str:
     if req.serve:
-        body = _SERVE.format(port=cfg.e2e.http_port, shot=f"{SHOT_DIR}/{SHOT_NAME}")
+        body = _SERVE.format(
+            port=cfg.e2e.http_port,
+            shot=f"{SHOT_DIR}/{SHOT_NAME}",
+            ready_seconds=READY_SECONDS,
+        )
     else:
         body = _ONCE
     return _PREAMBLE + body
@@ -240,14 +257,30 @@ def docker_args(
     return args
 
 
+def copy_confined(directory: Path, name: str, dest: Path) -> str | None:
+    """Copy directory/name to dest only when it is a regular file, never
+    following a link the container may have planted. None, or the problem."""
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd, problem = _open_confined(dir_fd, name)
+    finally:
+        os.close(dir_fd)
+    if fd is None:
+        return problem
+    with os.fdopen(fd, "rb") as src, open(dest, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    return None
+
+
 def data_dir(cfg: Config, db: str) -> Path:
     return cfg.state_dir.resolve() / "odoo-run" / db
 
 
 def create_sql(db: str, role: str) -> str:
     return (
-        f'CREATE DATABASE "{db}" OWNER "{role}";\n'
+        f'CREATE DATABASE "{db}" OWNER "{role}" ALLOW_CONNECTIONS false;\n'
         f'REVOKE CONNECT ON DATABASE "{db}" FROM PUBLIC;\n'
+        f'ALTER DATABASE "{db}" ALLOW_CONNECTIONS true;\n'
     )
 
 
@@ -322,12 +355,12 @@ def run(
         code = run_cmd(["docker", *args]).returncode
         out(f"columba: container took {time.monotonic() - t:.1f}s")
         if req.serve and req.screenshot is not None and code == 0:
-            shot = shot_dir / SHOT_NAME if shot_dir else None
-            if shot is None or not shot.is_file():
-                out("columba: no screenshot was taken")
+            assert shot_dir is not None
+            problem = copy_confined(shot_dir, SHOT_NAME, req.screenshot)
+            if problem:
+                out(f"columba: no screenshot: {problem}")
                 code = 1
             else:
-                shutil.copyfile(shot, req.screenshot)
                 out(f"columba: screenshot in {req.screenshot}")
     finally:
         shutil.rmtree(work, ignore_errors=True)
