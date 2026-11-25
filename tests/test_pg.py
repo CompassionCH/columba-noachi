@@ -437,3 +437,50 @@ def test_cli_status_shows_name_dataset_age_and_counts(cfg, state, monkeypatch, c
     assert "anonymized" in out
     assert "2.0 days" in out
     assert '"mycompassion_device_token": 0' in out
+
+
+@pytest.mark.parametrize(
+    ("argv", "approved", "expected"),
+    [
+        (["import", "var/pg-import/a.dump"], True, "promoted as columba_template"),
+        (["import", "a.dump", "--name", "other"], False, "Refused"),
+        (["promote", "fix", "--as", "tpl", "--dataset", "fixture"], True, "as tpl"),
+    ],
+)
+def test_cli_import_and_promote_report_counts_and_exit_code(
+    cfg, monkeypatch, capsys, argv, approved, expected
+):
+    outcome = template.Outcome(approved, {"check": {"x": 0}}, {})
+    seen = {}
+
+    def fake(cfg, state, source, *, name):
+        seen["name"] = name
+        return outcome
+
+    monkeypatch.setattr(config, "load", lambda path: cfg)
+    monkeypatch.setattr(template, "import_dump", fake)
+    monkeypatch.setattr(template, "promote_fixture", fake)
+
+    assert cli.main(["template", *argv]) == (0 if approved else 1)
+
+    out = capsys.readouterr().out
+    assert expected in out and '"x": 0' in out
+
+
+def test_check_setup_reports_the_server_and_the_template(cfg, state, monkeypatch):
+    cfg.secrets_dir.mkdir()
+    cfg.postgres_password_path.write_text("x")
+    cfg.postgres_password_path.chmod(0o600)
+    _approved(state, created_at=(datetime.now(UTC) - timedelta(days=1)).isoformat())
+    monkeypatch.setattr(Postgres, "reachable", lambda self: True)
+    monkeypatch.setattr(Postgres, "database_exists", lambda self, name: True)
+
+    lines = cli._check_postgres(cfg)
+
+    assert lines == [
+        (True, "columba-pg.password present"),
+        (True, "columba-pg reachable"),
+        (True, "template columba_template: anonymized, 1.0 days old"),
+    ]
+    monkeypatch.setattr(Postgres, "reachable", lambda self: False)
+    assert cli._check_postgres(cfg)[-1] == (False, "columba-pg not reachable")

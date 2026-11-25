@@ -56,3 +56,40 @@ uv run columba spend    # model spend per review this month
 A review held by the large-review gate waits for a comment
 `/columba go <full head sha>` on the PR from an account in
 `github.gate_approvers`.
+
+## The end-to-end test database
+
+Reviews with E2E clone a template on Columba's own PostgreSQL, the
+`columba-pg` container of [`deploy/compose.yaml`](../deploy/compose.yaml). It
+holds only checked templates and review clones, publishes no host port, and
+the controller reaches it through `docker exec`. Start it once:
+
+```sh
+umask 077; openssl rand -hex 24 > ~/.config/columba/columba-pg.password
+docker compose -f deploy/compose.yaml up -d
+uv run columba check-setup   # server reachable, template, dataset, age
+```
+
+Columba creates the roles it needs on first use: `columba_import` (owns
+candidates only) and `columba_build` (builds fixtures; its password is
+`columba-build.password`, next to the superuser's).
+
+A template comes from a `pg_dump -Fc` of the anonymized copy, put in
+`var/pg-import/` with its provenance file `<dump>.json`, written on the
+trusted side: `{"created_at": ..., "anonymizer": ..., "audit": "passed"}`.
+
+```sh
+uv run columba template import var/pg-import/<dump>   # check, wire, promote
+uv run columba template status                        # dataset, age, counts
+uv run columba template promote <db> --as <name> --dataset fixture
+```
+
+The import restores the dump into a candidate database and counts what the
+anonymizer must have cleared (`CHECKS` in `columba/controller/template.py`);
+it never cleans anything itself. Any count above 0, a checked column gone
+from the schema, a missing or failed audit: the candidate is dropped, the
+refusal is recorded, and the current template stays in use. A passing
+candidate gets its test wiring (local URLs, crons, mail servers and queue
+jobs off, `admin` login) and becomes the template; the one it replaces is
+kept as `<name>_prev`. Reviews refuse a template older than
+`e2e.template_max_age_days`, counted from the dump's `created_at`.

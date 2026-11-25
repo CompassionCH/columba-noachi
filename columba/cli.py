@@ -677,15 +677,17 @@ def cmd_template(cfg: Config, args: argparse.Namespace) -> int:
         return 0 if status.usable else 1
     try:
         if args.action == "import":
-            outcome = import_dump(cfg, state, Path(args.dump), name=args.name)
+            name = args.name or cfg.e2e.template
+            outcome = import_dump(cfg, state, Path(args.dump), name=name)
         else:
-            outcome = promote_fixture(cfg, state, args.db, name=args.as_name)
+            name = args.as_name
+            outcome = promote_fixture(cfg, state, args.db, name=name)
     except (TemplateError, PgError) as e:
         log.error("%s", e)
         return 1
     print(json.dumps(outcome.report, indent=2, sort_keys=True))
     if outcome.approved:
-        print(f"Approved and promoted: {args.name or args.as_name or cfg.e2e.template}")
+        print(f"Approved and promoted as {name}.")
         return 0
     print("Refused; the current template stays in use.")
     return 1
