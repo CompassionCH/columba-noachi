@@ -341,7 +341,7 @@ def test_one_review_through_phase_a_the_hand_over_and_phase_b(
     }, (root / "evidence" / "upgrade.log").read_text()[-3000:]
     assert {c["id"]: c["outcome"] for c in cases["cases"]} == {
         "T1": "missing",
-        "B1": "skipped",
+        "B1": "missing",  # the fake agent records nothing, even when reminded
     }
 
     # The upgrade ran on the clone, and the clone and its role are gone.
@@ -369,6 +369,7 @@ def test_one_review_through_phase_a_the_hand_over_and_phase_b(
         "clone",
         "upgrade",
         "odoo_start",
+        "browser",
     ]
     assert rows[-1][0] == "cleanup"
     assert all(r[1] in ("ok", "skipped") for r in rows), rows
