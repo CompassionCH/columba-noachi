@@ -38,7 +38,7 @@ _PAYMENT = "The PR changes payment provider code."
 _DONATION = "The PR changes donation or crowdfunding code."
 _SPONSORSHIP = "The PR changes sponsorship code."
 DEFAULT_HUMAN_NEEDED = (
-    HumanNeededRule("**/payment*/**", _PAYMENT),
+    HumanNeededRule("**/*payment*/**", _PAYMENT),
     HumanNeededRule("**/*payment*.py", _PAYMENT),
     HumanNeededRule("**/*donation*/**", _DONATION),
     HumanNeededRule("crowdfunding_compassion/**", _DONATION),

@@ -2,6 +2,7 @@ import json
 from importlib.resources import files
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from columba.schemas import SchemaError, validate_findings
 
@@ -58,6 +59,16 @@ def test_questions_of_version_3_need_a_path_and_a_line():
         partial = {k: v for k, v in question.items() if k != key}
         with pytest.raises(SchemaError, match="questions/0"):
             validate_findings({**data, "questions": [partial]})
+    # 3.3's version 4 keeps the rule
+    schema = json.loads(
+        files("columba.schemas").joinpath("findings.schema.json").read_text()
+    )
+    schema["properties"]["schema_version"]["enum"].append(4)
+    later = Draft202012Validator(schema)
+    assert later.is_valid({**data, "schema_version": 4})
+    assert not later.is_valid(
+        {**data, "schema_version": 4, "questions": [{"question": "Why?"}]}
+    )
     for version in (1, 2):
         old = {**data, "schema_version": version}
         validate_findings({**old, "questions": [{"question": "Why?"}]})

@@ -2107,14 +2107,17 @@ def test_critical_paths_and_changed_agent_docs_ask_for_a_human(h):
     )
 
 
-def test_a_question_that_points_nowhere_is_dropped_with_a_note(h):
+def test_a_question_that_points_nowhere_is_dropped_and_logged(h, caplog):
     h.world.add(1)  # a.py
     h.launches.findings = result(
         coverage=[{"area": "(root)", "status": "reviewed"}],
         questions=[{"path": "a.py", "line": 999, "question": "Who owns it?"}],
     )
-    assert h.controller().run(once=True) == 0
+    with caplog.at_level(logging.WARNING, logger="columba.controller.loop"):
+        assert h.controller().run(once=True) == 0
     (review,) = h.world.reviews[1]
     body = review["body"]
     assert "Who owns it?" not in body
-    assert "| questions | partial | Columba dropped 1 of the review's questions" in body
+    assert "Human review needed" not in body and "### Coverage" not in body
+    assert body.startswith("**Columba review of `aaaaaaa`: No blocking issues**")
+    assert "dropped 1 question(s) that name no line" in caplog.text

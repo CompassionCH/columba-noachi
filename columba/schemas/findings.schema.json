@@ -39,7 +39,7 @@
     },
     "questions": {
       "type": "array",
-      "description": "Questions only a human can answer, each tied to the code it asks about: from version 3, `path` (a file of the PR's diff or of the base tree) and `line` (a line of that file) are required. The controller drops a question that points to no such line, with a note in `coverage`.",
+      "description": "Questions only a human can answer, each tied to the code it asks about: from version 3 on, `path` (a file of the PR's diff or of the base tree) and `line` (a line of that file) are required. The controller drops a question that points to no such line.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -54,7 +54,7 @@
   },
   "allOf": [
     {
-      "if": {"properties": {"schema_version": {"const": 3}}},
+      "if": {"properties": {"schema_version": {"type": "integer", "minimum": 3}}},
       "then": {
         "properties": {
           "questions": {
