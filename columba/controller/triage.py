@@ -1,5 +1,6 @@
-"""Size a PR from its changed files before dispatch can spend anything, and
-plan its fan-out into area reviews (story 3.1)."""
+"""Size a PR from its changed files before dispatch can spend anything, plan
+its fan-out into area reviews (story 3.1), and decide whether a new head is
+reviewed from the delta since the last review (story 3.3)."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from typing import Any
 import httpx
 
 from columba.config import Config
+from columba.controller import delta as deltas
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHub, GitHubError
 from columba.controller.rules import agent_docs_changed
@@ -66,16 +68,18 @@ class Triage:
     children: list[Child] = field(default_factory=list)
     # Changed files that are the repo's agent instructions (story 3.4 D1).
     agent_docs_changed: list[str] = field(default_factory=list)
+    # Story 3.3: the previous published review's head; with `delta_files`
+    # a delta review, with `full_reason` a full one that says why.
+    previous_head: str | None = None
+    full_reason: str | None = None
+    delta_files: list[ChangedFile] | None = None
+    delta_areas: list[str] = field(default_factory=list)
+    # Areas the previous review left incomplete: reviewed afresh (D4).
+    previously_incomplete: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
-        files = []
-        for file in self.files:
-            entry = asdict(file)
-            if file.previous_path is None:
-                del entry["previous_path"]
-            files.append(entry)
-        return {
-            "files": files,
+        data = {
+            "files": _files_json(self.files),
             "changed_lines": self.changed_lines,
             "areas": [asdict(area) for area in self.areas],
             "estimate_usd": float(self.estimate_usd),
@@ -84,6 +88,38 @@ class Triage:
             "children": [asdict(child) for child in self.children],
             "agent_docs_changed": self.agent_docs_changed,
         }
+        if self.delta_files is not None and self.previous_head is not None:
+            data["previous"] = {
+                "head_sha": self.previous_head,
+                "findings_path": deltas.PREVIOUS_FINDINGS,
+            }
+            data["delta"] = {
+                "files": _files_json(self.delta_files),
+                "changed_lines": sum(f.changed_lines for f in self.delta_files),
+                "areas": self.delta_areas,
+                "previously_incomplete": self.previously_incomplete,
+            }
+        elif self.previous_head is not None:
+            data["full_review"] = {
+                "since": self.previous_head,
+                "reason": self.full_reason,
+            }
+        return data
+
+
+def _files_json(files: list[ChangedFile]) -> list[dict[str, Any]]:
+    listed = []
+    for file in files:
+        entry = asdict(file)
+        if file.previous_path is None:
+            del entry["previous_path"]
+        listed.append(entry)
+    return listed
+
+
+def _area_of(path: str) -> str:
+    name, slash, _ = path.partition("/")
+    return name if slash else ROOT_AREA
 
 
 def _similarity(left: str, right: str) -> int:
@@ -119,37 +155,72 @@ def plan_children(areas: list[Area], min_lines: int) -> list[Child]:
     return [Child([area.name for area in group], lines(group)) for group in groups]
 
 
-def triage(files: Iterable[dict[str, Any]], cfg: Config) -> Triage:
-    changes = sorted(
-        (
-            ChangedFile(
-                file["filename"],
-                file["status"],
-                file["additions"],
-                file["deletions"],
-                file["previous_filename"] if file["status"] == "renamed" else None,
-            )
-            for file in files
-        ),
-        key=lambda file: file.path,
+def _changed(file: dict[str, Any]) -> ChangedFile:
+    return ChangedFile(
+        file["filename"],
+        file["status"],
+        file["additions"],
+        file["deletions"],
+        file["previous_filename"] if file["status"] == "renamed" else None,
     )
+
+
+def triage(
+    files: Iterable[dict[str, Any]],
+    cfg: Config,
+    previous: deltas.Previous | None = None,
+    compared: dict[str, dict[str, Any]] | str | None = None,
+) -> Triage:
+    """`previous` and `compared` (story 3.3): the previous published review
+    and what `delta.compare` found since its head. The delta's files are the
+    PR's files that the comparison also lists (D2)."""
+    changes = sorted((_changed(file) for file in files), key=lambda f: f.path)
     groups: dict[str, list[ChangedFile]] = defaultdict(list)
     for file in changes:
-        name, slash, _ = file.path.partition("/")
-        groups[name if slash else ROOT_AREA].append(file)
+        groups[_area_of(file.path)].append(file)
     areas = [
         Area(name, [file.path for file in group], sum(f.changed_lines for f in group))
         for name, group in sorted(groups.items())
     ]
     lines = sum(area.changed_lines for area in areas)
-    large = lines > cfg.review.large_change_lines
-    fan_out = large or len(areas) >= cfg.review.fan_out_min_areas
-    children = plan_children(areas, cfg.review.fan_out_min_lines) if fan_out else []
+    delta: list[ChangedFile] | None = None
+    delta_areas: list[str] = []
+    incomplete: list[str] = []
+    reviewed = areas  # the areas the review looks at, for fan-out (3.3 D4)
+    review_lines = lines
+    if previous is not None and isinstance(compared, dict):
+        delta = [
+            _changed(compared[file.path]) for file in changes if file.path in compared
+        ]
+        by_area: dict[str, int] = defaultdict(int)
+        for file in delta:
+            by_area[_area_of(file.path)] += file.changed_lines
+        delta_areas = sorted(by_area)
+        incomplete = [
+            area.name
+            for area in areas
+            if area.name not in by_area
+            and deltas.previous_status(previous.findings, area.name, area.files)
+            != "reviewed"
+        ]
+        reviewed = [
+            Area(area.name, area.files, by_area[area.name])
+            if area.name in by_area
+            else area
+            for area in areas
+            if area.name in by_area or area.name in incomplete
+        ]
+        review_lines = sum(file.changed_lines for file in delta)
+    large = review_lines > cfg.review.large_change_lines
+    fan_out = large or len(reviewed) >= cfg.review.fan_out_min_areas
+    children = plan_children(reviewed, cfg.review.fan_out_min_lines) if fan_out else []
     estimate = (
         Decimal(str(cfg.spend.estimate_base_usd))
-        + Decimal(str(cfg.spend.estimate_per_line_usd)) * lines
+        + Decimal(str(cfg.spend.estimate_per_line_usd)) * review_lines
         + Decimal(str(cfg.review.estimate_per_child_usd)) * len(children)
     )
+    if delta is not None:  # D7: re-reading the previous findings
+        estimate += Decimal(str(cfg.review.delta_base_usd))
     return Triage(
         changes,
         lines,
@@ -164,11 +235,23 @@ def triage(files: Iterable[dict[str, Any]], cfg: Config) -> Triage:
             for path in (file.path, file.previous_path)
             if path is not None
         ),
+        previous_head=previous.head_sha if previous is not None else None,
+        full_reason=compared if isinstance(compared, str) else None,
+        delta_files=delta,
+        delta_areas=delta_areas,
+        previously_incomplete=incomplete,
     )
 
 
-def fetch_triage(reader: GitHub, cfg: Config, head: PullHead) -> Triage:
-    """Read every page between two reads of the exact requested revision."""
+def fetch_triage(
+    reader: GitHub,
+    cfg: Config,
+    head: PullHead,
+    previous: deltas.Previous | None = None,
+) -> Triage:
+    """Read every page between two reads of the exact requested revision.
+    With the PR's `previous` published review, compare its head with this
+    one: delta or full (story 3.3 D2)."""
     path = f"/repos/{cfg.github.org}/{head.repo}/pulls/{head.number}"
 
     def exact_count() -> int:
@@ -192,7 +275,12 @@ def fetch_triage(reader: GitHub, cfg: Config, head: PullHead) -> Triage:
             if len({file["filename"] for file in files}) != expected:
                 reason = "changed file pages contained overlapping paths"
                 continue
-            return triage(files, cfg)
+            compared = (
+                deltas.compare(reader, cfg, head, previous.head_sha)
+                if previous is not None
+                else None
+            )
+            return triage(files, cfg, previous, compared)
         except (GitHubError, httpx.HTTPError):
             reason = "could not read the PR or its changed files"
         except (KeyError, TypeError, ValueError):

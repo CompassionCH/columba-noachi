@@ -2,6 +2,7 @@ import json
 from importlib.resources import files
 
 import pytest
+
 from columba.schemas import SchemaError, validate_findings
 
 SAMPLE = files("columba.schemas").joinpath("findings-sample.json")
