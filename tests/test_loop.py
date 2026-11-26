@@ -1945,7 +1945,9 @@ def test_an_e2e_review_publishes_its_section_and_stores_its_verdict(h):
 
 def test_an_e2e_review_that_did_not_run_says_why_everywhere(h):
     h.world.add(1)
-    h.launches.findings = result()
+    # the PR's only triage area is the root (a.py): covered, so E2E alone
+    # keeps the verdict
+    h.launches.findings = result(coverage=[{"area": "(root)", "status": "reviewed"}])
     h.launches.extra = {**e2e_files(blocked="upgrade_failed")}
     del h.launches.extra["cases.json"]
     assert h.controller().run(once=True) == 0
@@ -2031,3 +2033,45 @@ def test_a_failed_publication_closes_the_publish_phase_failed(h, monkeypatch):
             ).fetchall()
         )
     assert found["publish"] == "failed" and found["check"] == "ok"
+
+
+# --- story 3.1: coverage completed from the triage, fan-out rendering -------------
+
+
+def test_a_triage_area_the_review_left_out_is_published_as_not_reviewed(h):
+    h.world.add(1)  # one changed file, a.py: the area (root)
+    h.launches.findings = result()  # no finding; its coverage names "checkout"
+    assert h.controller().run(once=True) == 0
+    (review,) = h.world.reviews[1]
+    body = review["body"]
+    assert body.startswith(
+        "**Columba review of `aaaaaaa`: No verdict: coverage incomplete**"
+    )
+    assert "| (root) | not_reviewed | not reported by the review |" in body
+    assert "| checkout |" not in body  # no fan-out: incomplete areas only
+    archived = h.cfg.state_dir / "findings" / "site" / "1" / SHA / "findings.json"
+    assert json.loads(archived.read_text())["coverage"][-1]["area"] == "(root)"
+
+
+def test_a_fanned_out_review_publishes_coverage_for_every_area(h):
+    h.world.add(1, changed_files=3)
+    files = [
+        {"filename": f"{name}/x.py", "status": "added", "additions": 40, "deletions": 0}
+        for name in ("crm", "sale", "stock")
+    ]
+    h.world.fake.on("GET", f"{REPO}/pulls/1/files", files)
+    h.launches.findings = result(
+        coverage=[
+            {"area": "crm", "status": "reviewed"},
+            {"area": "sale", "status": "reviewed"},
+            {"area": "stock", "status": "reviewed"},
+        ]
+    )
+    assert h.controller().run(once=True) == 0
+    assert h.job(1).triage["fan_out"] is True
+    assert len(h.launches.calls[0]["triage"]["children"]) == 3
+    (review,) = h.world.reviews[1]
+    body = review["body"]
+    assert body.startswith("**Columba review of `aaaaaaa`: No blocking issues**")
+    for name in ("crm", "sale", "stock"):
+        assert f"| {name} | reviewed |" in body
