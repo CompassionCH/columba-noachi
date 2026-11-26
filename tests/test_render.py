@@ -590,3 +590,30 @@ def test_a_full_review_after_a_previous_one_says_why(reason, text):
     body = render_review(result(), Diff({}, ""), since=Since("e" * 40, reason))["body"]
     assert body.splitlines()[2] == f"Full review: {text}."
     assert "Since the last review" not in render_review(result(), Diff({}, ""))["body"]
+
+
+def test_expected_impact_follows_findings_and_escapes_table_prose():
+    findings = result(
+        finding(),
+        schema_version=5,
+        impact=[
+            {
+                "instance": "ch_pl",
+                "expected": "unknown",
+                "why": "Inventory unavailable.",
+            },
+            {
+                "instance": "nordic",
+                "expected": "affected",
+                "why": "Manifests include `a|b`.\n@reviewer sees the change.",
+            },
+        ],
+    )
+    body = render_review(findings, Diff({}, ""))["body"]
+    assert body.index("Unvalidated amount") < body.index("Expected impact")
+    assert "Expected impact (untested)" in body
+    assert "| Switzerland–Poland | Unknown | Inventory unavailable. |" in body
+    assert "| Nordic | Affected | Manifests include `a\\|b`." in body
+    assert "@reviewer" not in body
+    for empty in (result(), {**findings, "impact": []}):
+        assert "Expected impact" not in render_review(empty, Diff({}, ""))["body"]

@@ -591,6 +591,33 @@ PREVIOUS_STATUSES = (
     ("still_present", "still present", "Still present"),
     ("not_applicable", "no longer applicable", "No longer applicable"),
 )
+
+
+def _impact(findings: dict[str, Any]) -> list[str]:
+    entries = findings.get("impact")
+    if not entries:
+        return []
+    instances = {"ch_pl": "Switzerland–Poland", "nordic": "Nordic"}
+    expected = {
+        "affected": "Affected",
+        "not_affected": "Not affected",
+        "unknown": "Unknown",
+    }
+    lines = [
+        "",
+        "### Expected impact (untested)",
+        "",
+        "| Instance | Expected | Why |",
+        "|---|---|---|",
+    ]
+    for item in entries:
+        why = _fit(item["why"], 500, partial(sanitize, table=True))
+        lines.append(
+            f"| {instances[item['instance']]} | {expected[item['expected']]} | {why} |"
+        )
+    return lines
+
+
 PREVIOUS_INLINE = 5  # more previous findings than this are collapsed (3.3 D6)
 PREVIOUS_ALLOWANCE = 2400
 FULL_REVIEW_TEXT = {  # controller text (story 3.3 D6)
@@ -980,6 +1007,7 @@ def render_review(
     ]
     common = [*headline, *_human_review(findings, reason), summary]
     optional = [
+        *_impact(findings),
         *_coverage(findings, fan_out),
         *e2e_section(e2e),
         "",

@@ -61,6 +61,7 @@ from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubError
 from columba.controller.handover import DISABLED, E2EStart, Handover, PhaseAFrozen
 from columba.controller.jobs import Job
+from columba.controller.state import State
 from columba.schemas import (
     SchemaError,
     previous_findings_problems,
@@ -296,6 +297,7 @@ def prepare(
     triage: dict[str, Any] | None = None,
     e2e: E2EStart = DISABLED,
     previous_findings: dict[str, Any] | None = None,
+    state: State | None = None,
 ) -> ReviewDirs:
     """Lay out a private directory for one launch attempt. With E2E, also
     the read-only tree for phase B, the PR merged into `base_sha` (story
@@ -304,8 +306,8 @@ def prepare(
     `previous_findings`: a delta review's previous findings (story 3.3),
     written to `previous/findings.json`."""
     _check_launchable(head, cfg, e2e)
-    state = cfg.state_dir.resolve()
-    reviews = state / "reviews"
+    state_dir = cfg.state_dir.resolve()
+    reviews = state_dir / "reviews"
     reviews.mkdir(parents=True, exist_ok=True)
     generated = review_id is None
     if review_id is None:
@@ -323,8 +325,8 @@ def prepare(
     dirs = ReviewDirs(review_id, root, head, cfg, e2e, previous_review_head(triage))
 
     url = remote_url or f"https://github.com/{cfg.github.org}/{head.repo}.git"
-    mirror = state / "mirrors" / f"{head.repo}.git"
-    env = _git_env(state)
+    mirror = state_dir / "mirrors" / f"{head.repo}.git"
+    env = _git_env(state_dir)
     with _mirror_lock(mirror):
         _fetch(mirror, url, head, env, reader_token)
         _verify(mirror, head, env)
@@ -350,7 +352,7 @@ def prepare(
         dirs.previous.mkdir(mode=0o700)
         text = json.dumps(previous_findings, indent=2) + "\n"
         (dirs.previous / "findings.json").write_text(text, encoding="utf-8")
-    _write_job(dirs, model=model, triage=triage)
+    _write_job(dirs, model=model, triage=triage, state=state)
     _grant_reviewer(dirs)
     return dirs
 
@@ -378,6 +380,7 @@ def _write_job(
     *,
     model: str | None,
     triage: dict[str, Any] | None,
+    state: State | None,
     phase: str = "A",
     resume_session: str | None = None,
 ) -> None:
@@ -402,8 +405,16 @@ def _write_job(
         "plugin_dirs": plugin_dirs,
     }
     if triage is not None:
-        env = _git_env(cfg.state_dir.resolve())
-        job["triage"] = {**triage, "agent_docs": _agent_docs(dirs, triage, env)}
+        from columba.controller import impact
+
+        root = cfg.state_dir.resolve()
+        mirror = root / "mirrors" / f"{head.repo}.git"
+        env = _git_env(root)
+        job["triage"] = {
+            **triage,
+            "agent_docs": _agent_docs(dirs, triage, env),
+            **impact.context(cfg, state, head, mirror, env),
+        }
     if e2e.runs:
         job["e2e"] = True
         job["dataset"] = e2e.dataset
@@ -471,6 +482,7 @@ def reuse(
     remote_url: str | None = None,
     triage: dict[str, Any] | None = None,
     e2e: E2EStart = DISABLED,
+    state: State | None = None,
 ) -> ReviewDirs:
     """Lay out the last launch's directory again for a resumed attempt (D4,
     D5): no new directory and no new clone of the base or the head. What
@@ -482,10 +494,10 @@ def reuse(
     if _REVIEW_ID.fullmatch(review_id) is None:
         raise LaunchError("invalid review id")
     dirs = resumed_dirs(head, cfg, resume.review_dir, review_id, e2e)
-    state = cfg.state_dir.resolve()
+    state_dir = cfg.state_dir.resolve()
     url = remote_url or f"https://github.com/{cfg.github.org}/{head.repo}.git"
-    mirror = state / "mirrors" / f"{head.repo}.git"
-    env = _git_env(state)
+    mirror = state_dir / "mirrors" / f"{head.repo}.git"
+    env = _git_env(state_dir)
     with _mirror_lock(mirror):
         _fetch(mirror, url, head, env, reader_token)
         _verify(mirror, head, env)
@@ -511,13 +523,20 @@ def reuse(
             dirs,
             model=model,
             triage=triage,
+            state=state,
             phase="B",
             resume_session=resume.session_id,
         )
     elif resume.mode == SESSION and resume.session_id is not None:
         _remove(dirs.frozen)
         dirs.out.mkdir(exist_ok=True)
-        _write_job(dirs, model=model, triage=triage, resume_session=resume.session_id)
+        _write_job(
+            dirs,
+            model=model,
+            triage=triage,
+            state=state,
+            resume_session=resume.session_id,
+        )
     else:
         raise LaunchError("unknown resume")
     _grant_reviewer(dirs)
@@ -1910,6 +1929,7 @@ def launch(
                     triage=triage,
                     e2e=e2e,
                     previous_findings=previous_findings,
+                    state=state,
                 )
             else:
                 assert review_id is not None
@@ -1923,6 +1943,7 @@ def launch(
                     remote_url=remote_url,
                     triage=triage,
                     e2e=e2e,
+                    state=state,
                 )
         except (LaunchError, OSError) as error:
             if not isinstance(error, LaunchError):
