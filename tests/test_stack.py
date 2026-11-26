@@ -219,18 +219,14 @@ def test_sync_fetches_the_odoo_pin_and_checks_it_out_detached(sync_stack):
     (cfg.state_dir / "stack-pins.yaml").write_text(f"odoo: {pin}\n")
     root = cfg.e2e.stack_dir
 
-    found = stack.sync(cfg, FakeApp())
+    stack.sync(cfg, FakeApp())
 
-    assert (
-        found
-        == stack.revisions(cfg)
-        == {
-            "odoo": pin,
-            "odoo_source": "pinned",
-            stack.NORDIC: head,
-            **dict.fromkeys(stack.PARENTS, head),
-        }
-    )
+    assert stack.revisions(cfg) == {
+        "odoo": pin,
+        stack.NORDIC: head,
+        **dict.fromkeys(stack.PARENTS, head),
+    }
+    assert json.loads((root / stack.REVISIONS).read_text())["odoo_source"] == "pinned"
     assert _git("rev-parse", "HEAD", cwd=root / "odoo") == pin
     assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=root / "odoo") == "HEAD"
     assert [
@@ -252,16 +248,17 @@ def test_sync_fetches_the_branch_when_the_odoo_sha_fetch_is_refused(
 ):
     cfg, pin, head, git_calls = sync_stack(reject_pin=True)
     app = FakeApp()
+    revisions_path = cfg.e2e.stack_dir / stack.REVISIONS
     if existing_checkout:
         stack.sync(cfg, app)
         assert stack.revisions(cfg)["odoo"] == head
-        assert stack.revisions(cfg)["odoo_source"] == "branch"
+        assert json.loads(revisions_path.read_text())["odoo_source"] == "branch"
 
     pins = cfg.state_dir / "stack-pins.yaml"
     pins.write_text(f"odoo: {pin.upper()}\n")
     stack.sync(cfg, app)
     assert stack.revisions(cfg)["odoo"] == pin
-    assert stack.revisions(cfg)["odoo_source"] == "pinned"
+    assert json.loads(revisions_path.read_text())["odoo_source"] == "pinned"
     odoo_fetches = [
         args[3:]
         for args in git_calls
@@ -275,7 +272,7 @@ def test_sync_fetches_the_branch_when_the_odoo_sha_fetch_is_refused(
     pins.unlink()
     stack.sync(cfg, app)
     assert stack.revisions(cfg)["odoo"] == head
-    assert stack.revisions(cfg)["odoo_source"] == "branch"
+    assert json.loads(revisions_path.read_text())["odoo_source"] == "branch"
 
 
 @pytest.mark.parametrize(
