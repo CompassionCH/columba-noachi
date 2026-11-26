@@ -219,6 +219,50 @@ def run(paths, fake, environ=PROXY_ENV):
     )
 
 
+# Story 3.2: the session is reported, and a resumed session goes on
+
+
+def progress_lines(paths):
+    path = paths.out / "progress.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_the_session_id_is_reported_once_as_soon_as_it_is_known(paths):
+    fake = FakeSession(paths, [{"not": "findings"}, findings()])
+    assert run(paths, fake) == runner.EXIT_OK
+    lines = progress_lines(paths)
+    assert [(line["step"], line.get("session_id")) for line in lines] == [
+        ("session", SESSION)
+    ]
+
+
+def test_a_resumed_session_continues_with_the_controllers_message(paths):
+    paths.job.write_text(json.dumps({**JOB, "resume_session": SESSION}))
+    fake = FakeSession(paths, [{"not": "findings"}, findings()])
+    assert run(paths, fake) == runner.EXIT_OK
+    first, correction = fake.calls
+    assert (
+        first["prompt"]
+        == runner.RESUME_MESSAGE
+        == (
+            "The review was interrupted. Continue from where you stopped; do not "
+            "redo finished work."
+        )
+    )
+    assert first["options"].resume == SESSION
+    assert correction["options"].resume == SESSION
+    assert JOB["title"] not in first["prompt"]
+    data = json.loads((paths.out / "run.json").read_text())
+    assert (data["resumed_session"], data["session_id"]) == (SESSION, SESSION)
+
+
+@pytest.mark.parametrize("bad", ["../x", "a b", 7, ""])
+def test_a_bad_resume_session_is_refused(paths, bad):
+    paths.job.write_text(json.dumps({**JOB, "resume_session": bad}))
+    with pytest.raises(runner.JobError):
+        runner.load_job(paths.job)
+
+
 # AC2: the session's options
 
 
