@@ -31,6 +31,12 @@ def image():
         pytest.skip("docker is not available")
     if found.returncode:
         pytest.skip(f"no image {IMAGE}: build one from this branch")
+    wrapper = _docker(
+        "run", "--rm", "--network", "none", "--entrypoint", "test", IMAGE,
+        "-x", "/usr/local/bin/gh", check=False,
+    )  # fmt: skip
+    if wrapper.returncode:
+        pytest.skip(f"{IMAGE} predates story 3.2: rebuild it from this branch")
     return IMAGE
 
 
