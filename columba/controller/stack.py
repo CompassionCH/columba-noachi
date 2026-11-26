@@ -160,7 +160,7 @@ def nordic_addons_paths(cfg: Config) -> list[Path]:
 
 
 def revisions(cfg: Config) -> dict[str, str]:
-    """Recorded stack SHAs, with `odoo_source` on syncs since story 3.6."""
+    """Recorded checkout paths and their SHAs, excluding sync metadata."""
     path = Path(cfg.e2e.stack_dir) / REVISIONS
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -172,6 +172,7 @@ def revisions(cfg: Config) -> dict[str, str]:
         isinstance(k, str) and isinstance(v, str) for k, v in data.items()
     ):
         raise StackError("revisions.json is not a map of strings to strings")
+    data.pop("odoo_source", None)
     return data
 
 
