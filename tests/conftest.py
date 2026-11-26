@@ -28,7 +28,10 @@ BASE_CONFIG: dict[str, Any] = {
 
 @pytest.fixture
 def cfg(tmp_path):
-    return config.parse(BASE_CONFIG, secrets_dir=str(tmp_path / "secrets"))
+    return config.parse(
+        {**BASE_CONFIG, "e2e": {"stack_dir": str(tmp_path / "stack")}},
+        secrets_dir=str(tmp_path / "secrets"),
+    )
 
 
 @pytest.fixture(scope="session")
