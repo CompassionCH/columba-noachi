@@ -56,6 +56,7 @@ from columba import phases
 from columba.config import Config
 from columba.controller import handover as handovers
 from columba.controller import rules
+from columba.controller.delta import PREVIOUS_DIR
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubError
 from columba.controller.handover import DISABLED, E2EStart, Handover, PhaseAFrozen
@@ -180,6 +181,12 @@ class ReviewDirs:
         return self.root / "frozen"
 
     @property
+    def previous(self) -> Path:
+        """The previous review's findings in a delta review (story 3.3 D3),
+        read-only to the container."""
+        return self.root / "previous"
+
+    @property
     def github(self) -> Path:
         """The agents' GitHub token file's directory (story 3.2 D6)."""
         return self.root / "github"
@@ -280,11 +287,14 @@ def prepare(
     review_id: str | None = None,
     triage: dict[str, Any] | None = None,
     e2e: E2EStart = DISABLED,
+    previous_findings: dict[str, Any] | None = None,
 ) -> ReviewDirs:
     """Lay out a private directory for one launch attempt. With E2E, also
     the read-only tree for phase B, the PR merged into `base_sha` (story
     2.8), and the hand-over directories (D2). A PR that does not merge
-    cleanly gets no E2E (`merge_conflict`); its code review still runs."""
+    cleanly gets no E2E (`merge_conflict`); its code review still runs.
+    `previous_findings`: a delta review's previous findings (story 3.3),
+    written to `previous/findings.json`."""
     _check_launchable(head, cfg, e2e)
     state = cfg.state_dir.resolve()
     reviews = state / "reviews"
@@ -328,6 +338,10 @@ def prepare(
     if e2e.runs:
         for path in (dirs.handover, dirs.evidence, dirs.odoo_data):
             path.mkdir(mode=0o700)
+    if previous_findings is not None:
+        dirs.previous.mkdir(mode=0o700)
+        text = json.dumps(previous_findings, indent=2) + "\n"
+        (dirs.previous / "findings.json").write_text(text, encoding="utf-8")
     _write_job(dirs, model=model, triage=triage)
     _grant_reviewer(dirs)
     return dirs
@@ -854,6 +868,8 @@ def _grant_reviewer(dirs: ReviewDirs) -> None:
         return
     writable = [dirs.head, dirs.out, dirs.session]
     readable = [dirs.base, dirs.github]
+    if dirs.previous.is_dir():
+        readable.append(dirs.previous)
     if dirs.e2e.runs:
         writable += [dirs.evidence, dirs.odoo_data]
         readable += [dirs.pr, dirs.handover]
@@ -942,6 +958,8 @@ def container_args(dirs: ReviewDirs) -> list[str]:
         (dirs.job, "/review/job.json", True),
         (dirs.github, GITHUB_DIR, True),
     ]
+    if dirs.previous.is_dir():  # a delta review (story 3.3 D3)
+        mounts.append((dirs.previous, PREVIOUS_DIR, True))
     for i, plugin in enumerate(review.plugin_dirs):
         mounts.append((Path(plugin).resolve(), f"/columba/plugins/{i}", True))
     memory = review.memory
@@ -1834,6 +1852,7 @@ def launch(
     resume: Resume | None = None,
     on_review_dir: Callable[[Path], None] | None = None,
     on_session: Callable[[str], None] | None = None,
+    previous_findings: dict[str, Any] | None = None,
     **run_kwargs: Any,
 ) -> RunResult:
     """Prepare, issue this review's credentials, run, and end them all: the
@@ -1880,6 +1899,7 @@ def launch(
                     review_id=review_id,
                     triage=triage,
                     e2e=e2e,
+                    previous_findings=previous_findings,
                 )
             else:
                 assert review_id is not None
