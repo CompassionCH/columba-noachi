@@ -93,7 +93,7 @@ review:
   # reason to the review's human-needed block. `**/` is any number of
   # directories, none included; `*` stays within one path segment.
   human_needed:
-    - {pattern: "**/payment*/**", reason: "The PR changes payment provider code."}
+    - {pattern: "**/*payment*/**", reason: "The PR changes payment provider code."}
     - {pattern: "**/*payment*.py", reason: "The PR changes payment provider code."}
     - {pattern: "**/*donation*/**", reason: "The PR changes donation or crowdfunding code."}
     - {pattern: "crowdfunding_compassion/**", reason: "The PR changes donation or crowdfunding code."}

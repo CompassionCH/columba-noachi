@@ -1,8 +1,8 @@
 """Rules from the base branch, questions that point at code and the
 controller's human-needed reasons (story 3.4).
 
-Everything here is controller text: reasons and notes are fixed strings,
-filled only with paths from the PR's file list.
+Everything here is controller text: reasons are fixed strings, filled only
+with paths from the PR's file list.
 """
 
 from __future__ import annotations
@@ -22,22 +22,15 @@ AGENT_DOC_NAMES = ("AGENTS.md", "CLAUDE.md", ".cursorrules")
 # Repo-wide agent docs at the base (D1), besides the names above at the root
 # and in each changed module.
 _REPO_DOCS = ("docs/adr/**", "docs/**/rules*.md", "CONTRIBUTING.md")
-# Files of that kind a PR may change: also the Claude Code directory, at the
-# root or in a module.
+# Files of that kind a PR may change: the names above at any depth, the repo
+# docs, and anything under a Claude Code directory.
 _CHANGED_KINDS = (
-    *AGENT_DOC_NAMES,
-    *(f"*/{name}" for name in AGENT_DOC_NAMES),
+    *(f"**/{name}" for name in AGENT_DOC_NAMES),
     *_REPO_DOCS,
-    ".claude/**",
-    "*/.claude/**",
+    "**/.claude/**",
 )
 
 AGENT_DOCS_REASON = "The PR changes the repo's agent instructions: {paths}."
-QUESTIONS_AREA = "questions"
-DROPPED_NOTE = (
-    "Columba dropped {count} of the review's questions: they name no line of a "
-    "file in the PR or its base branch."
-)
 _REASON_MAX = 1000  # findings.schema.json, human_needed[].reason
 
 
@@ -166,13 +159,14 @@ def check_questions(
     *,
     base_sha: str,
     head_sha: str,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int]:
     """D3: keep a question only if its path is a file of the PR's diff (at
-    the head) or of the base tree, and its line is within that file. The
-    others are dropped, with the controller's note in `coverage`."""
+    the head) or of the base tree, and its line is within that file. Returns
+    the findings (`findings` or a copy without the others) and how many were
+    dropped; a drop never changes the coverage or the verdict."""
     questions = findings.get("questions")
     if not questions:
-        return findings
+        return findings, 0
     in_diff = set(_changed_paths(triage))
     kept = []
     for question in questions:
@@ -186,13 +180,8 @@ def check_questions(
             kept.append(question)
     dropped = len(questions) - len(kept)
     if not dropped:
-        return findings
-    note = {
-        "area": QUESTIONS_AREA,
-        "status": "partial",
-        "note": DROPPED_NOTE.format(count=dropped),
-    }
-    return {**findings, "questions": kept, "coverage": [*findings["coverage"], note]}
+        return findings, 0
+    return {**findings, "questions": kept}, dropped
 
 
 _UNSAFE_PATH = re.compile(r"(^|/)\.\.?(/|$)|^/|//|[\0\n]")

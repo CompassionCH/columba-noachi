@@ -896,9 +896,16 @@ class _Worker:
             base, launcher._git_env(self.cfg.state_dir.resolve())
         )
         triage = self.claim.triage or {}
-        findings = rules.check_questions(
+        findings, dropped = rules.check_questions(
             findings, triage, lines, base_sha=head.base_sha, head_sha=head.head_sha
         )
+        if dropped:
+            log.warning(
+                "job %d: dropped %d question(s) that name no line of the PR or"
+                " its base",
+                self.claim.id,
+                dropped,
+            )
         return rules.add_human_needed(findings, triage, self.cfg.review.human_needed)
 
     def _check(self, head: PullHead, result: launcher.RunResult) -> Decision:

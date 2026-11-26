@@ -35,9 +35,9 @@ def changed(*paths, renamed=None):
 @pytest.mark.parametrize(
     ("path", "pattern", "matches"),
     [
-        ("payment_stripe/models/x.py", "**/payment*/**", True),  # root module
-        ("addons/payment_x/a.py", "**/payment*/**", True),
-        ("website_payment.py", "**/payment*/**", False),
+        ("payment_stripe/models/x.py", "**/*payment*/**", True),  # root module
+        ("addons/payment_x/a.py", "**/*payment*/**", True),
+        ("website_payment.py", "**/*payment*/**", False),
         ("website/models/payment_link.py", "**/*payment*.py", True),
         ("payment.py", "**/*payment*.py", True),
         ("crowdfunding_compassion/models/a.py", "crowdfunding_compassion/**", True),
@@ -57,6 +57,13 @@ def changed(*paths, renamed=None):
 )
 def test_globs_match_whole_paths(path, pattern, matches):
     assert rules.glob_match(path, pattern) is matches
+
+
+def test_the_pilots_payu_module_asks_for_a_human():
+    path = "my_compassion_payment_payu_gpo/controllers/my2_donations.py"
+    assert rules.controller_reasons(changed(path), DEFAULT_HUMAN_NEEDED) == [
+        "The PR changes payment provider code."
+    ]
 
 
 # --- D1: agent docs ------------------------------------------------------------
@@ -111,6 +118,9 @@ def test_triage_lists_the_agent_docs_the_pr_changes(cfg):
         file("crm/CLAUDE.md"),
         file("crm/models/a.py"),
         file(".claude/settings.json"),
+        file("crm/models/AGENTS.md"),  # any depth
+        file("crm/static/.claude/agents/x.md"),  # any .claude directory
+        file("crm/static/.claudex/x.md"),
         file("docs/adr/0003.md", "added"),
         file("docs/guide.md", "renamed", previous="docs/rules.md"),
     ]
@@ -119,6 +129,8 @@ def test_triage_lists_the_agent_docs_the_pr_changes(cfg):
         ".claude/settings.json",
         "AGENTS.md",
         "crm/CLAUDE.md",
+        "crm/models/AGENTS.md",
+        "crm/static/.claude/agents/x.md",
         "docs/adr/0003.md",
         "docs/rules.md",  # moved away: still a change to the rules
     ]
@@ -243,10 +255,10 @@ def test_questions_that_point_at_a_line_are_kept():
     found = rules.check_questions(
         findings, changed("crm/a.py"), lines, base_sha=BASE_SHA, head_sha=HEAD_SHA
     )
-    assert found is findings
+    assert found == (findings, 0) and found[0] is findings
 
 
-def test_questions_that_point_nowhere_are_dropped_with_a_note():
+def test_questions_that_point_nowhere_are_dropped_and_counted():
     lines = fake_lines(
         {
             (HEAD_SHA, "crm/a.py"): 30,
@@ -265,16 +277,11 @@ def test_questions_that_point_nowhere_are_dropped_with_a_note():
             {"path": None, "line": None, "question": "Old style"},
         ]
     )
-    found = rules.check_questions(
+    found, dropped = rules.check_questions(
         findings, changed("crm/a.py"), lines, base_sha=BASE_SHA, head_sha=HEAD_SHA
     )
-    assert found["questions"] == [kept]
-    assert found["coverage"][-1] == {
-        "area": "questions",
-        "status": "partial",
-        "note": "Columba dropped 5 of the review's questions: they name no line "
-        "of a file in the PR or its base branch.",
-    }
+    assert (found["questions"], dropped) == ([kept], 5)
+    assert found["coverage"] == findings["coverage"]  # the verdict stays
     validate_findings(found)
 
 
@@ -283,7 +290,7 @@ def test_no_questions_is_nothing_to_check():
     assert (
         rules.check_questions(
             findings, {}, fake_lines({}), base_sha=BASE_SHA, head_sha=HEAD_SHA
-        )
+        )[0]
         is findings
     )
 
