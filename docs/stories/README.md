@@ -334,3 +334,15 @@ Shared rules for E3:
   path reason (3.4); a shared-module change shows expected impact per
   instance (3.5).
 
+**Acceptance runs on compassion-website#456 (2026-11-26).** Run 5
+(278240b, three new modules): killed after spending, resumed from its
+session under the same review id and finished once (3.2); the result was
+held by the guard, whose e-mail pattern read a quoted `@api.depends` as an
+address (fixed). Run 6 (ea9708f): published with the delta block (3.3),
+controller human-needed reasons for payment and crowdfunding paths (3.4),
+the expected-impact table for both instances (3.5), coverage per area with
+the untouched module carried forward (3.1), and E2E on the merged code.
+Each run cost about 9 USD (fan-out children on the review's model):
+calibrate before go-live. Still open: a fix pushed for one finding reported
+as fixed (3.3).
+
