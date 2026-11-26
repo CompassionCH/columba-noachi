@@ -38,6 +38,23 @@ def validate(name: str, data: Any) -> None:
 
 def validate_findings(data: Any) -> None:
     validate("findings", data)
+    if problems := findings_rule_problems(data):
+        raise SchemaError(f"findings: {'; '.join(problems)}")
+
+
+def findings_rule_problems(data: dict[str, Any]) -> list[str]:
+    """What the findings schema cannot say (story 3.3 D5): a previous
+    finding marked `still_present` is also in `findings`, under the
+    previous title verbatim. Field paths only, never values; `data` must
+    already match the schema."""
+    titles = {item["title"] for item in data["findings"]}
+    previous = data.get("previous") or {"findings": []}
+    return [
+        f"previous/findings/{index}/title: a still_present finding must also"
+        " be in findings with this title, copied verbatim"
+        for index, item in enumerate(previous["findings"])
+        if item["status"] == "still_present" and item["title"] not in titles
+    ]
 
 
 def validate_e2e_plan(data: Any) -> None:
