@@ -165,6 +165,23 @@ def _changed(file: dict[str, Any]) -> ChangedFile:
     )
 
 
+def _review_plan(
+    areas: list[Area], lines: int, cfg: Config
+) -> tuple[bool, bool, list[Child]]:
+    large = lines > cfg.review.large_change_lines
+    fan_out = large or len(areas) >= cfg.review.fan_out_min_areas
+    children = plan_children(areas, cfg.review.fan_out_min_lines) if fan_out else []
+    return large, fan_out, children
+
+
+def _estimate(lines: int, children: list[Child], cfg: Config) -> Decimal:
+    return (
+        Decimal(str(cfg.spend.estimate_base_usd))
+        + Decimal(str(cfg.spend.estimate_per_line_usd)) * lines
+        + Decimal(str(cfg.review.estimate_per_child_usd)) * len(children)
+    )
+
+
 def triage(
     files: Iterable[dict[str, Any]],
     cfg: Config,
@@ -185,7 +202,7 @@ def triage(
     lines = sum(area.changed_lines for area in areas)
     delta: list[ChangedFile] | None = None
     delta_areas: list[str] = []
-    incomplete: list[str] = []
+    incomplete: set[str] = set()
     reviewed = areas  # the areas the review looks at, for fan-out (3.3 D4)
     review_lines = lines
     if previous is not None and isinstance(compared, dict):
@@ -196,31 +213,26 @@ def triage(
         for file in delta:
             by_area[_area_of(file.path)] += file.changed_lines
         delta_areas = sorted(by_area)
-        incomplete = [
+        incomplete = {
             area.name
             for area in areas
-            if area.name not in by_area
-            and deltas.previous_status(previous.findings, area.name, area.files)
+            if deltas.previous_status(previous.findings, area.name, area.files)
             != "reviewed"
-        ]
+        }
         reviewed = [
-            Area(area.name, area.files, by_area[area.name])
-            if area.name in by_area
-            else area
+            area
+            if area.name in incomplete
+            else Area(area.name, area.files, by_area[area.name])
             for area in areas
             if area.name in by_area or area.name in incomplete
         ]
         review_lines = sum(file.changed_lines for file in delta)
-    large = review_lines > cfg.review.large_change_lines
-    fan_out = large or len(reviewed) >= cfg.review.fan_out_min_areas
-    children = plan_children(reviewed, cfg.review.fan_out_min_lines) if fan_out else []
-    estimate = (
-        Decimal(str(cfg.spend.estimate_base_usd))
-        + Decimal(str(cfg.spend.estimate_per_line_usd)) * review_lines
-        + Decimal(str(cfg.review.estimate_per_child_usd)) * len(children)
-    )
+    large, fan_out, children = _review_plan(reviewed, review_lines, cfg)
+    estimate = _estimate(review_lines, children, cfg)
     if delta is not None:  # D7: re-reading the previous findings
         estimate += Decimal(str(cfg.review.delta_base_usd))
+        _, _, full_children = _review_plan(areas, lines, cfg)
+        estimate = min(estimate, _estimate(lines, full_children, cfg))
     return Triage(
         changes,
         lines,
@@ -239,7 +251,7 @@ def triage(
         full_reason=compared if isinstance(compared, str) else None,
         delta_files=delta,
         delta_areas=delta_areas,
-        previously_incomplete=incomplete,
+        previously_incomplete=sorted(incomplete),
     )
 
 

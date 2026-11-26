@@ -2318,7 +2318,7 @@ def test_a_second_head_is_launched_as_a_delta_with_the_first_findings(h):
     assert second.state == JobState.DONE
     assert second.triage["previous"]["head_sha"] == SHA
     assert [f["path"] for f in second.triage["delta"]["files"]] == ["sale/a.py"]
-    assert second.estimate_usd == 0.71  # D7: 0.50 + 0.002 * 5 + 0.20 delta base
+    assert second.estimate_usd == first.estimate_usd == 0.66  # full review cap
     call = h.launches.calls[1]
     assert call["triage"]["previous"]["findings_path"] == (
         "/review/previous/findings.json"
