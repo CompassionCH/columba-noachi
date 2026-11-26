@@ -1104,6 +1104,7 @@ def test_phase_b_that_cannot_run_publishes_phase_a_with_nothing_issued(
     )
     assert (result.outcome, result.handed_over) == ("ok", True)
     assert tokens.issued == [] and len(app.bodies) == minted
+    assert result.secrets == ("c7",)  # the guard still checks the Context7 key
     assert frozen(result, "findings.json")["summary"] == SAMPLE["summary"]
     assert frozen(result, "e2e.json") == {
         "enabled": True,
@@ -1124,8 +1125,8 @@ def test_a_finished_run_publishes_its_own_e2e_status(world, remote, config):
     dirs = launcher.resumed_dirs(
         pull_head(remote), config, root, "claim-1", handover.DISABLED
     )
-    again = launcher.frozen_result(dirs)
-    assert again.outcome == "ok"
+    again = launcher.frozen_result(dirs, secrets=("c7-key", None))
+    assert again.outcome == "ok" and again.secrets == ("c7-key",)
     assert json.loads(again.frozen.files["e2e.json"].read_text()) == before
     assert "cases.json" in again.frozen.files
 
@@ -1163,6 +1164,6 @@ def test_renewal_stops_at_the_hand_over_and_every_token_is_revoked_once(
     mints = [b for b in app.bodies if "metadata" in b.get("permissions", {})]
     assert len(mints) == 2  # at the start and at 40 minutes, none in phase B
     assert docker.at_connect == ("", app.revoked)
-    assert len(app.revoked) == 2  # each once, at the hand-over
+    assert len(app.revoked) == 2  # each once: at the renewal, at the hand-over
     gh = [s for s in result.secrets if s.startswith("ghs_")]
     assert len(gh) == 2

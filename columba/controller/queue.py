@@ -350,6 +350,15 @@ class Queue:
         else:
             self._requeue(job, warning, **fields)
 
+    def _unlaunched(self, job: Job, reason: str | None = None) -> None:
+        """A claim ended before any container started: requeued, or paused
+        again when it had spent. A resumed claim paused again gets its
+        attempt back: no resume was used (story 3.2 D2)."""
+        if job.resume_from is not None and job.resumes and self._has_spent(job):
+            self._reactivate(job, reason, resumes=job.resumes - 1)
+        else:
+            self._reactivate(job, reason)
+
     def _requeue(self, job: Job, reason: str | None = None, **fields) -> None:
         self._set_state(
             job,
@@ -536,6 +545,7 @@ class Scheduler:
         shutting_down: Callable[[], bool] | None = None,
         record_approval: Callable[[State, Any], object] | None = None,
         checkpoint: Callable[[Job], resumes.Checkpoint] | None = None,
+        revoke_github: Callable[[str], bool] | None = None,
     ):
         self.state_path = state_path
         self.cfg = cfg
@@ -553,6 +563,8 @@ class Scheduler:
         # where an interrupted review resumes from (story 3.2), read from
         # its review directory inside the claim's transaction
         self.checkpoint = checkpoint or (lambda job: resumes.checkpoint(job, cfg))
+        # recovery revokes the GitHub token an abandoned attempt left behind
+        self.revoke_github = revoke_github
         self._guard = Lock()
         self._lock_file: TextIO | None = None
         self._closed = False
@@ -616,7 +628,9 @@ class Scheduler:
                     problem = launcher.remove_review_containers(docker, claim.review_id)
                     if claim.review_dir:
                         # the agents' GitHub token file (story 3.2 D6)
-                        launcher.clear_github_token(claim.review_dir)
+                        launcher.clear_github_token(
+                            claim.review_dir, self.revoke_github
+                        )
                     try:
                         tokens.revoke(claim.review_id)
                     except sqlite3.Error:
@@ -773,7 +787,8 @@ class Scheduler:
         point = self.checkpoint(job)
         remainder = resumes.remainder_usd(state.db, job)
         enough = remainder >= max(resumes.one_call_usd(self.cfg), usd("0.01"))
-        room = remainder < position.room - usd("0.01")
+        # as a first admission: up to the room's last cent
+        room = remainder <= position.room - usd("0.01")
         allowed = job.resumes < self.cfg.review.max_resumes
         if point.kind == resumes.FROZEN:
             # D5.1, before the money and attempt checks: publishing phase A
@@ -899,7 +914,7 @@ class Scheduler:
             if isinstance(error, launcher.PRMoved):
                 # a resumed review keeps its money: paused, never requeued
                 # with a second budget (story 3.2)
-                queue._reactivate(job)
+                queue._unlaunched(job)
             else:
                 queue._set_state(job, JobState.FAILED, str(error))
 
@@ -927,7 +942,7 @@ class Scheduler:
                     return
                 if ending.state == JobState.QUEUED:
                     # a resumed review that spent before is paused again
-                    queue._reactivate(job, ending.reason)
+                    queue._unlaunched(job, ending.reason)
                 else:
                     queue._set_state(job, ending.state, ending.reason)
             elif not thread_failed and (
@@ -942,7 +957,7 @@ class Scheduler:
             elif queue._finish_stop(job, warning):
                 return
             elif thread_failed:
-                queue._reactivate(job)
+                queue._unlaunched(job)
             elif ending is not None:
                 queue._set_state(
                     job,

@@ -525,11 +525,17 @@ _FROZEN_NAMES = (*PHASE_A_FILES, *PHASE_B_FILES, "e2e.json", "expected.json")
 
 
 def frozen_result(
-    dirs: ReviewDirs, *, blocked: str = "phase_b_interrupted"
+    dirs: ReviewDirs,
+    *,
+    blocked: str = "phase_b_interrupted",
+    secrets: tuple[str | None, ...] = (),
 ) -> RunResult:
     """Publish what is frozen, with no container (D5.1). A run that ended
     already wrote `frozen/e2e.json`: it stands. Otherwise phase B did not
-    finish: E2E says `blocked` (or `plan_invalid`), or E2E was off."""
+    finish: E2E says `blocked` (or `plan_invalid`), or E2E was off.
+    `secrets`: the configured ones the agents had (the Context7 key), for
+    the publisher's exact-value credential check; the tokens of earlier
+    attempts are revoked."""
     phase_a = load_phase_a(dirs)
     if not (dirs.frozen / "e2e.json").exists():
         recorded = json.loads(dirs.job.read_text(encoding="utf-8"))
@@ -559,7 +565,14 @@ def frozen_result(
         )
     )
     return RunResult(
-        dirs.review_id, outcome, error, 0, frozen, dirs.session, handed_over=True
+        dirs.review_id,
+        outcome,
+        error,
+        0,
+        frozen,
+        dirs.session,
+        secrets=tuple(secret for secret in secrets if secret),
+        handed_over=True,
     )
 
 
@@ -1194,9 +1207,17 @@ class GitHubAccess:
     file before it revokes them. Every token minted joins the run's
     secrets and is revoked at the end."""
 
-    def __init__(self, directory: Path, mint: Callable[[], str] | None = None):
+    def __init__(
+        self,
+        directory: Path,
+        mint: Callable[[], str] | None = None,
+        revoke: Callable[[str], bool] | None = None,
+    ):
         self.path = directory / GITHUB_TOKEN_FILE
         self._mint = mint
+        # one try at revoking a replaced token; one that stays valid is
+        # revoked again at the hand-over or the end
+        self._revoke = revoke
         self.tokens: list[str] = []
         self._revoked: set[str] = set()
         self.renewing = False
@@ -1234,8 +1255,13 @@ class GitHubAccess:
             log.warning("GitHub token not renewed (%s)", type(error).__name__)
             self._next = now + GITHUB_RETRY_SECONDS
             return
+        replaced = self.unrevoked()
         self.add(token)
         self._next = now + GITHUB_RENEW_SECONDS
+        if self._revoke is not None:
+            # the token it replaces is revoked at once: only the file's
+            # token stays valid (story 3.2 D6)
+            self.revoke_all(self._revoke, replaced)
 
     def end_phase_a(self, revoke: Callable[[str], bool]) -> bool:
         """The hand-over's step 5: no more renewal, the file emptied, then
@@ -1244,9 +1270,11 @@ class GitHubAccess:
         self.clear()
         return self.revoke_all(revoke)
 
-    def revoke_all(self, revoke: Callable[[str], bool]) -> bool:
+    def revoke_all(
+        self, revoke: Callable[[str], bool], tokens: list[str] | None = None
+    ) -> bool:
         done = True
-        for token in self.unrevoked():
+        for token in self.unrevoked() if tokens is None else tokens:
             if revoke(token):
                 self._revoked.add(token)
             else:
@@ -1280,11 +1308,35 @@ class GitHubAccess:
             raise
 
 
-def clear_github_token(review_dir: str | Path) -> None:
-    """Recovery: empty an abandoned attempt's GitHub token file, if any."""
+def clear_github_token(
+    review_dir: str | Path, revoke: Callable[[str], bool] | None = None
+) -> None:
+    """Recovery: revoke at GitHub the token an abandoned attempt left in its
+    file (the renewal revoked the ones it replaced), then empty the file."""
     directory = Path(review_dir) / "github"
-    if directory.is_dir() and not directory.is_symlink():
-        GitHubAccess(directory).clear()
+    if not directory.is_dir() or directory.is_symlink():
+        return
+    access = GitHubAccess(directory)
+    path = access.path
+    token = ""
+    if path.is_file() and not path.is_symlink():
+        try:
+            token = path.read_text(encoding="utf-8").strip()
+        except OSError as error:
+            log.warning("GitHub token file unreadable (%s)", type(error).__name__)
+    if token and revoke is not None:
+        try:
+            if not revoke(token):
+                log.error("an abandoned GitHub token was not revoked")
+        except Exception as error:  # noqa: BLE001 - it expires within the hour
+            log.error("an abandoned GitHub token was not revoked (%s)", error)
+    access.clear()
+
+
+def github_revoker(app: Any) -> Callable[[str], bool]:
+    """One revocation try of an installation token: True once GitHub says
+    it no longer works."""
+    return lambda token: _github_revocation(app, token) == "done"
 
 
 def run(
@@ -1782,7 +1834,7 @@ def launch(
         assert review_id is not None
         try:
             dirs = resumed_dirs(head, cfg, resume.review_dir, review_id, e2e)
-            return frozen_result(dirs)
+            return frozen_result(dirs, secrets=(context7_key,))
         except (LaunchError, OSError, ValueError) as error:
             failed = LaunchError(f"the checkpoint is unusable ({type(error).__name__})")
             failed.before_issuance = True
@@ -1880,7 +1932,9 @@ def _launch_prepared(
 ) -> RunResult:
     cfg = dirs.cfg
     sleep = run_kwargs.get("sleep", time.sleep)
-    github = GitHubAccess(dirs.github, lambda: app.mint(review_scope(cfg)))
+    github = GitHubAccess(
+        dirs.github, lambda: app.mint(review_scope(cfg)), github_revoker(app)
+    )
     proxy_attempted = False
     # D6: a phase-B-only resume gets no GitHub token
     phase_b_only = resume is not None and resume.mode == PHASE_B_ONLY

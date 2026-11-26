@@ -191,6 +191,7 @@ class Controller:
             claimable=self._claimable,
             shutting_down=self.stopping.is_set,
             record_approval=money.record_approval,
+            revoke_github=launcher.github_revoker(app),
         )
         self._image_retry_at = float("-inf")
         # Caches only: what they hold is found again from durable records
@@ -848,7 +849,7 @@ class _Worker:
                 self.review_id,
                 handover.DISABLED,
             )
-            result = launcher.frozen_result(dirs)
+            result = launcher.frozen_result(dirs, secrets=(self.c.context7_key,))
         except (launcher.LaunchError, OSError, ValueError) as error:
             log.warning(
                 "job %d: checkpoint not publishable (%s)", claim.id, _describe(error)
