@@ -1,5 +1,5 @@
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "head_sha": "0123456789abcdef0123456789abcdef01234567",
   "summary": "Adds a donation amount check to the checkout controller. One blocking problem: the new check trusts a value the visitor controls.",
   "findings": [
@@ -40,6 +40,10 @@
       "files": ["website_compassion/controllers/checkout.py"],
       "status": "reviewed"
     }
+  ],
+  "impact": [
+    {"instance": "ch_pl", "expected": "affected", "why": "The template includes the module that serves the donation flow."},
+    {"instance": "nordic", "expected": "unknown", "why": "The Nordic manifests reference the module, and its installation is unconfirmed."}
   ],
   "human_needed": [
     {"reason": "Changes the public donation flow."}

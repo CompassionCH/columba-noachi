@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "columba:findings/4",
+  "$id": "columba:findings/5",
   "title": "Columba review findings (phase A, out/findings.json)",
   "description": "Written by the review orchestrator, frozen and validated by the controller, rendered into one COMMENT review by the controller (ADR 0006). Lines are line numbers in the head version of the file (the diff's right side). Prose fields are plain text: the controller strips mentions, links, images, HTML and emojis, and holds the whole result if the identifier guard trips.",
   "type": "object",
@@ -8,8 +8,8 @@
   "required": ["schema_version", "head_sha", "summary", "findings", "coverage"],
   "properties": {
     "schema_version": {
-      "enum": [1, 2, 3, 4],
-      "description": "4 since story 3.3 (`previous` and `rechecked` in a delta review); 3 since story 3.4 (every question has a path and a line); 2 since story 3.1 (coverage names every triage area, `areas` for a group); 1 to 3 are still read for archives."
+      "enum": [1, 2, 3, 4, 5],
+      "description": "5 adds expected impact per instance; 4 added delta reviews; 3 required a path and line for each question; 2 added grouped coverage. Versions 1 to 4 are still read for archives."
     },
     "head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "summary": {
@@ -56,6 +56,25 @@
       "description": "Delta review: the triage areas looked at again in full.",
       "items": {"type": "string", "minLength": 1, "maxLength": 200}
     },
+    "impact": {
+      "type": "array",
+      "description": "Expected impact from the code review, one row per instance.",
+      "maxItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["instance", "expected", "why"],
+        "properties": {
+          "instance": {"enum": ["ch_pl", "nordic"]},
+          "expected": {"enum": ["affected", "not_affected", "unknown"]},
+          "why": {"type": "string", "minLength": 1, "maxLength": 500}
+        }
+      },
+      "allOf": [
+        {"contains": {"properties": {"instance": {"const": "ch_pl"}}}, "minContains": 0, "maxContains": 1},
+        {"contains": {"properties": {"instance": {"const": "nordic"}}}, "minContains": 0, "maxContains": 1}
+      ]
+    },
     "human_needed": {
       "type": "array",
       "items": {
@@ -82,8 +101,12 @@
   },
   "allOf": [
     {
-      "if": {"required": ["previous"], "properties": {"schema_version": {"const": 4}}},
+      "if": {"required": ["previous"], "properties": {"schema_version": {"minimum": 4}}},
       "else": {"properties": {"coverage": {"minItems": 1}}}
+    },
+    {
+      "if": {"required": ["impact"]},
+      "then": {"properties": {"schema_version": {"const": 5}}}
     },
     {
       "if": {"properties": {"schema_version": {"type": "integer", "minimum": 3}}},

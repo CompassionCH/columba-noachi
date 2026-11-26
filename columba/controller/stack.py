@@ -1,9 +1,10 @@
 """Columba's own checkout of the Odoo stack (story 2.2).
 
-Three trees in `cfg.e2e.stack_dir`: `odoo/` (odoo/odoo) and the two parent
+The E2E trees in `cfg.e2e.stack_dir`: `odoo/` (odoo/odoo) and the two parent
 repos `addons-compassion-base` and `addons-compassion-switzerland`, whose
 immediate subfolders are git submodules, each one `addons_path` entry. The
-review container sees the stack read-only at `/stack`.
+review container sees the stack read-only at `/stack`. The Nordic checkout
+is also available for the controller's manifest inventory (story 3.5).
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ CONTAINER_STACK = "/stack"
 CONTAINER_PR = "/review/pr"  # the read-only checkout of the PR's head (2.3)
 ODOO = "odoo"
 PARENTS = ("addons-compassion-base", "addons-compassion-switzerland")
+NORDIC = "compassion-nordic"
 REVISIONS = "revisions.json"
 
 # Some submodules are pinned with SSH URLs; this process reads them over
@@ -137,6 +139,20 @@ def pr_in_stack(cfg: Config, pr_repo: str) -> tuple[Path, ...]:
     return tuple(found)
 
 
+def nordic_addons_paths(cfg: Config) -> list[Path]:
+    """Nordic uses Odoo core and the shared base without the Swiss addons."""
+    root = Path(cfg.e2e.stack_dir)
+    shared = root / PARENTS[0]
+    gitmodules = shared / ".gitmodules"
+    submodules = _submodules(gitmodules) if gitmodules.is_file() else []
+    return [
+        root / ODOO / "odoo" / "addons",
+        root / ODOO / "addons",
+        *(shared / path for path, _ in submodules),
+        root / NORDIC,
+    ]
+
+
 # --- revisions ----------------------------------------------------------------
 
 
@@ -159,7 +175,10 @@ def revisions(cfg: Config) -> dict[str, str]:
 def read_revisions(root: Path, git: Callable[..., str]) -> dict[str, str]:
     """The checked-out SHA of each tree and the SHA each parent pins for each
     of its submodules (its gitlinks)."""
-    found = {ODOO: git(["-C", str(root / ODOO), "rev-parse", "HEAD"])}
+    found = {
+        repo: git(["-C", str(root / repo), "rev-parse", "HEAD"])
+        for repo in (ODOO, NORDIC)
+    }
     for parent in PARENTS:
         tree = root / parent
         found[parent] = git(["-C", str(tree), "rev-parse", "HEAD"])
@@ -268,9 +287,7 @@ def _sync_tree(git: Callable[..., str], dest: Path, url: str, branch: str) -> No
 
 
 def sync(cfg: Config, app, *, on_step: Callable[[str], None] = print) -> dict[str, str]:
-    """Clone or fetch the three trees at the configured branch, shallow, with
-    the parents' submodules at the SHAs they pin; write revisions.json.
-    Returns the revisions."""
+    """Sync the Odoo stack and the Nordic 18.0 checkout, then record revisions."""
     root = Path(cfg.e2e.stack_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     branch = cfg.e2e.stack_branch
@@ -285,6 +302,8 @@ def sync(cfg: Config, app, *, on_step: Callable[[str], None] = print) -> dict[st
         git = _run_git(_auth_env(base_env, org, token))
         on_step(f"{ODOO} ({branch})")
         _sync_tree(git, root / ODOO, "https://github.com/odoo/odoo.git", branch)
+        on_step(f"{NORDIC} (18.0)")
+        _sync_tree(git, root / NORDIC, f"https://github.com/{org}/{NORDIC}.git", "18.0")
         for parent in PARENTS:
             on_step(f"{parent} ({branch}) and its submodules")
             tree = root / parent
