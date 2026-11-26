@@ -762,6 +762,24 @@ def test_plugin_dirs_are_mounted_read_only(remote, config, tmp_path):
     assert mounts(docker.args)["/columba/plugins/0"] == (str(plugin), True)
 
 
+def test_a_delta_review_mounts_the_previous_findings_read_only(remote, config):
+    """Story 3.3 D3: the previous review's archived findings, unchanged, at
+    /review/previous/findings.json; a full review has no such mount."""
+    previous = {"schema_version": 3, "head_sha": "e" * 40, "findings": []}
+    triage = {"previous": {"head_sha": "e" * 40}, "areas": []}
+    dirs = prepare(remote, config, triage=triage, previous_findings=previous)
+    assert json.loads((dirs.previous / "findings.json").read_text()) == previous
+    assert json.loads(dirs.job.read_text())["triage"]["previous"] == {
+        "head_sha": "e" * 40
+    }
+    docker = FakeDocker(run_ok_steps(dirs, remote))
+    do_run(dirs, docker)
+    assert mounts(docker.args)["/review/previous"] == (str(dirs.previous), True)
+    full = prepare(remote, config)
+    assert not full.previous.exists()
+    assert "/review/previous" not in mounts(launcher.container_args(full))
+
+
 def test_secrets_reach_the_container_only_through_the_environment(remote, config):
     """And the GitHub token through its read-only mounted file (3.2 D6)."""
     dirs = prepare(remote, config)

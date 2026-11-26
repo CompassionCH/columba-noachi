@@ -22,6 +22,7 @@ from uuid import uuid4
 import httpx
 
 from columba.config import Config, GuardConfig
+from columba.controller.delta import Since
 from columba.controller.diff import Diff
 from columba.controller.e2e import E2E
 from columba.controller.eligibility import PullHead
@@ -1164,6 +1165,7 @@ class Publisher:
         e2e: E2E | None = None,
         decision: Decision | None = None,
         fan_out: bool = False,
+        since: Since | None = None,
     ) -> Payload:
         archived = False
 
@@ -1196,6 +1198,7 @@ class Publisher:
                 e2e=e2e,
                 decision=decision,
                 fan_out=fan_out,
+                since=since,
             )
         )
 
@@ -1210,10 +1213,12 @@ class Publisher:
         e2e: E2E | None = None,
         decision: Decision | None = None,
         fan_out: bool = False,
+        since: Since | None = None,
     ) -> Outcome:
         """Publish the review of `findings` (and of `e2e`, story 2.6) with
         `decision`, the stored verdict, when given; `fan_out` when the PR
-        was reviewed area by area (story 3.1)."""
+        was reviewed area by area (story 3.1); `since` the previous review
+        (story 3.3)."""
         key = _key(head)
         if not valid_findings(head, findings):
             return Outcome.INVALID
@@ -1265,6 +1270,7 @@ class Publisher:
                 e2e=e2e,
                 decision=decision,
                 fan_out=fan_out,
+                since=since,
             )
             if not live:
                 if outcome := self._target_outcome(head):
@@ -1288,6 +1294,7 @@ class Publisher:
                     e2e=e2e,
                     decision=decision,
                     fan_out=fan_out,
+                    since=since,
                 )
 
             try:

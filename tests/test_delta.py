@@ -250,3 +250,28 @@ def test_previous_status_takes_the_worst_entry_naming_the_area_or_its_files():
 def test_since_reads_the_delta_or_the_full_review_from_the_triage():
     assert delta.since(None) is None and delta.since({}) is None
     assert delta.since({"previous": {"head_sha": PREVIOUS}}) == delta.Since(PREVIOUS)
+
+
+def test_the_orchestrator_names_the_delta_keys_and_the_title_rule():
+    """D4: the prompt names each triage key it uses, the three statuses and
+    the verbatim title."""
+    from columba.controller import launcher
+
+    prompt = (launcher.AGENTS_DIR / "orchestrator.md").read_text()
+    for key in (
+        "previous",
+        "delta",
+        "previous.head_sha",
+        "previous.findings_path",
+        "delta.files",
+        "delta.areas",
+        "delta.previously_incomplete",
+        "full_review",
+        "rechecked",
+        "fixed",
+        "still_present",
+        "not_applicable",
+    ):
+        assert f"`{key}`" in prompt, key
+    assert delta.PREVIOUS_FINDINGS in prompt
+    assert "character for character" in prompt
