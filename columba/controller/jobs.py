@@ -24,7 +24,9 @@ class JobState(StrEnum):
     SUPERSEDED = "superseded"  # FR11: a newer head of the PR replaced it
     CANCELLED = "cancelled"  # FR40: the PR was merged or closed
     FAILED = "failed"  # could not finish; the reason says why
-    PAUSED = "paused"  # FR35: the runaway guard stopped it (resume: story 3.2)
+    # FR35: the runaway guard stopped it (stays paused), or Columba stopped
+    # while it ran after spending (resumes on its own, story 3.2)
+    PAUSED = "paused"
 
 
 # States in which a job still waits for or holds a review slot.
@@ -56,6 +58,11 @@ class Job:
     budget_usd: float | None = None  # reserved at claim: the token's budget
     stop_reason: str | None = None  # set while a running job must stop
     superseded_by: str | None = None  # full SHA of the head that replaced it
+    # Story 3.2: the checkpoint of an interrupted review and its resumes.
+    review_dir: str | None = None  # the directory of its last launch
+    session_id: str | None = None  # the Agent SDK session the runner reported
+    resumes: int = 0  # resumed attempts so far (the attempt is resumes + 1)
+    resume_from: str | None = None  # publish | phase_b | session | start
 
     @classmethod
     def from_row(cls, row: Any) -> Job:
@@ -78,6 +85,10 @@ class Job:
             budget_usd=row["budget_usd"],
             stop_reason=row["stop_reason"],
             superseded_by=row["superseded_by"],
+            review_dir=row["review_dir"],
+            session_id=row["session_id"],
+            resumes=int(row["resumes"]),
+            resume_from=row["resume_from"],
         )
 
 

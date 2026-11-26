@@ -113,7 +113,8 @@ def decide(
 
 def total_minutes(cfg: Config, start: E2EStart) -> int:
     """The container's whole deadline: phase A keeps review.timeout_minutes
-    (the GitHub token's hour); phase B adds e2e.timeout_minutes."""
+    (its GitHub token renewed meanwhile, story 3.2); phase B adds
+    e2e.timeout_minutes."""
     extra = cfg.e2e.timeout_minutes if start.runs else 0
     return cfg.review.timeout_minutes + extra
 

@@ -31,6 +31,7 @@ CONTROLLER_PHASES = (
     "check",  # validate result files, guard, verdict
     "publish",  # the review and the check on GitHub
     "cleanup",  # drop the clone and the role, remove the container
+    "resume",  # an interrupted review claimed again: its next attempt (3.2)
 )
 # Steps the runner times inside the container (phase B).
 CONTAINER_PHASES = (

@@ -8,6 +8,12 @@ the files itself (ADR 0001). With E2E (story 2.3) it then checks the plan the
 same way, says `phase A done`, waits for the controller's hand-over, and runs
 phase B (`e2e.py`).
 
+A resumed review (story 3.2) either resumes the recorded session with a
+short controller-written message (`resume_session` in job.json), or runs
+phase B only (`phase` B): phase A's results were frozen in an earlier
+attempt. The runner reports its session id on a `session` progress line as
+soon as it knows it, so the controller can resume it.
+
 The container holds no key that can post on GitHub or spend money: model calls
 go to the metering proxy (ANTHROPIC_BASE_URL) with a per-review token
 (ANTHROPIC_AUTH_TOKEN). This package is the only one that imports the Agent
@@ -57,6 +63,11 @@ MAX_RETRIES = 2
 FINDINGS_MAX_BYTES = 1024 * 1024
 PLAN_MAX_BYTES = 64 * 1024
 PHASE_A_DONE = "phase A done"  # the progress step that asks for the hand-over
+SESSION_STEP = "session"  # the progress line that reports the session id
+RESUME_MESSAGE = (
+    "The review was interrupted. Continue from where you stopped; do not "
+    "redo finished work."
+)
 DATASETS = ("anonymized", "fixture")
 PROGRESS_MAX_LINES = 10_000
 STEP_MAX_CHARS = 150  # keeps a progress line under the controller's 1 KB
@@ -144,6 +155,7 @@ class Job:
     effort: ReviewEffort = DEFAULT_REVIEW_EFFORT
     e2e: bool = False  # phase B follows the code review (story 2.3)
     dataset: str | None = None  # anonymized | fixture, with e2e only
+    resume_session: str | None = None  # the session to resume (story 3.2)
 
 
 def load_job(path: Path) -> Job:
@@ -163,6 +175,13 @@ def load_job(path: Path) -> Job:
     dataset = data.get("dataset")
     if not isinstance(e2e, bool) or (e2e and dataset not in DATASETS):
         raise JobError("job.json: e2e or dataset is not valid")
+    resume = data.get("resume_session")
+    if resume is not None and (not isinstance(resume, str) or not _NAME.match(resume)):
+        raise JobError("job.json: resume_session is not valid")
+    if data.get("phase", "A") not in ("A", "B") or (
+        data.get("phase") == "B" and not e2e
+    ):
+        raise JobError("job.json: phase is not valid")
     try:
         job = Job(
             review_id=_str(data, "review_id", _NAME),
@@ -184,6 +203,7 @@ def load_job(path: Path) -> Job:
             effort=effort,
             e2e=e2e,
             dataset=dataset if e2e else None,
+            resume_session=resume,
         )
     except (KeyError, TypeError) as e:
         raise JobError(f"job.json: {e}") from e
@@ -504,7 +524,11 @@ class RunRecord:
     cli_stderr_lines: int = 0  # counted only: stderr may quote anything
     # With E2E: plan_invalid | no_answer | abort | go | cutoff | phase_b_error.
     e2e: str | None = None
+    # Story 3.2: the session resumed for this attempt; phase B only.
+    resumed_session: str | None = None
+    phase_b_only: bool = False
     _sessions: dict[str, tuple[dict, float]] = field(default_factory=dict, repr=False)
+    _reported: str | None = field(default=None, repr=False)  # to the controller
 
     def write(self, out: Path) -> None:
         """Atomic: a new, exclusively created temporary file renamed over
@@ -623,6 +647,10 @@ async def _attempt(
                 record.on_init(message.data)
                 if record.session_id != known:
                     record.write(out)  # the session id, as soon as it is known
+                if record.session_id and record.session_id != record._reported:
+                    # for the controller, which can resume it (story 3.2)
+                    record._reported = record.session_id
+                    _append_progress(out, SESSION_STEP, session_id=record.session_id)
             elif isinstance(message, ResultMessage):
                 record.on_result(message)
                 failed = None
@@ -686,10 +714,29 @@ async def run_review(
             job, paths, context7=context7, resume=resume, stderr=stderr_sink
         )
 
-    prompt = first_message(job)
+    if job.phase == "B":
+        # Story 3.2 D5.1: phase A's results were frozen in an earlier
+        # attempt; the session (if any) continues for the browser checks.
+        record.phase_b_only = True
+        record.session_id = job.resume_session
+        await _phase_b(
+            job,
+            paths,
+            record,
+            options,
+            client_factory,
+            handover_wait=handover_wait,
+            phase_b=phase_b,
+        )
+        return _finish(record, paths.out, "ok", None)
+    prompt, first = first_message(job), None
+    if job.resume_session is not None:
+        # Story 3.2 D5.2: the interrupted session goes on where it stopped.
+        prompt, first = RESUME_MESSAGE, job.resume_session
+        record.resumed_session = record.session_id = job.resume_session
     try:
         for retry in range(MAX_RETRIES + 1):
-            resume = record.session_id if retry else None
+            resume = record.session_id if retry else first
             await _attempt(record, paths.out, prompt, options(resume), client_factory)
             problems = check_findings(paths.out, job.head_sha)
             if not problems:
@@ -728,10 +775,6 @@ async def _e2e(
 ) -> None:
     """D3 and D6: the plan's check and corrections, `phase A done`, the wait
     for the hand-over, then phase B. Never fails phase A's result."""
-    import asyncio
-
-    from columba.runner import e2e
-
     try:
         problems = check_plan(paths.out, job.head_sha)
         for _ in range(MAX_RETRIES):
@@ -750,6 +793,32 @@ async def _e2e(
     if problems:
         record.e2e = "plan_invalid"  # no hand-over: the controller records it
         return
+    await _phase_b(
+        job,
+        paths,
+        record,
+        options,
+        client_factory,
+        handover_wait=handover_wait,
+        phase_b=phase_b,
+    )
+
+
+async def _phase_b(
+    job: Job,
+    paths: Paths,
+    record: RunRecord,
+    options: Callable[[str | None], ClaudeAgentOptions],
+    client_factory: ClientFactory,
+    *,
+    handover_wait: float | None,
+    phase_b: Callable[..., Any] | None,
+) -> None:
+    """`phase A done`, the wait for the hand-over, then phase B."""
+    import asyncio
+
+    from columba.runner import e2e
+
     _append_progress(paths.out, PHASE_A_DONE)
     record.write(paths.out)
     wait = e2e.HANDOVER_WAIT_SECONDS if handover_wait is None else handover_wait
@@ -766,8 +835,8 @@ async def _e2e(
         record.e2e = "phase_b_error"
 
 
-def _append_progress(out: Path, step: str) -> None:
-    line = json.dumps({"ts": _now(), "step": step}) + "\n"
+def _append_progress(out: Path, step: str, **extra: str) -> None:
+    line = json.dumps({"ts": _now(), "step": step, **extra}) + "\n"
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
         fd = os.open(out / "progress.jsonl", flags, 0o644)
