@@ -54,3 +54,17 @@ def test_credentials_hold_even_if_in_the_diff(value):
     assert scan(fields, diff_text=value, secrets=("synthetic exact secret",)) == [
         Hit("credential", "coverage/0/files/2")
     ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        '`@api.depends("name")` now decorates `_deadline_passed`',
+        "the `@api.model` decorator and `@api.constrains`",
+        "a decorator like -@api.onchange in prose",
+    ],
+)
+def test_odoo_decorators_in_code_spans_are_not_emails(value):
+    # run 5 on compassion-website#456 (2026-11-26): a finding quoting
+    # `@api.depends` was held as an e-mail address.
+    assert scan({"findings/0/title": value}, diff_text="", secrets=()) == []
