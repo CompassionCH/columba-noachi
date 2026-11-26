@@ -2259,7 +2259,8 @@ def test_a_question_that_points_nowhere_is_dropped_and_logged(h, caplog):
 # --- story 3.3: a new head reviewed from the delta ---------------------------------
 
 
-def test_a_second_head_is_launched_as_a_delta_with_the_first_findings(h):
+@pytest.mark.parametrize("omit_status", [False, True])
+def test_a_second_head_is_launched_as_a_delta_with_the_first_findings(h, omit_status):
     """Two heads in a row: the second's triage compares with the first,
     prices the delta, mounts the first's archived findings and publishes
     what became of them; the area the delta left alone keeps its review."""
@@ -2311,10 +2312,18 @@ def test_a_second_head_is_launched_as_a_delta_with_the_first_findings(h):
             },
             rechecked=["sale"],
         )
+        if omit_status:
+            h.launches.findings["previous"]["findings"].pop()
+            h.launches.findings["findings"].clear()
         cycle(c)
     finally:
         c.close()
     second = h.job(1, NEW)
+    if omit_status:
+        assert second.state == JobState.FAILED
+        assert len(h.world.reviews[1]) == 1
+        assert not (h.tmp_path / "frozen" / second.review_id / "verdict.json").exists()
+        return
     assert second.state == JobState.DONE
     assert second.triage["previous"]["head_sha"] == SHA
     assert [f["path"] for f in second.triage["delta"]["files"]] == ["sale/a.py"]
@@ -2341,6 +2350,38 @@ def test_a_second_head_is_launched_as_a_delta_with_the_first_findings(h):
         "status": "reviewed",
         "note": "unchanged since aaaaaaa",
     }
+
+
+@pytest.mark.parametrize("prior_status", ["reviewed", "partial"])
+def test_an_empty_delta_completes_coverage_before_the_verdict(h, prior_status):
+    h.world.add(1)
+    h.launches.findings = result(coverage=[{"area": "(root)", "status": prior_status}])
+    c = h.started()
+    try:
+        cycle(c)
+        h.world.move(1, NEW)
+        h.world.fake.on(
+            "GET", f"{REPO}/compare/{SHA}...{NEW}", {"status": "ahead", "files": []}
+        )
+        h.launches.findings = result(
+            schema_version=4, coverage=[], previous={"head_sha": SHA, "findings": []}
+        )
+        cycle(c)
+    finally:
+        c.close()
+
+    assert h.job(1, NEW).state == JobState.DONE
+    headline = h.world.reviews[1][1]["body"].splitlines()[0]
+    archive = h.cfg.state_dir / "findings" / "site" / "1" / NEW / "findings.json"
+    (coverage,) = json.loads(archive.read_text())["coverage"]
+    assert coverage["area"] == "(root)"
+    if prior_status == "reviewed":
+        assert coverage["status"] == "reviewed"
+        assert coverage["note"] == "unchanged since aaaaaaa"
+        assert "No blocking issues" in headline
+    else:
+        assert coverage["status"] == "not_reviewed"
+        assert "No verdict: coverage incomplete" in headline
 
 
 def test_a_rewritten_history_gets_a_full_review_that_says_so(h):

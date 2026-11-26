@@ -54,7 +54,13 @@ from claude_agent_sdk import __version__ as _sdk_version
 from jsonschema import Draft202012Validator
 
 from columba.config import DEFAULT_REVIEW_EFFORT, REVIEW_EFFORTS, ReviewEffort
-from columba.schemas import _validator, findings_rule_problems
+from columba.schemas import (
+    _validator,
+    findings_rule_problems,
+    previous_findings_problems,
+    previous_review_head,
+    read_findings_archive,
+)
 
 RUNNER_VERSION = "0.1.0"
 
@@ -437,22 +443,14 @@ def check_findings(
     if problems:
         return problems
     data = json.loads((out / "findings.json").read_bytes())
-    problems = findings_rule_problems(data)
-    previous = data.get("previous")
-    if previous_head is None and previous is not None:
-        problems.append("previous: only in a delta review (triage.previous)")
-    elif previous_head is not None and previous is None:
-        problems.append("previous: required in a delta review (triage.previous)")
-    elif previous is not None and previous["head_sha"] != previous_head:
-        problems.append("previous/head_sha: must equal triage.previous.head_sha")
-    return problems
-
-
-def _previous_head(job: Job) -> str | None:
-    """The previous review's head when the job is a delta review (3.3)."""
-    previous = (job.triage or {}).get("previous")
-    head = previous.get("head_sha") if isinstance(previous, dict) else None
-    return head if isinstance(head, str) else None
+    archive = (
+        read_findings_archive(out.parent / "previous" / "findings.json")
+        if previous_head is not None
+        else None
+    )
+    return findings_rule_problems(data) + previous_findings_problems(
+        data, previous_head, archive
+    )
 
 
 def check_plan(out: Path, head_sha: str) -> list[str]:
@@ -763,7 +761,9 @@ async def run_review(
         for retry in range(MAX_RETRIES + 1):
             resume = record.session_id if retry else first
             await _attempt(record, paths.out, prompt, options(resume), client_factory)
-            problems = check_findings(paths.out, job.head_sha, _previous_head(job))
+            problems = check_findings(
+                paths.out, job.head_sha, previous_review_head(job.triage)
+            )
             if not problems:
                 break
             if record.session_id is None:

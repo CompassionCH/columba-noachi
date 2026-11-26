@@ -92,7 +92,7 @@ When `fan_out` is true, the change is reviewed area by area:
    with `area` set to `cross-area` (Columba labels them in the review); with
    no such issue, add none.
 
-In every review, `coverage` names every triage area, using the triage's
+In a full review, `coverage` names every triage area, using the triage's
 area names exactly: one entry per area, or one per child with the child's
 areas in `areas`. Areas you or a child could not review fully are
 `partial` or `not_reviewed` with a note saying why. Columba adds any triage
@@ -130,7 +130,7 @@ and one entry per previous finding (`title` copied exactly, `path`,
 In `coverage`, report the areas you reviewed; Columba carries an area the
 delta does not touch, and that the previous review marked `reviewed`, as
 reviewed with its own note. An area the previous review left incomplete
-must be reported again.
+must be reported again. Use `coverage: []` when there are no areas to report.
 
 When the job's `triage` has no `previous` (a first review, or a
 `full_review` after the branch history was rewritten), review the full

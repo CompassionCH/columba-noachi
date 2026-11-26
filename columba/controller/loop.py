@@ -67,6 +67,7 @@ from columba.controller.triage import (
     complete_coverage,
     fetch_triage,
 )
+from columba.schemas import previous_findings_problems, previous_review_head
 
 log = logging.getLogger(__name__)
 
@@ -713,11 +714,11 @@ class _Worker:
         head, reader_token = ready
         if claim.resume_from == resumes.PUBLISH:
             return self.publish_checkpoint(head)
-        since = deltas.since(claim.triage)
+        previous_head = previous_review_head(claim.triage)
         previous = None
-        if since is not None and since.full_reason is None:
+        if previous_head is not None:
             # story 3.3 D3: the delta review priced at triage, or none
-            previous = self._previous_findings(since)
+            previous = self._previous_findings(previous_head)
             if previous is None:
                 return Ending(JobState.FAILED, PREVIOUS_UNAVAILABLE)
 
@@ -856,9 +857,9 @@ class _Worker:
     def _record_session(self, session_id: str) -> None:
         Queue(self.state).record_checkpoint(self.claim, session_id=session_id)
 
-    def _previous_findings(self, since: deltas.Since) -> dict[str, Any] | None:
+    def _previous_findings(self, head_sha: str) -> dict[str, Any] | None:
         claim = self.claim
-        return self.publisher.published_findings(claim.repo, claim.pr, since.head_sha)
+        return self.publisher.published_findings(claim.repo, claim.pr, head_sha)
 
     def publish_checkpoint(self, head: PullHead) -> Ending:
         """D5.1 without a model call: phase A's frozen result is published
@@ -1028,17 +1029,20 @@ class _Worker:
         """AC3.4 for outcome ok: retried with backoff for up to the window."""
         with phases.timed(self.state.db, self.review_id, "check") as row:
             findings = self._frozen_findings(result)
-            if findings is None:
+            previous_head = previous_review_head(self.claim.triage)
+            previous = (
+                self._previous_findings(previous_head)
+                if previous_head is not None
+                else None
+            )
+            if findings is None or previous_findings_problems(
+                findings, previous_head, previous
+            ):
                 phases.finish(self.state.db, row, "failed")
                 return Ending(JobState.FAILED, INVALID_FINDINGS, result)
             # story 3.3 D4b: areas the delta left alone keep their review
-            since = deltas.since(self.claim.triage)
-            if since is not None and since.full_reason is None:
-                previous = self._previous_findings(since)
-                if previous is not None:
-                    findings = deltas.carry_coverage(
-                        findings, self.claim.triage, previous
-                    )
+            if previous is not None:
+                findings = deltas.carry_coverage(findings, self.claim.triage, previous)
             # story 3.1 D4: every triage area is in the coverage
             findings = complete_coverage(findings, self.claim.triage)
             findings = self._apply_rules(head, findings, result)

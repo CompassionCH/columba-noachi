@@ -108,6 +108,15 @@ def test_a_still_present_finding_missing_from_findings_is_invalid():
     validate_findings(data)
 
 
+def test_only_version_four_delta_findings_allow_empty_coverage():
+    delta = {**_delta(sample(), []), "coverage": []}
+    validate_findings(delta)
+    with pytest.raises(SchemaError, match="coverage"):
+        validate_findings({**delta, "schema_version": 3})
+    with pytest.raises(SchemaError, match="coverage"):
+        validate_findings({**sample(), "coverage": []})
+
+
 def _load(name):
     return json.loads(files("columba.schemas").joinpath(name).read_text())
 
