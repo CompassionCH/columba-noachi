@@ -94,8 +94,8 @@ Until go-live, Columba only reviews the pull requests it is told to.
 ## For maintainers
 
 [`docs/operations.md`](docs/operations.md) explains how to set it up, run it
-and look inside. The product brief, requirements, design and decisions live
-in [`docs/brief.md`](docs/brief.md), [`docs/prd.md`](docs/prd.md),
-[`docs/design.md`](docs/design.md) and [`docs/adr/`](docs/adr/), and the
-build stories in [`docs/stories/`](docs/stories/). AI agents working here
+and look inside. The requirements, design and decisions live in
+[`docs/prd.md`](docs/prd.md), [`docs/design.md`](docs/design.md) and
+[`docs/adr/`](docs/adr/), and the build stories in
+[`docs/stories/`](docs/stories/). AI agents working here
 start with [`AGENTS.md`](AGENTS.md).

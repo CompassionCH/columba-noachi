@@ -1,76 +1,105 @@
-# AGENTS.md — columba-noachi
+# AGENTS.md
 
-## Methodology: project-builder
+Columba Noachi is an always-on AI pull-request reviewer for the CompassionCH
+GitHub organization: a Python controller polls GitHub, runs Claude Code in a
+container per review (code review, then end-to-end tests on Odoo 18) and
+publishes one review. What it does for a PR and why it exists: the
+[README](README.md).
 
-Weight: light <!-- light | standard | heavy — scales personas and the
-evidence bar; see playbook → "Project weight". Change only with a dated
-Decisions Log entry in the brief. -->
+## Set up, run, test
 
-This project follows the studio playbook. Run `/discover` to drive phase 1 —
-async Q&A rounds land in `docs/_questions/`, the brief at `docs/brief.md`. The
-phase skills (`/discover`, `/spec`, …) are installed machine-wide and resolve
-their own method assets; this project only needs the `## Methodology:
-project-builder` marker above to opt in.
+[`docs/operations.md`](docs/operations.md) is the runbook: secrets, the
+controller, the E2E database, the Odoo stack and `odoo-run`.
 
-<!-- The brief/docs are the source of truth for project context, NOT Claude's
-     memory. Because this is its own git repo, its memory, sessions, and AGENTS.md
-     are isolated from every other project — nothing bleeds in or out. -->
+```sh
+uv sync
+uv run ruff check . && uv run ruff format --check .
+uv run pytest                 # unit tests; integration tests skip themselves
+uv run pytest -m e2e -s       # integration tests, see below
+```
 
-## Project Overview
+Unit tests use fakes: no network, no Docker, no model calls. Tests marked
+`e2e` run against real containers and skip, with the reason, when something
+is missing. They need:
 
-An always-on AI pull-request reviewer for Compassion Switzerland's GitHub organization (CompassionCH), private and public repos — in the spirit of CodeRabbit/Greptile — that relieves the Greptile quota bottleneck created by the growing volume of AI-agent-authored PRs, within a ~200 USD/month Anthropic API budget, and handles untrusted public-repo contributions safely.
+- `columba-pg`, Columba's PostgreSQL, from `deploy/compose.yaml`
+  (operations.md, "The end-to-end test database");
+- a review image built from your branch, `columba-review:dev` by default
+  (`uv run columba image-build`, or set `COLUMBA_TEST_IMAGE`);
+- for the Odoo tests, the stack synced by `uv run columba stack sync`.
 
-<!-- Fill the rest in as discovery sharpens it. Suggested sections below; delete
-     what you don't need yet. -->
+Each integration test names its databases and roles after its story
+(`t21_*`, `b28_*`, ...) and drops only those.
 
-## Tech Stack
+Library and SDK APIs (Claude Agent SDK, GitHub, Anthropic) change fast:
+check the installed version and its current docs before writing code
+against them.
 
-- Python 3.12 controller with SQLite; review agents are Claude Code via the
-  Python Agent SDK; PostgreSQL and Odoo 18 for tests; containers on the
-  dedicated machine. See `docs/design.md`.
-- Decisions: `docs/adr/`. Read the ADR of an area before changing its pattern
-  or deviating from it.
+## Code layout
 
-## Coding Conventions
+- `columba/controller/`: everything that holds a key, on the host: poller,
+  eligibility, money rules and ledger, queue, metering proxy, launcher,
+  hand-over, template import, publisher and rendering.
+- `columba/runner/`: the entry point inside the review container: the Agent
+  SDK session (phase A), then tours and browser checks (phase B).
+- `columba/agents/`: the review agents' instructions (orchestrator, code
+  reviewer, second opinion, E2E browser).
+- `columba/schemas/`: the result files the agents write, with samples.
+- `columba/cli.py`, `columba/config.py`: the `columba` command and the
+  loader for `config/columba.yaml` (settings only, no secrets).
+- `images/review/`: the review image. `deploy/`: `columba-pg`.
+- `tests/`: pytest, one file per module; `*_e2e.py` are the integration
+  tests.
 
-- ruff for lint and format; pytest for tests.
-- Library and SDK APIs (Agent SDK, GitHub, Anthropic) change fast: check them
-  with `find-docs` before writing code against them.
+## Where decisions live
 
-## Git
+- [`docs/adr/`](docs/adr/): read an area's ADR before changing its pattern
+  or deviating from it. A new hard-to-reverse choice gets a new ADR.
+- [`docs/design.md`](docs/design.md): how a review runs, end to end, and
+  the context it runs in.
+- [`docs/prd.md`](docs/prd.md): requirements (the FR/NFR numbers cited in
+  code and tests) and the Decisions Log, newest first.
+- [`docs/stories/`](docs/stories/): build history, one file per story; its
+  README holds each epic's shared contracts and acceptance runs.
 
-- Branch + commit conventions: TBD per project.
-- Agents may commit and push. `.claude/settings.json` denies only destructive
-  git (force-push, rebase, hard reset, force-clean, branch -D, PR merge/close).
+## Rules that protect data and money
 
-## Methodology deviations
-
-(Document any divergence from the playbook here, explicitly. Silent deviation
-is forbidden — see the playbook.)
-
-- **2026-11-18 — No kill criteria and no success metric (for now).** The
-  playbook makes ≥2 kill criteria mandatory even at light weight. Noé dropped
-  them: management is asking for the tool and Greptile already showed gains,
-  so "it can only be beneficial". Discover's exit check treats "Kill criteria"
-  as waived by this entry. Revisit if the monthly cap becomes the bottleneck
-  or Greptile is to be turned off.
-- **2026-11-18 — Shorter question rounds allowed.** A round may carry fewer
-  than the playbook's 8–12 questions: only those whose answer changes the design.
-  Noé's standing feedback (2026-11-09): rounds were too nitpicky; he answers
-  inline in chat.
-- **2026-11-18 — Design written directly, without a `/design` skill.** The
-  playbook's Design phase has no skill yet; Noé: "no need to over engineer".
-  `docs/design.md` and `docs/adr/` are the phase's output; no Q&A rounds.
-- **2026-11-18 — Design debated before Design.** Big architecture decisions
-  were settled during Discover in a Claude ⇄ Codex debate, because they drive
-  scope and security. The debate notes stay local (`docs/_collab/`, gitignored);
-  the brief's Tech section holds the result; ADRs come in the Design phase.
+- **Real data stays outside Columba.** The only production-derived data
+  Columba touches is the anonymized copy, admitted by
+  `columba template import` once its check passes. Connect only to
+  `columba-pg`, and there only to fixture, dev or test databases; never to
+  a database that holds real data.
+- **Secrets are loaded by path.** The secrets directory
+  (`$COLUMBA_SECRETS_DIR`, default `~/.config/columba/`) is read by the
+  code, never by you: leave its files unopened, unprinted and uncopied.
+- **Nothing derived from the anonymized copy reaches GitHub** (ADR 0006):
+  only phase A prose, names from the code, enums and numbers.
+- **Only listed test PRs until go-live.** A repo's `live_prs` in the config
+  decides what gets reviewed; change the list only when the maintainer
+  asks.
+- **Paid runs and GitHub writes are deliberate acts.** `columba run`,
+  `review-local` and `publish-test` spend Anthropic credit or post on
+  GitHub; run them only when asked to. Tests use fakes for the Anthropic
+  and GitHub APIs.
 
 ## Confidentiality
 
-This repo is pushed to the CompassionCH organization. Commit only docs that
-help agents working on the project. **Never** write infrastructure details
-(machine names, addresses, specs, network or backup layout) here; refer to
-"the dedicated on-premises machine" and the like. Infrastructure sources are
-confidential and read-only for agents. Describe security weaknesses of
-internal tools by what must be true, not as an exploit list.
+The repo is shared across the organization and may become public. Keep
+infrastructure and production details out of tracked files: machine names,
+addresses, specs, network or backup layout, production database names,
+credentials, and which secrets a data copy holds. Write "the dedicated
+on-premises machine" and the like. Describe a weakness of an internal tool
+by what must be true, not as an exploit.
+
+## Git
+
+- One branch per change, from `main`, in its own worktree
+  (`git worktree add ../columba-noachi-wt/<name> -b <branch>`), merged into
+  `main` with `--no-ff`.
+- Small commits whose subject says what changed (`Story 2.8: ...`,
+  `Docs: ...`). Commits written with an AI agent end with an
+  `Assisted-by: <model>, <effort>, <harness>` trailer.
+- Agents commit and push their own branch; merging into `main` is a
+  person's decision. History that others have is never rewritten: no
+  force-push, rebase of pushed commits, hard reset, `clean -f` or
+  `branch -D`.
