@@ -59,7 +59,11 @@ from columba.controller.render import (
     duration_text,
 )
 from columba.controller.state import State
-from columba.controller.triage import TriageIncomplete, fetch_triage
+from columba.controller.triage import (
+    TriageIncomplete,
+    complete_coverage,
+    fetch_triage,
+)
 
 log = logging.getLogger(__name__)
 
@@ -898,6 +902,8 @@ class _Worker:
             if findings is None:
                 phases.finish(self.state.db, row, "failed")
                 return Ending(JobState.FAILED, INVALID_FINDINGS, result)
+            # story 3.1 D4: every triage area is in the coverage
+            findings = complete_coverage(findings, self.claim.triage)
             self.findings = findings
             self.decision = self._check(head, result)
         with phases.timed(self.state.db, self.review_id, "publish") as row:
@@ -982,6 +988,7 @@ class _Worker:
                 done_by=self._done_by(result),
                 e2e=self.e2e,
                 decision=self.decision,
+                fan_out=self.claim.triage.get("fan_out") is True,
             )
             match outcome:
                 case Outcome.PUBLISHED | Outcome.ALREADY_PUBLISHED:

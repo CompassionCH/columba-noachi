@@ -100,7 +100,8 @@ everything the agents need to dig is in the review container.
    starts and again before publishing. Without it the review runs code
    review only and the started comment says E2E is blocked (FR8).
 3. **Admission** (FR32–FR34). Estimate = base cost + per-changed-line cost
-   (config, recalibrated after the replay). Admit if settled + reserved +
+   + per-child cost for a PR that fans out (config, recalibrated after the
+   replay). Admit if settled + reserved +
    estimate < 95% of the cap; else "waiting for funds". Estimate above 20% of
    the cap → wait for a comment `/columba go <head-sha>` from an account in
    `github.gate_approvers`.
@@ -119,7 +120,12 @@ everything the agents need to dig is in the review container.
    main Agent SDK session: `bypassPermissions`, `setting_sources=[]` (nothing
    from the checkout), Columba's subagents passed in `agents`, plugins loaded
    from trusted local paths, `cleanupPeriodDays` 365; it records the session
-   ID. Two phases, for the public-text rule
+   ID. A PR of `review.fan_out_min_areas` areas (first path segments) or
+   more, or a large one, fans out (FR16, story 3.1): triage plans one
+   `code-reviewer` subagent per area, small areas grouped with a neighbour;
+   the orchestrator runs them in parallel in the same session, merges their
+   findings and then checks how the areas interact. Two phases, for the
+   public-text rule
    ([ADR 0006](adr/0006-only-structured-results-reach-github.md)):
    - **Phase A, no anonymized data:** code review, linters, rules review,
      fixture E2E. Ends with `out/findings.json` (prose allowed), which the
@@ -130,7 +136,8 @@ everything the agents need to dig is in the review container.
    Progress events go to `out/progress.jsonl` (free text in phase A,
    predeclared step names in phase B).
 8. **Check** (FR8, FR9, FR11, FR3). The controller validates both files
-   against their schemas, applies the verdict rule, re-checks that the head
+   against their schemas, adds any triage area missing from the coverage as
+   not reviewed, applies the verdict rule, re-checks that the head
    is still current and the push proof still holds, and runs the identifier
    guard on the frozen phase-A prose.
 9. **Publish** (FR5–FR7, FR12). The controller renders one `COMMENT` review
