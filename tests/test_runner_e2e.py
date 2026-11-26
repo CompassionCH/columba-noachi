@@ -6,6 +6,7 @@ a fake `odoo-bin` (a Python script that records its arguments and serves
 """
 
 import asyncio
+import contextlib
 import copy
 import json
 import os
@@ -13,8 +14,10 @@ import socket
 import stat
 import sys
 import time
+import urllib.error
 from datetime import UTC, datetime, timedelta
 from importlib.resources import files
+from types import SimpleNamespace
 
 import pytest
 
@@ -259,7 +262,10 @@ if os.environ.get("FAKE_SERVER") == "fail":
 port = int(os.environ["FAKE_PORT"])
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200 if self.path == "/web/login" else 404)
+        if os.environ.get("FAKE_SERVER") == "error":  # story 2.8 D6
+            self.send_response(500)
+        else:
+            self.send_response(200 if self.path == "/web/login" else 404)
         self.end_headers()
     def log_message(self, *a):
         pass
@@ -509,6 +515,78 @@ def test_a_server_that_does_not_start_blocks_the_browser_cases(
     assert outcomes(data)["B1"] == "blocked"
     assert outcomes(data)["T1.test_a"] == "pass"  # the tours ran before
     assert events(paths)[-1] == ("odoo_start", "failed")
+
+
+def test_a_server_that_answers_errors_fails_fast_as_error(paths, odoo, monkeypatch):
+    monkeypatch.setenv("FAKE_SERVER", "error")
+    monkeypatch.setattr(e2e, "LOGIN_POLL_SECONDS", 0.05)
+    started = time.monotonic()
+    data = e2e.run(odoo())
+    assert time.monotonic() - started < 60  # not the 300 s start timeout
+    assert data["setup"]["server"] == "error"
+    assert outcomes(data)["B1"] == "blocked"
+    assert outcomes(data)["T1.test_a"] == "pass"  # the tours ran before
+    assert events(paths)[-1] == ("odoo_start", "failed")
+    validate_cases(data)
+
+
+class Proc:
+    def __init__(self, exits_at=None):
+        self.polls, self.exits_at = 0, exits_at
+
+    def poll(self):
+        self.polls += 1
+        return 1 if self.exits_at is not None and self.polls >= self.exits_at else None
+
+
+class Answers:
+    """urlopen: each call takes the next answer (an int status, or an
+    exception to raise)."""
+
+    def __init__(self, *answers):
+        self.answers, self.calls = list(answers), 0
+
+    def __call__(self, url, timeout):
+        self.calls += 1
+        answer = self.answers.pop(0) if self.answers else ConnectionRefusedError()
+        if isinstance(answer, int):
+            if answer >= 400:
+                raise urllib.error.HTTPError(url, answer, "x", {}, None)
+            return contextlib.nullcontext(SimpleNamespace(status=answer))
+        raise answer
+
+
+def wait(answers, *, proc=None, timeout=100.0):
+    clock = [0.0]
+
+    def sleep(seconds):
+        clock[0] += seconds
+
+    ctx = SimpleNamespace(http_port=8069)
+    return e2e.wait_login(
+        ctx,
+        proc or Proc(),
+        timeout,
+        poll=1.0,
+        monotonic=lambda: clock[0],
+        sleep=sleep,
+        urlopen=answers,
+    )
+
+
+def test_wait_login_ok_error_and_failed():
+    assert wait(Answers(ConnectionRefusedError(), 200)) == "ok"
+    # Ten server errors in a row: up, but broken.
+    errors = Answers(*[500] * 10, 200)
+    assert wait(errors) == "error" and errors.calls == 10
+    assert wait(Answers(*[502] * 9, 200)) == "ok"
+    # A refused connection or another answer breaks the row: still waiting.
+    mixed = Answers(*[500] * 9, ConnectionRefusedError(), *[500] * 9, 404, 200)
+    assert wait(mixed) == "ok" and mixed.calls == 21
+    # Refused until the timeout: failed, never error.
+    refused = Answers()
+    assert wait(refused, timeout=30) == "failed" and refused.calls == 30
+    assert wait(Answers(500, 500), proc=Proc(exits_at=3)) == "failed"
 
 
 def test_cases_json_comes_before_the_deadline_with_the_rest_blocked(paths, odoo):

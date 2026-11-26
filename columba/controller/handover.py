@@ -31,7 +31,7 @@ import secrets
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -54,6 +54,7 @@ BLOCKED = (
     "upgrade_failed",
     "upgrade_timeout",
     "server_failed",
+    "server_error",
     "phase_b_timeout",
     "phase_b_interrupted",
     "results_invalid",
@@ -62,6 +63,8 @@ NOT_APPLICABLE = "no_module_no_case"
 PR_ADDONS, BASE_ADDONS = "/review/pr", "/review/base"  # as the container sees them
 # Story 2.7 D2: every module of the PR is not installed in production.
 NOT_INSTALLED = "modules_not_installed"
+# Story 2.8 D3: the PR does not merge cleanly into its base (the PR's state).
+MERGE_CONFLICT = "merge_conflict"
 
 
 @dataclass(frozen=True)
@@ -76,9 +79,15 @@ class E2EStart:
     # The approved template's identity (its database OID): the clone must
     # come from that database, checked again right after it is made.
     template_oid: int | None = None
+    not_applicable: str | None = None  # merge_conflict, found at the prepare
 
 
 DISABLED = E2EStart()
+
+
+def merge_conflict(start: E2EStart) -> E2EStart:
+    """Story 2.8 D3: no phase B for a PR that does not merge cleanly."""
+    return replace(start, runs=False, template_oid=None, not_applicable=MERGE_CONFLICT)
 
 
 def decide(
@@ -114,20 +123,27 @@ def e2e_json(
     *,
     blocked: str | None = None,
     not_applicable: str | None = None,
+    base_ref: str | None = None,
+    base_sha: str | None = None,
 ) -> dict[str, Any]:
-    """`frozen/e2e.json`: the run's E2E status for the check and the render."""
+    """`frozen/e2e.json`: the run's E2E status for the check and the render.
+    `base_ref` and `base_sha` name the base the PR was merged into for
+    phase B (story 2.8), or did not merge into."""
     if not start.enabled:
         return {"enabled": False}
     reason = start.blocked or blocked
     assert reason is None or reason in BLOCKED
     age = start.template_age_days
-    return {
+    data = {
         "enabled": True,
         "dataset": start.dataset,
         "blocked": reason,
-        "not_applicable": None if reason else not_applicable,
+        "not_applicable": None if reason else start.not_applicable or not_applicable,
         "template_age_days": round(age, 1) if isinstance(age, int | float) else None,
     }
+    if base_ref is not None and base_sha is not None:
+        data |= {"base_ref": base_ref, "base_sha": base_sha}
+    return data
 
 
 def odoo_conf(cfg: Config, db: Any, addons_path: str, admin_password: str) -> str:
@@ -228,7 +244,7 @@ class Handover:
     base_sha: str
     head_sha: str
     base_dir: Path
-    pr_dir: Path  # the read-only head: the container cannot change it
+    pr_dir: Path  # the PR merged into its base (2.8), read-only to the container
     frozen_dir: Path
     handover_dir: Path
     pg: Any = field(repr=False)
@@ -461,6 +477,8 @@ def outcome_after_run(
         return None
     if server == "not_run":
         return incomplete  # never reached: the tours used the time
+    if server == "error":
+        return "server_error"  # listening, but /web/login answered 5xx (2.8 D6)
     return "server_failed"  # an observed start failure or start timeout
 
 
@@ -490,6 +508,7 @@ def _setup(cases: Path | None) -> dict[str, Any]:
         key: setup[key]
         for key in ("catch_up", "upgrade", "server")
         if setup.get(key) in ("ok", "failed", "timeout", "not_run")
+        or (key == "server" and setup.get(key) == "error")
     }
 
 

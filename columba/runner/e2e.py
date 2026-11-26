@@ -7,9 +7,11 @@ once the controller has written `/review/handover/go`:
    installed modules the base branch has in a higher version upgraded
    (`expected.json`'s `catch_up`); its failure is the environment's;
    `upgrade`: the PR's modules upgraded (new ones installed) from
-   `/review/pr`; after each, every cron set inactive again (FR27);
+   `/review/pr`, the PR merged into its base (story 2.8); after each,
+   every cron set inactive again (FR27);
 2. `tours.run(ctx)` (story 2.4);
-3. `odoo_start`: the server, until `/web/login` answers;
+3. `odoo_start`: the server, until `/web/login` answers (`error` when it
+   answers only server errors, story 2.8);
 4. `browser.run(ctx)` (story 2.5), the agent's own checks;
 5. the server stopped, `out/cases.json` written.
 
@@ -631,7 +633,8 @@ def crons_off(ctx: PhaseB) -> bool:
 
 
 def start_server(ctx: PhaseB, results: Results) -> subprocess.Popen | None:
-    """D6.3: the server in the background, until /web/login answers 200."""
+    """D6.3: the server in the background, until /web/login answers 200;
+    `error` when it listens but answers only server errors (story 2.8 D6)."""
     with ctx.phase("odoo_start") as step:
         try:
             proc = ctx.spawn(ctx.odoo_args(), ctx.evidence / "odoo.log")
@@ -639,12 +642,19 @@ def start_server(ctx: PhaseB, results: Results) -> subprocess.Popen | None:
             results.setup["server"] = step.outcome = "failed"
             return None
         timeout = min(SERVER_TIMEOUT_SECONDS, ctx.remaining())
-        if wait_login(ctx, proc, timeout):
-            results.setup["server"] = "ok"
+        outcome = wait_login(ctx, proc, timeout, poll=LOGIN_POLL_SECONDS)
+        results.setup["server"] = outcome
+        if outcome == "ok":
             return proc
-        results.setup["server"] = step.outcome = "failed"
+        step.outcome = "failed"
         ctx.stop(proc)
         return None
+
+
+# Story 2.8 D6: this many server errors in a row from /web/login, and the
+# server is up but broken: waiting longer changes nothing.
+SERVER_ERRORS_IN_A_ROW = 10
+LOGIN_POLL_SECONDS = 1.0
 
 
 def wait_login(
@@ -654,17 +664,28 @@ def wait_login(
     *,
     poll: float = 1.0,
     monotonic: Callable[[], float] = time.monotonic,
-) -> bool:
+    sleep: Callable[[float], None] = time.sleep,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
+) -> str:
+    """`ok` when /web/login answers 200; `error` after
+    SERVER_ERRORS_IN_A_ROW answers 5xx in a row; `failed` when the server
+    exits or the timeout passes (a refused connection is "not up yet")."""
     url = f"http://127.0.0.1:{ctx.http_port}/web/login"
     end = monotonic() + timeout
+    errors = 0
     while monotonic() < end:
         if proc.poll() is not None:
-            return False
+            return "failed"
         try:
-            with urllib.request.urlopen(url, timeout=5) as response:  # noqa: S310
+            with urlopen(url, timeout=5) as response:
                 if response.status == 200:
-                    return True
+                    return "ok"
+            errors = 0
+        except urllib.error.HTTPError as error:
+            errors = errors + 1 if 500 <= error.code < 600 else 0
+            if errors >= SERVER_ERRORS_IN_A_ROW:
+                return "error"
         except (urllib.error.URLError, OSError, ValueError):
-            pass
-        time.sleep(poll)
-    return False
+            errors = 0
+        sleep(poll)
+    return "failed"

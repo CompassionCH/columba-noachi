@@ -378,6 +378,8 @@ def test_the_hand_over_in_order_and_phase_b_collected(world, remote, config, sta
         "blocked": None,
         "not_applicable": None,
         "template_age_days": 3.2,
+        "base_ref": "18.0",
+        "base_sha": remote.base_sha,
     }
     root = result.frozen.dir.parent
     expected = frozen(result, "expected.json")
@@ -503,8 +505,10 @@ def test_e2e_mounts_memory_and_job(world, remote, config):
     assert found["/review/odoo-data"] == (str(root / "odoo-data"), False)
     job = json.loads((root / "job.json").read_text())
     assert job["e2e"] is True and job["dataset"] == "anonymized"
-    # The read-only head is the PR's head, independent of head/.
-    assert git("rev-parse", "HEAD", cwd=root / "pr") == remote.head_sha
+    # The read-only tree is the PR merged into its base (story 2.8),
+    # independent of head/.
+    parents = git("rev-list", "--parents", "-n", "1", "HEAD", cwd=root / "pr")
+    assert parents.split()[1:] == [remote.base_sha, remote.head_sha]
     assert not (root / "pr" / ".git" / "objects" / "info" / "alternates").exists()
 
 
@@ -609,6 +613,8 @@ def test_no_module_and_no_case_is_not_applicable(world, remote, config, app, sta
         "blocked": None,
         "not_applicable": "no_module_no_case",
         "template_age_days": 3.2,
+        "base_ref": "18.0",
+        "base_sha": remote.base_sha,
     }
     assert world.events == []
     root = result.frozen.dir.parent
@@ -836,6 +842,8 @@ def test_an_unusable_template_runs_the_e1_review(world, remote, config, reason):
         "blocked": reason,
         "not_applicable": None,
         "template_age_days": 40.0,
+        "base_ref": "18.0",
+        "base_sha": remote.base_sha,
     }
     found = mounts(docker.args)
     assert "/stack" not in found and "/review/handover" not in found
@@ -965,6 +973,9 @@ def test_outcome_reads_only_the_setup_enums(tmp_path):
     assert blocked({"upgrade": "failed", "server": "not_run"}) == "upgrade_failed"
     assert blocked({"upgrade": "timeout", "server": "not_run"}) == "upgrade_timeout"
     assert blocked({"upgrade": "ok", "server": "timeout"}) == "server_failed"
+    # Story 2.8 D6: listening, but answering only server errors.
+    assert blocked({"upgrade": "ok", "server": "error"}) == "server_error"
+    assert blocked({"upgrade": "error", "server": "ok"}) is None  # not a step value
     # A step never reached is an incomplete run, not that step's failure.
     assert blocked({"upgrade": "not_run", "server": "not_run"}) == (
         "phase_b_interrupted"
