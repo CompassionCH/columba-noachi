@@ -321,6 +321,24 @@ def test_an_area_reported_by_one_of_its_files_or_fully_named_is_complete():
     assert complete_coverage(findings, TRIAGE) is findings
 
 
+def test_a_fanned_out_review_must_name_each_area_a_file_is_not_enough():
+    findings = findings_with(
+        {"area": "crm", "status": "reviewed"},
+        {"area": "sale", "status": "reviewed", "files": ["stock/d.py"]},
+        {"area": "(root)", "status": "reviewed"},
+    )
+    completed = complete_coverage(findings, {**TRIAGE, "fan_out": True})
+    assert completed["coverage"][3:] == [
+        {
+            "area": "stock",
+            "status": "not_reviewed",
+            "note": "not reported by the review",
+        }
+    ]
+    # without fan-out the listed file still counts
+    assert complete_coverage(findings, {**TRIAGE, "fan_out": False}) is findings
+
+
 def test_coverage_completion_without_triage_areas_changes_nothing():
     findings = findings_with({"area": "anything", "status": "reviewed"})
     assert complete_coverage(findings, {}) is findings

@@ -197,15 +197,18 @@ def complete_coverage(
     findings: dict[str, Any], triage: dict[str, Any]
 ) -> dict[str, Any]:
     """Every triage area in `coverage` (story 3.1 D4). An area counts as
-    reported when an entry names it (`area`, or a group's `areas`) or lists
-    one of its files; any other is added as not reviewed, with the
-    controller's note. Returns `findings`, or a copy with the added entries."""
+    reported when an entry names it (`area`, or a group's `areas`); when the
+    PR did not fan out, also when an entry lists one of its files. Any other
+    is added as not reviewed, with the controller's note. Returns
+    `findings`, or a copy with the added entries."""
+    by_files = triage.get("fan_out") is not True
     names: set[str] = set()
     files: set[str] = set()
     for entry in findings["coverage"]:
         names.add(entry["area"])
         names.update(entry.get("areas", ()))
-        files.update(entry.get("files", ()))
+        if by_files:
+            files.update(entry.get("files", ()))
     missing = [
         area["name"]
         for area in triage.get("areas", ())
