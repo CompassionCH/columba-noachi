@@ -290,7 +290,9 @@ def test_started_comment_is_edited_with_typed_templates(setup, fake):
     pub.set_status(head, "waiting_ok")
     assert remote.comments[1][0]["body"] == (
         "The review of `aaaaaaa` is estimated above 37.5% of the monthly budget, so it "
-        f"waits for Noé's OK: a comment `/columba go {SHA}` on this PR.\n\n{marker}"
+        "waits for an approver's OK. To approve, someone listed in "
+        f"`github.gate_approvers` must comment `/columba go {SHA}` on this PR."
+        f"\n\n{marker}"
     )
     pub.set_status(head, "e2e_blocked", reason=Reason.UNKNOWN_PUSHER)
     assert remote.comments[1][0]["body"] == (
@@ -1573,7 +1575,7 @@ def test_timed_progress_rechecks_pending_review_before_sending(setup, fake):
     ("status", "details", "text", "check"),
     [
         ("waiting_funds", {}, "Columba is waiting for budget", "queued"),
-        ("waiting_ok", {}, "waits for Noé's OK", "queued"),
+        ("waiting_ok", {}, "waits for an approver's OK", "queued"),
         ("running", {}, "Columba is reviewing", "in_progress"),
         ("paused", {"pause": PauseReason.INTERRUPTED}, "was interrupted", "queued"),
     ],
@@ -1665,7 +1667,11 @@ def test_the_check_follows_each_waiting_running_and_paused_state(setup, fake):
     pub.set_check(head, Status.WAITING_FUNDS)
     assert shown()[:2] == ("queued", "Waiting for budget")
     pub.set_check(head, Status.WAITING_OK)
-    assert shown()[:2] == ("queued", "Waiting for approval")
+    assert shown() == (
+        "queued",
+        "Waiting for approval",
+        "Waits for an approver's OK on this head.",
+    )
     pub.set_check(head, Status.RUNNING)
     assert shown() == ("in_progress", "Running", "Review in progress.")
     pub.set_check(head, Status.PAUSED, pause=PauseReason.RUNAWAY)

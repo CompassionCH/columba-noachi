@@ -18,6 +18,8 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+import yaml
+
 from columba.config import Config
 from columba.controller.launcher import (
     _add_bits,
@@ -30,6 +32,7 @@ from columba.controller.launcher import (
 CONTAINER_STACK = "/stack"
 CONTAINER_PR = "/review/pr"  # the read-only checkout of the PR's head (2.3)
 ODOO = "odoo"
+_ODOO_URL = "https://github.com/odoo/odoo.git"
 PARENTS = ("addons-compassion-base", "addons-compassion-switzerland")
 NORDIC = "compassion-nordic"
 REVISIONS = "revisions.json"
@@ -157,7 +160,7 @@ def nordic_addons_paths(cfg: Config) -> list[Path]:
 
 
 def revisions(cfg: Config) -> dict[str, str]:
-    """Path in the stack -> SHA, as `columba stack sync` last recorded it."""
+    """Recorded checkout paths and their SHAs, excluding sync metadata."""
     path = Path(cfg.e2e.stack_dir) / REVISIONS
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -168,7 +171,8 @@ def revisions(cfg: Config) -> dict[str, str]:
     if not isinstance(data, dict) or not all(
         isinstance(k, str) and isinstance(v, str) for k, v in data.items()
     ):
-        raise StackError("revisions.json is not a map of paths to SHAs")
+        raise StackError("revisions.json is not a map of strings to strings")
+    data.pop("odoo_source", None)
     return data
 
 
@@ -192,6 +196,21 @@ def read_revisions(root: Path, git: Callable[..., str]) -> dict[str, str]:
 
 
 # --- sync -----------------------------------------------------------------------
+
+
+def _read_odoo_pin(state: Path) -> str | None:
+    path = state / "stack-pins.yaml"
+    try:
+        # A SHA made up of decimal digits is still a string.
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, yaml.YAMLError):
+        raise StackError("cannot read stack-pins.yaml") from None
+    pin = data.get(ODOO) if isinstance(data, dict) else None
+    if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", pin):
+        raise StackError("stack-pins.yaml requires a full 40-character Odoo commit SHA")
+    return pin.lower()
 
 
 def _scope(cfg: Config) -> dict:
@@ -273,26 +292,40 @@ def _sync_tree(git: Callable[..., str], dest: Path, url: str, branch: str) -> No
             f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
         ]
     )
-    git(
-        [
-            "-C",
-            str(dest),
-            "checkout",
-            "--quiet",
-            "--force",
-            "--detach",
-            f"refs/remotes/origin/{branch}",
-        ]
-    )
+    _checkout(git, dest, f"refs/remotes/origin/{branch}")
+
+
+def _checkout(git: Callable[..., str], dest: Path, revision: str) -> None:
+    git(["-C", str(dest), "checkout", "--quiet", "--force", "--detach", revision])
+
+
+def _sync_pinned_odoo(
+    git: Callable[..., str], dest: Path, branch: str, pin: str
+) -> None:
+    if not (dest / ".git").exists():
+        git(["init", "--quiet", str(dest)])
+    tree = ["-C", str(dest)]
+    git([*tree, "config", "remote.origin.url", _ODOO_URL])
+    fetch = [*tree, "fetch", "--quiet", "--no-tags"]
+    try:
+        git([*fetch, "--depth", "1", "origin", pin])
+    except StackError:
+        # A remote that disallows fetching an unadvertised SHA may still
+        # serve it as part of the branch history.
+        shallow = git([*tree, "rev-parse", "--is-shallow-repository"]) == "true"
+        depth = ["--unshallow"] if shallow else []
+        git([*fetch, *depth, "origin", f"refs/heads/{branch}"])
+    _checkout(git, dest, pin)
 
 
 def sync(cfg: Config, app, *, on_step: Callable[[str], None] = print) -> dict[str, str]:
     """Sync the Odoo stack and the Nordic 18.0 checkout, then record revisions."""
+    state = cfg.state_dir.resolve()
+    pin = _read_odoo_pin(state)
     root = Path(cfg.e2e.stack_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     branch = cfg.e2e.stack_branch
     org = cfg.github.org
-    state = cfg.state_dir.resolve()
     state.mkdir(parents=True, exist_ok=True)
     base_env = _git_env(state)
     # Until this sync completes, the stack has no recorded revisions.
@@ -300,8 +333,12 @@ def sync(cfg: Config, app, *, on_step: Callable[[str], None] = print) -> dict[st
     token = app.mint(_scope(cfg))
     try:
         git = _run_git(_auth_env(base_env, org, token))
-        on_step(f"{ODOO} ({branch})")
-        _sync_tree(git, root / ODOO, "https://github.com/odoo/odoo.git", branch)
+        if pin is None:
+            on_step(f"{ODOO} ({branch})")
+            _sync_tree(git, root / ODOO, _ODOO_URL, branch)
+        else:
+            on_step(f"{ODOO} (pinned)")
+            _sync_pinned_odoo(git, root / ODOO, branch, pin)
         on_step(f"{NORDIC} (18.0)")
         _sync_tree(git, root / NORDIC, f"https://github.com/{org}/{NORDIC}.git", "18.0")
         for parent in PARENTS:
@@ -327,6 +364,9 @@ def sync(cfg: Config, app, *, on_step: Callable[[str], None] = print) -> dict[st
     finally:
         app.revoke(token)
     found = read_revisions(root, _run_git(base_env))
+    if pin is not None and found[ODOO] != pin:
+        raise StackError("the Odoo pin in stack-pins.yaml must identify a commit")
+    found["odoo_source"] = "branch" if pin is None else "pinned"
     _write_json(root / REVISIONS, found)
     _readable(root)
     return found

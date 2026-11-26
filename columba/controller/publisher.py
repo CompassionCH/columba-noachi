@@ -195,7 +195,9 @@ def _check_payload(
             )
         case Status.WAITING_OK:
             return _check_update(
-                "queued", "Waiting for approval", "Waits for Noé's OK on this head."
+                "queued",
+                "Waiting for approval",
+                "Waits for an approver's OK on this head.",
             )
         case Status.PAUSED:
             why = pause_text(pause, runaway_factor)
