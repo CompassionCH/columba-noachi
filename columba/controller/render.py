@@ -461,6 +461,9 @@ def _details(item: dict[str, Any], limit: int | None) -> tuple[str, str]:
 
 def _coverage_row(area: dict[str, Any]) -> str:
     table_text = partial(sanitize, table=True)
+    name = area["area"]
+    if (grouped := area.get("areas")) and grouped != [name]:
+        name += f" ({', '.join(grouped)})"
     files = area.get("files", [])
     listed = [
         _fit(file, 100, lambda value: code_span(value, table=True))
@@ -472,7 +475,35 @@ def _coverage_row(area: dict[str, Any]) -> str:
     contents = ", ".join(listed)
     if note:
         contents += (" — " if contents else "") + note
-    return f"| {_fit(area['area'], 120, table_text)} | {area['status']} | {contents} |"
+    return f"| {_fit(name, 120, table_text)} | {area['status']} | {contents} |"
+
+
+CROSS_AREA = "cross-area"  # a finding's area from the cross-area pass (story 3.1)
+COVERAGE_HEADER = ("| Area | Status | Files |", "|---|---|---|")
+COVERAGE_INLINE = 5  # more coverage rows than this are collapsed (story 3.1)
+
+
+def _coverage(findings: dict[str, Any], fan_out: bool) -> list[str]:
+    """Incomplete areas only; every area when the PR fanned out (story 3.1
+    D5), collapsed when there are more than COVERAGE_INLINE."""
+    coverage = findings["coverage"]
+    if not fan_out:
+        rows = [area for area in coverage if area["status"] != "reviewed"]
+        return _optional("Coverage", rows, _coverage_row, header=COVERAGE_HEADER)
+    lines = _optional("Coverage", coverage, _coverage_row, header=COVERAGE_HEADER)
+    if len(coverage) <= COVERAGE_INLINE:
+        return lines
+    reviewed = sum(area["status"] == "reviewed" for area in coverage)
+    title = f"{reviewed} of {len(coverage)} areas reviewed"
+    heading, table = lines[:2], lines[2:]
+    return [
+        *heading,
+        f"<details><summary>{title}</summary>",
+        "",
+        *table,
+        "",
+        "</details>",
+    ]
 
 
 def _human_review(
@@ -733,6 +764,8 @@ def _assemble(
             continue
         for item in items:
             title = _fit(item["title"], limits.location)
+            if item.get("area") == CROSS_AREA:
+                title = f"Cross-area · {title}"
             lines.append(
                 f"- **{label}** · {title} ({_location(item, limits.location)})"
             )
@@ -785,7 +818,10 @@ def render_review(
     done_by: str | None = None,
     e2e: E2E | None = None,
     decision: Decision | None = None,
+    fan_out: bool = False,
 ) -> dict[str, Any]:
+    """`fan_out`: the PR was reviewed area by area; the coverage then lists
+    every area (story 3.1)."""
     sha = findings["head_sha"]
     if decision is None:
         decision = decide(findings, blockers, e2e)
@@ -795,12 +831,7 @@ def render_review(
     headline = [f"**Columba review of `{sha[:7]}`: {label}**", ""]
     common = [*headline, *_human_review(findings, reason), summary]
     optional = [
-        *_optional(
-            "Coverage",
-            [area for area in findings["coverage"] if area["status"] != "reviewed"],
-            _coverage_row,
-            header=("| Area | Status | Files |", "|---|---|---|"),
-        ),
+        *_coverage(findings, fan_out),
         *e2e_section(e2e),
         "",
         *([done_by] if done_by else []),

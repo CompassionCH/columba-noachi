@@ -411,3 +411,64 @@ def test_failure_reasons_title_the_check():
         verdict_title(None, Reason.PUBLICATION_FAILED)
         == "No verdict: publication failed"
     )
+
+
+# --- story 3.1: coverage of a fanned-out review ------------------------------------
+
+
+def test_a_review_that_did_not_fan_out_lists_only_incomplete_areas():
+    data = result(
+        coverage=[
+            {"area": "sale", "status": "reviewed"},
+            {"area": "crm", "status": "partial", "note": "out of time"},
+        ]
+    )
+    body = render_review(data, Diff({}, ""))["body"]
+    assert "| crm | partial | out of time |" in body
+    assert "| sale |" not in body
+    assert "<details>" not in body
+
+
+def test_a_fanned_out_review_lists_every_area_and_names_a_groups_areas():
+    data = result(
+        coverage=[
+            {"area": "sale", "status": "reviewed", "files": ["sale/a.py"]},
+            {"area": "small", "areas": ["(root)", "crm"], "status": "reviewed"},
+        ]
+    )
+    body = render_review(data, Diff({}, ""), fan_out=True)["body"]
+    assert "### Coverage\n| Area | Status | Files |" in body
+    assert "| sale | reviewed | `sale/a.py` |" in body
+    assert "| small ((root), crm) | reviewed |  |" in body
+    assert "<details>" not in body
+    assert "No blocking issues" in body
+
+
+def test_a_fanned_out_review_of_more_than_five_areas_collapses_its_coverage():
+    coverage = [{"area": f"module_{i}", "status": "reviewed"} for i in range(5)]
+    coverage.append(
+        {
+            "area": "stock",
+            "status": "not_reviewed",
+            "note": "not reported by the review",
+        }
+    )
+    body = render_review(result(coverage=coverage), Diff({}, ""), fan_out=True)["body"]
+    assert (
+        "### Coverage\n<details><summary>5 of 6 areas reviewed</summary>\n\n"
+        "| Area | Status | Files |\n|---|---|---|\n| module\\_0 | reviewed |  |"
+    ) in body
+    assert "| stock | not_reviewed | not reported by the review |\n\n</details>" in body
+    assert body.startswith(
+        "**Columba review of `aaaaaaa`: No verdict: coverage incomplete**"
+    )
+
+
+def test_cross_area_findings_are_labelled():
+    data = result(
+        finding(title="Field renamed in sale, still read in crm", area="cross-area"),
+        finding(title="Plain", level="should_fix", area="sale"),
+    )
+    body = render_review(data, Diff({}, ""))["body"]
+    assert "- **Must fix** · Cross-area · Field renamed in sale" in body
+    assert "- **Should fix** · Plain (" in body

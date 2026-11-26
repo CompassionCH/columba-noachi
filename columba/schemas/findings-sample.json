@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "head_sha": "0123456789abcdef0123456789abcdef01234567",
   "summary": "Adds a donation amount check to the checkout controller. One blocking problem: the new check trusts a value the visitor controls.",
   "findings": [
@@ -11,7 +11,7 @@
       "what": "The amount comes straight from the form and is used to create the invoice line.",
       "why": "A visitor can submit a negative or zero amount; the team's rules require server-side validation of every user input.",
       "fix": "Parse the amount with float(), reject values below the minimum donation, and raise a ValidationError with a translated message.",
-      "area": "checkout"
+      "area": "website_compassion"
     },
     {
       "level": "should_fix",
@@ -22,7 +22,7 @@
       "what": "The error message is a plain string.",
       "why": "User-facing strings must be wrapped in _() so they can be translated.",
       "fix": "Wrap the message in self.env._(...).",
-      "area": "checkout"
+      "area": "website_compassion"
     },
     {
       "level": "suggestion",
@@ -36,7 +36,7 @@
   ],
   "coverage": [
     {
-      "area": "checkout",
+      "area": "website_compassion",
       "files": ["website_compassion/controllers/checkout.py"],
       "status": "reviewed"
     }

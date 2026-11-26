@@ -1144,6 +1144,7 @@ class Publisher:
         mark_attempt: BeforeSend,
         e2e: E2E | None = None,
         decision: Decision | None = None,
+        fan_out: bool = False,
     ) -> Payload:
         archived = False
 
@@ -1175,6 +1176,7 @@ class Publisher:
                 done_by=done_by,
                 e2e=e2e,
                 decision=decision,
+                fan_out=fan_out,
             )
         )
 
@@ -1188,9 +1190,11 @@ class Publisher:
         done_by: str | None = None,
         e2e: E2E | None = None,
         decision: Decision | None = None,
+        fan_out: bool = False,
     ) -> Outcome:
         """Publish the review of `findings` (and of `e2e`, story 2.6) with
-        `decision`, the stored verdict, when given."""
+        `decision`, the stored verdict, when given; `fan_out` when the PR
+        was reviewed area by area (story 3.1)."""
         key = _key(head)
         if not valid_findings(head, findings):
             return Outcome.INVALID
@@ -1241,6 +1245,7 @@ class Publisher:
                 done_by=done_by,
                 e2e=e2e,
                 decision=decision,
+                fan_out=fan_out,
             )
             if not live:
                 if outcome := self._target_outcome(head):
@@ -1263,6 +1268,7 @@ class Publisher:
                     mark_attempt=mark_attempt,
                     e2e=e2e,
                     decision=decision,
+                    fan_out=fan_out,
                 )
 
             try:
