@@ -211,7 +211,9 @@ def test_a_resume_waits_for_a_free_slot(state, cfg, schedulers):
     assert load_job(state, job.id).state == JobState.PAUSED
 
 
-@pytest.mark.parametrize(("room", "claimed"), [("5", False), ("5.02", True)])
+@pytest.mark.parametrize(
+    ("room", "claimed"), [("5.009", False), ("5.01", True), ("5.02", True)]
+)
 def test_a_resume_needs_room_for_its_remainder_and_reserves_it(
     state, cfg, schedulers, room, claimed
 ):
@@ -515,3 +517,47 @@ def test_a_resume_that_ends_before_launch_keeps_its_money(state, cfg, schedulers
         6.0,
     )
     assert after.reason.startswith("interrupted after spending")
+    assert after.resumes == 0  # no container started: the attempt is given back
+
+
+def test_repeated_outages_before_launch_never_use_up_the_resumes(
+    state, cfg, schedulers
+):
+    """Gate r1 #6: three GitHub outages in a row with max_resumes 2."""
+    job = paused(state, cfg)
+    scheduler = schedulers(
+        lambda claim, stop: Ending(JobState.QUEUED, "GitHub unreadable before launch")
+    )
+    for _ in range(3):
+        assert scheduler.tick().claimed
+        scheduler.wait()
+    after = load_job(state, job.id)
+    assert (after.state, after.resumes) == (JobState.PAUSED, 0)
+
+
+def test_recovery_revokes_the_token_left_in_the_file_then_empties_it(
+    state, cfg, schedulers, monkeypatch
+):
+    """Gate r1 #1: the controller died in phase A; the token in the file
+    (the renewal revoked the ones before it) is revoked at GitHub."""
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    job = paused(state, cfg)
+    root = cfg.state_dir.resolve() / "reviews" / f"{REVIEW_ID}-x"
+    (root / "github").mkdir(parents=True)
+    (root / "github" / "token").write_text("ghs_left")
+    with state.db:
+        state.db.execute(
+            "UPDATE jobs SET state = 'running', review_dir = ? WHERE id = ?",
+            (str(root), job.id),
+        )
+    revoked = []
+
+    def revoke(token):
+        assert (root / "github" / "token").read_text() == token  # before emptying
+        revoked.append(token)
+        return True
+
+    schedulers(revoke_github=revoke).recover()
+    assert revoked == ["ghs_left"]
+    assert (root / "github" / "token").read_text() == ""
+    assert load_job(state, job.id).state == JobState.PAUSED

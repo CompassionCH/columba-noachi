@@ -3126,7 +3126,8 @@ def test_the_github_token_is_renewed_every_40_minutes_and_all_are_revoked(
     def start(cid, log=None):
         proc = real_start(cid, log)
         github = Path(mounts(docker.args)["/review/github"][0]) / "token"
-        ticks = [lambda: seen.append(github.read_text())] * (85 * 60)
+        ticks = [lambda: seen.append((github.read_text(), list(minter.revoked)))]
+        ticks *= 85 * 60
         docker.proc.steps = ticks + docker.proc.steps
         return proc
 
@@ -3148,8 +3149,10 @@ def test_the_github_token_is_renewed_every_40_minutes_and_all_are_revoked(
     assert result.outcome == "ok"
     assert minter.minted == ["ghs_1", "ghs_2", "ghs_3"]
     # renewed at 40 min, then a failed mint at 80 min retried at 81
-    assert seen[0] == "ghs_1" and seen[41 * 60] == "ghs_2"
-    assert seen[-1] == "ghs_3"
+    # the token a renewal replaces is revoked at once (gate r1 #1)
+    assert seen[0] == ("ghs_1", [])
+    assert seen[41 * 60] == ("ghs_2", ["ghs_1"])
+    assert seen[-1] == ("ghs_3", ["ghs_1", "ghs_2"])
     assert set(minter.minted) <= set(result.secrets)
     assert minter.revoked == minter.minted
     root = result.frozen.dir.parent
