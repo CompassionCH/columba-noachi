@@ -127,6 +127,35 @@ def test_a_small_delta_does_not_fan_out_and_costs_less_than_a_full_review(cfg):
     assert small.estimate_usd < full.estimate_usd
 
 
+def test_delta_plans_the_full_size_of_each_previously_incomplete_area(cfg):
+    previous = delta.Previous(
+        PREVIOUS,
+        previous_findings(sale="partial", stock="not_reviewed", crm="reviewed"),
+    )
+    compared = {"sale/a.py": file("sale/a.py", 1)}
+    cfg = replace(cfg, review=replace(cfg.review, fan_out_min_areas=2))
+    found = triage(PR_FILES, cfg, previous, compared)
+
+    assert found.delta_areas == ["sale"]
+    assert found.previously_incomplete == ["sale", "stock"]
+    assert [(child.areas, child.changed_lines) for child in found.children] == [
+        (["sale"], 50),
+        (["stock"], 30),
+    ]
+
+
+@pytest.mark.parametrize("files", [PR_FILES[:1], PR_FILES], ids=["single", "fan-out"])
+def test_delta_estimate_is_capped_at_the_full_review_of_the_same_head(cfg, files):
+    previous = delta.Previous(
+        PREVIOUS, previous_findings(sale="reviewed", stock="reviewed", crm="reviewed")
+    )
+    full = triage(files, cfg)
+    found = triage(files, cfg, previous, {item["filename"]: item for item in files})
+
+    assert found.delta_files is not None
+    assert found.estimate_usd == full.estimate_usd
+
+
 def test_a_rewritten_history_is_a_full_review_that_names_the_previous_head(cfg):
     previous = delta.Previous(PREVIOUS, previous_findings(sale="reviewed"))
     result = triage(PR_FILES, cfg, previous, delta.HISTORY_REWRITTEN)
