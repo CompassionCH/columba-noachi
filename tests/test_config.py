@@ -106,3 +106,14 @@ def test_bad_spend_values_are_errors(key, value):
     data["spend"][key] = value
     with pytest.raises(config.ConfigError, match=key):
         config.parse(data)
+
+
+def test_max_resumes_defaults_to_two_and_is_checked():
+    """Story 3.2 D2."""
+    assert config.parse(BASE_CONFIG).review.max_resumes == 2
+    repo = config.load(Path(__file__).parent.parent / "config" / "columba.yaml")
+    assert (repo.review.max_resumes, repo.review.timeout_minutes) == (2, 90)
+    data = copy.deepcopy(BASE_CONFIG)
+    data["review"] = {"max_resumes": -1}
+    with pytest.raises(config.ConfigError, match="max_resumes"):
+        config.parse(data)

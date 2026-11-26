@@ -120,6 +120,45 @@ def test_issue_refuses_a_non_positive_ttl(state):
         TokenStore(state).issue("r1", budget_usd=1.0, ttl_seconds=0)
 
 
+# --- story 3.2 D3: a resume's fresh credential -------------------------------
+
+
+@pytest.mark.parametrize("latched", [False, True])
+def test_rotation_keeps_the_ceiling_spent_amount_and_latch(state, latched):
+    clock = Clock()
+    tokens = TokenStore(state, clock=clock)
+    old = tokens.issue("r1", budget_usd=6.0, ttl_seconds=60)
+    book = Ledger(state, clock=clock)
+    _settle(book, book.start_call("r1", "/v1/messages"))
+    if latched:
+        tokens.mark_exhausted("r1")
+    latch = state.db.execute("SELECT exhausted_at FROM proxy_tokens").fetchone()[0]
+    tokens.revoke("r1")  # recovery revoked it; only its hash was stored
+    clock.now += 600
+    new = tokens.rotate("r1", ttl_seconds=3600)
+    assert new != old and tokens.lookup(old) is None
+    info = tokens.lookup(new)
+    assert info is not None and info.budget_usd == 6.0
+    row = state.db.execute(
+        "SELECT budget_usd, exhausted_at, revoked_at FROM proxy_tokens"
+    ).fetchone()
+    assert tuple(row) == (6.0, latch, None)
+    assert tokens.exhausted("r1") is latched
+    assert state.db.execute("SELECT count(*) FROM calls").fetchone()[0] == 1
+    assert (
+        hashlib.sha256(new.encode()).hexdigest()
+        == state.db.execute("SELECT token_hash FROM proxy_tokens").fetchone()[0]
+    )
+
+
+def test_rotation_needs_the_reviews_row(state):
+    with pytest.raises(KeyError):
+        TokenStore(state).rotate("unknown", ttl_seconds=60)
+    TokenStore(state).issue("r1", budget_usd=1.0, ttl_seconds=60)
+    with pytest.raises(ValueError):
+        TokenStore(state).rotate("r1", ttl_seconds=0)
+
+
 # --- AC7: pricing ------------------------------------------------------------
 
 

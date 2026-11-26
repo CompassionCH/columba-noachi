@@ -64,7 +64,8 @@ review:
   image: columba-review:dev
   memory: 8g
   cpus: 2
-  timeout_minutes: 50 # below the read-only GitHub token's hour (renewal: story 3.2)
+  timeout_minutes: 90 # phase A; the agents' read-only GitHub token is renewed every 40 min
+  max_resumes: 2 # an interrupted review resumes at most this often, then fails (story 3.2)
   model: claude-opus-5-5
   effort: high
   background_model: claude-haiku-5-5

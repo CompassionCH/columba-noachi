@@ -351,6 +351,24 @@ def test_paused_says_why_the_runaway_guard_stopped_the_review():
     assert not started_is_final(runaway)
 
 
+def test_a_resumed_review_says_its_attempt_and_why_it_cannot_resume():
+    """Story 3.2 D7, and the budget-used pause, in the controller's words."""
+    marker = f"<!-- columba:started head={SHA} -->"
+    assert started_body(SHA, Status.RUNNING, gate_ratio=0.2, attempt=3) == (
+        "Columba is reviewing `aaaaaaa`. Resumed (attempt 3). The Columba review"
+        " check shows the current step.\n\n" + marker
+    )
+    assert "Resumed" not in started_body(SHA, Status.RUNNING, gate_ratio=0.2)
+    for bad in (1, True, "2"):
+        with pytest.raises(ValueError):
+            started_body(SHA, Status.RUNNING, gate_ratio=0.2, attempt=bad)
+    assert started_body(SHA, Status.PAUSED, gate_ratio=0.2, pause="budget_used") == (
+        "Columba paused its review of `aaaaaaa`: the review was interrupted when"
+        " Columba stopped, and too little of its budget is left to resume it."
+        " The work so far is kept.\n\n" + marker
+    )
+
+
 @pytest.mark.parametrize(
     "details",
     [

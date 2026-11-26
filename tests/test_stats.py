@@ -47,6 +47,18 @@ def seed(db, review_id="r1", offset=0):
     call(600, 9.0, "settled")  # after every phase: only the total
 
 
+def test_a_resumed_review_shows_each_attempt_under_its_review_id():
+    """Story 3.2 D7."""
+    state = State(":memory:")
+    seed(state.db)
+    phases.record(state.db, "r1", phases.Event("resume", at(700), at(700), "ok"))
+    phases.record(state.db, "r1", phases.Event("review", at(701), at(800), "ok"))
+    lines = stats.review_report(state.db, "r1")
+    assert lines[0] == "Review r1 (UTC), 2 attempts"
+    order = [line.split()[0] for line in lines[2:]]
+    assert order[-4:] == ["publish", "resume", "review", "total"]
+
+
 def test_a_review_report_has_each_phase_its_cases_and_cost_per_window():
     state = State(":memory:")
     seed(state.db)

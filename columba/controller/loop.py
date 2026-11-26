@@ -24,6 +24,7 @@ from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -32,6 +33,7 @@ from columba import phases
 from columba.config import REVIEW_EFFORTS, Config
 from columba.controller import e2e as e2e_results
 from columba.controller import handover, image, launcher, money
+from columba.controller import resume as resumes
 from columba.controller.eligibility import PullHead, recheck
 from columba.controller.github import GitHubApp, GitHubError, Role
 from columba.controller.guard import scan
@@ -190,9 +192,10 @@ class Controller:
             month_position=money.month_position,
             decide=money.decide,
             start=self._start,
-            claimable=lambda job: listed(cfg, job.repo, job.pr),
+            claimable=self._claimable,
             shutting_down=self.stopping.is_set,
             record_approval=money.record_approval,
+            revoke_github=launcher.github_revoker(app),
         )
         self._image_retry_at = float("-inf")
         # Caches only: what they hold is found again from durable records
@@ -204,6 +207,18 @@ class Controller:
         self._state: State | None = None
         self._publisher: Publisher | None = None
         self._served: Any = None
+
+    def _claimable(self, job: Job) -> bool:
+        """Listed PRs only (D5). A paused review whose findings were
+        archived or held is the publication reconciliation's to finish,
+        never a resume's (story 3.2)."""
+        if not listed(self.cfg, job.repo, job.pr):
+            return False
+        if job.state == JobState.PAUSED and self._publisher is not None:
+            return not self._publisher.publication_attempted(
+                job.repo, job.pr, job.head_sha
+            )
+        return True
 
     # --- process -------------------------------------------------------------
 
@@ -266,8 +281,8 @@ class Controller:
 
     def drop_orphan_clones(self) -> list[str]:
         """FR31, on start (story 2.3 D8), whenever Columba's PostgreSQL
-        answers, E2E enabled or not: no review is resumed into phase B, so
-        the clone of every review not running is dropped."""
+        answers, E2E enabled or not: the clone of every review not running
+        is dropped (a resumed phase B gets a fresh clone, story 3.2)."""
         postgres = self.postgres_factory(self.cfg)
         if not postgres.reachable():
             return []
@@ -447,7 +462,11 @@ class Controller:
         latched = job.review_id is not None and TokenStore(
             state or self.state
         ).exhausted(job.review_id)
-        return money.pause_reason(job, self.cfg) if latched else PauseReason.INTERRUPTED
+        if latched:
+            return money.pause_reason(job, self.cfg)
+        if _reason_is(job, resumes.BUDGET_USED):
+            return PauseReason.BUDGET_USED
+        return PauseReason.INTERRUPTED
 
     def display(self, poll: Poll) -> None:
         """Show each job's state on its started comment and check (FR4,
@@ -508,6 +527,7 @@ class Controller:
                 status = Status.WAITING_OK
             case JobState.RUNNING:
                 status = Status.RUNNING
+                details.update(_attempt(job))
             case JobState.PAUSED:
                 status = Status.PAUSED
                 details["pause"] = self.pause_reason(job)
@@ -634,6 +654,11 @@ def _review_url(url: str | None) -> str | None:
     return url if isinstance(url, str) and REVIEW_URL.fullmatch(url) else None
 
 
+def _attempt(job: Job) -> dict[str, int]:
+    """Story 3.2 D7: a resumed review's started comment names its attempt."""
+    return {"attempt": job.resumes + 1} if job.resumes else {}
+
+
 def _latched(cfg: Config, review_id: str) -> bool:
     """Read on its own connection: the stop monitor's thread calls it too."""
     state = State(cfg.db_path)
@@ -678,6 +703,8 @@ class _Worker:
         if isinstance(ready, Ending):
             return ready
         head, reader_token = ready
+        if claim.resume_from == resumes.PUBLISH:
+            return self.publish_checkpoint(head)
 
         # 3. The run. A launch error propagates: the scheduler frees the
         # slot only when nothing was issued (AC7).
@@ -706,6 +733,9 @@ class _Worker:
                 budget_usd=Decimal(str(claim.budget_usd)),
                 should_stop=self.stop,
                 state=self.state,
+                resume=self._resume(),
+                on_review_dir=self._record_review_dir,
+                on_session=self._record_session,
             )
         finally:
             try:
@@ -721,17 +751,21 @@ class _Worker:
             return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
 
     def _record_queue(self) -> None:
-        """D5 (story 2.6): the wait from enqueue to this claim."""
+        """D5 (story 2.6): the wait from enqueue to this claim. A resumed
+        claim marks its new attempt instead (story 3.2 D7): each attempt's
+        phases follow under the same review id."""
         if self.claim.started_at is None:
             return
-        try:
-            phases.record(
-                self.state.db,
-                self.review_id,
-                phases.Event(
-                    "queue", self.claim.enqueued_at, self.claim.started_at, "ok"
-                ),
+        if self.claim.resumes:
+            event = phases.Event(
+                "resume", self.claim.started_at, self.claim.started_at, "ok"
             )
+        else:
+            event = phases.Event(
+                "queue", self.claim.enqueued_at, self.claim.started_at, "ok"
+            )
+        try:
+            phases.record(self.state.db, self.review_id, event)
         except (phases.PhaseError, sqlite3.Error) as error:
             log.warning("job %d: queue time not recorded (%s)", self.claim.id, error)
 
@@ -770,9 +804,10 @@ class _Worker:
         # 2. Started comment and check, status running; the recheck above is
         # the evidence that allows creating them.
         try:
+            attempt = _attempt(claim)
             shown = self.publisher.start(
-                head, status=Status.RUNNING
-            ) or self.publisher.set_status(head, Status.RUNNING)
+                head, status=Status.RUNNING, **attempt
+            ) or self.publisher.set_status(head, Status.RUNNING, **attempt)
             reader_token = self.c.app.token(Role.READER)
         except Exception as error:
             log.warning("job %d: not started (%s)", claim.id, _describe(error))
@@ -780,6 +815,55 @@ class _Worker:
         if shown is not None:
             return Ending(JobState.QUEUED, f"publication {shown} before launch")
         return head, reader_token
+
+    # --- story 3.2: a resumed claim ----------------------------------------
+
+    def _resume(self) -> launcher.Resume | None:
+        """How the launch resumes (D5.1 phase B again, D5.2 the session),
+        or None: a launch in a new directory (D5.3, and every first attempt)."""
+        claim = self.claim
+        if claim.resume_from not in (resumes.PHASE_B, resumes.SESSION):
+            return None
+        if not claim.review_dir:
+            return None
+        root = Path(claim.review_dir)
+        session = resumes.valid_session_id(claim.session_id)
+        if session is not None and resumes.transcript(root, session) is None:
+            session = None
+        if claim.resume_from == resumes.SESSION and session is None:
+            return None  # the transcript is gone: phase A again
+        return launcher.Resume(claim.resume_from, root, session)
+
+    def _record_review_dir(self, root: Path) -> None:
+        Queue(self.state).record_checkpoint(self.claim, review_dir=str(root))
+
+    def _record_session(self, session_id: str) -> None:
+        Queue(self.state).record_checkpoint(self.claim, session_id=session_id)
+
+    def publish_checkpoint(self, head: PullHead) -> Ending:
+        """D5.1 without a model call: phase A's frozen result is published
+        (E2E `phase_b_interrupted` when phase B did not finish), after the
+        usual head and push re-checks of the publication."""
+        claim = self.claim
+        try:
+            dirs = launcher.resumed_dirs(
+                head,
+                self.cfg,
+                Path(claim.review_dir or ""),
+                self.review_id,
+                handover.DISABLED,
+            )
+            result = launcher.frozen_result(dirs, secrets=(self.c.context7_key,))
+        except (launcher.LaunchError, OSError, ValueError) as error:
+            log.warning(
+                "job %d: checkpoint not publishable (%s)", claim.id, _describe(error)
+            )
+            return Ending(JobState.FAILED, "checkpoint unusable")
+        try:
+            return self.after(head, result)
+        except Exception as error:  # never hold the slot as "cleanup unresolved"
+            log.error("job %d: after the run: %s", claim.id, _describe(error))
+            return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
 
     def after(self, head: PullHead, result: launcher.RunResult) -> Ending:
         if _UNRESOLVED.intersection(result.cleanup):

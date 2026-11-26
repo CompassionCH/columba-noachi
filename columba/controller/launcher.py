@@ -2,10 +2,16 @@
 
 The controller holds every key. A review gets a fresh working directory with
 independent clones of the base and the head, a read-only GitHub token of its
-own and a proxy token with a hard budget. The container receives those two
-tokens, the proxy URL and the Context7 key through `docker create -e NAME`
-(values in the environment, never in argv). Whatever happens, the container
-is removed by its id and the proxy token revoked.
+own and a proxy token with a hard budget. The container receives the proxy
+token, the proxy URL and the Context7 key through `docker create -e NAME`
+(values in the environment, never in argv). The GitHub token is a file in a
+directory mounted read-only, renewed during phase A and emptied at the
+hand-over (story 3.2 D6). Whatever happens, the container is removed by its
+id and every credential revoked.
+
+A resumed review (story 3.2) runs again in the directory of its last
+launch: its Agent SDK session resumed, or phase B again from phase A's
+frozen files.
 
 Nothing the container writes is trusted: out/ files are opened without
 following links, must be regular files under a size limit, are copied into
@@ -70,13 +76,17 @@ AGENT_FILES = (
 # Cleanup and revocation: tries, with a pause between them.
 CLEANUP_ATTEMPTS = 3
 CLEANUP_PAUSE_SECONDS = 2
-MAX_TIMEOUT_MINUTES = 55  # the GitHub token lives an hour (renewal: story 3.2)
 PROXY_TTL_MARGIN_MINUTES = 15
+# Story 3.2 D6: an installation token lives an hour; phase A's is renewed
+# this often (a failed renewal is tried again a minute later).
+GITHUB_RENEW_SECONDS = 40 * 60
+GITHUB_RETRY_SECONDS = 60
+GITHUB_DIR = "/review/github"  # the token file, read-only to the container
+GITHUB_TOKEN_FILE = "token"
 
 SECRET_ENV = (
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_AUTH_TOKEN",
-    "GH_TOKEN",
     "CONTEXT7_API_KEY",
 )
 LIMITS = {
@@ -97,6 +107,9 @@ PROGRESS_LINE_MAX = 1024
 PROGRESS_MAX_LINES = 10_000
 
 _CONTAINER_ID = re.compile(r"^[0-9a-f]{64}$")
+# The runner's progress line that reports its Agent SDK session (story 3.2).
+SESSION_STEP = "session"
+_SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _MAX_REVIEW_ID = 100
 _REVIEW_ID = re.compile(rf"[A-Za-z0-9._-]{{1,{_MAX_REVIEW_ID}}}")
 
@@ -164,6 +177,11 @@ class ReviewDirs:
     @property
     def frozen(self) -> Path:
         return self.root / "frozen"
+
+    @property
+    def github(self) -> Path:
+        """The agents' GitHub token file's directory (story 3.2 D6)."""
+        return self.root / "github"
 
     # With E2E only (story 2.3 D2).
     @property
@@ -266,21 +284,7 @@ def prepare(
     the read-only tree for phase B, the PR merged into `base_sha` (story
     2.8), and the hand-over directories (D2). A PR that does not merge
     cleanly gets no E2E (`merge_conflict`); its code review still runs."""
-    try:
-        repo = cfg.repo(head.repo)
-    except KeyError:
-        raise LaunchError(f"{head.repo} is not a watched repo") from None
-    if head.base not in repo.base_branches:
-        raise LaunchError(f"base {head.base} is not an approved branch")
-    if e2e.runs and not cfg.e2e.stack_dir.resolve().is_dir():
-        raise LaunchError("the Odoo stack is missing: run columba stack sync")
-    if e2e.runs:
-        from columba.controller import stack
-
-        try:  # a partial sync leaves no revisions.json: mixed revisions
-            stack.revisions(cfg)
-        except stack.StackError as error:
-            raise LaunchError(str(error)) from None
+    _check_launchable(head, cfg, e2e)
     state = cfg.state_dir.resolve()
     reviews = state / "reviews"
     reviews.mkdir(parents=True, exist_ok=True)
@@ -319,13 +323,47 @@ def prepare(
                 dirs = dataclasses.replace(dirs, e2e=e2e)
     dirs.out.mkdir()
     dirs.session.mkdir()
+    dirs.github.mkdir(mode=0o700)
     if e2e.runs:
         for path in (dirs.handover, dirs.evidence, dirs.odoo_data):
             path.mkdir(mode=0o700)
+    _write_job(dirs, model=model, triage=triage)
+    _grant_reviewer(dirs)
+    return dirs
 
+
+def _check_launchable(head: PullHead, cfg: Config, e2e: E2EStart) -> None:
+    try:
+        repo = cfg.repo(head.repo)
+    except KeyError:
+        raise LaunchError(f"{head.repo} is not a watched repo") from None
+    if head.base not in repo.base_branches:
+        raise LaunchError(f"base {head.base} is not an approved branch")
+    if e2e.runs and not cfg.e2e.stack_dir.resolve().is_dir():
+        raise LaunchError("the Odoo stack is missing: run columba stack sync")
+    if e2e.runs:
+        from columba.controller import stack
+
+        try:  # a partial sync leaves no revisions.json: mixed revisions
+            stack.revisions(cfg)
+        except stack.StackError as error:
+            raise LaunchError(str(error)) from None
+
+
+def _write_job(
+    dirs: ReviewDirs,
+    *,
+    model: str | None,
+    triage: dict[str, Any] | None,
+    phase: str = "A",
+    resume_session: str | None = None,
+) -> None:
+    """`job.json`: what the runner reads (controller-written, mounted
+    read-only). A resume adds its session or runs phase B only (3.2)."""
+    cfg, head, e2e = dirs.cfg, dirs.pull, dirs.e2e
     plugin_dirs = [f"/columba/plugins/{i}" for i in range(len(cfg.review.plugin_dirs))]
     job = {
-        "review_id": review_id,
+        "review_id": dirs.review_id,
         "owner": cfg.github.org,
         "repo": head.repo,
         "pr": head.number,
@@ -337,7 +375,7 @@ def prepare(
         "effort": cfg.review.effort,
         "background_model": cfg.review.background_model,
         "retention_days": cfg.retention_days,
-        "phase": "A",
+        "phase": phase,
         "plugin_dirs": plugin_dirs,
     }
     if triage is not None:
@@ -345,9 +383,199 @@ def prepare(
     if e2e.runs:
         job["e2e"] = True
         job["dataset"] = e2e.dataset
-    dirs.job.write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
+    if resume_session is not None:
+        job["resume_session"] = resume_session
+    path = dirs.job
+    path.unlink(missing_ok=True)  # a new file: never write through a link
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(json.dumps(job, indent=2) + "\n")
+
+
+# --- resume (story 3.2) -----------------------------------------------------
+
+PHASE_B_ONLY, SESSION = "phase_b", "session"  # resume.PHASE_B, resume.SESSION
+# Results of an earlier phase B or of the run's end, removed before phase B
+# runs again: only phase A's frozen files stay.
+_AFTER_PHASE_A = (*PHASE_B_FILES, "e2e.json", "expected.json", "verdict.json")
+
+
+@dataclass(frozen=True)
+class Resume:
+    """How a resumed claim runs (story 3.2 D5): `session` resumes the Agent
+    SDK session in the same directory, `phase_b` runs phase B again from
+    phase A's frozen files."""
+
+    mode: str  # phase_b | session
+    review_dir: Path
+    session_id: str | None = None
+
+
+def resumed_dirs(
+    head: PullHead, cfg: Config, review_dir: Path, review_id: str, e2e: E2EStart
+) -> ReviewDirs:
+    """The directory of the review's last launch, checked: one of Columba's
+    review directories, laid out for this review id, base and head."""
+    reviews = (cfg.state_dir.resolve() / "reviews").resolve()
+    root = Path(review_dir)
+    if root.is_symlink() or not root.is_dir() or root.resolve().parent != reviews:
+        raise LaunchError("the review directory to resume is not usable")
+    root = root.resolve()
+    try:
+        recorded = json.loads((root / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        recorded = None
+    if not isinstance(recorded, dict) or (
+        recorded.get("review_id"),
+        recorded.get("base_sha"),
+        recorded.get("head_sha"),
+    ) != (review_id, head.base_sha, head.head_sha):
+        raise LaunchError("the checkpoint is not this review's")
+    return ReviewDirs(review_id, root, head, cfg, e2e)
+
+
+def reuse(
+    head: PullHead,
+    cfg: Config,
+    reader_token: str,
+    resume: Resume,
+    *,
+    review_id: str,
+    model: str | None = None,
+    remote_url: str | None = None,
+    triage: dict[str, Any] | None = None,
+    e2e: E2EStart = DISABLED,
+) -> ReviewDirs:
+    """Lay out the last launch's directory again for a resumed attempt (D4,
+    D5): no new directory and no new clone of the base or the head. What
+    the container may have written for phase B (hand-over, evidence, Odoo
+    data) starts empty. Phase B again: `out/` empty, only phase A's frozen
+    files kept. A session resume keeps `out/` and the session, and drops
+    the freeze that did not hold."""
+    _check_launchable(head, cfg, e2e)
+    if _REVIEW_ID.fullmatch(review_id) is None:
+        raise LaunchError("invalid review id")
+    dirs = resumed_dirs(head, cfg, resume.review_dir, review_id, e2e)
+    state = cfg.state_dir.resolve()
+    url = remote_url or f"https://github.com/{cfg.github.org}/{head.repo}.git"
+    mirror = state / "mirrors" / f"{head.repo}.git"
+    env = _git_env(state)
+    with _mirror_lock(mirror):
+        _fetch(mirror, url, head, env, reader_token)
+        _verify(mirror, head, env)
+        if e2e.runs and not dirs.pr.is_dir():
+            _clone(mirror, dirs.pr, head.base_sha, env)
+            if not _merge(dirs.pr, head.head_sha, env):
+                e2e = handovers.merge_conflict(e2e)
+                dirs = dataclasses.replace(dirs, e2e=e2e)
+    for path in (dirs.handover, dirs.evidence, dirs.odoo_data):
+        _remove(path)
+    if e2e.runs:
+        for path in (dirs.handover, dirs.evidence, dirs.odoo_data):
+            path.mkdir(mode=0o700)
+    dirs.github.mkdir(mode=0o700, exist_ok=True)
+    dirs.session.mkdir(exist_ok=True)
+    if resume.mode == PHASE_B_ONLY:
+        _remove(dirs.out)
+        dirs.out.mkdir()
+        for name in _AFTER_PHASE_A:
+            (dirs.frozen / name).unlink(missing_ok=True)
+        # the session, if still on disk, runs the browser checks (2.5)
+        _write_job(
+            dirs,
+            model=model,
+            triage=triage,
+            phase="B",
+            resume_session=resume.session_id,
+        )
+    elif resume.mode == SESSION and resume.session_id is not None:
+        _remove(dirs.frozen)
+        dirs.out.mkdir(exist_ok=True)
+        _write_job(dirs, model=model, triage=triage, resume_session=resume.session_id)
+    else:
+        raise LaunchError("unknown resume")
     _grant_reviewer(dirs)
     return dirs
+
+
+def _remove(path: Path) -> None:
+    """Remove a tree the container could write: links are removed, never
+    followed."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+def load_phase_a(dirs: ReviewDirs) -> PhaseAFrozen:
+    """Phase A's frozen files as they are (a phase-B resume, D5.1): never
+    frozen again from `out/`. frozen/ is the controller's, never mounted."""
+    files = {
+        name: dirs.frozen / name
+        for name in PHASE_A_FILES
+        if (dirs.frozen / name).is_file() and not (dirs.frozen / name).is_symlink()
+    }
+    head_sha = dirs.pull.head_sha
+    return PhaseAFrozen(
+        files,
+        check_findings_file(files.get("findings.json"), head_sha),
+        check_plan_file(files.get("e2e-plan.json"), head_sha),
+    )
+
+
+_FROZEN_NAMES = (*PHASE_A_FILES, *PHASE_B_FILES, "e2e.json", "expected.json")
+
+
+def frozen_result(
+    dirs: ReviewDirs,
+    *,
+    blocked: str = "phase_b_interrupted",
+    secrets: tuple[str | None, ...] = (),
+) -> RunResult:
+    """Publish what is frozen, with no container (D5.1). A run that ended
+    already wrote `frozen/e2e.json`: it stands. Otherwise phase B did not
+    finish: E2E says `blocked` (or `plan_invalid`), or E2E was off.
+    `secrets`: the configured ones the agents had (the Context7 key), for
+    the publisher's exact-value credential check; the tokens of earlier
+    attempts are revoked."""
+    phase_a = load_phase_a(dirs)
+    if not (dirs.frozen / "e2e.json").exists():
+        recorded = json.loads(dirs.job.read_text(encoding="utf-8"))
+        start = DISABLED
+        if recorded.get("e2e") is True:
+            start = E2EStart(enabled=True, dataset=recorded.get("dataset"))
+            blocked = "plan_invalid" if phase_a.plan_problems else blocked
+        data = handovers.e2e_json(
+            start, blocked=blocked, base_ref=dirs.pull.base, base_sha=dirs.pull.base_sha
+        )
+        path = dirs.frozen / "e2e.json"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, indent=2) + "\n")
+    files = {
+        name: dirs.frozen / name
+        for name in _FROZEN_NAMES
+        if (dirs.frozen / name).is_file() and not (dirs.frozen / name).is_symlink()
+    }
+    frozen = Frozen(dirs.frozen, files, {}, phase_a.findings_problems)
+    outcome, error = (
+        ("ok", None)
+        if frozen.findings_ok
+        else (
+            "invalid_findings",
+            "findings_invalid",
+        )
+    )
+    return RunResult(
+        dirs.review_id,
+        outcome,
+        error,
+        0,
+        frozen,
+        dirs.session,
+        secrets=tuple(secret for secret in secrets if secret),
+        handed_over=True,
+    )
 
 
 _lock_guard = threading.Lock()
@@ -603,7 +831,7 @@ def _grant_reviewer(dirs: ReviewDirs) -> None:
     if os.getuid() == CONTAINER_UID:
         return
     writable = [dirs.head, dirs.out, dirs.session]
-    readable = [dirs.base]
+    readable = [dirs.base, dirs.github]
     if dirs.e2e.runs:
         writable += [dirs.evidence, dirs.odoo_data]
         readable += [dirs.pr, dirs.handover]
@@ -676,14 +904,6 @@ def progress_label(step: str) -> str | None:
     return None
 
 
-def check_timeout(cfg: Config) -> None:
-    if cfg.review.timeout_minutes >= MAX_TIMEOUT_MINUTES:
-        raise LaunchError(
-            f"review.timeout_minutes must stay below {MAX_TIMEOUT_MINUTES}: "
-            "the GitHub token lives an hour"
-        )
-
-
 def _is_linux() -> bool:
     return sys.platform.startswith("linux")
 
@@ -698,6 +918,7 @@ def container_args(dirs: ReviewDirs) -> list[str]:
         (dirs.session, "/review/session", False),
         (AGENTS_DIR, "/columba/agents", True),
         (dirs.job, "/review/job.json", True),
+        (dirs.github, GITHUB_DIR, True),
     ]
     for i, plugin in enumerate(review.plugin_dirs):
         mounts.append((Path(plugin).resolve(), f"/columba/plugins/{i}", True))
@@ -981,11 +1202,152 @@ class _StopMonitor:
             return
 
 
+class GitHubAccess:
+    """The agents' read-only GitHub installation tokens for one attempt
+    (story 3.2 D6). The current one is the file `github/token`, mounted
+    read-only at /review/github (git's credential helper and `gh` read it
+    there); never an environment variable. During phase A it is renewed
+    every GITHUB_RENEW_SECONDS; the hand-over stops that and empties the
+    file before it revokes them. Every token minted joins the run's
+    secrets and is revoked at the end."""
+
+    def __init__(
+        self,
+        directory: Path,
+        mint: Callable[[], str] | None = None,
+        revoke: Callable[[str], bool] | None = None,
+    ):
+        self.path = directory / GITHUB_TOKEN_FILE
+        self._mint = mint
+        # one try at revoking a replaced token; one that stays valid is
+        # revoked again at the hand-over or the end
+        self._revoke = revoke
+        self.tokens: list[str] = []
+        self._revoked: set[str] = set()
+        self.renewing = False
+        self._next: float | None = None
+        self.minted_any = False  # a mint was asked for (it may have minted)
+
+    def start(self) -> str:
+        """The attempt's first token, written to the file."""
+        assert self._mint is not None
+        self.minted_any = True
+        token = self._mint()
+        self.add(token)
+        self.renewing = True
+        return token
+
+    def add(self, token: str) -> None:
+        self.tokens.append(token)
+        self._write(token)
+
+    def renew(self, now: float) -> None:
+        """Called on each supervision round with the run's clock: a new
+        token every GITHUB_RENEW_SECONDS of the container's run, until the
+        hand-over. A failed mint keeps the current token (it lives an hour)
+        and is tried again a minute later."""
+        if not self.renewing or self._mint is None:
+            return
+        if self._next is None:
+            self._next = now + GITHUB_RENEW_SECONDS
+            return
+        if now < self._next:
+            return
+        try:
+            token = self._mint()
+        except Exception as error:  # noqa: BLE001 - logged by type only
+            log.warning("GitHub token not renewed (%s)", type(error).__name__)
+            self._next = now + GITHUB_RETRY_SECONDS
+            return
+        replaced = self.unrevoked()
+        self.add(token)
+        self._next = now + GITHUB_RENEW_SECONDS
+        if self._revoke is not None:
+            # the token it replaces is revoked at once: only the file's
+            # token stays valid (story 3.2 D6)
+            self.revoke_all(self._revoke, replaced)
+
+    def end_phase_a(self, revoke: Callable[[str], bool]) -> bool:
+        """The hand-over's step 5: no more renewal, the file emptied, then
+        every token revoked. True when all are confirmed revoked."""
+        self.renewing = False
+        self.clear()
+        return self.revoke_all(revoke)
+
+    def revoke_all(
+        self, revoke: Callable[[str], bool], tokens: list[str] | None = None
+    ) -> bool:
+        done = True
+        for token in self.unrevoked() if tokens is None else tokens:
+            if revoke(token):
+                self._revoked.add(token)
+            else:
+                done = False
+        return done
+
+    def unrevoked(self) -> list[str]:
+        return [token for token in self.tokens if token not in self._revoked]
+
+    def clear(self) -> None:
+        """Empty the file (best effort: the tokens are revoked anyway)."""
+        self.renewing = False
+        try:
+            self._write("")
+        except OSError as error:
+            log.warning("GitHub token file not emptied (%s)", type(error).__name__)
+
+    def _write(self, text: str) -> None:
+        """A new file renamed over the old one: the container never reads a
+        half-written token. Its mode follows the hand-over's files."""
+        directory = self.path.parent
+        fd, tmp = tempfile.mkstemp(prefix=".token.", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                os.fchmod(f.fileno(), handover_file_mode())
+                f.write(text)
+            os.replace(tmp, self.path)
+        except BaseException:
+            with suppress(OSError):
+                os.unlink(tmp)
+            raise
+
+
+def clear_github_token(
+    review_dir: str | Path, revoke: Callable[[str], bool] | None = None
+) -> None:
+    """Recovery: revoke at GitHub the token an abandoned attempt left in its
+    file (the renewal revoked the ones it replaced), then empty the file."""
+    directory = Path(review_dir) / "github"
+    if not directory.is_dir() or directory.is_symlink():
+        return
+    access = GitHubAccess(directory)
+    path = access.path
+    token = ""
+    if path.is_file() and not path.is_symlink():
+        try:
+            token = path.read_text(encoding="utf-8").strip()
+        except OSError as error:
+            log.warning("GitHub token file unreadable (%s)", type(error).__name__)
+    if token and revoke is not None:
+        try:
+            if not revoke(token):
+                log.error("an abandoned GitHub token was not revoked")
+        except Exception as error:  # noqa: BLE001 - it expires within the hour
+            log.error("an abandoned GitHub token was not revoked (%s)", error)
+    access.clear()
+
+
+def github_revoker(app: Any) -> Callable[[str], bool]:
+    """One revocation try of an installation token: True once GitHub says
+    it no longer works."""
+    return lambda token: _github_revocation(app, token) == "done"
+
+
 def run(
     dirs: ReviewDirs,
     *,
     proxy_token: str,
-    github_token: str,
+    github_token: str | None,
     context7_key: str | None,
     on_progress: Callable[[str], None],
     docker: Any = None,
@@ -995,17 +1357,23 @@ def run(
     should_stop: Callable[[], str | None] | None = None,
     handover: Handover | None = None,
     db: Any = None,
+    on_session: Callable[[str], None] | None = None,
 ) -> RunResult:
     """Run the review container, remove it, and only then collect what it
     wrote. A container not confirmed gone is a cleanup error: nothing is
     collected while it may still write. The stop callback can run on the
-    supervisor thread or the monitor thread."""
+    supervisor thread or the monitor thread. The GitHub token given here
+    is written to the mounted file and not renewed."""
     stop = _StopMonitor(should_stop, docker or Docker())
+    dirs.github.mkdir(mode=0o700, exist_ok=True)
+    github = GitHubAccess(dirs.github)
+    if github_token:
+        github.add(github_token)
     with stop.active():
         return _run(
             dirs,
             proxy_token=proxy_token,
-            github_token=github_token,
+            github=github,
             context7_key=context7_key,
             on_progress=on_progress,
             clock=clock,
@@ -1014,6 +1382,7 @@ def run(
             stop=stop,
             handover=handover,
             db=db,
+            on_session=on_session,
         )
 
 
@@ -1021,7 +1390,7 @@ def _run(
     dirs: ReviewDirs,
     *,
     proxy_token: str,
-    github_token: str,
+    github: GitHubAccess,
     context7_key: str | None,
     on_progress: Callable[[str], None],
     stop: _StopMonitor,
@@ -1030,21 +1399,22 @@ def _run(
     poll_seconds: float = 1.0,
     handover: Handover | None = None,
     db: Any = None,
+    on_session: Callable[[str], None] | None = None,
+    skip_progress: bool = False,
 ) -> RunResult:
     cfg = dirs.cfg
-    check_timeout(cfg)
     check_agents()
     docker = stop.docker
-    issued = tuple(s for s in (proxy_token, github_token, context7_key) if s)
     env = {
         **os.environ,
         "ANTHROPIC_BASE_URL": cfg.review.proxy_url_in_container,
         "ANTHROPIC_AUTH_TOKEN": proxy_token,
-        "GH_TOKEN": github_token,
         "CONTEXT7_API_KEY": context7_key or "",
     }
 
     def result(outcome, error, code=None, frozen=None, cleanup=()):
+        # every token of the attempt, renewed ones too (D6)
+        issued = (proxy_token, *github.tokens, context7_key)
         return RunResult(
             dirs.review_id,
             outcome,
@@ -1053,7 +1423,7 @@ def _run(
             frozen,
             dirs.session,
             cleanup,
-            issued,
+            tuple(secret for secret in issued if secret),
             handed_over=handover is not None and handover.frozen is not None,
         )
 
@@ -1073,6 +1443,9 @@ def _run(
                 stop,
                 handover,
                 review,
+                github=github,
+                on_session=on_session,
+                skip_progress=skip_progress,
             )
         finally:
             stop.finish()
@@ -1220,11 +1593,18 @@ def _supervise(
     stop: _StopMonitor,
     handover: Handover | None = None,
     review: _ReviewPhase | None = None,
+    *,
+    github: GitHubAccess | None = None,
+    on_session: Callable[[str], None] | None = None,
+    skip_progress: bool = False,
 ) -> _Ended:
     """Create, start and watch the container. Cleanup is the caller's: it
     finds a container whose id never came back by its review identity.
     With E2E, the runner's `phase A done` step starts the hand-over, after
-    which the run may go on to the whole deadline (phase B)."""
+    which the run may go on to the whole deadline (phase B). Until then the
+    GitHub token is renewed (story 3.2 D6). The session the runner reports
+    goes to `on_session` as soon as it is read. `skip_progress`: a resumed
+    session's earlier progress lines are not read again."""
     if (ended := stop.check()) is not None:
         return ended
     try:
@@ -1242,7 +1622,8 @@ def _supervise(
         containers.process = docker.wait(container_id)
     except DockerError:
         return stop.check() or _Ended("start_failed")
-    reader = ProgressReader(dirs.out)
+    reader = ProgressReader(dirs.out, skip_existing=skip_progress)
+    reported: str | None = None
     started = clock()
     deadline = started + dirs.cfg.review.timeout_minutes * 60
     if handover is not None:
@@ -1253,8 +1634,22 @@ def _supervise(
         checked_at = clock()
         if (ended := stop.check()) is not None:
             return ended
+        if github is not None:
+            github.renew(checked_at)
         code = containers.process.poll()
-        for step in reader.read_new():
+        steps = reader.read_new()
+        if reader.session_id not in (None, reported):
+            reported = reader.session_id
+            if on_session is not None:
+                try:
+                    on_session(reported)
+                except Exception as error:  # noqa: BLE001 - bookkeeping only
+                    log.warning(
+                        "review %s: session not recorded (%s)",
+                        dirs.review_id,
+                        type(error).__name__,
+                    )
+        for step in steps:
             if step == handovers.PHASE_A_DONE:
                 if handover is not None and not handover.requested:
                     if review is not None:
@@ -1414,44 +1809,87 @@ def launch(
     should_stop: Callable[[], str | None] | None = None,
     state: Any = None,
     e2e_deps: E2EDeps | None = None,
+    resume: Resume | None = None,
+    on_review_dir: Callable[[Path], None] | None = None,
+    on_session: Callable[[str], None] | None = None,
     **run_kwargs: Any,
 ) -> RunResult:
     """Prepare, issue this review's credentials, run, and end them all: the
-    proxy token and the review's GitHub token are revoked on every path.
+    proxy token and the review's GitHub tokens are revoked on every path.
     A claim uses the scheduler's review id, triage, and grant. With `state`,
-    the review's phases are timed and E2E can run (story 2.3)."""
+    the review's phases are timed and E2E can run (story 2.3). A `resume`
+    (story 3.2) runs in the directory of the last launch; `on_review_dir`
+    gets the directory each launch lays out, `on_session` the Agent SDK
+    session the runner reports."""
     db = state.db if state is not None else None
     try:
-        check_timeout(cfg)
         check_agents()
         if cfg.e2e.enabled and e2e_deps is None and state is not None:
             e2e_deps = default_e2e_deps(cfg)
         e2e = decide_e2e(cfg, state, e2e_deps)
+        if resume is not None and review_id is None:
+            raise LaunchError("a resume needs its review id")
     except LaunchError as error:
         error.before_issuance = True
         raise
+    if resume is not None and resume.mode == PHASE_B_ONLY and not e2e.runs:
+        # D5.1: phase B cannot run now (no usable template): phase A's
+        # frozen result is published, nothing is issued
+        assert review_id is not None
+        try:
+            dirs = resumed_dirs(head, cfg, resume.review_dir, review_id, e2e)
+            return frozen_result(dirs, secrets=(context7_key,))
+        except (LaunchError, OSError, ValueError) as error:
+            failed = LaunchError(f"the checkpoint is unusable ({type(error).__name__})")
+            failed.before_issuance = True
+            raise failed from None
     stop = _StopMonitor(should_stop, docker or Docker())
     with stop.active():
         stop.check()
         started = phases.now()
         try:
-            dirs = prepare(
-                head,
-                cfg,
-                reader_token,
-                model=model,
-                remote_url=remote_url,
-                review_id=review_id,
-                triage=triage,
-                e2e=e2e,
-            )
-        except LaunchError as error:
+            if resume is None:
+                dirs = prepare(
+                    head,
+                    cfg,
+                    reader_token,
+                    model=model,
+                    remote_url=remote_url,
+                    review_id=review_id,
+                    triage=triage,
+                    e2e=e2e,
+                )
+            else:
+                assert review_id is not None
+                dirs = reuse(
+                    head,
+                    cfg,
+                    reader_token,
+                    resume,
+                    review_id=review_id,
+                    model=model,
+                    remote_url=remote_url,
+                    triage=triage,
+                    e2e=e2e,
+                )
+        except (LaunchError, OSError) as error:
+            if not isinstance(error, LaunchError):
+                error = LaunchError(f"prepare failed ({type(error).__name__})")
             error.before_issuance = True
             if db is not None and review_id is not None:
                 _record(db, review_id, "prepare", started, "failed")
-            raise
+            raise error from None
         if db is not None:
             _record(db, dirs.review_id, "prepare", started, "ok")
+        if on_review_dir is not None:
+            try:
+                on_review_dir(dirs.root)
+            except Exception as error:  # noqa: BLE001 - bookkeeping only
+                log.warning(
+                    "review %s: directory not recorded (%s)",
+                    dirs.review_id,
+                    type(error).__name__,
+                )
         return _launch_prepared(
             dirs,
             app=app,
@@ -1464,6 +1902,8 @@ def launch(
             run_kwargs=run_kwargs,
             db=db,
             e2e_deps=e2e_deps,
+            resume=resume,
+            on_session=on_session,
         )
 
 
@@ -1491,30 +1931,33 @@ def _launch_prepared(
     run_kwargs: dict[str, Any],
     db: Any = None,
     e2e_deps: E2EDeps | None = None,
+    resume: Resume | None = None,
+    on_session: Callable[[str], None] | None = None,
 ) -> RunResult:
     cfg = dirs.cfg
     sleep = run_kwargs.get("sleep", time.sleep)
-    github_token: str | None = None
-    github_revoked = False
-    mint_attempted = proxy_attempted = False
+    github = GitHubAccess(
+        dirs.github, lambda: app.mint(review_scope(cfg)), github_revoker(app)
+    )
+    proxy_attempted = False
+    # D6: a phase-B-only resume gets no GitHub token
+    phase_b_only = resume is not None and resume.mode == PHASE_B_ONLY
+
+    def revoke(token: str, deferred: _Deferred) -> bool:
+        return _until_done(lambda: _github_revocation(app, token), sleep, deferred)
 
     def revoke_github() -> bool:
-        """The hand-over's step 5: phase B gets no GitHub access."""
-        nonlocal github_revoked
+        """The hand-over's step 5: phase B gets no GitHub access. The
+        renewal stops and the file is emptied first."""
         deferred = _Deferred()
-        assert github_token is not None
-        done = _until_done(
-            lambda: _github_revocation(app, github_token), sleep, deferred
-        )
-        github_revoked = done
+        done = github.end_phase_a(lambda token: revoke(token, deferred))
         if deferred.interrupt is not None:
             raise deferred.interrupt
         return done
 
     try:
-        if stop.check() is None:
-            mint_attempted = True
-            github_token = app.mint(review_scope(cfg))
+        if stop.check() is None and not phase_b_only:
+            github.start()
         stopped = stop.check()
         if stopped is not None:
             result = RunResult(
@@ -1524,10 +1967,9 @@ def _launch_prepared(
                 None,
                 None,
                 dirs.session,
-                secrets=(github_token,) if github_token else (),
+                secrets=tuple(github.tokens),
             )
         else:
-            assert github_token is not None
             minutes = handovers.total_minutes(cfg, dirs.e2e)
             ttl = (minutes + PROXY_TTL_MARGIN_MINUTES) * 60
             grant = cfg.review.budget_usd if budget_usd is None else budget_usd
@@ -1551,7 +1993,13 @@ def _launch_prepared(
                     handover_dir=dirs.handover,
                     pg=e2e_deps.pg,
                     docker=stop.docker,
-                    freeze=lambda: freeze_phase_a(dirs),
+                    # D5.1: a phase-B resume takes phase A's frozen files as
+                    # they are, never out/ again
+                    freeze=(
+                        (lambda: load_phase_a(dirs))
+                        if phase_b_only
+                        else (lambda: freeze_phase_a(dirs))
+                    ),
                     revoke_github=revoke_github,
                     addons_path=e2e_deps.addons_path,
                     pr_in_stack=e2e_deps.pr_in_stack,
@@ -1563,24 +2011,27 @@ def _launch_prepared(
             result = _run(
                 dirs,
                 proxy_token=proxy_token,
-                github_token=github_token,
+                github=github,
                 context7_key=context7_key,
                 on_progress=on_progress,
                 stop=stop,
                 handover=handover,
                 db=db,
+                on_session=on_session,
+                skip_progress=resume is not None and resume.mode == SESSION,
                 **run_kwargs,
             )
     except BaseException as e:
         if isinstance(e, LaunchError):
             # Only an error raised before the first credential was asked for
             # (a GitHub mint that failed may still have minted one).
-            e.before_issuance = not mint_attempted
+            e.before_issuance = not (github.minted_any or proxy_attempted)
+        github.clear()
         problems, interrupt = _revoke_all(
             app,
             tokens,
             dirs.review_id,
-            None if github_revoked else github_token,
+            github.unrevoked(),
             sleep,
             revoke_proxy=proxy_attempted,
         )
@@ -1593,11 +2044,12 @@ def _launch_prepared(
         if raised is e:
             raise
         raise raised from e
+    github.clear()
     problems, interrupt = _revoke_all(
         app,
         tokens,
         dirs.review_id,
-        None if github_revoked else github_token,
+        github.unrevoked(),
         sleep,
         revoke_proxy=proxy_attempted,
     )
@@ -1619,13 +2071,14 @@ def _revoke_all(
     app: Any,
     tokens: TokenIssuer,
     review_id: str,
-    github_token: str | None,
+    github_tokens: list[str],
     sleep: Callable[[float], None],
     *,
     revoke_proxy: bool,
 ) -> tuple[tuple[str, ...], KeyboardInterrupt | None]:
-    """Revoke both credentials, each with all its attempts even if Ctrl-C
-    comes meanwhile: returns what stayed unrevoked and the deferred Ctrl-C."""
+    """Revoke the proxy token and every GitHub token of the attempt, each
+    with all its attempts even if Ctrl-C comes meanwhile: returns what
+    stayed unrevoked and the deferred Ctrl-C."""
     deferred = _Deferred()
     problems = []
 
@@ -1635,9 +2088,13 @@ def _revoke_all(
 
     if revoke_proxy and not _until_done(proxy, sleep, deferred):
         problems.append("proxy_token_not_revoked")
-    if github_token is not None and not _until_done(
-        lambda: _github_revocation(app, github_token), sleep, deferred
-    ):
+    github_left = False
+    for token in github_tokens:
+        if not _until_done(
+            lambda token=token: _github_revocation(app, token), sleep, deferred
+        ):
+            github_left = True
+    if github_left:
         problems.append("github_token_not_revoked")
     return tuple(problems), deferred.interrupt
 
@@ -1698,27 +2155,44 @@ def _open_confined(dir_fd: int, name: str) -> tuple[int | None, str | None]:
 
 class ProgressReader:
     """New complete lines of out/progress.jsonl, read through the same
-    confined open as collect. A FIFO or symlink is skipped, never waited on."""
+    confined open as collect. A FIFO or symlink is skipped, never waited on.
+    The runner's `session` line (story 3.2) is not a step: its session id,
+    if it has the shape of one, is kept in `session_id`. `skip_existing`
+    starts after the lines already there (a resumed session's)."""
 
-    def __init__(self, out: Path):
+    def __init__(self, out: Path, *, skip_existing: bool = False):
         self.out = out
         self.offset = 0
         self.lines = 0
         self.partial = b""
         self.skipping = False  # inside a line longer than the limit
         self.identity: tuple[int, int] | None = None
+        self.session_id: str | None = None
+        if skip_existing:
+            fd = self._open()
+            if fd is not None:
+                try:
+                    info = os.fstat(fd)
+                    self.identity = (info.st_dev, info.st_ino)
+                    self.offset = info.st_size
+                finally:
+                    os.close(fd)
 
-    def read_new(self) -> list[str]:
-        if self.lines >= PROGRESS_MAX_LINES:
-            return []
+    def _open(self) -> int | None:
         try:
             out_fd = _open_out(self.out)
         except OSError:
-            return []
+            return None
         try:
             fd, _ = _open_confined(out_fd, "progress.jsonl")
         finally:
             os.close(out_fd)
+        return fd
+
+    def read_new(self) -> list[str]:
+        if self.lines >= PROGRESS_MAX_LINES:
+            return []
+        fd = self._open()
         if fd is None:
             return []
         try:
@@ -1747,16 +2221,22 @@ class ProgressReader:
             if self.lines >= PROGRESS_MAX_LINES:
                 break
             self.lines += 1
-            step = _step(line)
-            if step is not None:
-                steps.append(step)
+            entry = _entry(line)
+            if entry is None:
+                continue
+            if entry["step"] == SESSION_STEP:
+                session = entry.get("session_id")
+                if isinstance(session, str) and _SESSION_ID.fullmatch(session):
+                    self.session_id = session
+                continue
+            steps.append(entry["step"])
         self.partial = rest
         if len(self.partial) > PROGRESS_LINE_MAX:
             self.partial, self.skipping = b"", True
         return steps
 
 
-def _step(line: bytes) -> str | None:
+def _entry(line: bytes) -> dict[str, Any] | None:
     if len(line) > PROGRESS_LINE_MAX:
         return None
     try:
@@ -1765,7 +2245,7 @@ def _step(line: bytes) -> str | None:
         return None
     if not isinstance(entry, dict) or not isinstance(entry.get("step"), str):
         return None
-    return entry["step"]
+    return entry
 
 
 def collect(dirs: ReviewDirs) -> Frozen:
@@ -1855,6 +2335,17 @@ def _read_limited(dir_fd: int, name: str, limit: int) -> tuple[bytes | None, str
     if size > limit:
         return None, f"larger than {limit} bytes"
     return b"".join(chunks), ""
+
+
+def check_findings_file(path: Path | None, head_sha: str) -> tuple[str, ...]:
+    """Why a frozen findings file is not valid for `head_sha`; empty if
+    it is."""
+    return _check_frozen(path, head_sha)
+
+
+def check_plan_file(path: Path | None, head_sha: str) -> tuple[str, ...]:
+    """Why a frozen E2E plan is not valid for `head_sha`; empty if it is."""
+    return _check_plan(path, head_sha)
 
 
 def _check_frozen(path: Path | None, head_sha: str) -> tuple[str, ...]:
