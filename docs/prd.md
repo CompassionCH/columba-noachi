@@ -338,6 +338,23 @@ from the code).
 
 ## Decisions Log
 
+- 2026-11-26 — (Build) **A review resumes only after an interruption, not
+  after its money latch.** FR10 is narrowed: a review interrupted by a
+  controller restart resumes from its checkpoint within the money it was
+  already given (story 3.2); a review stopped by its runaway or funds latch
+  stays paused until a newer head, because clearing the latch would undo
+  the spending guard of story 1.5. Raised by the E3 milestone review.
+- 2026-11-26 — (Build) **End-to-end tests run on the PR merged into its
+  base branch.** The test copy is brought up to the base branch first, so
+  the code under test must be the base plus the PR, as after a merge; a PR
+  that does not merge cleanly gets no end-to-end tests, with the reason
+  (story 2.8, after run 3 on the test PR served an older module than the
+  database expected).
+- 2026-11-26 — (Build) **Production deploys from the parent repos' pins.**
+  Both instances run each submodule at the SHA its parent repo pins, so
+  Columba's stack keeps following the parents' pins rather than each
+  submodule's branch head.
+
 - 2026-11-25 — (Build) **Record ids stay unchanged in the test
   copies.** Changed ids would break tests against staging Connect.
   Columba's own copy holds no Connect credentials (entry below) and phase B

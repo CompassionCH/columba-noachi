@@ -287,3 +287,48 @@ or `skipped_in_base`.
 `handover`, `clone`, `cleanup` and writes the container's `upgrade`,
 `odoo_start` (2.7 adds `catch_up`, before `upgrade`); 2.4 `tours` and each `tour`; 2.5 `browser` and each
 `browser_case`; 2.6 `queue`, `check`, `publish` and the report.
+
+## E3: complete code review
+
+Goal (PRD epic E3): every listed PR gets a complete code review, whatever
+its size and however many heads it goes through. A survey of the code on
+2026-11-26 found FR11 (supersede) done, FR10, FR13, FR15, FR19 and FR20
+partial, and FR16, FR18 and FR21 missing; the stories cover those gaps
+only.
+
+| Story | Builder | Status | Depends on |
+|---|---|---|---|
+| [3.1 Fan-out with a cross-area pass](3.1-fan-out.md) | Opus 5.5 high | Ready | E2 |
+| [3.2 Resume paused and interrupted reviews](3.2-resume.md) | Opus 5.5 high | Ready | E2 |
+| [3.3 Delta review on a new head](3.3-delta-review.md) | Opus 5.5 medium | Ready | 3.1 |
+| [3.4 Rules from the base, questions, human-needed](3.4-rules-and-human-needed.md) | Opus 5.5 medium | Ready | E2 |
+| [3.5 Impact per instance, multi-company hints](3.5-instance-impact.md) | Opus 5.5 medium | Ready (cut first) | 3.1, 3.4 |
+
+Waves: 3.1 and 3.2 in parallel (prompt, triage and render against queue,
+loop and launcher); then 3.3 and 3.4 (both touch `findings.schema.json` and
+`render.py` in different places; 3.3 merges first); then 3.5.
+
+Shared rules for E3:
+
+- **Children, deltas and resumes stay inside one review.** One job row,
+  one `review_id`, one proxy token, one reservation per head (ADR 0001,
+  story 1.5, story 1.6 D8). Nothing in E3 gives a head a second budget or a
+  second review.
+- **Controller text, not model text,** for every reason, note or label the
+  controller adds (coverage completion, human-needed patterns, resume
+  states).
+- **Triage JSON is the contract with the agent.** New keys: `fan_out`,
+  per-area `files` and `changed_lines` (3.1); `previous` and the delta's
+  files (3.3); `agent_docs`, `agent_docs_changed` (3.4); `instances`,
+  `companies`, `mc_hints` (3.5). The orchestrator prompt names each key it
+  uses.
+- **The findings schema** gets one version bump per story that changes it
+  (3.1 coverage rule, 3.3 `previous` and `rechecked`, 3.4 questions,
+  3.5 `impact`); samples and the publisher's validation follow.
+- **Acceptance.** E3 is accepted when, on test PRs: a multi-module PR fans
+  out with coverage per area (3.1); a controller killed mid-review resumes
+  the same review (3.2); a fix pushed for one planted bug is reported fixed
+  in a delta review (3.3); the human-needed block shows the controller's
+  path reason (3.4); a shared-module change shows expected impact per
+  instance (3.5).
+
