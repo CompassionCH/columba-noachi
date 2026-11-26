@@ -1260,7 +1260,7 @@ def set_job(h, pr, **fields):
     [
         ({}, "Waiting in the queue (position 1)", "Queued"),
         ({"state": "waiting_funds"}, "waiting for budget", "Waiting for budget"),
-        ({"state": "waiting_ok"}, "waits for Noé's OK", "Waiting for approval"),
+        ({"state": "waiting_ok"}, "waits for an approver's OK", "Waiting for approval"),
         (
             {"state": "paused", "review_id": "r-1", "budget_usd": 1.5},
             "the review was interrupted",
@@ -1310,7 +1310,7 @@ def test_every_state_is_shown_and_a_missed_transition_is_corrected(h):
         set_job(h, 1, state="waiting_funds")  # a transition without a display
         assert "waiting for budget" in shown(h, c)
         set_job(h, 1, state="waiting_ok")
-        assert "waits for Noé's OK" in shown(h, c)
+        assert "waits for an approver's OK" in shown(h, c)
         set_job(h, 1, state="running")
         assert "Columba is reviewing" in shown(h, c)
         set_job(h, 1, state="paused", review_id="r-1", budget_usd=1.53)
