@@ -290,7 +290,7 @@ def test_agents_come_from_the_agent_files_with_their_models(job, paths):
     o = runner.build_options(job, paths, context7=True)
     assert set(o.agents) == {"code-reviewer", "second-opinion"}
     reviewer, second = o.agents["code-reviewer"], o.agents["second-opinion"]
-    assert reviewer.model == "sonnet"
+    assert reviewer.model == "inherit"  # children use the review's model (3.1)
     assert second.model == "opus"
     assert reviewer.prompt == runner.load_agent(paths.agents / "code-reviewer.md")[1]
     assert "never from `/review/head/`" in reviewer.prompt
