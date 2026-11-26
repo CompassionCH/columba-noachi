@@ -330,6 +330,15 @@ def test_coverage_table_keeps_all_cell_text_after_gfm_parsing():
 # --- story 1.5: paused ---------------------------------------------------------
 
 
+def test_waiting_for_approval_explains_who_can_approve_and_how():
+    assert started_body(SHA, Status.WAITING_OK, gate_ratio=0.2) == (
+        "The review of `aaaaaaa` is estimated above 20% of the monthly budget, "
+        "so it waits for an approver's OK. To approve, someone listed in "
+        f"`github.gate_approvers` must comment `/columba go {SHA}` on this PR."
+        f"\n\n<!-- columba:started head={SHA} -->"
+    )
+
+
 def test_paused_says_why_the_runaway_guard_stopped_the_review():
     marker = f"<!-- columba:started head={SHA} -->"
     runaway = started_body(

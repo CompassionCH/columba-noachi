@@ -342,10 +342,8 @@ INSERT INTO ir_config_parameter (key, value)
             "DELETE FROM ir_config_parameter"
             " WHERE key IN ('recaptcha_public_key', 'recaptcha_private_key')",
         ),
-        # Staging Connect serves real children's data under production's
-        # ids: the anonymizer keeps these credentials for dev and stage
-        # (Noé, 2026-11-25), but a review agent reads its own clone, so
-        # Columba's copy holds none. Phase B runs with connect_fake.
+        # Review clones must be isolated from live services. Phase B runs
+        # with connect_fake.
         counted(
             "connect_credentials_deleted",
             "DELETE FROM ir_config_parameter WHERE key IN ("
@@ -397,9 +395,9 @@ INSERT INTO ir_config_parameter (key, value)
             )
         )
     if "website" in optional:
-        # Each website on its own *.localhost name: its production domain
-        # with dashes for dots, as local-infra's RUNTIME.md does it (Chrome
-        # resolves *.localhost to loopback); website-<id> when it has none.
+        # As in the team's local Odoo setup, each website gets its own
+        # *.localhost name based on its domain with dashes for dots, or
+        # website-<id> if it has no domain. Chrome resolves it to loopback.
         parts.append(
             f"""
 WITH host AS (
