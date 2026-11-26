@@ -49,6 +49,7 @@ import httpx
 from columba import phases
 from columba.config import Config
 from columba.controller import handover as handovers
+from columba.controller import rules
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubError
 from columba.controller.handover import DISABLED, E2EStart, Handover, PhaseAFrozen
@@ -341,13 +342,33 @@ def prepare(
         "plugin_dirs": plugin_dirs,
     }
     if triage is not None:
-        job["triage"] = triage
+        job["triage"] = {**triage, "agent_docs": _agent_docs(dirs, triage, env)}
     if e2e.runs:
         job["e2e"] = True
         job["dataset"] = e2e.dataset
     dirs.job.write_text(json.dumps(job, indent=2) + "\n", encoding="utf-8")
     _grant_reviewer(dirs)
     return dirs
+
+
+def _agent_docs(
+    dirs: ReviewDirs, triage: dict[str, Any], env: Mapping[str, str]
+) -> list[str]:
+    """Story 3.4 D1: the agent docs in the base tree, for the changed areas."""
+    listing = _git(
+        [
+            "-C",
+            str(dirs.base),
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            dirs.pull.base_sha,
+        ],
+        env=env,
+    )
+    areas = [area["name"] for area in triage.get("areas", ())]
+    return rules.agent_docs(filter(None, listing.split("\0")), areas)
 
 
 _lock_guard = threading.Lock()

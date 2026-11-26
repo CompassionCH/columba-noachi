@@ -2075,3 +2075,46 @@ def test_a_fanned_out_review_publishes_coverage_for_every_area(h):
     assert body.startswith("**Columba review of `aaaaaaa`: No blocking issues**")
     for name in ("crm", "sale", "stock"):
         assert f"| {name} | reviewed |" in body
+
+
+# --- story 3.4: controller reasons and questions ---------------------------------
+
+
+def test_critical_paths_and_changed_agent_docs_ask_for_a_human(h):
+    h.world.add(1, changed_files=2)
+    files = [
+        {"filename": name, "status": "modified", "additions": 2, "deletions": 0}
+        for name in ("AGENTS.md", "crm/security/ir.model.access.csv")
+    ]
+    h.world.fake.on("GET", f"{REPO}/pulls/1/files", files)
+    h.launches.findings = result(
+        coverage=[
+            {"area": "(root)", "status": "reviewed"},
+            {"area": "crm", "status": "reviewed"},
+        ],
+        human_needed=[{"reason": "Confirm who may read claims."}],
+    )
+    assert h.controller().run(once=True) == 0
+    assert h.job(1).triage["agent_docs_changed"] == ["AGENTS.md"]
+    (review,) = h.world.reviews[1]
+    headline, body = review["body"].split("\n\n", 1)
+    assert headline == "**Columba review of `aaaaaaa`: No blocking issues**"
+    assert body.startswith(
+        "**Human review needed before merge:**\n"
+        "- The PR changes the repo's agent instructions: `AGENTS.md`.\n"
+        "- The PR changes access rules.\n"
+        "- Confirm who may read claims.\n"
+    )
+
+
+def test_a_question_that_points_nowhere_is_dropped_with_a_note(h):
+    h.world.add(1)  # a.py
+    h.launches.findings = result(
+        coverage=[{"area": "(root)", "status": "reviewed"}],
+        questions=[{"path": "a.py", "line": 999, "question": "Who owns it?"}],
+    )
+    assert h.controller().run(once=True) == 0
+    (review,) = h.world.reviews[1]
+    body = review["body"]
+    assert "Who owns it?" not in body
+    assert "| questions | partial | Columba dropped 1 of the review's questions" in body

@@ -2432,7 +2432,8 @@ def test_launch_uses_the_claims_id_triage_and_budget_with_unique_attempt_dirs(
     assert len({attempt.session_dir for attempt in attempts}) == 2
     for attempt in attempts:
         job = json.loads((attempt.session_dir.parent / "job.json").read_text())
-        assert job["triage"] == triage
+        # story 3.4 D1: the agent docs come from the base tree
+        assert job["triage"] == {**triage, "agent_docs": ["AGENTS.md"]}
         assert job["review_id"] == review_id
     assert tokens.issued == [(review_id, 1.23, (50 + 15) * 60)] * 2
     assert all(isinstance(budget, float) for _, budget, _ in tokens.issued)
