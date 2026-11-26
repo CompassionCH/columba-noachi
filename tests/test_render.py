@@ -411,3 +411,97 @@ def test_failure_reasons_title_the_check():
         verdict_title(None, Reason.PUBLICATION_FAILED)
         == "No verdict: publication failed"
     )
+
+
+# --- story 3.1: coverage of a fanned-out review ------------------------------------
+
+
+def test_a_review_that_did_not_fan_out_lists_only_incomplete_areas():
+    data = result(
+        coverage=[
+            {"area": "sale", "status": "reviewed"},
+            {"area": "crm", "status": "partial", "note": "out of time"},
+        ]
+    )
+    body = render_review(data, Diff({}, ""))["body"]
+    assert "| crm | partial | out of time |" in body
+    assert "| sale |" not in body
+    assert "<details>" not in body
+
+
+def test_a_fanned_out_review_lists_every_area_and_expands_a_group():
+    data = result(
+        coverage=[
+            {"area": "sale", "status": "reviewed", "files": ["sale/a.py"]},
+            {
+                "area": "small",
+                "areas": ["(root)", "crm"],
+                "status": "reviewed",
+                "files": ["README.md", "crm/b.py"],
+            },
+        ]
+    )
+    body = render_review(data, Diff({}, ""), fan_out=True)["body"]
+    assert "### Coverage\n| Area | Status | Files |" in body
+    assert "| sale | reviewed | `sale/a.py` |" in body
+    assert "| (root) | reviewed | `README.md` |" in body
+    assert "| crm | reviewed | `crm/b.py` |" in body
+    assert "small" not in body
+    assert "<details>" not in body
+    assert "No blocking issues" in body
+
+
+def test_a_group_of_six_areas_counts_as_six_and_keeps_every_name():
+    names = [f"website_module_with_a_long_name_{i}" for i in range(6)]
+    group = {"area": "small modules", "areas": names, "status": "partial"}
+    body = render_review(result(coverage=[group]), Diff({}, ""), fan_out=True)["body"]
+    assert "<details><summary>0 of 6 areas reviewed</summary>" in body
+    for name in names:
+        assert f"| {sanitize(name, table=True)} | partial |" in body
+
+
+def test_file_paths_never_crowd_an_area_out_of_the_coverage():
+    coverage = [
+        {
+            "area": f"module_{i}",
+            "status": "reviewed",
+            "files": [f"module_{i}/" + "deep/" * 15 + f"file_{n}.py" for n in range(8)],
+        }
+        for i in range(6)
+    ]
+    body = render_review(result(coverage=coverage), Diff({}, ""), fan_out=True)["body"]
+    assert "6 of 6 areas reviewed" in body
+    assert "omitted" not in body
+    for i in range(6):
+        assert f"| module\\_{i} | reviewed |" in body
+    assert "`module_0/deep/" in body  # what is left still shows files
+
+
+def test_a_fanned_out_review_of_more_than_five_areas_collapses_its_coverage():
+    coverage = [{"area": f"module_{i}", "status": "reviewed"} for i in range(5)]
+    coverage.append(
+        {
+            "area": "stock",
+            "status": "not_reviewed",
+            "note": "not reported by the review",
+        }
+    )
+    body = render_review(result(coverage=coverage), Diff({}, ""), fan_out=True)["body"]
+    assert (
+        "### Coverage\n<details><summary>5 of 6 areas reviewed</summary>\n\n"
+        "| Area | Status | Files |\n|---|---|---|\n| module\\_0 | reviewed |  |"
+    ) in body
+    assert "| stock | not_reviewed | not reported by the review |\n\n</details>" in body
+    assert body.startswith(
+        "**Columba review of `aaaaaaa`: No verdict: coverage incomplete**"
+    )
+
+
+def test_cross_area_findings_are_labelled():
+    data = result(
+        finding(title="Field renamed in sale, still read in crm", area="cross-area"),
+        finding(title="Plain", level="should_fix", area="sale"),
+    )
+    body = render_review(data, Diff({}, ""))["body"]
+    assert "- **Must fix** · Cross-area · Field renamed in sale" in body
+    assert "- **Should fix** · Plain (" in body

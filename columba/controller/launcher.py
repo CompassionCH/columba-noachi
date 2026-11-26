@@ -107,9 +107,11 @@ PROGRESS_LABELS = (
     "reading the diff",
     "running linters",
     "reviewing",
+    "checking how the areas interact",  # the cross-area pass (story 3.1)
     "asking a second opinion",
     "writing findings",
 )
+CROSS_AREA_STEP = "cross_area"  # the cross-area pass's step id, shown as above
 
 
 class LaunchError(RuntimeError):
@@ -667,6 +669,8 @@ def progress_label(step: str) -> str | None:
     text = " ".join(step.lower().split())
     if text in PROGRESS_LABELS:
         return text
+    if text == CROSS_AREA_STEP:
+        return "checking how the areas interact"
     if text.startswith("reviewing "):
         return "reviewing an area"
     return None

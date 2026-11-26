@@ -16,10 +16,21 @@ def test_sample_findings_are_valid():
     validate_findings(sample())
 
 
+def test_findings_of_version_1_and_group_coverage_are_valid():
+    """Story 3.1: archives of version 1 still read; a coverage entry may name
+    the triage areas of its group."""
+    data = sample()
+    validate_findings({**data, "schema_version": 1})
+    group = {"area": "small modules", "areas": ["a", "b"], "status": "reviewed"}
+    validate_findings({**data, "coverage": [group]})
+    with pytest.raises(SchemaError, match="coverage/0/areas/0"):
+        validate_findings({**data, "coverage": [{**group, "areas": [""]}]})
+
+
 @pytest.mark.parametrize(
     "change, where",
     [
-        (lambda d: d.update(schema_version=2), "schema_version"),
+        (lambda d: d.update(schema_version=3), "schema_version"),
         (lambda d: d.update(head_sha="abc"), "head_sha"),
         (lambda d: d["findings"][0].update(level="blocker"), "findings/0/level"),
         (lambda d: d["findings"][0].pop("fix"), "findings/0"),

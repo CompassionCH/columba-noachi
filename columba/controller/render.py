@@ -15,6 +15,7 @@ from typing import Any
 from columba.controller.diff import Diff
 from columba.controller.e2e import CASES_INCOMPLETE, E2E, Case
 from columba.controller.sanitize import code_span, sanitize
+from columba.controller.triage import ROOT_AREA
 
 REVIEW_EVENT = "COMMENT"
 REQUEST_LIMIT = 60_000
@@ -459,20 +460,111 @@ def _details(item: dict[str, Any], limit: int | None) -> tuple[str, str]:
     )
 
 
-def _coverage_row(area: dict[str, Any]) -> str:
+def _coverage_row(
+    area: dict[str, Any], *, files: bool = True, note: bool = True
+) -> str:
+    """One coverage row; `files` and `note` False leave only name and status."""
     table_text = partial(sanitize, table=True)
-    files = area.get("files", [])
+    name = area["area"]
+    if (grouped := area.get("areas")) and grouped != [name]:
+        name += f" ({', '.join(grouped)})"
+    paths = area.get("files", []) if files else []
     listed = [
         _fit(file, 100, lambda value: code_span(value, table=True))
-        for file in files[:8]
+        for file in paths[:8]
     ]
-    if len(files) > len(listed):
-        listed.append(f"{len(files) - len(listed)} more files")
-    note = _fit(area.get("note", ""), 240, table_text)
+    if len(paths) > len(listed):
+        listed.append(f"{len(paths) - len(listed)} more files")
+    text = _fit(area.get("note", ""), 240, table_text) if note else ""
     contents = ", ".join(listed)
-    if note:
-        contents += (" — " if contents else "") + note
-    return f"| {_fit(area['area'], 120, table_text)} | {area['status']} | {contents} |"
+    if text:
+        contents += (" — " if contents else "") + text
+    return f"| {_fit(name, 120, table_text)} | {area['status']} | {contents} |"
+
+
+CROSS_AREA = "cross-area"  # a finding's area from the cross-area pass (story 3.1)
+COVERAGE_HEADER = ("| Area | Status | Files |", "|---|---|---|")
+COVERAGE_INLINE = 5  # more coverage rows than this are collapsed (story 3.1)
+COVERAGE_ALLOWANCE = 2400
+_STATUS_RANK = {"reviewed": 0, "partial": 1, "not_reviewed": 2}
+
+
+def _coverage_table(rows: list[dict[str, Any]]) -> list[str]:
+    """Every row's name and status first; files and notes in what is left
+    of the allowance, incomplete areas first (story 3.1)."""
+    if not rows:
+        return []
+    bare = [_coverage_row(row, files=False, note=False) for row in rows]
+    left = COVERAGE_ALLOWANCE - sum(_wire_size(line) for line in bare)
+    if left < 0:  # too many areas even for names alone
+        row = partial(_coverage_row, files=False, note=False)
+        return _optional("Coverage", rows, row, header=COVERAGE_HEADER)
+    lines = bare.copy()
+    for index in sorted(
+        range(len(rows)), key=lambda i: rows[i]["status"] == "reviewed"
+    ):
+        for files in (True, False):
+            line = _coverage_row(rows[index], files=files)
+            extra = _wire_size(line) - _wire_size(bare[index])
+            if extra <= left:
+                lines[index] = line
+                left -= extra
+                break
+    return ["", "### Coverage", *COVERAGE_HEADER, *lines]
+
+
+def _area_files(name: str, files: list[str]) -> list[str]:
+    if name == ROOT_AREA:
+        return [file for file in files if "/" not in file]
+    return [file for file in files if file.startswith(f"{name}/")]
+
+
+def _per_area(coverage: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row per area: a group entry gives each of its `areas` its status,
+    note and files; an area named twice keeps its least complete status."""
+    rows: dict[str, dict[str, Any]] = {}
+    for entry in coverage:
+        grouped = entry.get("areas")
+        for name in grouped or [entry["area"]]:
+            row = {"area": name, "status": entry["status"]}
+            files = entry.get("files", [])
+            if grouped:
+                files = _area_files(name, files)
+            if files:
+                row["files"] = files
+            if entry.get("note"):
+                row["note"] = entry["note"]
+            prior = rows.get(name)
+            if prior is None or (
+                _STATUS_RANK[row["status"]] > _STATUS_RANK[prior["status"]]
+            ):
+                rows[name] = row
+    return list(rows.values())
+
+
+def _coverage(findings: dict[str, Any], fan_out: bool) -> list[str]:
+    """Incomplete areas only; every area, one row each, when the PR fanned
+    out (story 3.1 D5), collapsed when there are more than COVERAGE_INLINE."""
+    coverage = findings["coverage"]
+    if not fan_out:
+        return _coverage_table(
+            [area for area in coverage if area["status"] != "reviewed"]
+        )
+    rows = _per_area(coverage)
+    lines = _coverage_table(rows)
+    if len(rows) <= COVERAGE_INLINE:
+        return lines
+    reviewed = sum(row["status"] == "reviewed" for row in rows)
+    title = f"{reviewed} of {len(rows)} areas reviewed"
+    heading, table = lines[:2], lines[2:]
+    return [
+        *heading,
+        f"<details><summary>{title}</summary>",
+        "",
+        *table,
+        "",
+        "</details>",
+    ]
 
 
 def _human_review(
@@ -733,6 +825,8 @@ def _assemble(
             continue
         for item in items:
             title = _fit(item["title"], limits.location)
+            if item.get("area") == CROSS_AREA:
+                title = f"Cross-area · {title}"
             lines.append(
                 f"- **{label}** · {title} ({_location(item, limits.location)})"
             )
@@ -785,7 +879,10 @@ def render_review(
     done_by: str | None = None,
     e2e: E2E | None = None,
     decision: Decision | None = None,
+    fan_out: bool = False,
 ) -> dict[str, Any]:
+    """`fan_out`: the PR was reviewed area by area; the coverage then lists
+    every area (story 3.1)."""
     sha = findings["head_sha"]
     if decision is None:
         decision = decide(findings, blockers, e2e)
@@ -795,12 +892,7 @@ def render_review(
     headline = [f"**Columba review of `{sha[:7]}`: {label}**", ""]
     common = [*headline, *_human_review(findings, reason), summary]
     optional = [
-        *_optional(
-            "Coverage",
-            [area for area in findings["coverage"] if area["status"] != "reviewed"],
-            _coverage_row,
-            header=("| Area | Status | Files |", "|---|---|---|"),
-        ),
+        *_coverage(findings, fan_out),
         *e2e_section(e2e),
         "",
         *([done_by] if done_by else []),
