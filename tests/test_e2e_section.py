@@ -221,7 +221,20 @@ ALL_PASS = ((1, {"outcome": "pass", "failed_step": None, "issue": None}),)
             result(),
             ALL_PASS,
             {"server": "failed"},
+            # story 2.8 D7: the tour ran, only the browser checks did not
+            Decision(None, Reason.E2E_BROWSER_SERVER_FAILED),
+        ),
+        (
+            result(),
+            ((0, {"outcome": "skipped"}), *ALL_PASS),
+            {"server": "failed"},
             Decision(None, Reason.E2E_SERVER_FAILED),
+        ),
+        (
+            result(),
+            ALL_PASS,
+            {"server": "error"},
+            Decision(None, Reason.E2E_SERVER_ERROR),
         ),
         (
             result(),
@@ -615,3 +628,125 @@ def test_a_class_not_found_is_blocked_only_after_a_failed_catch_up(
 def test_a_bad_catch_up_list_refuses_the_inventory(tmp_path, key):
     checked = load(tmp_path, expected={**EXPECTED, key: ["Bad Name"]})
     assert checked.blocked == "results_invalid"
+
+
+# --- story 2.8: the merge, a server that answers errors ------------------------------
+
+BASE_SHA = "b" * 40
+MERGED = {**STATUS, "base_ref": "18.0", "base_sha": BASE_SHA}
+
+
+def test_the_data_line_says_the_pr_was_merged_into_its_base(tmp_path):
+    checked = load(tmp_path, status=MERGED)
+    assert (checked.base_ref, checked.base_sha) == ("18.0", BASE_SHA)
+    assert (
+        "On an anonymized copy of production (3 days old), with this PR's code"
+        " (`aaaaaaa`) merged into `18.0` at `bbbbbbb`; modules upgraded:"
+        " `website_crm_request`." in section(checked)
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"base_ref": "18.0"},  # one without the other
+        {"base_sha": BASE_SHA},
+        {"base_ref": "18.0 `x`", "base_sha": BASE_SHA},
+        {"base_ref": "18.0", "base_sha": "B" * 40},
+        {"base_ref": 18, "base_sha": BASE_SHA},
+    ],
+)
+def test_a_bad_base_in_the_status_refuses_it(tmp_path, change):
+    assert load(tmp_path, status={**STATUS, **change}).blocked == "results_invalid"
+
+
+def test_a_pr_that_does_not_merge_cleanly_gets_no_e2e_and_no_verdict_change(
+    tmp_path,
+):
+    status = {**MERGED, "not_applicable": "merge_conflict"}
+    checked = load(tmp_path, status=status, plan_data=..., expected=..., found=...)
+    assert checked.incomplete() is None
+    assert decide(result(), (), checked) == Decision(Verdict.NO_BLOCKING_ISSUES)
+    assert decide(result(finding()), (), checked) == Decision(Verdict.CHANGES_REQUESTED)
+    assert section(checked) == (
+        "### End-to-end tests\n"
+        "\n"
+        "The end-to-end tests did not run (this PR does not merge cleanly into"
+        " `18.0`; merge or rebase it and push)."
+    )
+
+
+def server_down(server, tour="pass"):
+    return cases(
+        (0, {"outcome": tour}),
+        (1, {"outcome": "blocked", "failed_step": None, "issue": None}),
+        setup={"server": server},
+    )
+
+
+def test_a_server_that_answers_errors_says_the_browser_checks_did_not_run(tmp_path):
+    checked = load(
+        tmp_path,
+        status={**MERGED, "blocked": "server_error"},
+        found=server_down("error"),
+    )
+    assert checked.server == "error" and checked.incomplete() == "server_error"
+    assert decide(result(), (), checked) == Decision(None, Reason.E2E_SERVER_ERROR)
+    text = section(checked)
+    assert (
+        "The browser checks did not run (Odoo started but answered errors on every"
+        " page)." in text
+    )
+    assert "end-to-end tests did not run" not in text
+    assert "- ✓ T1 `/my_compassion:TestContactUs.test_contact_us`: passed" in text
+    assert "- – B1 A visitor cannot choose who handles a contact request: blocked" in (
+        text
+    )
+    # Only the enum: the started comment says the same, nothing from the log.
+    decision = decide(result(), (), checked)
+    comment = started_body(SHA, Status.DONE, gate_ratio=0.2, reason=decision.reason)
+    assert "answered errors on every page" in comment
+
+
+def test_a_server_that_did_not_start_after_the_tours_keeps_their_results(tmp_path):
+    checked = load(
+        tmp_path,
+        status={**MERGED, "blocked": "server_failed"},
+        found=server_down("failed", tour="fail"),
+    )
+    text = section(checked)
+    assert "The browser checks did not run (the Odoo server did not start)." in text
+    assert "end-to-end tests did not run" not in text
+    assert "- ✗ T1 `/my_compassion:TestContactUs.test_contact_us`: failed" in text
+    assert decide(result(), (), checked) == Decision(Verdict.CHANGES_REQUESTED)
+
+
+def test_a_server_that_did_not_start_before_any_tour_says_nothing_ran(tmp_path):
+    checked = load(
+        tmp_path,
+        status={**MERGED, "blocked": "server_failed"},
+        found=server_down("failed", tour="blocked"),
+    )
+    assert (
+        "The end-to-end tests did not run (the Odoo server did not start)."
+        in section(checked)
+    )
+
+
+@pytest.mark.parametrize(
+    ("step", "title"),
+    [
+        ("ok", "Modules brought up to the 18.0 branch"),
+        ("failed", "Modules that could not be brought up to the 18.0 branch"),
+        ("timeout", "Modules that could not be brought up to the 18.0 branch"),
+        ("not_run", "Modules to bring up to the 18.0 branch first"),
+    ],
+)
+def test_the_collapsed_list_title_follows_the_catch_up(tmp_path, step, title):
+    names = [f"module_{n}" for n in range(7)]
+    checked = load(
+        tmp_path,
+        expected={**EXPECTED, "catch_up": names},
+        found=cases(*ALL_PASS, setup={"catch_up": step}),
+    )
+    assert f"<details><summary>{title}</summary>" in section(checked)

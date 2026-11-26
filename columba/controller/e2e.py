@@ -55,6 +55,7 @@ BLOCKED = (
     "upgrade_failed",
     "upgrade_timeout",
     "server_failed",
+    "server_error",
     "phase_b_timeout",
     "phase_b_interrupted",
     "results_invalid",
@@ -69,7 +70,9 @@ BLOCKED_BEFORE_RUN = frozenset(
         "handover_failed",
     }
 )
-NOT_APPLICABLE = ("no_module_no_case", "modules_not_installed")
+# merge_conflict (story 2.8 D3): the PR does not merge cleanly into its
+# base, so phase B did not run; the PR's state, no verdict change.
+NOT_APPLICABLE = ("no_module_no_case", "modules_not_installed", "merge_conflict")
 CATCH_UP_LISTS = ("catch_up", "not_installed", "missing_in_stack")
 DATASETS = ("anonymized", "fixture")
 # Why the E2E part keeps a review from a verdict: a `blocked` value or this.
@@ -79,6 +82,7 @@ _MODULE = re.compile(r"[a-z0-9_]{1,80}")
 _METHOD = re.compile(r"test_[A-Za-z0-9_]{1,80}")
 _TOUR_ID = re.compile(r"T[0-9]{1,2}")
 _SHA = re.compile(r"[0-9a-f]{40}")
+_BASE_REF = re.compile(r"[A-Za-z0-9._/-]{1,100}")
 
 
 @dataclass(frozen=True)
@@ -109,6 +113,9 @@ class E2E:
     age_days: float | None = None
     blocked: str | None = None
     not_applicable: str | None = None
+    # story 2.8: the base the PR was merged into for phase B (e2e.json)
+    base_ref: str | None = None
+    base_sha: str | None = None
     upgraded: tuple[str, ...] = ()
     installed: tuple[str, ...] = ()
     # story 2.7: brought up to the stack first; the PR's modules not
@@ -118,7 +125,7 @@ class E2E:
     missing_in_stack: tuple[str, ...] = ()
     catch_up: str | None = None  # setup.catch_up from cases.json
     upgrade: str | None = None  # setup.upgrade from cases.json
-    server: str | None = None  # setup.server from cases.json
+    server: str | None = None  # setup.server from cases.json (or error, 2.8)
     cases: tuple[Case, ...] = ()
     ran: bool = False  # cases.json was read, checked and used
     not_tested: tuple[tuple[str, str], ...] = ()
@@ -129,11 +136,19 @@ class E2E:
     def failed(self) -> bool:
         return any(case.outcome == "fail" for case in self.cases)
 
+    @property
+    def tours_ran(self) -> bool:
+        """A tour case has a result (story 2.8 D7)."""
+        return any(
+            case.layer == "tour" and case.outcome in ("pass", "fail")
+            for case in self.cases
+        )
+
     def incomplete(self) -> str | None:
         """Why E2E did not fully run (FR8): a `blocked` value,
-        `catch_up_failed`, `upgrade_failed`, `upgrade_timeout` or
-        `server_failed` from the setup, `cases_incomplete`, or None when it
-        ran or does not apply."""
+        `catch_up_failed`, `upgrade_failed`, `upgrade_timeout`,
+        `server_failed` or `server_error` from the setup,
+        `cases_incomplete`, or None when it ran or does not apply."""
         if not self.enabled or self.not_applicable:
             return None
         if self.blocked:
@@ -146,6 +161,8 @@ class E2E:
             return "catch_up_failed"
         if self.upgrade != "ok":
             return "upgrade_timeout" if self.upgrade == "timeout" else "upgrade_failed"
+        if self.server == "error":
+            return "server_error"
         if self.server != "ok":
             return "server_failed"
         if any(
@@ -206,8 +223,12 @@ def _status(data: Any) -> dict[str, Any] | None:
     if not data["enabled"]:
         return data
     age = data.get("template_age_days")
+    base_ref, base_sha = data.get("base_ref"), data.get("base_sha")
     if (
-        data.get("dataset") not in (*DATASETS, None)
+        (base_ref is None) != (base_sha is None)
+        or (base_ref is not None and not _text_match(_BASE_REF, base_ref))
+        or (base_sha is not None and not _text_match(_SHA, base_sha))
+        or data.get("dataset") not in (*DATASETS, None)
         or data.get("blocked") not in (*BLOCKED, None)
         or data.get("not_applicable") not in (*NOT_APPLICABLE, None)
         or (
@@ -217,6 +238,10 @@ def _status(data: Any) -> dict[str, Any] | None:
     ):
         return None
     return data
+
+
+def _text_match(pattern: re.Pattern[str], value: Any) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
 def _expected(data: Any, head_sha: str, plan: dict[str, Any]) -> dict[str, Any] | None:
@@ -383,6 +408,8 @@ def load(frozen: Path, head_sha: str) -> E2E:
         "age_days": status.get("template_age_days"),
         "blocked": status.get("blocked"),
         "not_applicable": status.get("not_applicable"),
+        "base_ref": status.get("base_ref"),
+        "base_sha": status.get("base_sha"),
     }
     if plan is not None:
         base["not_tested"] = tuple(

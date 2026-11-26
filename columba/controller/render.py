@@ -79,6 +79,14 @@ class Reason(StrEnum):
     E2E_SERVER_FAILED = (
         "the end-to-end tests did not run (the Odoo server did not start)"
     )
+    # Story 2.8 D6, D7: the server for the browser checks, after the tours.
+    E2E_BROWSER_SERVER_FAILED = (
+        "the browser checks did not run (the Odoo server did not start)"
+    )
+    E2E_SERVER_ERROR = (
+        "the browser checks did not run (Odoo started but answered errors on"
+        " every page)"
+    )
     E2E_PHASE_B_TIMEOUT = "the end-to-end tests did not finish (they ran out of time)"
     E2E_PHASE_B_INTERRUPTED = (
         "the end-to-end tests did not finish (they were interrupted)"
@@ -100,11 +108,21 @@ E2E_REASONS = {
     "upgrade_failed": Reason.E2E_UPGRADE_FAILED,
     "upgrade_timeout": Reason.E2E_UPGRADE_TIMEOUT,
     "server_failed": Reason.E2E_SERVER_FAILED,
+    "server_error": Reason.E2E_SERVER_ERROR,
     "phase_b_timeout": Reason.E2E_PHASE_B_TIMEOUT,
     "phase_b_interrupted": Reason.E2E_PHASE_B_INTERRUPTED,
     "results_invalid": Reason.E2E_RESULTS_INVALID,
     CASES_INCOMPLETE: Reason.E2E_CASES_INCOMPLETE,
 }
+
+
+def e2e_reason(e2e: E2E, key: str) -> Reason:
+    """Why E2E did not fully run, in plain words. When the tours ran and
+    only the server for the browser checks failed, the browser checks did
+    not run, not the end-to-end tests (story 2.8 D7)."""
+    if key == "server_failed" and e2e.tours_ran:
+        return Reason.E2E_BROWSER_SERVER_FAILED
+    return E2E_REASONS[key]
 
 
 class PauseReason(StrEnum):
@@ -220,7 +238,7 @@ def decide(
         return Decision(found)
     reasons = [] if found is not None else [verdict_reason(blockers)]
     if e2e is not None and (missing := e2e.incomplete()) is not None:
-        reasons.append(E2E_REASONS[missing])
+        reasons.append(e2e_reason(e2e, missing))
     if not reasons:
         return Decision(found)
     return Decision(None, reasons[0] if len(reasons) == 1 else tuple(reasons))
@@ -546,6 +564,11 @@ NOT_INSTALLED_TEXT = (
     "Not applicable: the modules this PR changes are not installed on this copy"
     " of production, so not tested here"
 )
+# Story 2.8 D3: the PR's state, not the environment's.
+MERGE_CONFLICT_TEXT = (
+    "The end-to-end tests did not run (this PR does not merge cleanly into {base};"
+    " merge or rebase it and push)."
+)
 # The stack follows this branch (config `e2e.stack_branch`).
 STACK_BRANCH = "18.0"
 CATCH_UP_INLINE = 5  # more names than this go in a collapsed list
@@ -571,6 +594,8 @@ def _data_line(e2e: E2E) -> str:
     else:
         line = f"On an anonymized copy of production{_age(e2e.age_days)}"
     line += f", with this PR's code (`{e2e.head_sha[:7]}`)"
+    if e2e.base_ref and e2e.base_sha:  # story 2.8 D5: the merge was tested
+        line += f" merged into {code_span(e2e.base_ref)} at `{e2e.base_sha[:7]}`"
     done = e2e.upgrade == "ok"
     for label, modules in (
         ("modules upgraded" if done else "modules to upgrade", e2e.upgraded),
@@ -605,9 +630,15 @@ def _caught_up_list(e2e: E2E) -> list[str]:
     shown = ", ".join(code_span(name) for name in names[:CATCH_UP_LISTED])
     if len(names) > CATCH_UP_LISTED:
         shown += f" and {len(names) - CATCH_UP_LISTED} more"
+    if e2e.catch_up == "ok":
+        title = f"Modules brought up to the {STACK_BRANCH} branch"
+    elif e2e.catch_up in ("failed", "timeout"):  # story 2.8 D7
+        title = f"Modules that could not be brought up to the {STACK_BRANCH} branch"
+    else:
+        title = f"Modules to bring up to the {STACK_BRANCH} branch first"
     return [
         "",
-        f"<details><summary>Modules brought up to the {STACK_BRANCH} branch</summary>",
+        f"<details><summary>{title}</summary>",
         "",
         shown,
         "",
@@ -643,6 +674,9 @@ def e2e_section(e2e: E2E | None) -> list[str]:
     if e2e.not_applicable == "modules_not_installed":
         names = ", ".join(code_span(name) for name in e2e.not_installed)
         lines.append(NOT_INSTALLED_TEXT + (f": {names}." if names else "."))
+    elif e2e.not_applicable == "merge_conflict":
+        base = code_span(e2e.base_ref) if e2e.base_ref else "its base branch"
+        lines.append(MERGE_CONFLICT_TEXT.format(base=base))
     elif e2e.not_applicable:
         lines.append(NOT_APPLICABLE_TEXT)
     else:
@@ -650,7 +684,7 @@ def e2e_section(e2e: E2E | None) -> list[str]:
             lines.append(_data_line(e2e))
             lines.extend(_caught_up_list(e2e))
         if e2e.blocked:
-            lines.append(_sentence(E2E_REASONS[e2e.blocked]))
+            lines.append(_sentence(e2e_reason(e2e, e2e.blocked)))
         if e2e.cases:
             lines.append("")
         remaining = E2E_CASES_LIMIT

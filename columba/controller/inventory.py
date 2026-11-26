@@ -4,8 +4,9 @@ Computed by the controller on the host, from the code only, before any
 database exists: the modules the PR changes (to upgrade, or to install when
 the base has no such module) and, for each tour the frozen plan names, the
 test methods expected to run. Tour classes are read with `ast`, never
-imported. Only the base, the read-only head (`pr/`) and the stack are read:
-never `head/`, which the container could change.
+imported. Only the base, the read-only tree (`pr/`: the PR merged into its
+base, story 2.8) and the stack are read: never `head/`, which the container
+could change.
 
 `expected.json` (written to `handover/` and `frozen/`; README, "2.3 -> 2.6"):
 
