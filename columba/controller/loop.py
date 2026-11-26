@@ -32,7 +32,7 @@ import httpx
 from columba import phases
 from columba.config import REVIEW_EFFORTS, Config
 from columba.controller import e2e as e2e_results
-from columba.controller import handover, image, launcher, money
+from columba.controller import handover, image, launcher, money, rules
 from columba.controller import resume as resumes
 from columba.controller.eligibility import PullHead, recheck
 from columba.controller.github import GitHubApp, GitHubError, Role
@@ -967,6 +967,31 @@ class _Worker:
             return None
         return duration_text((datetime.now(UTC) - claimed).total_seconds())
 
+    def _apply_rules(
+        self, head: PullHead, findings: dict[str, Any], result: launcher.RunResult
+    ) -> dict[str, Any]:
+        """Story 3.4: questions must point at a line of the PR or its base
+        (D3); critical paths and changed agent docs ask for a human (D1, D4).
+        Lines are read from the base checkout's git objects, which the review
+        could only read."""
+        assert result.frozen is not None
+        base = result.frozen.dir.parent / "base"  # ReviewDirs: root/frozen, root/base
+        lines = rules.git_line_count(
+            base, launcher._git_env(self.cfg.state_dir.resolve())
+        )
+        triage = self.claim.triage or {}
+        findings, dropped = rules.check_questions(
+            findings, triage, lines, base_sha=head.base_sha, head_sha=head.head_sha
+        )
+        if dropped:
+            log.warning(
+                "job %d: dropped %d question(s) that name no line of the PR or"
+                " its base",
+                self.claim.id,
+                dropped,
+            )
+        return rules.add_human_needed(findings, triage, self.cfg.review.human_needed)
+
     def _check(self, head: PullHead, result: launcher.RunResult) -> Decision:
         """D1 and D2 (story 2.6): check the E2E results against the trusted
         inputs, decide the verdict once and store it with the frozen results
@@ -988,6 +1013,7 @@ class _Worker:
                 return Ending(JobState.FAILED, INVALID_FINDINGS, result)
             # story 3.1 D4: every triage area is in the coverage
             findings = complete_coverage(findings, self.claim.triage)
+            findings = self._apply_rules(head, findings, result)
             self.findings = findings
             self.decision = self._check(head, result)
         with phases.timed(self.state.db, self.review_id, "publish") as row:

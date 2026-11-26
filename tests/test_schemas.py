@@ -2,6 +2,7 @@ import json
 from importlib.resources import files
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from columba.schemas import SchemaError, validate_findings
 
@@ -30,7 +31,7 @@ def test_findings_of_version_1_and_group_coverage_are_valid():
 @pytest.mark.parametrize(
     "change, where",
     [
-        (lambda d: d.update(schema_version=3), "schema_version"),
+        (lambda d: d.update(schema_version=4), "schema_version"),
         (lambda d: d.update(head_sha="abc"), "head_sha"),
         (lambda d: d["findings"][0].update(level="blocker"), "findings/0/level"),
         (lambda d: d["findings"][0].pop("fix"), "findings/0"),
@@ -43,6 +44,35 @@ def test_invalid_findings_are_refused(change, where):
     change(data)
     with pytest.raises(SchemaError, match=where):
         validate_findings(data)
+
+
+def test_questions_of_version_3_need_a_path_and_a_line():
+    """Story 3.4 D3: from version 3 a question points at a file and a line;
+    archives of versions 1 and 2 may still have none."""
+    data = sample()
+    question = data["questions"][0]
+    for change in ({"path": None}, {"line": None}, {"path": ""}):
+        broken = {**data, "questions": [{**question, **change}]}
+        with pytest.raises(SchemaError, match="questions/0"):
+            validate_findings(broken)
+    for key in ("path", "line"):
+        partial = {k: v for k, v in question.items() if k != key}
+        with pytest.raises(SchemaError, match="questions/0"):
+            validate_findings({**data, "questions": [partial]})
+    # 3.3's version 4 keeps the rule
+    schema = json.loads(
+        files("columba.schemas").joinpath("findings.schema.json").read_text()
+    )
+    schema["properties"]["schema_version"]["enum"].append(4)
+    later = Draft202012Validator(schema)
+    assert later.is_valid({**data, "schema_version": 4})
+    assert not later.is_valid(
+        {**data, "schema_version": 4, "questions": [{"question": "Why?"}]}
+    )
+    for version in (1, 2):
+        old = {**data, "schema_version": version}
+        validate_findings({**old, "questions": [{"question": "Why?"}]})
+        validate_findings({**old, "questions": [{**question, "path": None}]})
 
 
 def _load(name):

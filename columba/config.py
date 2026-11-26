@@ -26,6 +26,29 @@ class ConfigError(ValueError):
 
 
 @dataclass(frozen=True)
+class HumanNeededRule:
+    """A changed path matching `pattern` (a glob, `**/` for any directories)
+    adds `reason` to the review's human-needed block (story 3.4 D4)."""
+
+    pattern: str
+    reason: str
+
+
+_PAYMENT = "The PR changes payment provider code."
+_DONATION = "The PR changes donation or crowdfunding code."
+_SPONSORSHIP = "The PR changes sponsorship code."
+DEFAULT_HUMAN_NEEDED = (
+    HumanNeededRule("**/*payment*/**", _PAYMENT),
+    HumanNeededRule("**/*payment*.py", _PAYMENT),
+    HumanNeededRule("**/*donation*/**", _DONATION),
+    HumanNeededRule("crowdfunding_compassion/**", _DONATION),
+    HumanNeededRule("**/*sponsorship*/**", _SPONSORSHIP),
+    HumanNeededRule("**/security/**", "The PR changes access rules."),
+    HumanNeededRule("**/migrations/**", "The PR changes data migrations."),
+)
+
+
+@dataclass(frozen=True)
 class GitHubConfig:
     org: str
     app_id: int
@@ -141,6 +164,8 @@ class ReviewConfig:
     # Story 3.2: how many times an interrupted review may resume before it
     # fails (`resume_limit`).
     max_resumes: int = 2
+    # Critical paths that always ask for a human (story 3.4 D4).
+    human_needed: tuple[HumanNeededRule, ...] = DEFAULT_HUMAN_NEEDED
 
 
 @dataclass(frozen=True)
@@ -402,6 +427,7 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
             "fan_out_min_lines",
             "estimate_per_child_usd",
             "max_resumes",
+            "human_needed",
         },
     )
     kwargs: dict[str, Any] = {}
@@ -442,7 +468,26 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
     for key in ("read_repos", "plugin_dirs"):
         if key in data:
             kwargs[key] = tuple(str(x) for x in data[key] or ())
+    if "human_needed" in data:
+        kwargs["human_needed"] = tuple(
+            _human_needed_rule(i, rule)
+            for i, rule in enumerate(data["human_needed"] or ())
+        )
     return ReviewConfig(**kwargs)
+
+
+def _human_needed_rule(index: int, rule: Any) -> HumanNeededRule:
+    where = f"review.human_needed[{index}]"
+    if not isinstance(rule, dict):
+        raise ConfigError(f"{where} must be a mapping with pattern and reason")
+    rule = _take(dict(rule), where, {"pattern", "reason"})
+    _require(rule, where, "pattern", "reason")
+    pattern, reason = rule["pattern"], rule["reason"]
+    if not isinstance(pattern, str) or not pattern:
+        raise ConfigError(f"{where}.pattern must be a non-empty string")
+    if not isinstance(reason, str) or not 0 < len(reason) <= 1000:
+        raise ConfigError(f"{where}.reason must be a string of 1 to 1000 characters")
+    return HumanNeededRule(pattern, reason)
 
 
 _E2E_STR = (

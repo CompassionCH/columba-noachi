@@ -90,6 +90,17 @@ review:
      mis-builder, paid-addons, partner-contact, report-print-send,
      translation-platform-web]
   plugin_dirs: []
+  # Critical paths (story 3.4): a changed path matching a pattern adds its
+  # reason to the review's human-needed block. `**/` is any number of
+  # directories, none included; `*` stays within one path segment.
+  human_needed:
+    - {pattern: "**/*payment*/**", reason: "The PR changes payment provider code."}
+    - {pattern: "**/*payment*.py", reason: "The PR changes payment provider code."}
+    - {pattern: "**/*donation*/**", reason: "The PR changes donation or crowdfunding code."}
+    - {pattern: "crowdfunding_compassion/**", reason: "The PR changes donation or crowdfunding code."}
+    - {pattern: "**/*sponsorship*/**", reason: "The PR changes sponsorship code."}
+    - {pattern: "**/security/**", reason: "The PR changes access rules."}
+    - {pattern: "**/migrations/**", reason: "The PR changes data migrations."}
 
 # End-to-end tests (epic E2, ADR 0009, docs/stories/README.md "E2"). Off: a
 # review is the code review only. On: after the code review is frozen, the
