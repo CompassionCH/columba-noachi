@@ -5,6 +5,60 @@ below). Why each hard-to-reverse choice was made: `docs/adr/`. No
 infrastructure details here (AGENTS.md): machine specifics live in the team's
 confidential infrastructure repo._
 
+## Context
+
+What Columba works in, and what it builds on.
+
+- **Why it exists.** Pull requests in the CompassionCH organization more than
+  doubled in three months of 2026 (65 opened in August, 101 in September,
+  142 in October), most of the growth from AI coding agents. Greptile,
+  limited by its quota, reviewed about two thirds of them. Columba adds
+  a reviewer that knows the team's Odoo stack and runs end-to-end tests.
+- **The repos.** Mostly Odoo 18 addons (Python, XML, JS), most of them
+  public. The busiest are `compassion-switzerland`, `compassion-website`,
+  `compassion-modules` and `compassion-accounting`; their only CI is
+  `pre-commit`, no workflow runs Odoo tests. The pilot is
+  `compassion-website`: public, default branch `18.0`, its donation
+  (`website_sale_donation`) and payment (`my_compassion_payment_payu_gpo`)
+  modules among others; `18.0` requires one approving review to merge.
+- **Two Odoo 18 instances share modules.** Switzerland–Poland is one
+  multi-company instance; Nordic runs with Odoo Enterprise. Shared base
+  modules (for example `compassion-modules`) and the pilot's addons run in
+  both. Columba's E2E covers Switzerland–Poland; Nordic is reported
+  "untested" until it has its own anonymized copy.
+- **Who is reviewed.** Authors in the team `compassion-odoo-contributors`
+  (`github.roster_team`). Outside collaborators, including former
+  employees, get no automatic review; their merged code is trusted like any
+  code on the base branch.
+- **Tour tests and their harness.** Merged tour tests
+  (`HttpCase.start_tour`) exist in `compassion-switzerland` (donor
+  onboarding, sponsorship creation, Write & Pray sponsorship, event
+  registration), `compassion-modules` (interaction resume) and
+  `compassion-website` (donation flow and contact form, in
+  `my_compassion`), with a fake Compassion Connect API for tests
+  (CompassionCH/compassion-modules#2148). The team's harness is a GitHub
+  Actions workflow, `tours.yml` (CompassionCH/addons-compassion-switzerland#3:
+  a fresh Odoo 18 database without demo data, `--test-tags tours`), fed by
+  per-repo dispatcher PRs that hold a token. Columba runs its steps on the
+  dedicated machine instead ([ADR 0005](adr/0005-tours-run-locally.md)).
+  On `18.0` the tour classes are tagged only `post_install`, so Columba
+  selects them by class (`/module:Class`).
+- **The anonymizer.** The team's database anonymizer (`db_anonymizer` in
+  the private `CompassionCH/tools`) builds the anonymized copy of the
+  Switzerland–Poland database on the trusted side. It is the only place
+  that cleans data: gaps are fixed there, and Columba's import only checks
+  the copy and refuses it on any doubt (§4).
+- **The review practice it replaces.** Before Columba, reviewers launched
+  agents by hand: an E2E tester upgraded a test copy with the code under
+  review, switched crons off and cancelled queued jobs before every boot,
+  drove the pages in a browser with `agent-browser`, paid in the payment
+  provider's sandbox, stopped before any real outside service, and
+  reported one line per scenario. Columba automates that and must do at
+  least as well.
+- **Why Columba never approves.** An approval from a GitHub App counts
+  toward a branch's required approvals, so an approving bot could stand in
+  for the human reviewer. Columba posts `COMMENT` reviews only.
+
 ## 1. Shape
 
 ```
@@ -48,7 +102,8 @@ everything the agents need to dig is in the review container.
 3. **Admission** (FR32–FR34). Estimate = base cost + per-changed-line cost
    (config, recalibrated after the replay). Admit if settled + reserved +
    estimate < 95% of the cap; else "waiting for funds". Estimate above 20% of
-   the cap → wait for Noé's comment `/columba go <head-sha>` from his account.
+   the cap → wait for a comment `/columba go <head-sha>` from an account in
+   `github.gate_approvers`.
 4. **Queue** (FR44). At most N running (1 on the current dedicated machine,
    raised when the capacity figures allow); newest head per PR wins.
 5. **Publish start** (FR4, FR43). Started comment and a "Columba review"
@@ -92,13 +147,13 @@ everything the agents need to dig is in the review container.
 A review that runs out of reservation or trips the runaway guard (3× the
 estimate) is **paused**, not dropped (FR10, FR35): container and clones are
 kept, the Agent SDK session is resumed by ID, in the same working directory,
-when funds or Noé's OK arrive; a newer head discards it (FR11). The read-only
+when funds or the approver's OK arrive; a newer head discards it (FR11). The read-only
 GitHub token (1 hour) is refreshed through the controller during long or
 resumed reviews.
 
 ## 3. The agents
 
-Defined in this repo (`agents/`), mounted read-only, pinned to the Columba
+Defined in this repo (`columba/agents/`), mounted read-only, pinned to the Columba
 release that runs. Models by alias ([ADR 0007](adr/0007-latest-tools-and-models.md)).
 
 | Agent | Does | Model |
@@ -122,7 +177,7 @@ addons run in Switzerland–Poland and in the Nordic instance (FR21).
   (auto-update, FR45) and whenever the aggregator's deployed revisions change.
 - **Fixture database** (rebuilt once per stack revision, cloned per review;
   [ADR 0009](adr/0009-e2e-on-the-anonymized-clone.md)): fresh database, the
-  stack's modules installed, no demo data, as in Alexandre's harness. Used
+  stack's modules installed, no demo data, as in the team's tour harness. Used
   only when a PR adds a module or changes what runs at install time, and for
   tour tests that need a clean database.
 - **Anonymized staging template** (weekly, FR29): the sanitized dump arrives
@@ -186,21 +241,23 @@ Anthropic workspace spend limit is set to the same cap (FR36).
 ## 7. Repository layout
 
 ```
-columba/           Python package
-  controller/      poller, eligibility, admission, queue, publisher, proxy, alerts, retention
-  runner/          entry point inside the review container (Agent SDK session)
-  schemas/         findings, cases and progress schemas
-agents/            orchestrator, code reviewer, E2E tester
+columba/           Python package, the `columba` command
+  controller/      poller, eligibility, admission, queue, proxy, hand-over,
+                   template import, publisher
+  runner/          entry point inside the review container: Agent SDK
+                   session, tours, browser checks
+  agents/          orchestrator, code reviewer, second opinion, E2E browser
+  schemas/         findings, E2E plan and cases schemas
 images/review/     review image
-scripts/           tours runner, anonymized import and check
+deploy/            compose.yaml for columba-pg
 config/            columba.yaml
 tests/
-docs/              brief, prd, design, adr
+docs/              prd, design, adr, stories, operations
 ```
 
 ## 8. E1 build plan — a review on a test PR
 
-Setup Noé does once: create the GitHub App (Contents, Pull requests, Checks,
+Setup the maintainer does once: create the GitHub App (Contents, Pull requests, Checks,
 Issues read/write as scoped in NFR5; organization Members read), install it on
 the pilot, on columba-noachi and on the repos of the Odoo stack the agents
 must read (private ones included); create the roster team; a Docker host on the
