@@ -54,7 +54,7 @@ from claude_agent_sdk import __version__ as _sdk_version
 from jsonschema import Draft202012Validator
 
 from columba.config import DEFAULT_REVIEW_EFFORT, REVIEW_EFFORTS, ReviewEffort
-from columba.schemas import _validator
+from columba.schemas import _validator, findings_rule_problems
 
 RUNNER_VERSION = "0.1.0"
 
@@ -424,10 +424,35 @@ def plan_correction_message(problems: list[str]) -> str:
     )
 
 
-def check_findings(out: Path, head_sha: str) -> list[str]:
+def check_findings(
+    out: Path, head_sha: str, previous_head: str | None = None
+) -> list[str]:
     """Problems with out/findings.json: field paths and constraint names only,
-    never the rejected values. Empty when the file is valid."""
-    return _check_file(out, "findings.json", "findings", FINDINGS_MAX_BYTES, head_sha)
+    never the rejected values. Empty when the file is valid. `previous_head`:
+    the previous review's head in a delta review (story 3.3), whose findings
+    the file must account for in `previous`."""
+    problems = _check_file(
+        out, "findings.json", "findings", FINDINGS_MAX_BYTES, head_sha
+    )
+    if problems:
+        return problems
+    data = json.loads((out / "findings.json").read_bytes())
+    problems = findings_rule_problems(data)
+    previous = data.get("previous")
+    if previous_head is None and previous is not None:
+        problems.append("previous: only in a delta review (triage.previous)")
+    elif previous_head is not None and previous is None:
+        problems.append("previous: required in a delta review (triage.previous)")
+    elif previous is not None and previous["head_sha"] != previous_head:
+        problems.append("previous/head_sha: must equal triage.previous.head_sha")
+    return problems
+
+
+def _previous_head(job: Job) -> str | None:
+    """The previous review's head when the job is a delta review (3.3)."""
+    previous = (job.triage or {}).get("previous")
+    head = previous.get("head_sha") if isinstance(previous, dict) else None
+    return head if isinstance(head, str) else None
 
 
 def check_plan(out: Path, head_sha: str) -> list[str]:
@@ -738,7 +763,7 @@ async def run_review(
         for retry in range(MAX_RETRIES + 1):
             resume = record.session_id if retry else first
             await _attempt(record, paths.out, prompt, options(resume), client_factory)
-            problems = check_findings(paths.out, job.head_sha)
+            problems = check_findings(paths.out, job.head_sha, _previous_head(job))
             if not problems:
                 break
             if record.session_id is None:

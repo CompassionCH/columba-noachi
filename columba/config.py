@@ -157,6 +157,9 @@ class ReviewConfig:
     fan_out_min_lines: int = 30
     # Added to the estimate per planned child, so the reservation covers it.
     estimate_per_child_usd: float = 0.30
+    # Story 3.3 D7: a delta review's estimate adds this for re-reading the
+    # previous review's findings (its per-line term counts the delta only).
+    delta_base_usd: float = 0.20
     # Repos the agents' read-only GitHub token may read, besides the watched
     # ones (the Odoo stack). Empty: the watched repos only.
     read_repos: tuple[str, ...] = ()
@@ -426,6 +429,7 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
             "fan_out_min_areas",
             "fan_out_min_lines",
             "estimate_per_child_usd",
+            "delta_base_usd",
             "max_resumes",
             "human_needed",
         },
@@ -458,13 +462,12 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
         raise ConfigError("review.max_resumes must be 0 or more")
     if "budget_usd" in data:
         kwargs["budget_usd"] = float(data["budget_usd"])
-    if "estimate_per_child_usd" in data:
-        value = float(data["estimate_per_child_usd"])
-        if not math.isfinite(value) or value < 0:
-            raise ConfigError(
-                "review.estimate_per_child_usd must be a finite number >= 0"
-            )
-        kwargs["estimate_per_child_usd"] = value
+    for key in ("estimate_per_child_usd", "delta_base_usd"):
+        if key in data:
+            value = float(data[key])
+            if not math.isfinite(value) or value < 0:
+                raise ConfigError(f"review.{key} must be a finite number >= 0")
+            kwargs[key] = value
     for key in ("read_repos", "plugin_dirs"):
         if key in data:
             kwargs[key] = tuple(str(x) for x in data[key] or ())

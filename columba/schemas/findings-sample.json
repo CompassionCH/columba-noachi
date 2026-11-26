@@ -1,5 +1,5 @@
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "head_sha": "0123456789abcdef0123456789abcdef01234567",
   "summary": "Adds a donation amount check to the checkout controller. One blocking problem: the new check trusts a value the visitor controls.",
   "findings": [

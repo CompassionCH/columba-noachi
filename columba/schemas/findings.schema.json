@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "columba:findings/3",
+  "$id": "columba:findings/4",
   "title": "Columba review findings (phase A, out/findings.json)",
   "description": "Written by the review orchestrator, frozen and validated by the controller, rendered into one COMMENT review by the controller (ADR 0006). Lines are line numbers in the head version of the file (the diff's right side). Prose fields are plain text: the controller strips mentions, links, images, HTML and emojis, and holds the whole result if the identifier guard trips.",
   "type": "object",
@@ -8,8 +8,8 @@
   "required": ["schema_version", "head_sha", "summary", "findings", "coverage"],
   "properties": {
     "schema_version": {
-      "enum": [1, 2, 3],
-      "description": "3 since story 3.4 (every question has a path and a line); 2 since story 3.1 (coverage names every triage area, `areas` for a group); 1 and 2 are still read for archives."
+      "enum": [1, 2, 3, 4],
+      "description": "4 since story 3.3 (`previous` and `rechecked` in a delta review); 3 since story 3.4 (every question has a path and a line); 2 since story 3.1 (coverage names every triage area, `areas` for a group); 1 to 3 are still read for archives."
     },
     "head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "summary": {
@@ -27,6 +27,35 @@
       "minItems": 1,
       "description": "One entry per triage area, named exactly as in the triage, or one per group of areas reviewed together, with the group's areas in `areas`. The controller adds any triage area missing here as not reviewed.",
       "items": {"$ref": "#/$defs/area"}
+    },
+    "previous": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["head_sha", "findings"],
+      "description": "Only in a delta review (the job's `triage.previous`): what became of each finding of the previous review, /review/previous/findings.json. A `still_present` finding is also in `findings`, with the previous finding's title copied verbatim.",
+      "properties": {
+        "head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "findings": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["title", "status"],
+            "properties": {
+              "title": {"type": "string", "minLength": 1, "maxLength": 200},
+              "path": {"type": ["string", "null"], "maxLength": 500},
+              "status": {"enum": ["fixed", "still_present", "not_applicable"]}
+            }
+          }
+        }
+      }
+    },
+    "rechecked": {
+      "type": "array",
+      "maxItems": 500,
+      "description": "Delta review: the triage areas looked at again in full.",
+      "items": {"type": "string", "minLength": 1, "maxLength": 200}
     },
     "human_needed": {
       "type": "array",
