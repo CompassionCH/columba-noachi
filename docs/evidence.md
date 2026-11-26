@@ -113,13 +113,12 @@ down before starting.)_
   base aggregator). Confidence: high.
 - **2026-11-18 — The team's DB anonymizer works on the real Odoo 18 DB, with
   known gaps.** `CompassionCH/tools` → `db_anonymizer`, merged f23eaf1
-  (2026-09-23); verified on a full restore of the production DB on 2026-09-02
-  (every policy step passed). Its handover lists gaps a CI copy must close
-  (system parameters holding integration credentials, derived donor views,
-  some residual identifiers). Its non-interactive `--audit` returns exit 0 even
-  when the report says `AUDIT FAILED` (`anonymizer/cli.py`, both
-  non-interactive paths), so automation can't rely on it as is. Source: the
-  tool's code and its T1910 verification notes. Confidence: high.
+  (2026-09-23); verified on a full copy of the real database (every policy
+  step passed). Its handover listed gaps a CI copy had to close, and its
+  non-interactive audit did not report a failed audit in its exit status, so
+  automation could not rely on it as it was (both since fixed in the
+  anonymizer, 2026-11-25). Source: the tool's code and its verification
+  notes. Confidence: high.
 - **2026-11-18 — Odoo tour tests and a CI harness already exist.** Merged tour
   tests (`HttpCase.start_tour`): compassion-switzerland (new donor onboarding,
   create a sponsorship, Write & Pray sponsorship, event registration),

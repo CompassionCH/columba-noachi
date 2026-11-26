@@ -358,40 +358,32 @@ from the code) (spec r3 Q1).
 
 ## Decisions Log
 
-- 2026-11-25 — (Build) **Real child and supporter ids stay in the
-  anonymized copies.** Noé closed the id scramble (CompassionCH/tools#41):
-  the copies stay with people who already have production access, and
-  scrambled ids break any test that looks a child up on staging Connect.
-  For Columba this is safe because its own copy holds no Connect
-  credentials (entry below) and phase B uses the fake Connect. This
-  replaces the "counts-only check decides" clause of the first 2026-11-25
-  entry.
+- 2026-11-25 — (Build) **Record ids stay unchanged in the anonymized
+  copies.** The copies stay with people who already have production
+  access, and changed ids would break tests against staging Connect (Noé).
+  Columba's own copy holds no Connect credentials (entry below) and phase B
+  uses the fake Connect. This replaces the "counts-only check decides"
+  clause of the first 2026-11-25 entry.
 - 2026-11-25 — (Build) **Staging Connect credentials stay in the
   anonymized copy; Columba's own copy drops them.** The anonymizer keeps
-  them: dev and stage environments need them (Noé). Staging Connect returns
-  production's children under the same ids (counts-only check: 45 of 46
-  answered ids matched the real child), and a review agent can read its
-  own clone, so Columba's import wiring deletes the Connect key, client,
-  secret and delivery-service key from its template; phase B uses the fake
-  Connect. How E2E reaches staging Connect (FR27) is decided with E4.4.
+  them because dev and stage environments need them (Noé). A review agent
+  can read its own clone, and no credential for an outside service may be
+  readable there, so Columba's import wiring deletes the Connect key,
+  client, secret and delivery-service key from its template; phase B uses
+  the fake Connect. How E2E reaches staging Connect (FR27) is decided with
+  E4.4.
 - 2026-11-25 — (Build) **Columba's copy holds no payment provider API
-  credentials either.** The copies built today still carried production's
-  PostFinance user, space and key (the neutralization script missed v18's
-  columns; the tools orchestrator fixed the script, staging values are for
-  Noé to fill in). The providers are disabled, but a review agent reads its
-  own clone, so Columba's import wiring clears the payment providers' API
-  credentials; the staging payment provider for E2E (FR27) comes with E4.4.
+  credentials either.** For the same reason, Columba's import wiring clears
+  the payment providers' API credentials, whatever the copy holds; the
+  staging payment provider for E2E (FR27) comes with E4.4.
 - 2026-11-25 — (Build) **The anonymizer is the only place that cleans
-  data.** Gaps found in the anonymized copy (production secrets and tokens,
-  personal data in derived views and free-text fields) are fixed by PRs to
-  the team's anonymizer (`CompassionCH/tools`), so the pipeline stays
+  data.** Gaps found in the anonymized copy are fixed by PRs to the
+  team's anonymizer (`CompassionCH/tools`), so the pipeline stays
   reproducible. Columba's import step only checks the result and fails
   closed, then wires the copy for tests (crons off, queued jobs cancelled,
   stored asset bundles cleared so pages render from the PR's code). Keep the
-  Google Maps and geocoding keys; drop the Firebase push credentials and
-  device tokens (no staging Firebase). Child and supporter ids stay only if
-  staging Connect does not return the real child for a production id (a
-  counts-only check decides) (Noé).
+  map and geocoding keys; drop the push-notification credentials and
+  device tokens (no staging push service) (Noé).
 - 2026-11-25 — (Build) **Every review records how long each phase took.**
   Queue wait, clone, Odoo start and upgrade, each tour case, browser checks,
   the agent's code review and publication are stored with their duration and

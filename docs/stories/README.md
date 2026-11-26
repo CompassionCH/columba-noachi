@@ -127,8 +127,8 @@ Rules that hold everywhere:
 - **Columba's PostgreSQL holds only checked templates and review clones**
   (`deploy/compose.yaml`, container `columba-pg`, network `columba-e2e`, no
   host port; the controller works through `docker exec columba-pg ...`).
-  No builder or agent connects to local-infra's `compassion-pg17`: it holds
-  real data. Only the conductor imports the anonymized copy.
+  No builder or agent connects to any other database server: real data
+  lives outside Columba. Only the conductor imports the anonymized copy.
 - **Nothing seen in phase B reaches GitHub.** GitHub gets plan text written
   in phase A, module and test names from the code, enums and numbers.
 - The review container never gets the PostgreSQL superuser password; it

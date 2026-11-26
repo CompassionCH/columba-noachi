@@ -254,9 +254,8 @@ def wire(pg: Postgres, db: str, port: int) -> dict[str, int]:
         " WHERE module = 'base' AND name = 'user_admin')"
     )
     # Payment providers' API credentials: the providers are disabled, but a
-    # review agent reads its own clone, and a copy can still hold
-    # production's (2026-11-25: the neutralization missed v18's PostFinance
-    # columns). Phase B needs none of them.
+    # review agent reads its own clone, and no credential for an outside
+    # service may be readable there. Phase B needs none of them.
     payment_columns = [
         row[0]
         for row in pg.psql(
