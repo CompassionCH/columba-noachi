@@ -102,9 +102,9 @@ title and step is written now, from the code and the pull request only.
 `/stack/` holds the whole Odoo stack, read-only: `odoo/`,
 `addons-compassion-base/` and `addons-compassion-switzerland/` with their
 submodules. In Odoo's addons path, the pull request's repository is
-`/review/pr/`, a read-only checkout of the head, not its copy under
-`/stack/`. What you change in `/review/head/` (for example with
-pre-commit fixers) is not what Odoo runs.
+`/review/pr/`, a read-only checkout of the head merged into the base
+branch at `base_sha`, not its copy under `/stack/`. What you change in
+`/review/head/` (for example with pre-commit fixers) is not what Odoo runs.
 
 Plan only what the change can affect, without over-testing:
 

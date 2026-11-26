@@ -29,6 +29,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import stat
 import subprocess
 import sys
@@ -165,7 +166,8 @@ class ReviewDirs:
     # With E2E only (story 2.3 D2).
     @property
     def pr(self) -> Path:
-        """A second clone of the head, read-only to the container."""
+        """The PR merged into its base (story 2.8), read-only to the
+        container: what Odoo runs in phase B."""
         return self.root / "pr"
 
     @property
@@ -259,7 +261,9 @@ def prepare(
     e2e: E2EStart = DISABLED,
 ) -> ReviewDirs:
     """Lay out a private directory for one launch attempt. With E2E, also
-    the read-only head for phase B and the hand-over directories (D2)."""
+    the read-only tree for phase B, the PR merged into `base_sha` (story
+    2.8), and the hand-over directories (D2). A PR that does not merge
+    cleanly gets no E2E (`merge_conflict`); its code review still runs."""
     try:
         repo = cfg.repo(head.repo)
     except KeyError:
@@ -302,7 +306,15 @@ def prepare(
         _clone(mirror, dirs.base, head.base_sha, env)
         _clone(mirror, dirs.head, head.head_sha, env)
         if e2e.runs:
-            _clone(mirror, dirs.pr, head.head_sha, env)
+            _clone(mirror, dirs.pr, head.base_sha, env)
+            if not _merge(dirs.pr, head.head_sha, env):
+                log.info(
+                    "review %s: the PR does not merge cleanly into %s; no E2E",
+                    review_id,
+                    head.base,
+                )
+                e2e = handovers.merge_conflict(e2e)
+                dirs = dataclasses.replace(dirs, e2e=e2e)
     dirs.out.mkdir()
     dirs.session.mkdir()
     if e2e.runs:
@@ -495,13 +507,66 @@ def _clone(mirror: Path, dest: Path, sha: str, env: Mapping[str, str]) -> None:
         ["clone", "--quiet", "--no-hardlinks", "--no-checkout", str(mirror), str(dest)],
         env=env,
     )
-    _refuse_filter_drivers(dest, env)
+    _refuse_drivers(dest, env)
     _git(["-C", str(dest), "checkout", "--quiet", "--detach", sha], env=env)
 
 
-def _refuse_filter_drivers(repo: Path, env: Mapping[str, str]) -> None:
-    """No filter.<driver>.* setting may be in effect where PR files are
-    written: a .gitattributes in the PR could name it and run a program."""
+MERGE_IDENTITY = ("Columba", "columba@users.noreply.github.com")
+
+
+def _merge(repo: Path, head_sha: str, env: Mapping[str, str]) -> bool:
+    """Story 2.8 D1-D3: merge the PR's head into the checkout of its base,
+    with the built-in strategy only. False when it stops with conflicts:
+    the merge is aborted and the tree deleted. The merge commit has a fixed
+    identity and date (the head's commit date) and stays local."""
+    _refuse_drivers(repo, env)
+    stamp = _git(["-C", str(repo), "log", "-1", "--format=%ct", head_sha], env=env)
+    if not stamp.isdigit():
+        raise LaunchError("git log failed")
+    name, email = MERGE_IDENTITY
+    date = f"{stamp} +0000"
+    merge_env = {
+        **env,
+        "GIT_AUTHOR_NAME": name,
+        "GIT_AUTHOR_EMAIL": email,
+        "GIT_AUTHOR_DATE": date,
+        "GIT_COMMITTER_NAME": name,
+        "GIT_COMMITTER_EMAIL": email,
+        "GIT_COMMITTER_DATE": date,
+    }
+    merge = [
+        "-C",
+        str(repo),
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-c",
+        "rerere.enabled=false",
+        "-c",
+        "commit.gpgSign=false",
+        "merge",
+        "--quiet",
+        "--no-ff",
+        "--no-edit",
+        "--no-gpg-sign",
+        "--strategy=ort",
+        head_sha,
+    ]
+    try:
+        _git(merge, env=merge_env)
+    except LaunchError:
+        unmerged = _git(["-C", str(repo), "ls-files", "--unmerged"], env=env)
+        if not unmerged:
+            raise  # not a conflict: git itself failed
+        _git_ok(["-C", str(repo), "merge", "--abort"], env)
+        shutil.rmtree(repo)
+        return False
+    return True
+
+
+def _refuse_drivers(repo: Path, env: Mapping[str, str]) -> None:
+    """No filter.<driver>.* or merge.<driver>.driver setting may be in effect
+    where PR files are written or merged: a .gitattributes in the PR could
+    name one and run a program (story 2.8 D2)."""
     try:
         found = subprocess.run(
             [
@@ -511,7 +576,7 @@ def _refuse_filter_drivers(repo: Path, env: Mapping[str, str]) -> None:
                 "config",
                 "--name-only",
                 "--get-regexp",
-                r"^filter\.",
+                r"^(filter\..*|merge\..+\.driver)$",
             ],
             capture_output=True,
             text=True,
@@ -522,7 +587,8 @@ def _refuse_filter_drivers(repo: Path, env: Mapping[str, str]) -> None:
         raise LaunchError("git config check failed") from e
     if found.returncode == 1 and not found.stdout.strip():
         return  # git config: no match
-    raise LaunchError("a git filter driver is configured; refusing to check out")
+    kind = "merge" if found.stdout.lstrip().startswith("merge.") else "filter"
+    raise LaunchError(f"a git {kind} driver is configured; refusing to check out")
 
 
 def _grant_reviewer(dirs: ReviewDirs) -> None:
@@ -1125,6 +1191,8 @@ def _write_e2e(
         dirs.e2e,
         blocked=blocked,
         not_applicable=handover.not_applicable if handover else None,
+        base_ref=dirs.pull.base,
+        base_sha=dirs.pull.base_sha,
     )
     path = frozen.dir / "e2e.json"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
