@@ -1,8 +1,9 @@
-# Add project ignores here as it grows code (node_modules/, .env, dist/, …).
-
-# Working notes from the Claude <-> Codex design debate: local only, never pushed.
-# Decisions that serve agents land in docs/ (brief, ADRs) without confidential details.
+# Local working notes: never pushed. Decisions that serve the project land in
+# docs/ (design, PRD, ADRs) without confidential details.
 docs/_collab/
+
+# Each developer's own agent harness settings.
+.claude/settings.local.json
 
 # Python
 __pycache__/
