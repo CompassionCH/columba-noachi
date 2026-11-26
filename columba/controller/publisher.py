@@ -22,6 +22,7 @@ from uuid import uuid4
 import httpx
 
 from columba.config import Config, GuardConfig
+from columba.controller.delta import Since
 from columba.controller.diff import Diff
 from columba.controller.e2e import E2E
 from columba.controller.eligibility import PullHead
@@ -46,7 +47,7 @@ from columba.controller.render import (
 )
 from columba.controller.sanitize import plain_text, sanitize
 from columba.controller.state import State
-from columba.schemas import SchemaError, validate_findings
+from columba.schemas import SchemaError, read_findings_archive, validate_findings
 
 log = logging.getLogger(__name__)
 
@@ -663,6 +664,21 @@ class Publisher:
             return None
         return data if valid_findings(head, data) else None
 
+    def published_findings(self, repo: str, pr: int, sha: str) -> Payload | None:
+        """The archived findings of a head whose review was published (story
+        3.3 D1): live, its review post is recorded done; in a dry run, its
+        review file was written. None otherwise, or when held. Local only."""
+        key = _key_of(repo, pr, sha)
+        if self.may_write(repo, pr):
+            row = self._state.get_post(*key, "review")
+            if row is None or row["state"] != "done":
+                return None
+        elif not (self._dry_directory_of(key) / "review.json").is_file():
+            return None
+        path = self._findings_directory_of(key) / "findings.json"
+        data = read_findings_archive(path)
+        return data if data is not None and data["head_sha"] == sha else None
+
     def archived_decision(self, head: PullHead) -> Decision | None:
         """The verdict archived with the findings (story 2.6), or None for an
         archive made before verdicts were stored."""
@@ -1108,19 +1124,24 @@ class Publisher:
         diff: Diff,
         secrets: Iterable[str],
         prose: dict[str, str] | None = None,
+        published_titles: Collection[str] = (),
     ) -> bool:
         fields = dict(_model_fields(findings))
         fields.pop("head_sha", None)
         fields.update(prose or {})  # the E2E plan's words (story 2.6)
+        fields = {
+            path: raw for path, raw in fields.items() if raw not in published_titles
+        }
         normalized = {}
         for path, raw in fields.items():
             value = plain_text(raw)
             if value != raw:
                 normalized[path] = value
         for index, item in enumerate(findings["findings"]):
-            normalized[f"findings/{index}/paragraph"] = finding_paragraph(
-                item, lambda text: plain_text(text).strip()
-            )
+            if finding_paragraph(item, str) not in published_titles:
+                normalized[f"findings/{index}/paragraph"] = finding_paragraph(
+                    item, lambda text: plain_text(text).strip()
+                )
         secret_values = tuple(secrets)
         return any(
             scan(
@@ -1145,6 +1166,7 @@ class Publisher:
         e2e: E2E | None = None,
         decision: Decision | None = None,
         fan_out: bool = False,
+        since: Since | None = None,
     ) -> Payload:
         archived = False
 
@@ -1177,6 +1199,7 @@ class Publisher:
                 e2e=e2e,
                 decision=decision,
                 fan_out=fan_out,
+                since=since,
             )
         )
 
@@ -1191,10 +1214,12 @@ class Publisher:
         e2e: E2E | None = None,
         decision: Decision | None = None,
         fan_out: bool = False,
+        since: Since | None = None,
     ) -> Outcome:
         """Publish the review of `findings` (and of `e2e`, story 2.6) with
         `decision`, the stored verdict, when given; `fan_out` when the PR
-        was reviewed area by area (story 3.1)."""
+        was reviewed area by area (story 3.1); `since` the previous review
+        (story 3.3)."""
         key = _key(head)
         if not valid_findings(head, findings):
             return Outcome.INVALID
@@ -1217,8 +1242,16 @@ class Publisher:
             diff = Diff.from_files(
                 self._reader.paginate(f"{self._repo(head)}/pulls/{head.number}/files")
             )
+            archive = (
+                self.published_findings(head.repo, head.number, since.head_sha)
+                if since is not None and since.full_reason is None
+                else None
+            )
+            titles = (
+                {item["title"] for item in archive["findings"]} if archive else set()
+            )
             held = self._guard_hits(
-                findings, diff, secrets, e2e.prose if e2e is not None else None
+                findings, diff, secrets, e2e.prose if e2e is not None else None, titles
             )
             if held:
                 self._store_findings(head, findings, live=live, held=True)
@@ -1246,6 +1279,7 @@ class Publisher:
                 e2e=e2e,
                 decision=decision,
                 fan_out=fan_out,
+                since=since,
             )
             if not live:
                 if outcome := self._target_outcome(head):
@@ -1269,6 +1303,7 @@ class Publisher:
                     e2e=e2e,
                     decision=decision,
                     fan_out=fan_out,
+                    since=since,
                 )
 
             try:

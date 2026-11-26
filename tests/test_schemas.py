@@ -2,7 +2,6 @@ import json
 from importlib.resources import files
 
 import pytest
-from jsonschema import Draft202012Validator
 
 from columba.schemas import SchemaError, validate_findings
 
@@ -31,7 +30,7 @@ def test_findings_of_version_1_and_group_coverage_are_valid():
 @pytest.mark.parametrize(
     "change, where",
     [
-        (lambda d: d.update(schema_version=4), "schema_version"),
+        (lambda d: d.update(schema_version=5), "schema_version"),
         (lambda d: d.update(head_sha="abc"), "head_sha"),
         (lambda d: d["findings"][0].update(level="blocker"), "findings/0/level"),
         (lambda d: d["findings"][0].pop("fix"), "findings/0"),
@@ -60,19 +59,62 @@ def test_questions_of_version_3_need_a_path_and_a_line():
         with pytest.raises(SchemaError, match="questions/0"):
             validate_findings({**data, "questions": [partial]})
     # 3.3's version 4 keeps the rule
-    schema = json.loads(
-        files("columba.schemas").joinpath("findings.schema.json").read_text()
-    )
-    schema["properties"]["schema_version"]["enum"].append(4)
-    later = Draft202012Validator(schema)
-    assert later.is_valid({**data, "schema_version": 4})
-    assert not later.is_valid(
-        {**data, "schema_version": 4, "questions": [{"question": "Why?"}]}
-    )
+    validate_findings({**data, "schema_version": 4})
+    with pytest.raises(SchemaError, match="questions/0"):
+        validate_findings(
+            {**data, "schema_version": 4, "questions": [{"question": "Why?"}]}
+        )
     for version in (1, 2):
         old = {**data, "schema_version": version}
         validate_findings({**old, "questions": [{"question": "Why?"}]})
         validate_findings({**old, "questions": [{**question, "path": None}]})
+
+
+def _delta(data, statuses):
+    titles = [item["title"] for item in data["findings"]]
+    return {
+        **data,
+        "previous": {
+            "head_sha": "f" * 40,
+            "findings": [
+                {"title": title, "path": None, "status": status}
+                for title, status in zip(titles, statuses, strict=False)
+            ],
+        },
+        "rechecked": ["website_compassion"],
+    }
+
+
+def test_a_delta_review_reports_each_previous_finding_and_what_it_rechecked():
+    """Story 3.3 D5: version 4 adds `previous` and `rechecked`; versions 1
+    to 3 stay readable for archives."""
+    data = sample()
+    validate_findings(_delta(data, ["still_present", "fixed", "not_applicable"]))
+    for version in (1, 2, 3):
+        validate_findings({**data, "schema_version": version})
+    broken = _delta(data, ["gone"])
+    with pytest.raises(SchemaError, match="previous/findings/0/status"):
+        validate_findings(broken)
+
+
+def test_a_still_present_finding_missing_from_findings_is_invalid():
+    """D5: the previous title, copied verbatim, is the match key."""
+    data = _delta(sample(), ["fixed", "still_present"])
+    data["previous"]["findings"][1]["title"] = "Missing translation wrapper!"
+    with pytest.raises(SchemaError, match="previous/findings/1/title"):
+        validate_findings(data)
+    # a fixed finding needs no entry in findings
+    data["previous"]["findings"][1]["status"] = "fixed"
+    validate_findings(data)
+
+
+def test_only_version_four_delta_findings_allow_empty_coverage():
+    delta = {**_delta(sample(), []), "coverage": []}
+    validate_findings(delta)
+    with pytest.raises(SchemaError, match="coverage"):
+        validate_findings({**delta, "schema_version": 3})
+    with pytest.raises(SchemaError, match="coverage"):
+        validate_findings({**sample(), "coverage": []})
 
 
 def _load(name):

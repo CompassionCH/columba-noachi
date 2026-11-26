@@ -14,10 +14,12 @@ import httpx
 import pytest
 
 from columba.config import RepoConfig
+from columba.controller.delta import Since
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHub, GitHubApp, GitHubError, role_scopes
 from columba.controller.publisher import Outcome, Publisher, step_label
 from columba.controller.render import PauseReason, Reason, Status, Verdict
+from columba.controller.sanitize import sanitize
 from columba.controller.state import State
 from tests.test_render import finding, result
 
@@ -1759,3 +1761,89 @@ def test_the_check_title_carries_every_reason(setup):
     pub.finalize(head, None, both, status=Status.DONE)
     assert remote.checks[0]["output"]["title"] == f"No verdict: {'; '.join(both)}"
     assert "; ".join(both) in remote.comments[1][0]["body"]
+
+
+@pytest.mark.parametrize(("mode", "number"), [("dry-run", 1), ("live", 1)])
+def test_published_findings_need_a_published_review(setup, fake, mode, number):
+    """Story 3.3 D1: only a published review's archived findings count as
+    the previous review; a held result or a head never published do not."""
+    _, _, remote = setup
+    remote.add_pr(number)
+    head = PullHead.from_api("site", pr_data(number))
+    pub = publisher(setup, mode)
+    assert pub.published_findings("site", number, SHA) is None
+    pub.start(head, 1)
+    findings = result(finding())
+    assert pub.publish_review(head, findings, secrets=()) == Outcome.PUBLISHED
+    assert pub.published_findings("site", number, SHA) == findings
+    assert pub.published_findings("site", number, "c" * 40) is None
+
+
+def test_held_findings_are_not_a_published_review(setup, fake):
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    held = result(finding(why="reader@xn--bcher-kva.test"))
+    assert pub.publish_review(head, held, secrets=()) == Outcome.HELD
+    assert pub.published_findings("site", 1, SHA) is None
+
+
+@pytest.mark.parametrize(
+    "field", ["fixed", "still_present", "summary", "path", "title"]
+)
+def test_delta_guard_exempts_verbatim_published_titles_only(setup, fake, field):
+    _, _, remote = setup
+    pub = publisher(setup)
+    address = "reader@hidden.test"
+    title = f"Hard-coded address {address}"
+    fake.on(
+        "GET",
+        FILES,
+        [{"filename": "checkout.py", "patch": f"@@ -0,0 +1 @@\n+{address}"}],
+    )
+    first = PullHead.from_api("site", pr_data())
+    pub.start(first, 1)
+    assert (
+        pub.publish_review(first, result(finding(title=title)), secrets=())
+        == Outcome.PUBLISHED
+    )
+
+    current = pr_data(sha="c" * 40)
+    fake.on("GET", PR, current)
+    fake.on("GET", FILES, [])
+    new_head = PullHead.from_api("site", current)
+    fake.on(
+        "GET",
+        f"/repos/acme/site/commits/{new_head.head_sha}/check-runs",
+        {"check_runs": remote.checks},
+    )
+    pub.start(new_head, 1)
+    previous = {
+        "title": title,
+        "status": field if field == "still_present" else "fixed",
+    }
+    data = result(
+        schema_version=4,
+        head_sha=new_head.head_sha,
+        previous={"head_sha": SHA, "findings": [previous]},
+    )
+    match field:
+        case "still_present":
+            data["findings"] = [finding(title=title)]
+        case "summary":
+            data["summary"] = f"Earlier issue was {title}."
+        case "path":
+            previous["path"] = address
+        case "title":
+            data["findings"] = [finding(title=f" {title}")]
+    outcome = pub.publish_review(new_head, data, secrets=(), since=Since(SHA))
+
+    posts = fake.calls("POST", REVIEWS)
+    if field in {"fixed", "still_present"}:
+        assert outcome == Outcome.PUBLISHED
+        assert len(posts) == 2
+        body = json.loads(posts[-1].content)["body"]
+        assert sanitize(title) in body
+    else:
+        assert outcome == Outcome.HELD
+        assert len(posts) == 1

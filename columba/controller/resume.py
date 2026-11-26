@@ -33,6 +33,7 @@ from columba.config import Config
 from columba.controller import launcher
 from columba.controller.jobs import Job
 from columba.controller.ledger import MICRO, held_usd, usd, worst_case_usd
+from columba.schemas import previous_review_head
 
 # How a claim resumes (`jobs.resume_from`).
 PUBLISH, PHASE_B, SESSION, START = "publish", "phase_b", "session", "start"
@@ -111,7 +112,7 @@ def _checkpoint(job: Job, cfg: Config) -> Checkpoint:
         return START_OVER  # no checkpoint, or one for another base or head
     frozen = root / "frozen"
     if _regular(frozen / "findings.json") and not launcher.check_findings_file(
-        frozen / "findings.json", job.head_sha
+        frozen / "findings.json", job.head_sha, previous_review_head(job.triage)
     ):
         plan_ok = _regular(frozen / "e2e-plan.json") and not launcher.check_plan_file(
             frozen / "e2e-plan.json", job.head_sha

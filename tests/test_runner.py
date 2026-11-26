@@ -562,6 +562,88 @@ def test_oversized_findings_are_invalid(paths):
     assert "larger than" in runner.check_findings(paths.out, HEAD)[0]
 
 
+PREVIOUS_HEAD = "e" * 40
+
+
+def delta_findings(status="still_present", title=None):
+    data = findings()
+    title = title or data["findings"][0]["title"]
+    data["previous"] = {
+        "head_sha": PREVIOUS_HEAD,
+        "findings": [{"title": title, "path": None, "status": status}],
+    }
+    data["rechecked"] = []
+    return data
+
+
+def mount_previous_findings(paths, *items):
+    previous = paths.review / "previous"
+    previous.mkdir()
+    (previous / "findings.json").write_text(
+        json.dumps(findings(head_sha=PREVIOUS_HEAD, findings=list(items)))
+    )
+
+
+def test_a_still_present_finding_absent_from_findings_gets_a_correction(paths):
+    """Story 3.3 D5: the title rule is checked in the container, so the agent
+    gets its correction rounds; the prompt names the field, not the value."""
+    (paths.review / "job.json").write_text(
+        json.dumps({**JOB, "triage": {"previous": {"head_sha": PREVIOUS_HEAD}}})
+    )
+    renamed = delta_findings(title="SECRET renamed title")
+    mount_previous_findings(paths, findings()["findings"][0])
+    fake = FakeSession(paths, [renamed, delta_findings()])
+    assert run(paths, fake) == 0
+    prompt = fake.calls[1]["prompt"]
+    assert "previous/findings/0/title" in prompt and "verbatim" in prompt
+    assert "SECRET" not in prompt
+
+
+def test_previous_is_required_in_a_delta_review_and_refused_otherwise(paths):
+    mount_previous_findings(paths, findings()["findings"][0])
+    (paths.out / "findings.json").write_text(json.dumps(delta_findings("fixed")))
+    assert runner.check_findings(paths.out, HEAD, PREVIOUS_HEAD) == []
+    assert runner.check_findings(paths.out, HEAD) == [
+        "previous: only in a delta review (triage.previous)"
+    ]
+    assert runner.check_findings(paths.out, HEAD, "d" * 40) == [
+        "previous/head_sha: must equal triage.previous.head_sha"
+    ]
+    (paths.out / "findings.json").write_text(json.dumps(findings()))
+    assert runner.check_findings(paths.out, HEAD, PREVIOUS_HEAD) == [
+        "previous: required in a delta review (triage.previous)"
+    ]
+
+
+@pytest.mark.parametrize("mismatch", ["missing", "rewritten", "duplicate"])
+def test_previous_statuses_must_match_the_published_titles_and_counts(paths, mismatch):
+    first, second, *_ = findings()["findings"]
+    mount_previous_findings(paths, first, second, second)
+    (paths.review / "job.json").write_text(
+        json.dumps({**JOB, "triage": {"previous": {"head_sha": PREVIOUS_HEAD}}})
+    )
+    valid = delta_findings("fixed")
+    status = {"title": second["title"], "status": "not_applicable"}
+    valid["previous"]["findings"].extend([status, status])
+    invalid = delta_findings("fixed")
+    invalid["previous"]["findings"].extend(
+        {
+            "missing": [status],
+            "rewritten": [status, {**status, "title": second["title"].lower()}],
+            "duplicate": [status, status, status],
+        }[mismatch]
+    )
+
+    fake = FakeSession(paths, [invalid, valid])
+    assert run(paths, fake) == 0
+    _, correction = fake.calls
+    assert (
+        "one status per finding in /review/previous/findings.json"
+        in correction["prompt"]
+    )
+    assert second["title"] not in correction["prompt"]
+
+
 # AC4: errors and exit codes
 
 
