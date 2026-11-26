@@ -6,7 +6,9 @@ from dataclasses import replace
 from pathlib import Path
 from textwrap import dedent
 
-from columba.controller import launcher, template
+import pytest
+
+from columba.controller import impact, launcher, multi_company, stack, template
 from columba.controller.state import State
 from tests.test_launcher import Remote, git, pull_head
 
@@ -22,6 +24,7 @@ def manifest(root: Path, path: str, *depends: str) -> None:
 
 
 def nordic_tree(root: Path) -> None:
+    write(root, stack.REVISIONS, json.dumps({stack.NORDIC: "a" * 40}))
     write(
         root,
         "addons-compassion-base/.gitmodules",
@@ -39,12 +42,41 @@ def nordic_tree(root: Path) -> None:
 
 
 def test_nordic_manifest_reachability(cfg, tmp_path):
-    from columba.controller import impact
-
     cfg = replace(cfg, e2e=replace(cfg.e2e, stack_dir=tmp_path))
     assert impact.nordic_modules(cfg) is None
     nordic_tree(tmp_path)
     assert impact.nordic_modules(cfg) == {"local", "shared", "web", "base", "missing"}
+
+
+@pytest.mark.parametrize("revisions", [None, '{"odoo": "abc"}', "{"])
+def test_nordic_manifest_requires_recorded_checkout(cfg, tmp_path, revisions):
+    cfg = replace(cfg, e2e=replace(cfg.e2e, stack_dir=tmp_path))
+    nordic_tree(tmp_path)
+    if revisions is None:
+        (tmp_path / stack.REVISIONS).unlink()
+    else:
+        write(tmp_path, stack.REVISIONS, revisions)
+
+    assert impact.nordic_modules(cfg) is None
+
+
+def test_company_domain_hint_in_inherited_view():
+    source = b"""\
+<data>
+  <field name="provider_id" position="attributes">
+    <attribute name="domain">
+      [('company_id', '=', company_id)]
+    </attribute>
+  </field>
+  <field name="journal_id" position="attributes">
+    <attribute name="domain">[('active', '=', True)]</attribute>
+  </field>
+</data>
+"""
+
+    assert list(multi_company.xml_hints("views/provider.xml", source, {4, 8})) == [
+        (4, "company_domain")
+    ]
 
 
 def test_job_triage_uses_the_full_pr_diff_and_changed_modules(
@@ -168,6 +200,7 @@ def test_job_triage_uses_the_full_pr_diff_and_changed_modules(
         write(
             job.head, "shared/models/reads.py", "self.with_company(changed_locally)\n"
         )
+        (stack_dir / stack.REVISIONS).unlink()
         resumed = launcher.reuse(
             head,
             cfg,
@@ -179,9 +212,9 @@ def test_job_triage_uses_the_full_pr_diff_and_changed_modules(
             state=state,
         )
         resumed_triage = json.loads(resumed.job.read_text())["triage"]
-        assert resumed_triage["instances"]["ch_pl"] == {
-            "modules": [],
-            "source": "unknown",
+        assert resumed_triage["instances"] == {
+            "ch_pl": {"modules": [], "source": "unknown"},
+            "nordic": {"modules": [], "source": "unknown"},
         }
         assert resumed_triage["companies"] is None
         assert resumed_triage["mc_hints"] == triage["mc_hints"]

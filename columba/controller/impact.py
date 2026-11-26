@@ -21,8 +21,10 @@ _UNKNOWN = "unknown"
 
 
 def nordic_modules(cfg: Config) -> set[str] | None:
-    """Nordic addon names and their transitive manifest dependencies."""
+    """Nordic addon names and their manifest dependencies after a stack sync."""
     try:
+        if stack.NORDIC not in stack.revisions(cfg):
+            return None
         *shared, nordic = stack.nordic_addons_paths(cfg)
     except stack.StackError:
         return None
