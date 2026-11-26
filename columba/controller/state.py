@@ -180,6 +180,17 @@ MIGRATIONS = [
     );
     CREATE INDEX templates_name ON templates (name, approved_at);
     """,
+    # 10: resuming an interrupted review (story 3.2). Where its checkpoint
+    # is (the review directory of its last launch and the Agent SDK session
+    # the runner reported), how many times it was resumed, and how the
+    # current claim resumes (NULL for a first attempt; publish, phase_b,
+    # session or start).
+    """
+    ALTER TABLE jobs ADD COLUMN review_dir TEXT;
+    ALTER TABLE jobs ADD COLUMN session_id TEXT;
+    ALTER TABLE jobs ADD COLUMN resumes INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE jobs ADD COLUMN resume_from TEXT;
+    """,
 ]
 
 

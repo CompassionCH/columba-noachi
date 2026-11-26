@@ -4,8 +4,8 @@
 # Build from the repo root with columba image-build.
 #
 # Updates come from rebuilding this image, never from Claude Code's updater.
-# The image holds no secret: the launcher passes the proxy token, the
-# read-only GitHub token and the Context7 key at run time.
+# The image holds no secret: the launcher passes the proxy token and the
+# Context7 key at run time, and the read-only GitHub token as a mounted file.
 #
 # Odoo 18 (story 2.2): its system packages, wkhtmltopdf, the PostgreSQL 17
 # client and its Python dependencies in a separate virtualenv /opt/odoo;
@@ -128,6 +128,18 @@ ENV ODOO_BROWSER_BIN=/opt/chrome/chrome \
 COPY --from=odoo-build /opt/odoo /opt/odoo
 RUN /opt/odoo/bin/python -c "import psycopg2, lxml.etree, ldap, cups, cairo, \
 PIL, reportlab, gevent, pyzbar.pyzbar, websocket, googleapiclient"
+
+# Story 3.2 D6: the agents' read-only GitHub token is a file the controller
+# renews during phase A and empties at the hand-over (/review/github/token,
+# mounted read-only), never an environment variable. A gh wrapper ahead of
+# /usr/bin/gh and git's credential helper for github.com read it on each use.
+RUN printf '%s\n' '#!/bin/sh' \
+      'GH_TOKEN="$(cat /review/github/token 2>/dev/null)"' \
+      'export GH_TOKEN' \
+      'exec /usr/bin/gh "$@"' > /usr/local/bin/gh \
+ && chmod 755 /usr/local/bin/gh \
+ && git config --system credential.https://github.com.helper \
+      '!f() { test "$1" = get || exit 0; echo username=x-access-token; printf "password=%s\n" "$(cat /review/github/token 2>/dev/null)"; }; f'
 
 COPY --from=build /opt/columba /opt/columba
 

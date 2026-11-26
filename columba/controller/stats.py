@@ -106,8 +106,13 @@ def review_report(db: sqlite3.Connection, review_id: str) -> list[str]:
     found = rows(db, review_id)
     if not found:
         return [f"No phases recorded for review {review_id}."]
+    # story 3.2 D7: a resumed review's attempts, under the same review id
+    attempts = 1 + sum(row.phase == "resume" for row in found)
+    title = f"Review {review_id} (UTC)"
+    if attempts > 1:
+        title += f", {attempts} attempts"
     lines = [
-        f"Review {review_id} (UTC)",
+        title,
         f"  {'phase':<30} {'start':<8} {'duration':>10} {'outcome':<8} {'cost':>10}",
     ]
     for row in _ordered(found):

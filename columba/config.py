@@ -115,7 +115,8 @@ class ReviewConfig:
     image: str = "columba-review:dev"
     memory: str = "8g"
     cpus: float = 2
-    timeout_minutes: int = 50  # below the GitHub token hour until 3.2 renews it
+    # Phase A's deadline; the agents' GitHub token is renewed meanwhile (3.2).
+    timeout_minutes: int = 90
     model: str = "sonnet"
     effort: ReviewEffort = DEFAULT_REVIEW_EFFORT
     background_model: str = "claude-haiku-5-5"
@@ -137,6 +138,9 @@ class ReviewConfig:
     # ones (the Odoo stack). Empty: the watched repos only.
     read_repos: tuple[str, ...] = ()
     plugin_dirs: tuple[str, ...] = ()
+    # Story 3.2: how many times an interrupted review may resume before it
+    # fails (`resume_limit`).
+    max_resumes: int = 2
 
 
 @dataclass(frozen=True)
@@ -397,6 +401,7 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
             "fan_out_min_areas",
             "fan_out_min_lines",
             "estimate_per_child_usd",
+            "max_resumes",
         },
     )
     kwargs: dict[str, Any] = {}
@@ -419,9 +424,12 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
         "large_change_lines",
         "fan_out_min_areas",
         "fan_out_min_lines",
+        "max_resumes",
     ):
         if key in data:
             kwargs[key] = int(data[key])
+    if kwargs.get("max_resumes", 0) < 0:
+        raise ConfigError("review.max_resumes must be 0 or more")
     if "budget_usd" in data:
         kwargs["budget_usd"] = float(data["budget_usd"])
     if "estimate_per_child_usd" in data:

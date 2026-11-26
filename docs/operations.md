@@ -43,7 +43,8 @@ second `columba run` (or a `review-local` while it runs) refuses to start.
 - **Stopping.** Ctrl-C or `SIGTERM` once: no new polls or reviews; the
   running reviews finish and publish, then it exits. A second signal exits at
   once; the next start recovers what was running (a review that already spent
-  is paused, never given a second budget).
+  is paused, never given a second budget, and resumes on its own within the
+  budget it has left, at most `review.max_resumes` times).
 
 ## Look inside
 

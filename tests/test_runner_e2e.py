@@ -73,10 +73,12 @@ def session(paths, attempts, plans):
 
 
 def progress(paths):
+    """The steps, without the session line (story 3.2)."""
     path = paths.out / "progress.jsonl"
     if not path.exists():
         return []
-    return [json.loads(line)["step"] for line in path.read_text().splitlines()]
+    steps = [json.loads(line)["step"] for line in path.read_text().splitlines()]
+    return [step for step in steps if step != "session"]
 
 
 def record(paths):
@@ -219,6 +221,33 @@ def test_go_runs_phase_b_on_the_frozen_plan(paths):
     assert ctx.agent.session_id == SESSION
     assert ctx.agent.options(SESSION).resume == SESSION
     assert record(paths)["e2e"] == "go"
+
+
+def test_a_phase_b_resume_skips_phase_a_and_continues_the_session(paths):
+    """Story 3.2 D5.1: phase A was frozen in an earlier attempt; the runner
+    asks for the hand-over at once, and the recorded session runs the
+    browser checks."""
+    paths.job.write_text(
+        json.dumps({**E2E_JOB, "phase": "B", "resume_session": SESSION})
+    )
+    handed = hand_over(paths)
+    (paths.review / "handover" / "go").write_text("")
+    seen = []
+    fake = FakeSession(paths, [])
+    assert run(paths, fake, phase_b=seen.append) == 0
+    assert fake.calls == []  # no phase A turn: nothing reviewed again
+    assert progress(paths) == ["phase A done"]
+    (ctx,) = seen
+    assert ctx.plan == handed
+    assert ctx.agent.session_id == SESSION
+    assert (record(paths)["e2e"], record(paths)["phase_b_only"]) == ("go", True)
+    assert not (paths.out / "findings.json").exists()
+
+
+def test_a_phase_b_job_needs_e2e(paths):
+    paths.job.write_text(json.dumps({**JOB, "phase": "B"}))
+    with pytest.raises(runner.JobError):
+        runner.load_job(paths.job)
 
 
 def test_a_phase_b_error_never_fails_phase_a(paths):
