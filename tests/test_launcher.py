@@ -40,7 +40,6 @@ NOW = datetime(2026, 11, 19, 10, 15, 0, tzinfo=UTC)
 SECRET_NAMES = {
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_AUTH_TOKEN",
-    "GH_TOKEN",
     "CONTEXT7_API_KEY",
 }
 
@@ -697,15 +696,16 @@ def mounts(args):
 # AC7: run and collect
 
 
-def test_run_refuses_a_timeout_the_github_token_cannot_outlive(remote, config):
+def test_phase_a_may_outlive_the_github_tokens_hour(remote, config):
+    """Story 3.2 D6: the token is renewed, so the default phase A lasts 90
+    minutes and a longer one is allowed."""
+    assert parse(BASE_CONFIG).review.timeout_minutes == 90
     long = dataclasses.replace(
-        config, review=dataclasses.replace(config.review, timeout_minutes=55)
+        config, review=dataclasses.replace(config.review, timeout_minutes=120)
     )
     dirs = prepare(remote, long)
-    docker = FakeDocker()
-    with pytest.raises(LaunchError, match="55"):
-        do_run(dirs, docker)
-    assert docker.calls == []
+    docker = FakeDocker(run_ok_steps(dirs, remote))
+    assert do_run(dirs, docker).outcome == "ok"
 
 
 def test_container_options_and_mounts(remote, config, monkeypatch):
@@ -733,6 +733,7 @@ def test_container_options_and_mounts(remote, config, monkeypatch):
         "/review/session": (str(dirs.session), False),
         "/columba/agents": (str(launcher.AGENTS_DIR), True),
         "/review/job.json": (str(dirs.job), True),
+        "/review/github": (str(dirs.github), True),
     }
     (start,) = [c for c in docker.calls if c[0] == "start"]
     assert start[1] not in args  # started by the id docker create returned
@@ -762,9 +763,16 @@ def test_plugin_dirs_are_mounted_read_only(remote, config, tmp_path):
 
 
 def test_secrets_reach_the_container_only_through_the_environment(remote, config):
+    """And the GitHub token through its read-only mounted file (3.2 D6)."""
     dirs = prepare(remote, config)
-    docker = FakeDocker(run_ok_steps(dirs, remote))
+    seen = []
+    docker = FakeDocker(
+        [lambda: seen.append((dirs.github / "token").read_text())]
+        + run_ok_steps(dirs, remote)
+    )
     result = do_run(dirs, docker)
+    assert seen == ["gh-tok"]
+    assert mounts(docker.args)["/review/github"] == (str(dirs.github), True)
     args = docker.args
     names = {args[i + 1] for i, a in enumerate(args) if a == "-e"}
     assert names == SECRET_NAMES
@@ -772,12 +780,13 @@ def test_secrets_reach_the_container_only_through_the_environment(remote, config
     assert not any(a in ("--env", "--env-file") or a.startswith("--env") for a in args)
     assert docker.env["ANTHROPIC_BASE_URL"] == config.review.proxy_url_in_container
     assert docker.env["ANTHROPIC_AUTH_TOKEN"] == "proxy-tok"
-    assert docker.env["GH_TOKEN"] == "gh-tok"
+    assert "GH_TOKEN" not in docker.env
     assert docker.env["CONTEXT7_API_KEY"] == "c7-key"
     joined = "\0".join(args)
     for secret in ("proxy-tok", "gh-tok", "c7-key"):
         assert secret not in joined
         assert all(secret not in src for src, _ in mounts(args).values())
+        assert secret not in dirs.job.read_text()
     # The non-secret SDK flags are the image's and the runner's business.
     for name in [*QUIET_ENV, "CLAUDE_CONFIG_DIR", "ANTHROPIC_DEFAULT_HAIKU_MODEL"]:
         assert name not in joined
@@ -1172,7 +1181,7 @@ def test_two_launches_receive_different_github_tokens(remote, config, app):
 def test_proxy_token_is_issued_per_review_with_budget_and_ttl(remote, config, app):
     tokens = FakeTokens()
     result = do_launch(remote, config, app, tokens, LaunchDocker(remote))
-    assert tokens.issued == [(result.review_id, 2.0, (50 + 15) * 60)]
+    assert tokens.issued == [(result.review_id, 2.0, (90 + 15) * 60)]
 
 
 @pytest.mark.parametrize("path", ["ok", "create", "start", "timeout", "interrupt"])
@@ -1206,9 +1215,12 @@ def test_every_exit_path_revokes_the_proxy_token_and_removes_the_container(
     if created:
         removed = [c[1] for c in docker.calls if c[0] == "rm"]
         assert len(removed) == 1 and len(removed[0]) == 64  # by id, never name
-    # The review's GitHub token is revoked on every path, by itself.
-    (minted,) = review_mints(app)
-    assert len(app.revoked) == 1 and app.revoked[0].startswith("Bearer ghs_")
+    # The review's GitHub tokens are revoked on every path, each by itself;
+    # a run past 40 minutes renewed its token (story 3.2 D6).
+    minted = review_mints(app)
+    assert len(minted) == (3 if path == "timeout" else 1)
+    assert len(app.revoked) == len(minted)
+    assert all(header.startswith("Bearer ghs_") for header in app.revoked)
 
 
 def test_ctrl_c_inside_docker_create_still_removes_the_container(remote, config, app):
@@ -1524,16 +1536,6 @@ def test_ending_one_review_leaves_another_token_usable(remote, config, app):
     result = do_launch(remote, config, app, tokens, LaunchDocker(remote))
     assert tokens.revoked == [result.review_id]
     assert tokens.valid(other)
-
-
-def test_launch_refuses_a_long_timeout_before_issuing_anything(remote, config, app):
-    long = dataclasses.replace(
-        config, review=dataclasses.replace(config.review, timeout_minutes=60)
-    )
-    tokens = FakeTokens()
-    with pytest.raises(LaunchError):
-        do_launch(remote, long, app, tokens, FakeDocker())
-    assert tokens.issued == [] and app.bodies == []
 
 
 def test_a_moved_pr_issues_nothing(remote, config, app):
@@ -2424,7 +2426,7 @@ def test_launch_uses_the_claims_id_triage_and_budget_with_unique_attempt_dirs(
         job = json.loads((attempt.session_dir.parent / "job.json").read_text())
         assert job["triage"] == triage
         assert job["review_id"] == review_id
-    assert tokens.issued == [(review_id, 1.23, (50 + 15) * 60)] * 2
+    assert tokens.issued == [(review_id, 1.23, (90 + 15) * 60)] * 2
     assert all(isinstance(budget, float) for _, budget, _ in tokens.issued)
 
 

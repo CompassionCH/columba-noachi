@@ -131,6 +131,8 @@ class PauseReason(StrEnum):
     FUNDS = "funds"  # its grant was limited by the month's room
     RUNAWAY = "runaway"  # its grant was the full runaway factor
     INTERRUPTED = "interrupted"  # Columba stopped while it ran, after spending
+    # Story 3.2: interrupted, and too little of its budget is left to resume
+    BUDGET_USED = "budget_used"
 
 
 PAUSE_TEXT = {
@@ -140,6 +142,10 @@ PAUSE_TEXT = {
     PauseReason.RUNAWAY: "its next model call could have taken it past {factor}× "
     "its estimate",
     PauseReason.INTERRUPTED: "the review was interrupted when Columba stopped",
+    PauseReason.BUDGET_USED: (
+        "the review was interrupted when Columba stopped, and too little of its "
+        "budget is left to resume it"
+    ),
 }
 
 
@@ -337,6 +343,7 @@ def started_body(
     review_url: str | None = None,
     pause: PauseReason | None = None,
     runaway_factor: float | None = None,
+    attempt: int | None = None,
 ) -> str:
     short = f"`{sha[:7]}`"
     match Status(status):
@@ -348,8 +355,14 @@ def started_body(
                 f"Waiting in the queue (position {position})."
             )
         case Status.RUNNING:
+            # story 3.2 D7: a resumed review says which attempt is running
+            resumed = ""
+            if attempt is not None:
+                if type(attempt) is not int or attempt < 2:
+                    raise ValueError("a resumed attempt is 2 or more")
+                resumed = f"Resumed (attempt {attempt}). "
             body = (
-                f"Columba is reviewing {short}. "
+                f"Columba is reviewing {short}. {resumed}"
                 "The Columba review check shows the current step."
             )
         case Status.WAITING_FUNDS:

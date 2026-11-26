@@ -21,7 +21,7 @@ import pytest
 
 from columba import cli
 from columba.config import ProxyConfig, RepoConfig
-from columba.controller import launcher, proxy
+from columba.controller import launcher, proxy, stats
 from columba.controller.jobs import JobState, load_jobs
 from columba.controller.ledger import Ledger, TokenStore, Usage
 from columba.controller.loop import NO_POLL, Controller, Poll, listed
@@ -1406,7 +1406,9 @@ def objects(h, pr=1):
 
 
 @kills
-def test_killed_during_the_run_after_a_call_pauses_interrupted(h):
+def test_killed_during_the_run_after_a_call_resumes_the_same_review(h):
+    """Story 3.2: paused as interrupted, then claimed again on the next
+    tick: same review id, same ceiling, one ledger account, one review."""
     h.world.add(1)
     h.launches.spend = True
 
@@ -1416,7 +1418,8 @@ def test_killed_during_the_run_after_a_call_pauses_interrupted(h):
     h.launches.during = kill
     c = h.started()
     cycle(c)
-    assert h.job(1).state == JobState.RUNNING
+    first = h.job(1)
+    assert first.state == JobState.RUNNING
     c = restart(h, c)
     try:
         job = h.job(1)
@@ -1425,11 +1428,35 @@ def test_killed_during_the_run_after_a_call_pauses_interrupted(h):
             "interrupted after spending",
         )
         assert "the review was interrupted" in h.world.body(1)
-        h.launches.during = None
+        shown = []
+        h.launches.during = lambda kw: shown.append(h.world.body(1))
         cycle(c)
+        assert len(h.launches.calls) == 2
+        second = h.launches.calls[1]
+        assert second["review_id"] == first.review_id
+        assert float(second["budget_usd"]) == first.budget_usd  # no second budget
+        assert second["resume"] is None  # no checkpoint: phase A again
+        assert shown == [
+            "Columba is reviewing `aaaaaaa`. Resumed (attempt 2). The Columba"
+            " review check shows the current step.\n\n"
+            f"<!-- columba:started head={SHA} -->"
+        ]
+        job = h.job(1)
+        assert (job.state, job.review_id, job.resumes) == (
+            JobState.DONE,
+            first.review_id,
+            1,
+        )
         cycle(c)
-        assert len(h.launches.calls) == 1  # no second budget
-        assert objects(h) == (1, 1, 0)
+        assert len(h.launches.calls) == 2
+        assert objects(h) == (1, 1, 1)
+        state = State(h.cfg.db_path)
+        with closing(state.db):
+            rows = state.db.execute("SELECT review_id FROM proxy_tokens").fetchall()
+            assert [tuple(r) for r in rows] == [(first.review_id,)]
+            report = stats.review_report(state.db, first.review_id)
+        assert report[0].endswith(", 2 attempts")
+        assert [line.split()[0] for line in report[2:-1]].count("resume") == 1
     finally:
         c.close()
 

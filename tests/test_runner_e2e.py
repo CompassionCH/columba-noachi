@@ -73,10 +73,12 @@ def session(paths, attempts, plans):
 
 
 def progress(paths):
+    """The steps, without the session line (story 3.2)."""
     path = paths.out / "progress.jsonl"
     if not path.exists():
         return []
-    return [json.loads(line)["step"] for line in path.read_text().splitlines()]
+    steps = [json.loads(line)["step"] for line in path.read_text().splitlines()]
+    return [step for step in steps if step != "session"]
 
 
 def record(paths):

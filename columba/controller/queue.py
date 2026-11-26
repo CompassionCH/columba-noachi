@@ -19,6 +19,7 @@ from typing import Any, Protocol, Self, TextIO
 
 from columba.config import Config
 from columba.controller import launcher
+from columba.controller import resume as resumes
 from columba.controller.eligibility import PullHead
 from columba.controller.jobs import (
     OPEN_STATES,
@@ -28,7 +29,7 @@ from columba.controller.jobs import (
     load_job,
     load_jobs,
 )
-from columba.controller.ledger import TokenStore
+from columba.controller.ledger import TokenStore, usd
 from columba.controller.state import State
 from columba.controller.triage import Triage, TriageIncomplete
 
@@ -38,6 +39,9 @@ _WAIT_STATES = {
     "WAIT_OK": JobState.WAITING_OK,
 }
 _DISPATCHABLE = frozenset({JobState.QUEUED, *_WAIT_STATES.values()})
+# What a tick looks at: dispatchable jobs, and paused ones that may resume
+# (story 3.2: interrupted, never latched).
+_CANDIDATES = _DISPATCHABLE | {JobState.PAUSED}
 _UNRESOLVED = frozenset(
     {"container_not_removed", "container_state_unknown", "proxy_token_not_revoked"}
 )
@@ -236,6 +240,35 @@ class Queue:
             self._set_state(job, JobState.DONE, reason)
             return True
 
+    def record_checkpoint(
+        self,
+        claim: Job,
+        *,
+        review_dir: str | None = None,
+        session_id: str | None = None,
+    ) -> bool:
+        """Story 3.2 D4: where the claim's checkpoint is, written while the
+        claim is current: the directory its launch laid out, and the Agent
+        SDK session as soon as the runner reports it."""
+        fields: dict[str, str] = {}
+        if review_dir is not None:
+            fields["review_dir"] = review_dir
+        if session_id is not None:
+            if resumes.valid_session_id(session_id) is None:
+                return False
+            fields["session_id"] = session_id
+        if not fields:
+            return False
+        with _write(self.state):
+            if self._current_claim(claim) is None:
+                return False
+            assignments = ", ".join(f"{name} = ?" for name in fields)
+            self.state.db.execute(
+                f"UPDATE jobs SET {assignments} WHERE id = ?",
+                (*fields.values(), claim.id),
+            )
+        return True
+
     def stop_requested(self, job_id: int) -> str | None:
         row = self.state.db.execute(
             "SELECT stop_reason FROM jobs WHERE id = ?", (job_id,)
@@ -325,6 +358,10 @@ class Queue:
             review_id=None,
             budget_usd=None,
             started_at=None,
+            review_dir=None,
+            session_id=None,
+            resumes=0,
+            resume_from=None,
             **fields,
         )
 
@@ -419,6 +456,16 @@ class ClaimTokens:
                     "job %d: token issued at the claim's budget, not the caller's",
                     job.id,
                 )
+            if job.resume_from is not None:
+                # story 3.2 D3: one ledger account per review id; a resume
+                # gets a fresh credential, its ceiling, spend and latch kept
+                rotate = getattr(self._tokens, "rotate", None)
+                if rotate is None:
+                    raise ClaimLost("this token store cannot rotate a credential")
+                try:
+                    return rotate(review_id, ttl_seconds=ttl_seconds)
+                except KeyError:
+                    raise ClaimLost("the resumed review has no proxy token") from None
             return self._tokens.issue(
                 review_id, budget_usd=job.budget_usd, ttl_seconds=ttl_seconds
             )
@@ -488,6 +535,7 @@ class Scheduler:
         claimable: Callable[[Job], bool] | None = None,
         shutting_down: Callable[[], bool] | None = None,
         record_approval: Callable[[State, Any], object] | None = None,
+        checkpoint: Callable[[Job], resumes.Checkpoint] | None = None,
     ):
         self.state_path = state_path
         self.cfg = cfg
@@ -502,6 +550,9 @@ class Scheduler:
         # the audit row of a gate approval a claim relied on (FR34), written
         # in the claim's own transaction
         self.record_approval = record_approval
+        # where an interrupted review resumes from (story 3.2), read from
+        # its review directory inside the claim's transaction
+        self.checkpoint = checkpoint or (lambda job: resumes.checkpoint(job, cfg))
         self._guard = Lock()
         self._lock_file: TextIO | None = None
         self._closed = False
@@ -563,6 +614,9 @@ class Scheduler:
                     if claim.review_id is None or claim.review_id in self._workers:
                         continue
                     problem = launcher.remove_review_containers(docker, claim.review_id)
+                    if claim.review_dir:
+                        # the agents' GitHub token file (story 3.2 D6)
+                        launcher.clear_github_token(claim.review_dir)
                     try:
                         tokens.revoke(claim.review_id)
                     except sqlite3.Error:
@@ -600,8 +654,12 @@ class Scheduler:
             state = State(self.state_path)
         with closing(state.db):
             approvals = []
-            for job in load_jobs(state, _DISPATCHABLE):
+            for job in load_jobs(state, _CANDIDATES):
                 if not self.claimable(job):
+                    continue
+                if job.state == JobState.PAUSED:
+                    # a resume needs no gate approval: decide() is not called
+                    approvals.append((job, False))
                     continue
                 try:
                     approved = self.approval(job)
@@ -645,6 +703,14 @@ class Scheduler:
                 job = load_job(state, snapshot.id)
                 if job is None or job != snapshot:
                     continue
+                if job.state == JobState.PAUSED:
+                    claimed, position = self._resume(
+                        queue, job, position, free=running < self.cfg.concurrency
+                    )
+                    if claimed is not None:
+                        result.claimed.append(claimed)
+                        running += 1
+                    continue
                 if not _verified(job):
                     # never dispatched at a placeholder's guessed estimate;
                     # the head's next enqueue brings its triage (story 1.5)
@@ -674,6 +740,10 @@ class Scheduler:
                         review_id=review_id,
                         budget_usd=float(round(decision.budget_usd, 6)),
                         started_at=_stamp(now),
+                        review_dir=None,
+                        session_id=None,
+                        resumes=0,
+                        resume_from=None,
                     )
                     claimed = load_job(state, job.id)
                     assert claimed is not None
@@ -683,6 +753,58 @@ class Scheduler:
                 elif job.state != JobState.QUEUED or job.reason is not None:
                     queue._set_state(job, JobState.QUEUED)
         return result
+
+    def _resume(
+        self, queue: Queue, job: Job, position: Position, *, free: bool
+    ) -> tuple[Job | None, Position]:
+        """Story 3.2 D2: claim an interrupted review again, inside the
+        claim's transaction, keeping its review id and its ceiling. Returns
+        the claim (or None: it stays paused, or failed) and the position
+        after it. A latched review is never resumed (D1)."""
+        state = queue.state
+        if (
+            job.review_id is None
+            or job.budget_usd is None
+            or TokenStore(state).exhausted(job.review_id)
+        ):
+            return None, position
+        if not free:
+            return None, position  # a resume waits for a slot like any job
+        point = self.checkpoint(job)
+        remainder = resumes.remainder_usd(state.db, job)
+        enough = remainder >= max(resumes.one_call_usd(self.cfg), usd("0.01"))
+        room = remainder < position.room - usd("0.01")
+        allowed = job.resumes < self.cfg.review.max_resumes
+        if point.kind == resumes.FROZEN:
+            # D5.1, before the money and attempt checks: publishing phase A
+            # needs no model call; phase B again only within the remainder
+            run_b = point.phase_b and self.cfg.e2e.enabled
+            run_b = run_b and enough and room and allowed
+            mode = resumes.PHASE_B if run_b else resumes.PUBLISH
+        elif not allowed:
+            queue._set_state(job, JobState.FAILED, resumes.RESUME_LIMIT)
+            return None, position
+        elif not enough:
+            if job.reason != resumes.BUDGET_USED:
+                queue._set_state(job, JobState.PAUSED, resumes.BUDGET_USED)
+            return None, position
+        elif not room:
+            return None, position  # the month has no room for its remainder
+        else:
+            mode = point.kind
+        queue._set_state(
+            job,
+            JobState.RUNNING,
+            started_at=_stamp(),
+            resumes=job.resumes + 1,
+            resume_from=mode,
+        )
+        claimed = load_job(state, job.id)
+        assert claimed is not None
+        if mode != resumes.PUBLISH:
+            # its remainder counts as a running grant again (month_position)
+            position = position.reserve(remainder)
+        return claimed, position
 
     def _relied_on(self, job: Job, position: Position, approved: object) -> bool:
         """Whether this admission needed the gate approval it was given."""

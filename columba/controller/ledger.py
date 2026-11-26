@@ -169,6 +169,31 @@ class TokenStore:
             )
         return token
 
+    def rotate(self, review_id: str, *, ttl_seconds: float) -> str:
+        """A fresh credential for a review that already has its row (a
+        resume, story 3.2 D3): one ledger account per review id. The row's
+        budget, calls and runaway latch stay as they are; only the token
+        hash, its issue and expiry times change and the revocation clears.
+        Never `issue` for this: its INSERT OR REPLACE clears the latch."""
+        if isinstance(ttl_seconds, bool) or not ttl_seconds > 0:
+            raise ValueError("ttl_seconds must be positive")
+        token = secrets.token_urlsafe(32)
+        now = self._clock()
+        with _writing(self._db):
+            cursor = self._db.execute(
+                "UPDATE proxy_tokens SET token_hash = ?, issued_at = ?,"
+                " expires_at = ?, revoked_at = NULL WHERE review_id = ?",
+                (
+                    _hash(token),
+                    _iso_precise(now),
+                    _iso_precise(now + ttl_seconds),
+                    review_id,
+                ),
+            )
+        if cursor.rowcount != 1:
+            raise KeyError("no proxy token row for this review")
+        return token
+
     def revoke(self, review_id: str) -> None:
         with _writing(self._db):
             self._db.execute(
