@@ -47,7 +47,7 @@ from columba.controller.render import (
 )
 from columba.controller.sanitize import plain_text, sanitize
 from columba.controller.state import State
-from columba.schemas import SchemaError, validate_findings
+from columba.schemas import SchemaError, read_findings_archive, validate_findings
 
 log = logging.getLogger(__name__)
 
@@ -676,12 +676,8 @@ class Publisher:
         elif not (self._dry_directory_of(key) / "review.json").is_file():
             return None
         path = self._findings_directory_of(key) / "findings.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            validate_findings(data)
-        except (OSError, ValueError):  # SchemaError is a ValueError
-            return None
-        return data if data["head_sha"] == sha else None
+        data = read_findings_archive(path)
+        return data if data is not None and data["head_sha"] == sha else None
 
     def archived_decision(self, head: PullHead) -> Decision | None:
         """The verdict archived with the findings (story 2.6), or None for an
@@ -1128,19 +1124,24 @@ class Publisher:
         diff: Diff,
         secrets: Iterable[str],
         prose: dict[str, str] | None = None,
+        published_titles: Collection[str] = (),
     ) -> bool:
         fields = dict(_model_fields(findings))
         fields.pop("head_sha", None)
         fields.update(prose or {})  # the E2E plan's words (story 2.6)
+        fields = {
+            path: raw for path, raw in fields.items() if raw not in published_titles
+        }
         normalized = {}
         for path, raw in fields.items():
             value = plain_text(raw)
             if value != raw:
                 normalized[path] = value
         for index, item in enumerate(findings["findings"]):
-            normalized[f"findings/{index}/paragraph"] = finding_paragraph(
-                item, lambda text: plain_text(text).strip()
-            )
+            if finding_paragraph(item, str) not in published_titles:
+                normalized[f"findings/{index}/paragraph"] = finding_paragraph(
+                    item, lambda text: plain_text(text).strip()
+                )
         secret_values = tuple(secrets)
         return any(
             scan(
@@ -1241,8 +1242,16 @@ class Publisher:
             diff = Diff.from_files(
                 self._reader.paginate(f"{self._repo(head)}/pulls/{head.number}/files")
             )
+            archive = (
+                self.published_findings(head.repo, head.number, since.head_sha)
+                if since is not None and since.full_reason is None
+                else None
+            )
+            titles = (
+                {item["title"] for item in archive["findings"]} if archive else set()
+            )
             held = self._guard_hits(
-                findings, diff, secrets, e2e.prose if e2e is not None else None
+                findings, diff, secrets, e2e.prose if e2e is not None else None, titles
             )
             if held:
                 self._store_findings(head, findings, live=live, held=True)
