@@ -1759,3 +1759,28 @@ def test_the_check_title_carries_every_reason(setup):
     pub.finalize(head, None, both, status=Status.DONE)
     assert remote.checks[0]["output"]["title"] == f"No verdict: {'; '.join(both)}"
     assert "; ".join(both) in remote.comments[1][0]["body"]
+
+
+@pytest.mark.parametrize(("mode", "number"), [("dry-run", 1), ("live", 1)])
+def test_published_findings_need_a_published_review(setup, fake, mode, number):
+    """Story 3.3 D1: only a published review's archived findings count as
+    the previous review; a held result or a head never published do not."""
+    _, _, remote = setup
+    remote.add_pr(number)
+    head = PullHead.from_api("site", pr_data(number))
+    pub = publisher(setup, mode)
+    assert pub.published_findings("site", number, SHA) is None
+    pub.start(head, 1)
+    findings = result(finding())
+    assert pub.publish_review(head, findings, secrets=()) == Outcome.PUBLISHED
+    assert pub.published_findings("site", number, SHA) == findings
+    assert pub.published_findings("site", number, "c" * 40) is None
+
+
+def test_held_findings_are_not_a_published_review(setup, fake):
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    held = result(finding(why="reader@xn--bcher-kva.test"))
+    assert pub.publish_review(head, held, secrets=()) == Outcome.HELD
+    assert pub.published_findings("site", 1, SHA) is None

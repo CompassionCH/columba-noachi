@@ -1,0 +1,252 @@
+"""Story 3.3: a new head reviewed from what changed since the last review."""
+
+from dataclasses import replace
+from decimal import Decimal
+
+import pytest
+
+from columba.controller import delta
+from columba.controller.github import GitHub
+from columba.controller.state import State
+from columba.controller.triage import complete_coverage, fetch_triage, triage
+from tests.test_triage import HEAD, PR
+
+PREVIOUS = "e" * 40
+COMPARE = f"/repos/acme/site/compare/{PREVIOUS}...{HEAD.head_sha}"
+
+
+def file(path, additions=1, deletions=0, status="modified"):
+    return {
+        "filename": path,
+        "status": status,
+        "additions": additions,
+        "deletions": deletions,
+    }
+
+
+PR_FILES = [
+    file("sale/a.py", 40),
+    file("sale/b.py", 10),
+    file("stock/c.py", 30),
+    file("crm/d.py", 20),
+]
+
+
+def previous_findings(**statuses):
+    """Archived findings whose coverage gives each named area a status."""
+    return {
+        "schema_version": 3,
+        "head_sha": PREVIOUS,
+        "summary": "Summary",
+        "findings": [],
+        "coverage": [
+            {"area": name, "status": status} for name, status in statuses.items()
+        ],
+    }
+
+
+def test_compare_ahead_lists_the_files_since_the_previous_head(fake, cfg):
+    fake.on("GET", COMPARE, {"status": "ahead", "files": [file("sale/a.py", 3)]})
+    with fake.http() as http:
+        found = delta.compare(GitHub(http, lambda: "t"), cfg, HEAD, PREVIOUS)
+    assert list(found) == ["sale/a.py"]
+
+
+@pytest.mark.parametrize(
+    ("response", "reason"),
+    [
+        ({"status": "diverged", "files": []}, delta.HISTORY_REWRITTEN),
+        ({"status": "behind", "files": []}, delta.HISTORY_REWRITTEN),
+        (404, delta.PREVIOUS_UNAVAILABLE),
+        ({"status": "ahead"}, delta.PREVIOUS_UNAVAILABLE),
+        (
+            {"status": "ahead", "files": [file("a.py", additions=None)]},
+            delta.PREVIOUS_UNAVAILABLE,
+        ),
+        (
+            {"status": "ahead", "files": [file(f"m/{i}.py") for i in range(300)]},
+            delta.DELTA_TOO_LARGE,
+        ),
+    ],
+)
+def test_anything_but_ahead_is_a_full_review_with_its_reason(
+    fake, cfg, response, reason
+):
+    fake.on("GET", COMPARE, response)
+    with fake.http() as http:
+        assert delta.compare(GitHub(http, lambda: "t"), cfg, HEAD, PREVIOUS) == reason
+
+
+def test_a_delta_triage_prices_the_delta_and_fans_out_over_what_it_reviews(cfg):
+    """D2, D4, D7: the delta is the PR's files the comparison also lists (a
+    base-branch file merged in does not widen it); its lines and the delta
+    base price it; an area the previous review left partial is reviewed
+    afresh."""
+    previous = delta.Previous(
+        PREVIOUS, previous_findings(sale="reviewed", stock="partial", crm="reviewed")
+    )
+    compared = {
+        "sale/a.py": file("sale/a.py", 4, 1),
+        "base_only/x.py": file("base_only/x.py", 500),  # "Update branch"
+    }
+    cfg = replace(cfg, review=replace(cfg.review, fan_out_min_areas=2))
+    result = triage(PR_FILES, cfg, previous, compared)
+    assert result.changed_lines == 100  # the PR's base...head, unchanged
+    assert [f.path for f in result.delta_files] == ["sale/a.py"]
+    assert result.delta_areas == ["sale"]
+    assert result.previously_incomplete == ["stock"]
+    # sale (5 delta lines) and stock (30, afresh) fan out into one child
+    assert [child.areas for child in result.children] == [["sale", "stock"]]
+    # 0.50 + 0.002 * 5 + 0.30 per child + 0.20 delta base
+    assert result.estimate_usd == Decimal("1.01")
+    data = result.to_json()
+    assert data["previous"] == {
+        "head_sha": PREVIOUS,
+        "findings_path": "/review/previous/findings.json",
+    }
+    assert data["delta"] == {
+        "files": [
+            {"path": "sale/a.py", "status": "modified", "additions": 4, "deletions": 1}
+        ],
+        "changed_lines": 5,
+        "areas": ["sale"],
+        "previously_incomplete": ["stock"],
+    }
+    assert "full_review" not in data
+    assert len(data["areas"]) == 3  # coverage still names every area
+
+
+def test_a_small_delta_does_not_fan_out_and_costs_less_than_a_full_review(cfg):
+    previous = delta.Previous(
+        PREVIOUS, previous_findings(sale="reviewed", stock="reviewed", crm="reviewed")
+    )
+    full = triage(PR_FILES, cfg)
+    small = triage(PR_FILES, cfg, previous, {"crm/d.py": file("crm/d.py", 2)})
+    assert full.fan_out and not small.fan_out and small.children == []
+    assert small.estimate_usd == Decimal("0.71")  # 0.50 + 0.004 + 0.20
+    assert small.estimate_usd < full.estimate_usd
+
+
+def test_a_rewritten_history_is_a_full_review_that_names_the_previous_head(cfg):
+    previous = delta.Previous(PREVIOUS, previous_findings(sale="reviewed"))
+    result = triage(PR_FILES, cfg, previous, delta.HISTORY_REWRITTEN)
+    assert result.estimate_usd == triage(PR_FILES, cfg).estimate_usd
+    data = result.to_json()
+    assert data["full_review"] == {"since": PREVIOUS, "reason": "history_rewritten"}
+    assert "previous" not in data and "delta" not in data
+    assert delta.since(data) == delta.Since(PREVIOUS, "history_rewritten")
+    assert "full_review" not in triage(PR_FILES, cfg).to_json()
+
+
+def test_fetch_triage_compares_with_the_previous_head(fake, cfg):
+    fake.on(
+        "GET",
+        PR,
+        {"changed_files": 4, "head": {"sha": HEAD.head_sha}, "base": {"sha": "b" * 40}},
+    )
+    fake.on("GET", PR + "/files", PR_FILES)
+    fake.on("GET", COMPARE, {"status": "ahead", "files": [file("crm/d.py", 2)]})
+    previous = delta.Previous(PREVIOUS, previous_findings(crm="reviewed"))
+    with fake.http() as http:
+        reader = GitHub(http, lambda: "t")
+        found = fetch_triage(reader, cfg, HEAD, previous)
+        assert delta.since(found.to_json()) == delta.Since(PREVIOUS)
+        assert not fake.calls("GET", COMPARE)[1:]
+        fetch_triage(reader, cfg, HEAD)
+    assert len(fake.calls("GET", COMPARE)) == 1  # no previous, no compare
+
+
+class FakePublisher:
+    def __init__(self, published):
+        self.published = published
+
+    def published_findings(self, repo, pr, sha):
+        return self.published.get(sha)
+
+
+def test_the_previous_review_is_the_latest_published_head(tmp_path):
+    """D1: done with a published review, the latest first; a done head with
+    no published review (held) and an unfinished one do not count."""
+    state = State(tmp_path / "state.sqlite3")
+    rows = [
+        ("1" * 40, "done", "2026-11-20T10:00:00"),
+        ("2" * 40, "done", "2026-11-21T10:00:00"),
+        ("3" * 40, "done", "2026-11-22T10:00:00"),  # held: nothing published
+        ("4" * 40, "superseded", "2026-11-23T10:00:00"),
+        (HEAD.head_sha, "queued", None),
+    ]
+    with state.db:
+        for sha, job_state, finished in rows:
+            state.db.execute(
+                "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
+                " estimate_usd, changed_lines, triage_json, enqueued_at,"
+                " finished_at) VALUES ('site', 12, ?, ?, 'dev', ?, 1, 1, '{}',"
+                " '2026-11-20', ?)",
+                (sha, "b" * 40, job_state, finished),
+            )
+    published = {"1" * 40: {"n": 1}, "2" * 40: {"n": 2}, "4" * 40: {"n": 4}}
+    found = delta.previous_review(state, FakePublisher(published), HEAD)
+    assert found == delta.Previous("2" * 40, {"n": 2})
+    assert delta.previous_review(state, FakePublisher({}), HEAD) is None
+
+
+def coverage_triage():
+    return {
+        "fan_out": True,
+        "areas": [
+            {"name": "sale", "files": ["sale/a.py"], "changed_lines": 5},
+            {"name": "stock", "files": ["stock/c.py"], "changed_lines": 30},
+            {"name": "crm", "files": ["crm/d.py"], "changed_lines": 20},
+            {"name": "web", "files": ["web/e.py"], "changed_lines": 20},
+        ],
+        "delta": {"areas": ["sale"]},
+    }
+
+
+def test_untouched_reviewed_areas_carry_forward_and_the_rest_must_be_fresh():
+    """D4b: crm was reviewed and the delta leaves it alone: carried with the
+    controller's note. stock was partial and web never covered: not
+    reviewed. sale is in the delta: the agent must report it."""
+    previous = previous_findings(sale="reviewed", stock="partial", crm="reviewed")
+    findings = {"coverage": [{"area": "sale", "status": "reviewed"}]}
+    carried = delta.carry_coverage(findings, coverage_triage(), previous)
+    completed = complete_coverage(carried, coverage_triage())
+    assert completed["coverage"] == [
+        {"area": "sale", "status": "reviewed"},
+        {"area": "crm", "status": "reviewed", "note": "unchanged since eeeeeee"},
+        {
+            "area": "stock",
+            "status": "not_reviewed",
+            "note": "not reported by the review",
+        },
+        {"area": "web", "status": "not_reviewed", "note": "not reported by the review"},
+    ]
+    # an unreported delta area is never carried
+    empty = delta.carry_coverage({"coverage": []}, coverage_triage(), previous)
+    assert [entry["area"] for entry in empty["coverage"]] == ["crm"]
+    # a full review carries nothing
+    full = {**coverage_triage(), "delta": None}
+    assert delta.carry_coverage(findings, full, previous) is findings
+
+
+def test_an_area_reported_by_the_agent_is_not_carried():
+    previous = previous_findings(crm="reviewed")
+    findings = {"coverage": [{"area": "crm", "status": "partial", "note": "x"}]}
+    assert delta.carry_coverage(findings, coverage_triage(), previous) is findings
+
+
+def test_previous_status_takes_the_worst_entry_naming_the_area_or_its_files():
+    findings = {
+        "coverage": [
+            {"area": "group", "areas": ["sale", "crm"], "status": "reviewed"},
+            {"area": "x", "files": ["sale/a.py"], "status": "partial"},
+        ]
+    }
+    assert delta.previous_status(findings, "sale", ["sale/a.py"]) == "partial"
+    assert delta.previous_status(findings, "crm", ["crm/d.py"]) == "reviewed"
+    assert delta.previous_status(findings, "web", ["web/e.py"]) is None
+
+
+def test_since_reads_the_delta_or_the_full_review_from_the_triage():
+    assert delta.since(None) is None and delta.since({}) is None
+    assert delta.since({"previous": {"head_sha": PREVIOUS}}) == delta.Since(PREVIOUS)

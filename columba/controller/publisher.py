@@ -663,6 +663,25 @@ class Publisher:
             return None
         return data if valid_findings(head, data) else None
 
+    def published_findings(self, repo: str, pr: int, sha: str) -> Payload | None:
+        """The archived findings of a head whose review was published (story
+        3.3 D1): live, its review post is recorded done; in a dry run, its
+        review file was written. None otherwise, or when held. Local only."""
+        key = _key_of(repo, pr, sha)
+        if self.may_write(repo, pr):
+            row = self._state.get_post(*key, "review")
+            if row is None or row["state"] != "done":
+                return None
+        elif not (self._dry_directory_of(key) / "review.json").is_file():
+            return None
+        path = self._findings_directory_of(key) / "findings.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            validate_findings(data)
+        except (OSError, ValueError):  # SchemaError is a ValueError
+            return None
+        return data if data["head_sha"] == sha else None
+
     def archived_decision(self, head: PullHead) -> Decision | None:
         """The verdict archived with the findings (story 2.6), or None for an
         archive made before verdicts were stored."""
