@@ -15,6 +15,7 @@ import httpx
 from columba.config import Config
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHub, GitHubError
+from columba.controller.rules import agent_docs_changed
 
 MAX_FILES = 3000
 ROOT_AREA = "(root)"  # files at the repository root
@@ -63,6 +64,8 @@ class Triage:
     large: bool
     fan_out: bool = False
     children: list[Child] = field(default_factory=list)
+    # Changed files that are the repo's agent instructions (story 3.4 D1).
+    agent_docs_changed: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict[str, Any]:
         files = []
@@ -79,6 +82,7 @@ class Triage:
             "large": self.large,
             "fan_out": self.fan_out,
             "children": [asdict(child) for child in self.children],
+            "agent_docs_changed": self.agent_docs_changed,
         }
 
 
@@ -154,6 +158,12 @@ def triage(files: Iterable[dict[str, Any]], cfg: Config) -> Triage:
         large,
         fan_out,
         children,
+        agent_docs_changed(
+            path
+            for file in changes
+            for path in (file.path, file.previous_path)
+            if path is not None
+        ),
     )
 
 
