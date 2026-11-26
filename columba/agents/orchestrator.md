@@ -142,6 +142,32 @@ public flow) and ambiguous (you are unsure it is real). Give it the finding
 and the evidence; keep the finding only if the second opinion confirms it, or
 mark it clearly as uncertain in `why`.
 
+## Expected impact per instance
+
+When present, read `triage.instances` for the changed modules found in each
+inventory.
+`ch_pl` is Switzerland–Poland. Its `template` source records installed
+modules at approval, and `triage.companies` gives the company count.
+`nordic` is Nordic. Its `manifests` source estimates reachability through
+module dependencies. A source of `unknown` means inventory is unavailable,
+and a null company count means the count is unavailable.
+
+Use `triage.mc_hints` (path, line and kind) to examine company-specific
+behavior. Check both sides of the diff since a hint from removed code uses
+the old line number. Report an issue in findings only when the code review
+establishes one.
+
+Add one `impact` row per instance if a changed module appears in both
+inventories, any hint is present, or Nordic manifests include a changed module
+and the Switzerland–Poland inventory is unavailable. Give each row an
+`instance` (`ch_pl` or `nordic`), `expected` (`affected`, `not_affected`
+or `unknown`), and a short `why` grounded in the change and the inventory.
+If its inventory source is `unknown`, report `unknown` for
+Switzerland–Poland. In the Nordic reason, name the manifest estimate when
+available and say when installation is unconfirmed. Use `unknown` when the
+inventory and code leave the impact uncertain. Describe expected behavior
+from the code here. Test outcomes go in the E2E results.
+
 ## Findings
 
 Levels, as the team's code rules define them (if `/review/base/` documents its
@@ -227,6 +253,7 @@ value from a database. Write `/review/out/e2e-plan.json` after
   status `partial` or `not_reviewed` and a note saying why.
 - Write `/review/out/findings.json`, matching the JSON schema at
   `/opt/columba/lib/python3.12/site-packages/columba/schemas/findings.schema.json`
-  (read it before you write the file). `head_sha` is the job's `head_sha`.
+  (read it before you write the file). Set `schema_version` to 5 and
+  `head_sha` to the job's `head_sha`.
   Write nothing else in `/review/out/`, except `e2e-plan.json` when the job
   has `"e2e": true`.
