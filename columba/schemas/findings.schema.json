@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "columba:findings/2",
+  "$id": "columba:findings/3",
   "title": "Columba review findings (phase A, out/findings.json)",
   "description": "Written by the review orchestrator, frozen and validated by the controller, rendered into one COMMENT review by the controller (ADR 0006). Lines are line numbers in the head version of the file (the diff's right side). Prose fields are plain text: the controller strips mentions, links, images, HTML and emojis, and holds the whole result if the identifier guard trips.",
   "type": "object",
@@ -8,8 +8,8 @@
   "required": ["schema_version", "head_sha", "summary", "findings", "coverage"],
   "properties": {
     "schema_version": {
-      "enum": [1, 2],
-      "description": "2 since story 3.1 (coverage names every triage area, `areas` for a group); 1 is still read for archives."
+      "enum": [1, 2, 3],
+      "description": "3 since story 3.4 (every question has a path and a line); 2 since story 3.1 (coverage names every triage area, `areas` for a group); 1 and 2 are still read for archives."
     },
     "head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "summary": {
@@ -39,6 +39,7 @@
     },
     "questions": {
       "type": "array",
+      "description": "Questions only a human can answer, each tied to the code it asks about: from version 3 on, `path` (a file of the PR's diff or of the base tree) and `line` (a line of that file) are required. The controller drops a question that points to no such line.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -51,6 +52,24 @@
       }
     }
   },
+  "allOf": [
+    {
+      "if": {"properties": {"schema_version": {"type": "integer", "minimum": 3}}},
+      "then": {
+        "properties": {
+          "questions": {
+            "items": {
+              "required": ["path", "line", "question"],
+              "properties": {
+                "path": {"type": "string", "minLength": 1},
+                "line": {"type": "integer"}
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "finding": {
       "type": "object",
