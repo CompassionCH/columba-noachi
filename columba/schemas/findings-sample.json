@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "head_sha": "0123456789abcdef0123456789abcdef01234567",
   "summary": "Adds a donation amount check to the checkout controller. One blocking problem: the new check trusts a value the visitor controls.",
   "findings": [
@@ -43,5 +43,12 @@
   ],
   "human_needed": [
     {"reason": "Changes the public donation flow."}
+  ],
+  "questions": [
+    {
+      "path": "website_compassion/controllers/checkout.py",
+      "line": 42,
+      "question": "Line 42 reads `amount = float(post.get('amount'))`. Is a donation below 10 CHF allowed for a one-off gift? docs/rules/donations.md gives the minimum only for sponsorships."
+    }
   ]
 }
