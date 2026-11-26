@@ -298,15 +298,17 @@ only.
 
 | Story | Builder | Status | Depends on |
 |---|---|---|---|
-| [3.1 Fan-out with a cross-area pass](3.1-fan-out.md) | Opus 5.5 high | Ready | E2 |
-| [3.2 Resume paused and interrupted reviews](3.2-resume.md) | Opus 5.5 high | Ready | E2 |
+| [3.1 Fan-out with a cross-area pass](3.1-fan-out.md) | Opus 5.5 high | Done (ac12eda) | E2 |
+| [3.2 Resume paused and interrupted reviews](3.2-resume.md) | Opus 5.5 high | Done (ee2494e) | E2 |
 | [3.3 Delta review on a new head](3.3-delta-review.md) | Opus 5.5 medium | Ready | 3.1 |
-| [3.4 Rules from the base, questions, human-needed](3.4-rules-and-human-needed.md) | Opus 5.5 medium | Ready | E2 |
+| [3.4 Rules from the base, questions, human-needed](3.4-rules-and-human-needed.md) | Opus 5.5 medium | Done (ebd3dfa) | E2 |
 | [3.5 Impact per instance, multi-company hints](3.5-instance-impact.md) | Opus 5.5 medium | Ready (cut first) | 3.1, 3.4 |
+| [3.6 Odoo core at production's revision, neutral wording](3.6-odoo-pin-and-wording.md) | Opus 5.5 medium | Ready | 3.5 |
 
 Waves: 3.1 and 3.2 in parallel (prompt, triage and render against queue,
-loop and launcher); then 3.3 and 3.4 (both touch `findings.schema.json` and
-`render.py` in different places; 3.3 merges first); then 3.5.
+loop and launcher); 3.4 started early beside 3.2 and merged before 3.3
+(findings schema version 3 for 3.4, version 4 for 3.3); then 3.5, then
+3.6.
 
 Shared rules for E3:
 
