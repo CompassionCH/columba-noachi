@@ -126,6 +126,13 @@ class ReviewConfig:
     image_max_age_hours: int = 24
     # A change above this many lines is flagged large by triage (FR16, E3).
     large_change_lines: int = 1500
+    # Fan-out (story 3.1): a large change, or one of this many areas, is
+    # reviewed area by area by code-reviewer subagents; an area under
+    # fan_out_min_lines changed lines shares a child with its neighbour.
+    fan_out_min_areas: int = 3
+    fan_out_min_lines: int = 30
+    # Added to the estimate per planned child, so the reservation covers it.
+    estimate_per_child_usd: float = 0.30
     # Repos the agents' read-only GitHub token may read, besides the watched
     # ones (the Odoo stack). Empty: the watched repos only.
     read_repos: tuple[str, ...] = ()
@@ -387,6 +394,9 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
             "plugin_dirs",
             "image_max_age_hours",
             "large_change_lines",
+            "fan_out_min_areas",
+            "fan_out_min_lines",
+            "estimate_per_child_usd",
         },
     )
     kwargs: dict[str, Any] = {}
@@ -404,11 +414,23 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
         kwargs["cpus"] = float(data["cpus"])
     if "timeout_minutes" in data:
         kwargs["timeout_minutes"] = int(data["timeout_minutes"])
-    for key in ("image_max_age_hours", "large_change_lines"):
+    for key in (
+        "image_max_age_hours",
+        "large_change_lines",
+        "fan_out_min_areas",
+        "fan_out_min_lines",
+    ):
         if key in data:
             kwargs[key] = int(data[key])
     if "budget_usd" in data:
         kwargs["budget_usd"] = float(data["budget_usd"])
+    if "estimate_per_child_usd" in data:
+        value = float(data["estimate_per_child_usd"])
+        if not math.isfinite(value) or value < 0:
+            raise ConfigError(
+                "review.estimate_per_child_usd must be a finite number >= 0"
+            )
+        kwargs["estimate_per_child_usd"] = value
     for key in ("read_repos", "plugin_dirs"):
         if key in data:
             kwargs[key] = tuple(str(x) for x in data[key] or ())

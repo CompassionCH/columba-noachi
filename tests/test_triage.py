@@ -6,7 +6,12 @@ import pytest
 
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHub
-from columba.controller.triage import TriageIncomplete, fetch_triage, triage
+from columba.controller.triage import (
+    TriageIncomplete,
+    complete_coverage,
+    fetch_triage,
+    triage,
+)
 
 
 def test_triage_sorts_files_and_areas_and_totals_renames_and_binary_files(cfg):
@@ -45,8 +50,9 @@ def test_triage_sorts_files_and_areas_and_totals_renames_and_binary_files(cfg):
     ]
     files[0]["additions"] = 1
     larger = triage(files, cfg)
-    assert larger.estimate_usd == Decimal("0.52")
-    assert larger.large
+    assert larger.large and larger.fan_out
+    # 0.52 and one planned child (story 3.1)
+    assert larger.estimate_usd == Decimal("0.82")
 
 
 PR = "/repos/acme/site/pulls/12"
@@ -180,3 +186,141 @@ def test_fetch_triage_retries_overlapping_pages_and_non_object_http_errors(
             with pytest.raises(TriageIncomplete):
                 fetch_triage(reader, cfg, HEAD)
     assert requests == [1, 2, 1, 2]
+
+
+# --- story 3.1: fan-out, children and coverage -----------------------------------
+
+
+def changed(lines_by_path):
+    return [
+        {"filename": path, "status": "modified", "additions": lines, "deletions": 0}
+        for path, lines in lines_by_path.items()
+    ]
+
+
+def test_two_areas_do_not_fan_out_and_plan_no_child(cfg):
+    result = triage(changed({"sale/a.py": 100, "crm/b.py": 100}), cfg)
+    assert (result.fan_out, result.children) == (False, [])
+    data = result.to_json()
+    assert data["fan_out"] is False and data["children"] == []
+
+
+def test_three_areas_fan_out_one_child_each_and_the_estimate_counts_them(cfg):
+    cfg = replace(cfg, review=replace(cfg.review, estimate_per_child_usd=0.25))
+    files = changed({"sale/a.py": 100, "crm/b.py": 100, "stock/c.py": 100})
+    result = triage(files, cfg)
+    assert result.fan_out and not result.large
+    assert [child.areas for child in result.children] == [
+        ["crm"],
+        ["sale"],
+        ["stock"],
+    ]
+    # base 0.50 + 300 lines x 0.002 + 3 children x 0.25
+    assert result.estimate_usd == Decimal("1.85")
+    assert result.to_json()["children"][0] == {"areas": ["crm"], "changed_lines": 100}
+
+
+def test_a_large_change_of_one_area_fans_out_into_one_child(cfg):
+    cfg = replace(cfg, review=replace(cfg.review, large_change_lines=50))
+    result = triage(changed({"sale/a.py": 51}), cfg)
+    assert result.large and result.fan_out
+    assert [child.areas for child in result.children] == [["sale"]]
+
+
+def test_fan_out_thresholds_come_from_the_config(cfg):
+    files = changed({"sale/a.py": 100, "crm/b.py": 100})
+    two = replace(cfg, review=replace(cfg.review, fan_out_min_areas=2))
+    assert triage(files, two).fan_out
+    four = replace(cfg, review=replace(cfg.review, fan_out_min_areas=4))
+    three = files + changed({"stock/c.py": 9})
+    assert not triage(three, four).fan_out
+
+
+def test_small_areas_join_their_nearest_neighbour_by_path(cfg):
+    files = changed(
+        {
+            "README.md": 2,  # (root): joins its only neighbour
+            "crm_compassion/a.py": 200,
+            "website_compassion/b.py": 200,
+            "website_crm_request/c.py": 5,  # closer to website_compassion
+            "zz_tools/d.py": 100,
+        }
+    )
+    result = triage(files, cfg)
+    assert [(child.areas, child.changed_lines) for child in result.children] == [
+        (["(root)", "crm_compassion"], 202),
+        (["website_compassion", "website_crm_request"], 205),
+        (["zz_tools"], 100),
+    ]
+
+
+def test_tiny_areas_merge_until_one_child_has_enough_lines(cfg):
+    files = changed({"a/x.py": 5, "b/x.py": 5, "c/x.py": 5, "README.md": 1})
+    result = triage(files, cfg)
+    assert result.fan_out
+    assert [child.areas for child in result.children] == [["(root)", "a", "b", "c"]]
+    assert result.children[0].changed_lines == 16
+
+
+def test_min_lines_is_the_grouping_threshold(cfg):
+    files = changed({"a/x.py": 10, "b/x.py": 10, "c/x.py": 10})
+    low = replace(cfg, review=replace(cfg.review, fan_out_min_lines=10))
+    assert len(triage(files, low).children) == 3
+    high = replace(cfg, review=replace(cfg.review, fan_out_min_lines=11))
+    assert [c.areas for c in triage(files, high).children] == [["a", "b", "c"]]
+
+
+TRIAGE = {
+    "areas": [
+        {"name": "(root)", "files": ["README.md"], "changed_lines": 2},
+        {"name": "crm", "files": ["crm/a.py", "crm/b.py"], "changed_lines": 50},
+        {"name": "sale", "files": ["sale/c.py"], "changed_lines": 50},
+        {"name": "stock", "files": ["stock/d.py"], "changed_lines": 50},
+    ]
+}
+
+
+def findings_with(*coverage):
+    return {
+        "schema_version": 2,
+        "head_sha": "a" * 40,
+        "summary": "Summary",
+        "findings": [],
+        "coverage": list(coverage),
+    }
+
+
+def test_a_triage_area_missing_from_coverage_is_added_as_not_reviewed():
+    from columba.schemas import validate_findings
+
+    findings = findings_with(
+        {"area": "crm", "status": "reviewed"},
+        # a group entry names its areas
+        {"area": "small ones", "areas": ["(root)", "sale"], "status": "reviewed"},
+    )
+    completed = complete_coverage(findings, TRIAGE)
+    assert completed["coverage"][:2] == findings["coverage"]
+    assert completed["coverage"][2:] == [
+        {
+            "area": "stock",
+            "status": "not_reviewed",
+            "note": "not reported by the review",
+        }
+    ]
+    assert len(findings["coverage"]) == 2  # the frozen findings are not changed
+    validate_findings(completed)
+
+
+def test_an_area_reported_by_one_of_its_files_or_fully_named_is_complete():
+    findings = findings_with(
+        {"area": "Sales flow", "files": ["sale/c.py"], "status": "partial"},
+        {"area": "(root)", "status": "reviewed"},
+        {"area": "crm", "status": "reviewed"},
+        {"area": "stock", "status": "not_reviewed", "note": "out of time"},
+    )
+    assert complete_coverage(findings, TRIAGE) is findings
+
+
+def test_coverage_completion_without_triage_areas_changes_nothing():
+    findings = findings_with({"area": "anything", "status": "reviewed"})
+    assert complete_coverage(findings, {}) is findings

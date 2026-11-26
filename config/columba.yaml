@@ -72,6 +72,12 @@ review:
   budget_usd: 2 # per-review token limit for review-local (the loop uses runaway_factor x estimate)
   image_max_age_hours: 24 # rebuild the review image when older (FR45)
   large_change_lines: 1500 # triage flags a larger change as large (E3 fan-out)
+  # Fan-out (story 3.1): a large change or one of fan_out_min_areas areas is
+  # reviewed by one code-reviewer subagent per area; areas under
+  # fan_out_min_lines changed lines share a child with their neighbour.
+  fan_out_min_areas: 3
+  fan_out_min_lines: 30
+  estimate_per_child_usd: 0.30 # added to the estimate per child (calibrate after a live run)
   # The Odoo stack the agents may read with their read-only token, besides
   # the watched repos: what the App is installed on (2026-11-23).
   read_repos:
