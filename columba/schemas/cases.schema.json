@@ -17,7 +17,10 @@
       "properties": {
         "catch_up": {"$ref": "#/$defs/step"},
         "upgrade": {"$ref": "#/$defs/step"},
-        "server": {"$ref": "#/$defs/step"},
+        "server": {
+          "description": "error (story 2.8): Odoo listened but /web/login answered 5xx on every poll; failed: it never listened, exited or could not start.",
+          "enum": ["ok", "failed", "error", "timeout", "not_run"]
+        },
         "modules_upgraded": {"$ref": "#/$defs/modules"},
         "modules_installed": {"$ref": "#/$defs/modules"}
       }

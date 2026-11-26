@@ -104,8 +104,10 @@ the schemas `e2e-plan` and `cases` with samples, the plan section of
    PostgreSQL), and says go.
 3. **Phase B** (runner, in the same container). Code, not the agent, does
    the deterministic steps: upgrade the PR's modules (install new ones)
-   from `/review/pr`, a read-only checkout of the head (phase A may have
-   changed `/review/head`, for example with pre-commit fixers), run the
+   from `/review/pr`, a read-only checkout of the head merged into
+   `base_sha` (2.8: the database is brought up to the base, so the code is
+   the base plus the PR; phase A may have changed `/review/head`, for
+   example with pre-commit fixers), run the
    planned tours and record each method's result and time, start the Odoo
    server. Then the same agent session continues and runs its
    planned browser checks with `agent-browser`, recording each outcome
@@ -222,17 +224,25 @@ controller after the run:
 
 ```json
 {"enabled": true, "dataset": "anonymized", "blocked": null,
- "not_applicable": null, "template_age_days": 3.2}
+ "not_applicable": null, "template_age_days": 3.2,
+ "base_ref": "18.0", "base_sha": "<40 hex>"}
 ```
+
+`base_ref` and `base_sha` (2.8) name the base the PR was merged into for
+phase B (or did not merge into); absent in files written before 2.8.
 
 `blocked` is null or one of: `template_missing`, `template_too_old`,
 `findings_invalid`, `plan_invalid`, `handover_failed`, `catch_up_failed`
 (2.7: the clone could not be brought up to the stack; the environment's,
-not the PR's), `upgrade_failed`, `upgrade_timeout`, `server_failed`, `phase_b_timeout`,
-`phase_b_interrupted`, `results_invalid`. `not_applicable` is null or
-`no_module_no_case` (nothing to upgrade, nothing planned) or
-`modules_not_installed` (2.7: every module of the PR is one production has
-not installed, and nothing is planned). With E2E
+not the PR's), `upgrade_failed`, `upgrade_timeout`, `server_failed`,
+`server_error` (2.8: Odoo listened but `/web/login` answered 5xx on 10
+polls in a row; `cases.json`'s `setup.server` is then `error`),
+`phase_b_timeout`, `phase_b_interrupted`, `results_invalid`.
+`not_applicable` is null or `no_module_no_case` (nothing to upgrade,
+nothing planned), `modules_not_installed` (2.7: every module of the PR is
+one production has not installed, and nothing is planned) or
+`merge_conflict` (2.8: the PR does not merge cleanly into `base_sha`, so
+there is no phase B; the PR's state, no verdict change). With E2E
 disabled the file says `{"enabled": false}` and the review is an E1 review.
 2.3 also writes `frozen/expected.json` (and the same file as
 `handover/expected.json`), the trusted inventory, which 2.4 maps results
