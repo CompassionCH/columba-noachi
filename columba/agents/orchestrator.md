@@ -92,12 +92,49 @@ When `fan_out` is true, the change is reviewed area by area:
    with `area` set to `cross-area` (Columba labels them in the review); with
    no such issue, add none.
 
-In every review, `coverage` names every triage area, using the triage's
+In a full review, `coverage` names every triage area, using the triage's
 area names exactly: one entry per area, or one per child with the child's
 areas in `areas`. Areas you or a child could not review fully are
 `partial` or `not_reviewed` with a note saying why. Columba adds any triage
 area missing from `coverage` as not reviewed, and a review with an area not
 `reviewed` gets no "No blocking issues" verdict.
+
+## A new head after a published review
+
+When the job's `triage` has `previous` and `delta`, Columba already
+reviewed this pull request at `previous.head_sha`, and this head's history
+contains it. Its findings, as published, are in `previous.findings_path`
+(`/review/previous/findings.json`), read-only. `delta.files` and
+`delta.changed_lines` list what changed since then (commits merged in from
+the base branch left out), `delta.areas` the areas it touches, and
+`delta.previously_incomplete` the areas the previous review left `partial`
+or `not_reviewed`.
+
+1. Review the delta first and closely:
+   `git -C /review/head diff <previous.head_sha>..<head_sha> -- <delta files>`.
+2. For each previous finding, read the new head and decide: `fixed`,
+   `still_present`, or `not_applicable` (the code it was about is gone).
+   A finding that is still present goes in `findings` again, with the
+   previous finding's `title` copied exactly, character for character (it
+   is the match key), and its path and line in the new head.
+3. Still look at the full diff for anything the delta breaks elsewhere,
+   but do not re-review areas the delta does not touch unless a previous
+   finding is in them. Review the areas of `delta.previously_incomplete`
+   afresh.
+4. `children` (when `fan_out` is true) cover the delta's areas and the
+   previously incomplete ones only.
+
+In `findings.json`, add `previous`: its `head_sha` (`previous.head_sha`)
+and one entry per previous finding (`title` copied exactly, `path`,
+`status`); and `rechecked`: the triage areas you looked at again in full.
+In `coverage`, report the areas you reviewed; Columba carries an area the
+delta does not touch, and that the previous review marked `reviewed`, as
+reviewed with its own note. An area the previous review left incomplete
+must be reported again. Use `coverage: []` when there are no areas to report.
+
+When the job's `triage` has no `previous` (a first review, or a
+`full_review` after the branch history was rewritten), review the full
+diff as usual and write neither `previous` nor `rechecked`.
 
 Use the `second-opinion` subagent only for a finding that is both
 consequential (it would block the merge or touch money, personal data or a

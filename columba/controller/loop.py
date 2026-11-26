@@ -31,6 +31,7 @@ import httpx
 
 from columba import phases
 from columba.config import REVIEW_EFFORTS, Config
+from columba.controller import delta as deltas
 from columba.controller import e2e as e2e_results
 from columba.controller import handover, image, launcher, money, rules
 from columba.controller import resume as resumes
@@ -66,11 +67,13 @@ from columba.controller.triage import (
     complete_coverage,
     fetch_triage,
 )
+from columba.schemas import previous_findings_problems, previous_review_head
 
 log = logging.getLogger(__name__)
 
 NOT_LISTED = "not listed before go-live"
 PUBLICATION_FAILED = "publication failed"
+PREVIOUS_UNAVAILABLE = "previous review's findings unavailable"  # story 3.3
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}")
 _CODE_VERSION = re.compile(r"(?:[0-9]{1,4}\.){2}[0-9]{1,4}")
 _CENT = Decimal("0.01")
@@ -395,8 +398,14 @@ class Controller:
             # nothing an enqueue would change: spare the triage reads
             queue.supersede_pr(head.repo, head.number, head.head_sha)
             return
+        # story 3.3 D1: the PR's last published review, for a delta review
+        previous = (
+            deltas.previous_review(self.state, self._publisher, head)
+            if self._publisher is not None
+            else None
+        )
         try:
-            found: Any = fetch_triage(self.reader, self.cfg, head)
+            found: Any = fetch_triage(self.reader, self.cfg, head, previous)
         except TriageIncomplete as incomplete:
             found = incomplete
         queue.enqueue(head, found)
@@ -705,6 +714,13 @@ class _Worker:
         head, reader_token = ready
         if claim.resume_from == resumes.PUBLISH:
             return self.publish_checkpoint(head)
+        previous_head = previous_review_head(claim.triage)
+        previous = None
+        if previous_head is not None:
+            # story 3.3 D3: the delta review priced at triage, or none
+            previous = self._previous_findings(previous_head)
+            if previous is None:
+                return Ending(JobState.FAILED, PREVIOUS_UNAVAILABLE)
 
         # 3. The run. A launch error propagates: the scheduler frees the
         # slot only when nothing was issued (AC7).
@@ -736,6 +752,7 @@ class _Worker:
                 resume=self._resume(),
                 on_review_dir=self._record_review_dir,
                 on_session=self._record_session,
+                previous_findings=previous,
             )
         finally:
             try:
@@ -839,6 +856,10 @@ class _Worker:
 
     def _record_session(self, session_id: str) -> None:
         Queue(self.state).record_checkpoint(self.claim, session_id=session_id)
+
+    def _previous_findings(self, head_sha: str) -> dict[str, Any] | None:
+        claim = self.claim
+        return self.publisher.published_findings(claim.repo, claim.pr, head_sha)
 
     def publish_checkpoint(self, head: PullHead) -> Ending:
         """D5.1 without a model call: phase A's frozen result is published
@@ -1008,9 +1029,20 @@ class _Worker:
         """AC3.4 for outcome ok: retried with backoff for up to the window."""
         with phases.timed(self.state.db, self.review_id, "check") as row:
             findings = self._frozen_findings(result)
-            if findings is None:
+            previous_head = previous_review_head(self.claim.triage)
+            previous = (
+                self._previous_findings(previous_head)
+                if previous_head is not None
+                else None
+            )
+            if findings is None or previous_findings_problems(
+                findings, previous_head, previous
+            ):
                 phases.finish(self.state.db, row, "failed")
                 return Ending(JobState.FAILED, INVALID_FINDINGS, result)
+            # story 3.3 D4b: areas the delta left alone keep their review
+            if previous is not None:
+                findings = deltas.carry_coverage(findings, self.claim.triage, previous)
             # story 3.1 D4: every triage area is in the coverage
             findings = complete_coverage(findings, self.claim.triage)
             findings = self._apply_rules(head, findings, result)
@@ -1099,6 +1131,7 @@ class _Worker:
                 e2e=self.e2e,
                 decision=self.decision,
                 fan_out=self.claim.triage.get("fan_out") is True,
+                since=deltas.since(self.claim.triage),
             )
             match outcome:
                 case Outcome.PUBLISHED | Outcome.ALREADY_PUBLISHED:

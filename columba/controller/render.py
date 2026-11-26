@@ -12,6 +12,12 @@ from functools import partial
 from itertools import chain
 from typing import Any
 
+from columba.controller.delta import (
+    DELTA_TOO_LARGE,
+    HISTORY_REWRITTEN,
+    PREVIOUS_UNAVAILABLE,
+    Since,
+)
 from columba.controller.diff import Diff
 from columba.controller.e2e import CASES_INCOMPLETE, E2E, Case
 from columba.controller.sanitize import code_span, sanitize
@@ -580,6 +586,69 @@ def _coverage(findings: dict[str, Any], fan_out: bool) -> list[str]:
     ]
 
 
+PREVIOUS_STATUSES = (
+    ("fixed", "fixed", "Fixed"),
+    ("still_present", "still present", "Still present"),
+    ("not_applicable", "no longer applicable", "No longer applicable"),
+)
+PREVIOUS_INLINE = 5  # more previous findings than this are collapsed (3.3 D6)
+PREVIOUS_ALLOWANCE = 2400
+FULL_REVIEW_TEXT = {  # controller text (story 3.3 D6)
+    HISTORY_REWRITTEN: "the branch history was rewritten since {sha}",
+    PREVIOUS_UNAVAILABLE: "the comparison with {sha} could not be read",
+    DELTA_TOO_LARGE: "too many files changed since {sha} for a delta review",
+}
+
+
+def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
+    """Story 3.3 D6: what became of the previous review's findings, or why
+    this head got a full review."""
+    if since is None:
+        return []
+    sha = code_span(since.head_sha[:7])
+    if since.full_reason is not None:
+        text = FULL_REVIEW_TEXT.get(
+            since.full_reason, FULL_REVIEW_TEXT[HISTORY_REWRITTEN]
+        )
+        return [f"Full review: {text.format(sha=sha)}.", ""]
+    previous = (findings.get("previous") or {}).get("findings", [])
+    counts = ", ".join(
+        f"{sum(item['status'] == status for item in previous)} {words}"
+        for status, words, _ in PREVIOUS_STATUSES
+    )
+    line = f"**Since the last review ({sha}):** {counts}."
+    if rechecked := findings.get("rechecked"):
+        names = ", ".join(_fit(name, 120) for name in rechecked[:20])
+        more = f" and {len(rechecked) - 20} more" if len(rechecked) > 20 else ""
+        line += f" Re-checked in full: {names}{more}."
+    labels = {status: label for status, _, label in PREVIOUS_STATUSES}
+    rows = []
+    remaining = PREVIOUS_ALLOWANCE
+    for index, item in enumerate(previous):
+        row = f"- {labels[item['status']]} · {_fit(item['title'], 120)}"
+        if item.get("path"):
+            row += f" ({_fit(item['path'], 120, code_span)})"
+        remaining -= _wire_size(row)
+        if remaining < 0:
+            rows.append(f"- {len(previous) - index} more omitted.")
+            break
+        rows.append(row)
+    if not rows:
+        return [line, ""]
+    if len(previous) <= PREVIOUS_INLINE:
+        return [line, *rows, ""]
+    title = f"{len(previous)} previous findings"
+    return [
+        line,
+        f"<details><summary>{title}</summary>",
+        "",
+        *rows,
+        "",
+        "</details>",
+        "",
+    ]
+
+
 def _human_review(
     findings: dict[str, Any], no_verdict: Reasons | None, *, limit: int | None = None
 ) -> list[str]:
@@ -893,16 +962,22 @@ def render_review(
     e2e: E2E | None = None,
     decision: Decision | None = None,
     fan_out: bool = False,
+    since: Since | None = None,
 ) -> dict[str, Any]:
     """`fan_out`: the PR was reviewed area by area; the coverage then lists
-    every area (story 3.1)."""
+    every area (story 3.1). `since`: the previous review, for a delta or a
+    full review that says why (story 3.3)."""
     sha = findings["head_sha"]
     if decision is None:
         decision = decide(findings, blockers, e2e)
     reason = decision.reason
     label = verdict_title(decision.verdict, reason)
     summary = _fit(findings["summary"], 3000, lambda value: sanitize(value, block=True))
-    headline = [f"**Columba review of `{sha[:7]}`: {label}**", ""]
+    headline = [
+        f"**Columba review of `{sha[:7]}`: {label}**",
+        "",
+        *_since(findings, since),
+    ]
     common = [*headline, *_human_review(findings, reason), summary]
     optional = [
         *_coverage(findings, fan_out),

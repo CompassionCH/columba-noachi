@@ -523,3 +523,70 @@ def test_cross_area_findings_are_labelled():
     body = render_review(data, Diff({}, ""))["body"]
     assert "- **Must fix** · Cross-area · Field renamed in sale" in body
     assert "- **Should fix** · Plain (" in body
+
+
+# Story 3.3 D6: the previous review
+
+
+def delta_result(statuses, **kwargs):
+    previous = [
+        {"title": f"Finding {i}", "path": f"m/f{i}.py", "status": status}
+        for i, status in enumerate(statuses)
+    ]
+    findings = [
+        finding(title=item["title"])
+        for item in previous
+        if item["status"] == "still_present"
+    ]
+    return result(
+        *findings,
+        schema_version=4,
+        previous={"head_sha": "e" * 40, "findings": previous},
+        **kwargs,
+    )
+
+
+def test_a_delta_review_counts_the_previous_findings_under_the_headline():
+    from columba.controller.delta import Since
+
+    data = delta_result(
+        ["fixed", "still_present", "not_applicable"], rechecked=["sale"]
+    )
+    validate_findings(data)
+    body = render_review(data, Diff({}, ""), since=Since("e" * 40))["body"]
+    lines = body.splitlines()
+    assert lines[0].startswith("**Columba review of `aaaaaaa`")
+    assert lines[2] == (
+        "**Since the last review (`eeeeeee`):** 1 fixed, 1 still present,"
+        " 1 no longer applicable. Re-checked in full: sale."
+    )
+    assert lines[3:6] == [
+        "- Fixed · Finding 0 (`m/f0.py`)",
+        "- Still present · Finding 1 (`m/f1.py`)",
+        "- No longer applicable · Finding 2 (`m/f2.py`)",
+    ]
+    assert "<details>" not in body
+
+
+def test_more_than_five_previous_findings_are_collapsed():
+    from columba.controller.delta import Since
+
+    data = delta_result(["fixed"] * 6)
+    body = render_review(data, Diff({}, ""), since=Since("e" * 40))["body"]
+    assert "6 fixed, 0 still present, 0 no longer applicable." in body
+    assert "<details><summary>6 previous findings</summary>" in body
+
+
+@pytest.mark.parametrize(
+    ("reason", "text"),
+    [
+        ("history_rewritten", "the branch history was rewritten since `eeeeeee`"),
+        ("previous_unavailable", "the comparison with `eeeeeee` could not be read"),
+    ],
+)
+def test_a_full_review_after_a_previous_one_says_why(reason, text):
+    from columba.controller.delta import Since
+
+    body = render_review(result(), Diff({}, ""), since=Since("e" * 40, reason))["body"]
+    assert body.splitlines()[2] == f"Full review: {text}."
+    assert "Since the last review" not in render_review(result(), Diff({}, ""))["body"]

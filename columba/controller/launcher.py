@@ -56,11 +56,19 @@ from columba import phases
 from columba.config import Config
 from columba.controller import handover as handovers
 from columba.controller import rules
+from columba.controller.delta import PREVIOUS_DIR
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubError
 from columba.controller.handover import DISABLED, E2EStart, Handover, PhaseAFrozen
 from columba.controller.jobs import Job
-from columba.schemas import SchemaError, validate_e2e_plan, validate_findings
+from columba.schemas import (
+    SchemaError,
+    previous_findings_problems,
+    previous_review_head,
+    read_findings_archive,
+    validate_e2e_plan,
+    validate_findings,
+)
 
 log = logging.getLogger(__name__)
 
@@ -154,6 +162,7 @@ class ReviewDirs:
     pull: PullHead
     cfg: Config = field(repr=False)
     e2e: E2EStart = DISABLED
+    previous_head: str | None = None
 
     @property
     def base(self) -> Path:
@@ -178,6 +187,12 @@ class ReviewDirs:
     @property
     def frozen(self) -> Path:
         return self.root / "frozen"
+
+    @property
+    def previous(self) -> Path:
+        """The previous review's findings in a delta review (story 3.3 D3),
+        read-only to the container."""
+        return self.root / "previous"
 
     @property
     def github(self) -> Path:
@@ -280,11 +295,14 @@ def prepare(
     review_id: str | None = None,
     triage: dict[str, Any] | None = None,
     e2e: E2EStart = DISABLED,
+    previous_findings: dict[str, Any] | None = None,
 ) -> ReviewDirs:
     """Lay out a private directory for one launch attempt. With E2E, also
     the read-only tree for phase B, the PR merged into `base_sha` (story
     2.8), and the hand-over directories (D2). A PR that does not merge
-    cleanly gets no E2E (`merge_conflict`); its code review still runs."""
+    cleanly gets no E2E (`merge_conflict`); its code review still runs.
+    `previous_findings`: a delta review's previous findings (story 3.3),
+    written to `previous/findings.json`."""
     _check_launchable(head, cfg, e2e)
     state = cfg.state_dir.resolve()
     reviews = state / "reviews"
@@ -302,7 +320,7 @@ def prepare(
         root.mkdir(mode=0o700)  # fails if it exists: one directory per launch
     else:
         root = Path(tempfile.mkdtemp(prefix=f"{review_id}-", dir=reviews))
-    dirs = ReviewDirs(review_id, root, head, cfg, e2e)
+    dirs = ReviewDirs(review_id, root, head, cfg, e2e, previous_review_head(triage))
 
     url = remote_url or f"https://github.com/{cfg.github.org}/{head.repo}.git"
     mirror = state / "mirrors" / f"{head.repo}.git"
@@ -328,6 +346,10 @@ def prepare(
     if e2e.runs:
         for path in (dirs.handover, dirs.evidence, dirs.odoo_data):
             path.mkdir(mode=0o700)
+    if previous_findings is not None:
+        dirs.previous.mkdir(mode=0o700)
+        text = json.dumps(previous_findings, indent=2) + "\n"
+        (dirs.previous / "findings.json").write_text(text, encoding="utf-8")
     _write_job(dirs, model=model, triage=triage)
     _grant_reviewer(dirs)
     return dirs
@@ -433,7 +455,9 @@ def resumed_dirs(
         recorded.get("head_sha"),
     ) != (review_id, head.base_sha, head.head_sha):
         raise LaunchError("the checkpoint is not this review's")
-    return ReviewDirs(review_id, root, head, cfg, e2e)
+    return ReviewDirs(
+        review_id, root, head, cfg, e2e, previous_review_head(recorded.get("triage"))
+    )
 
 
 def reuse(
@@ -520,7 +544,7 @@ def load_phase_a(dirs: ReviewDirs) -> PhaseAFrozen:
     head_sha = dirs.pull.head_sha
     return PhaseAFrozen(
         files,
-        check_findings_file(files.get("findings.json"), head_sha),
+        check_findings_file(files.get("findings.json"), head_sha, dirs.previous_head),
         check_plan_file(files.get("e2e-plan.json"), head_sha),
     )
 
@@ -854,6 +878,8 @@ def _grant_reviewer(dirs: ReviewDirs) -> None:
         return
     writable = [dirs.head, dirs.out, dirs.session]
     readable = [dirs.base, dirs.github]
+    if dirs.previous.is_dir():
+        readable.append(dirs.previous)
     if dirs.e2e.runs:
         writable += [dirs.evidence, dirs.odoo_data]
         readable += [dirs.pr, dirs.handover]
@@ -942,6 +968,8 @@ def container_args(dirs: ReviewDirs) -> list[str]:
         (dirs.job, "/review/job.json", True),
         (dirs.github, GITHUB_DIR, True),
     ]
+    if dirs.previous.is_dir():  # a delta review (story 3.3 D3)
+        mounts.append((dirs.previous, PREVIOUS_DIR, True))
     for i, plugin in enumerate(review.plugin_dirs):
         mounts.append((Path(plugin).resolve(), f"/columba/plugins/{i}", True))
     memory = review.memory
@@ -1834,6 +1862,7 @@ def launch(
     resume: Resume | None = None,
     on_review_dir: Callable[[Path], None] | None = None,
     on_session: Callable[[str], None] | None = None,
+    previous_findings: dict[str, Any] | None = None,
     **run_kwargs: Any,
 ) -> RunResult:
     """Prepare, issue this review's credentials, run, and end them all: the
@@ -1880,6 +1909,7 @@ def launch(
                     review_id=review_id,
                     triage=triage,
                     e2e=e2e,
+                    previous_findings=previous_findings,
                 )
             else:
                 assert review_id is not None
@@ -2277,7 +2307,9 @@ def collect(dirs: ReviewDirs) -> Frozen:
     if copied is None:
         return Frozen(dirs.frozen, {}, {"out": "not a directory"}, ("out/ refused",))
     files, refused = copied
-    problems = _check_frozen(files.get("findings.json"), dirs.pull.head_sha)
+    problems = check_findings_file(
+        files.get("findings.json"), dirs.pull.head_sha, dirs.previous_head
+    )
     if "findings.json" in refused:
         problems = (f"findings.json refused: {refused['findings.json']}",)
     return Frozen(dirs.frozen, files, refused, problems)
@@ -2290,7 +2322,9 @@ def freeze_phase_a(dirs: ReviewDirs) -> PhaseAFrozen:
     if copied is None:
         return PhaseAFrozen({}, ("out/ refused",), ("out/ refused",))
     files, refused = copied
-    findings = _check_frozen(files.get("findings.json"), dirs.pull.head_sha)
+    findings = check_findings_file(
+        files.get("findings.json"), dirs.pull.head_sha, dirs.previous_head
+    )
     if "findings.json" in refused:
         findings = (f"findings.json refused: {refused['findings.json']}",)
     plan = _check_plan(files.get("e2e-plan.json"), dirs.pull.head_sha)
@@ -2359,18 +2393,10 @@ def _read_limited(dir_fd: int, name: str, limit: int) -> tuple[bytes | None, str
     return b"".join(chunks), ""
 
 
-def check_findings_file(path: Path | None, head_sha: str) -> tuple[str, ...]:
-    """Why a frozen findings file is not valid for `head_sha`; empty if
-    it is."""
-    return _check_frozen(path, head_sha)
-
-
-def check_plan_file(path: Path | None, head_sha: str) -> tuple[str, ...]:
-    """Why a frozen E2E plan is not valid for `head_sha`; empty if it is."""
-    return _check_plan(path, head_sha)
-
-
-def _check_frozen(path: Path | None, head_sha: str) -> tuple[str, ...]:
+def check_findings_file(
+    path: Path | None, head_sha: str, previous_head: str | None = None
+) -> tuple[str, ...]:
+    """Check the frozen findings against the reviewed head and mounted archive."""
     if path is None:
         return ("findings.json missing",)
     try:
@@ -2383,7 +2409,17 @@ def _check_frozen(path: Path | None, head_sha: str) -> tuple[str, ...]:
         return ("findings.json does not match the schema",)
     if data.get("head_sha") != head_sha:
         return ("findings.json head_sha is not the reviewed head",)
-    return ()
+    archive = (
+        read_findings_archive(path.parent.parent / "previous" / "findings.json")
+        if previous_head is not None
+        else None
+    )
+    return tuple(previous_findings_problems(data, previous_head, archive))
+
+
+def check_plan_file(path: Path | None, head_sha: str) -> tuple[str, ...]:
+    """Why a frozen E2E plan is not valid for `head_sha`; empty if it is."""
+    return _check_plan(path, head_sha)
 
 
 def _check_plan(path: Path | None, head_sha: str) -> tuple[str, ...]:

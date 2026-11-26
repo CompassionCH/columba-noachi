@@ -54,7 +54,13 @@ from claude_agent_sdk import __version__ as _sdk_version
 from jsonschema import Draft202012Validator
 
 from columba.config import DEFAULT_REVIEW_EFFORT, REVIEW_EFFORTS, ReviewEffort
-from columba.schemas import _validator
+from columba.schemas import (
+    _validator,
+    findings_rule_problems,
+    previous_findings_problems,
+    previous_review_head,
+    read_findings_archive,
+)
 
 RUNNER_VERSION = "0.1.0"
 
@@ -424,10 +430,27 @@ def plan_correction_message(problems: list[str]) -> str:
     )
 
 
-def check_findings(out: Path, head_sha: str) -> list[str]:
+def check_findings(
+    out: Path, head_sha: str, previous_head: str | None = None
+) -> list[str]:
     """Problems with out/findings.json: field paths and constraint names only,
-    never the rejected values. Empty when the file is valid."""
-    return _check_file(out, "findings.json", "findings", FINDINGS_MAX_BYTES, head_sha)
+    never the rejected values. Empty when the file is valid. `previous_head`:
+    the previous review's head in a delta review (story 3.3), whose findings
+    the file must account for in `previous`."""
+    problems = _check_file(
+        out, "findings.json", "findings", FINDINGS_MAX_BYTES, head_sha
+    )
+    if problems:
+        return problems
+    data = json.loads((out / "findings.json").read_bytes())
+    archive = (
+        read_findings_archive(out.parent / "previous" / "findings.json")
+        if previous_head is not None
+        else None
+    )
+    return findings_rule_problems(data) + previous_findings_problems(
+        data, previous_head, archive
+    )
 
 
 def check_plan(out: Path, head_sha: str) -> list[str]:
@@ -738,7 +761,9 @@ async def run_review(
         for retry in range(MAX_RETRIES + 1):
             resume = record.session_id if retry else first
             await _attempt(record, paths.out, prompt, options(resume), client_factory)
-            problems = check_findings(paths.out, job.head_sha)
+            problems = check_findings(
+                paths.out, job.head_sha, previous_review_head(job.triage)
+            )
             if not problems:
                 break
             if record.session_id is None:

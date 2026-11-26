@@ -1,0 +1,163 @@
+"""A new head reviewed from what changed since the last review (story 3.3).
+
+The previous review is the last published one of the same PR (D1). Triage
+compares its head with the new one (D2): a head whose history contains the
+previous head gets a delta review, any other a full one with the reason.
+After the run, areas the delta leaves alone keep the previous review's
+`reviewed` (D4b)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+import httpx
+
+from columba.config import Config
+from columba.controller.eligibility import PullHead
+from columba.controller.github import GitHub, GitHubError
+
+if TYPE_CHECKING:
+    from columba.controller.publisher import Publisher
+    from columba.controller.state import State
+
+# Where the container reads the previous review's findings (D3).
+PREVIOUS_DIR = "/review/previous"
+PREVIOUS_FINDINGS = f"{PREVIOUS_DIR}/findings.json"
+
+# Why a head with a previous review is reviewed in full (D2).
+HISTORY_REWRITTEN = "history_rewritten"  # diverged or behind: a force-push
+PREVIOUS_UNAVAILABLE = "previous_unavailable"  # the compare could not be read
+# GitHub lists at most 300 files in a comparison: past that the delta is not
+# known file by file.
+DELTA_TOO_LARGE = "delta_too_large"
+COMPARE_FILE_LIMIT = 300
+
+
+@dataclass(frozen=True)
+class Previous:
+    """The previous published review of a PR: its head and archived findings."""
+
+    head_sha: str
+    findings: dict[str, Any]
+
+
+def previous_review(
+    state: State, publisher: Publisher, head: PullHead
+) -> Previous | None:
+    """D1: the last head of the same PR, other than `head`, whose job is done
+    with a published review (any verdict), with its archived findings."""
+    rows = state.db.execute(
+        "SELECT head_sha FROM jobs WHERE repo = ? AND pr = ? AND state = 'done'"
+        " AND head_sha != ? ORDER BY finished_at DESC, id DESC",
+        (head.repo, head.number, head.head_sha),
+    ).fetchall()
+    for row in rows:
+        findings = publisher.published_findings(head.repo, head.number, row[0])
+        if findings is not None:
+            return Previous(row[0], findings)
+    return None
+
+
+def compare(
+    reader: GitHub, cfg: Config, head: PullHead, previous_sha: str
+) -> dict[str, dict[str, Any]] | str:
+    """D2: the files changed from `previous_sha` to the head, by path, when
+    the head's history contains the previous head; otherwise why the review
+    is a full one."""
+    path = (
+        f"/repos/{cfg.github.org}/{head.repo}/compare/{previous_sha}...{head.head_sha}"
+    )
+    try:
+        data = reader.get(path)
+        status = data["status"]
+        files = data["files"] if status == "ahead" else []
+        listed = {file["filename"]: file for file in files}
+        for file in files:
+            if file["status"] == "renamed":
+                str(file["previous_filename"])
+            if type(file["additions"]) is not int or type(file["deletions"]) is not int:
+                raise TypeError("invalid line counts")
+    except (GitHubError, httpx.HTTPError, KeyError, TypeError):
+        return PREVIOUS_UNAVAILABLE
+    if status != "ahead":
+        return HISTORY_REWRITTEN
+    if len(files) >= COMPARE_FILE_LIMIT:
+        return DELTA_TOO_LARGE
+    return listed
+
+
+def previous_status(
+    findings: dict[str, Any], name: str, files: Iterable[str]
+) -> str | None:
+    """The status the previous review gave an area: the worst of the
+    coverage entries that name it (`area` or a group's `areas`) or list one
+    of its files. None when no entry covers it."""
+    files = set(files)
+    rank = {"reviewed": 0, "partial": 1, "not_reviewed": 2}
+    found = None
+    for entry in findings.get("coverage", ()):
+        names = {entry["area"], *entry.get("areas", ())}
+        if name in names or not files.isdisjoint(entry.get("files", ())):
+            status = entry["status"]
+            if found is None or rank[status] > rank[found]:
+                found = status
+    return found
+
+
+def unchanged_note(previous_sha: str) -> str:
+    """D4b's controller text for a carried area."""
+    return f"unchanged since {previous_sha[:7]}"
+
+
+def carry_coverage(
+    findings: dict[str, Any], triage: dict[str, Any], previous: dict[str, Any]
+) -> dict[str, Any]:
+    """D4b: in a delta review, a triage area the agent did not report, that
+    the delta does not touch and that the previous review marked `reviewed`,
+    is carried as `reviewed` with the controller's note. Other unreported
+    areas are left to `complete_coverage`. Returns `findings` or a copy."""
+    delta = triage.get("delta")
+    if not isinstance(delta, dict):
+        return findings
+    touched = set(delta.get("areas", ()))
+    names: set[str] = set()
+    files: set[str] = set()
+    for entry in findings["coverage"]:
+        names.add(entry["area"])
+        names.update(entry.get("areas", ()))
+        files.update(entry.get("files", ()))
+    note = unchanged_note(previous["head_sha"])
+    carried = [
+        {"area": area["name"][:200], "status": "reviewed", "note": note}
+        for area in triage.get("areas", ())
+        if area["name"] not in touched
+        and area["name"] not in names
+        and files.isdisjoint(area["files"])
+        and previous_status(previous, area["name"], area["files"]) == "reviewed"
+    ]
+    if not carried:
+        return findings
+    return {**findings, "coverage": [*findings["coverage"], *carried]}
+
+
+@dataclass(frozen=True)
+class Since:
+    """What the review says about the previous one (D6): a delta review
+    since `head_sha`, or a full one with `full_reason`."""
+
+    head_sha: str
+    full_reason: str | None = None
+
+
+def since(triage: dict[str, Any] | None) -> Since | None:
+    """The previous review a job's triage names, if any."""
+    triage = triage or {}
+    previous = triage.get("previous")
+    if isinstance(previous, dict) and isinstance(previous.get("head_sha"), str):
+        return Since(previous["head_sha"])
+    full = triage.get("full_review")
+    if isinstance(full, dict) and isinstance(full.get("since"), str):
+        return Since(full["since"], str(full.get("reason") or HISTORY_REWRITTEN))
+    return None

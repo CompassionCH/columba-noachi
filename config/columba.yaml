@@ -79,6 +79,7 @@ review:
   fan_out_min_areas: 3
   fan_out_min_lines: 30
   estimate_per_child_usd: 0.30 # added to the estimate per child (calibrate after a live run)
+  delta_base_usd: 0.20 # story 3.3: a delta review re-reads the previous findings
   # The Odoo stack the agents may read with their read-only token, besides
   # the watched repos: what the App is installed on (2026-11-23).
   read_repos:

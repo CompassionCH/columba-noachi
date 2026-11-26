@@ -2254,3 +2254,153 @@ def test_a_question_that_points_nowhere_is_dropped_and_logged(h, caplog):
     assert "Human review needed" not in body and "### Coverage" not in body
     assert body.startswith("**Columba review of `aaaaaaa`: No blocking issues**")
     assert "dropped 1 question(s) that name no line" in caplog.text
+
+
+# --- story 3.3: a new head reviewed from the delta ---------------------------------
+
+
+@pytest.mark.parametrize("omit_status", [False, True])
+def test_a_second_head_is_launched_as_a_delta_with_the_first_findings(h, omit_status):
+    """Two heads in a row: the second's triage compares with the first,
+    prices the delta, mounts the first's archived findings and publishes
+    what became of them; the area the delta left alone keeps its review."""
+    h.world.add(1, changed_files=2)
+    files = [
+        {"filename": name, "status": "modified", "additions": 40, "deletions": 0}
+        for name in ("crm/b.py", "sale/a.py")
+    ]
+    h.world.fake.on("GET", f"{REPO}/pulls/1/files", files)
+    amount = finding(path="sale/a.py", line=3, area="sale")
+    wrapper = finding(title="Missing translation", path="crm/b.py", line=5)
+    h.launches.findings = result(
+        amount,
+        wrapper,
+        coverage=[
+            {"area": "crm", "status": "reviewed"},
+            {"area": "sale", "status": "reviewed"},
+        ],
+    )
+    c = h.started()
+    try:
+        cycle(c)
+        first = h.job(1)
+        assert first.state == JobState.DONE and "previous" not in first.triage
+
+        h.world.move(1, NEW)
+        compare = {
+            "status": "ahead",
+            "files": [
+                {"filename": n, "status": "modified", "additions": 4, "deletions": 1}
+                for n in ("sale/a.py", "base_only/merged.py")
+            ],
+        }
+        h.world.fake.on("GET", f"{REPO}/compare/{SHA}...{NEW}", compare)
+        h.launches.findings = result(
+            {**wrapper, "line": 6},
+            schema_version=4,
+            coverage=[{"area": "sale", "status": "reviewed"}],
+            previous={
+                "head_sha": SHA,
+                "findings": [
+                    {"title": amount["title"], "path": "sale/a.py", "status": "fixed"},
+                    {
+                        "title": "Missing translation",
+                        "path": "crm/b.py",
+                        "status": "still_present",
+                    },
+                ],
+            },
+            rechecked=["sale"],
+        )
+        if omit_status:
+            h.launches.findings["previous"]["findings"].pop()
+            h.launches.findings["findings"].clear()
+        cycle(c)
+    finally:
+        c.close()
+    second = h.job(1, NEW)
+    if omit_status:
+        assert second.state == JobState.FAILED
+        assert len(h.world.reviews[1]) == 1
+        assert not (h.tmp_path / "frozen" / second.review_id / "verdict.json").exists()
+        return
+    assert second.state == JobState.DONE
+    assert second.triage["previous"]["head_sha"] == SHA
+    assert [f["path"] for f in second.triage["delta"]["files"]] == ["sale/a.py"]
+    assert second.estimate_usd == first.estimate_usd == 0.66  # full review cap
+    call = h.launches.calls[1]
+    assert call["triage"]["previous"]["findings_path"] == (
+        "/review/previous/findings.json"
+    )
+    archive = h.cfg.state_dir / "findings" / "site" / "1"
+    assert call["previous_findings"] == json.loads(
+        (archive / SHA / "findings.json").read_text()
+    )
+    assert "previous_findings" not in h.launches.calls[0] or (
+        h.launches.calls[0]["previous_findings"] is None
+    )
+    body = h.world.reviews[1][1]["body"]
+    assert (
+        "**Since the last review (`aaaaaaa`):** 1 fixed, 1 still present,"
+        " 0 no longer applicable. Re-checked in full: sale."
+    ) in body
+    carried = json.loads((archive / NEW / "findings.json").read_text())["coverage"]
+    assert carried[-1] == {
+        "area": "crm",
+        "status": "reviewed",
+        "note": "unchanged since aaaaaaa",
+    }
+
+
+@pytest.mark.parametrize("prior_status", ["reviewed", "partial"])
+def test_an_empty_delta_completes_coverage_before_the_verdict(h, prior_status):
+    h.world.add(1)
+    h.launches.findings = result(coverage=[{"area": "(root)", "status": prior_status}])
+    c = h.started()
+    try:
+        cycle(c)
+        h.world.move(1, NEW)
+        h.world.fake.on(
+            "GET", f"{REPO}/compare/{SHA}...{NEW}", {"status": "ahead", "files": []}
+        )
+        h.launches.findings = result(
+            schema_version=4, coverage=[], previous={"head_sha": SHA, "findings": []}
+        )
+        cycle(c)
+    finally:
+        c.close()
+
+    assert h.job(1, NEW).state == JobState.DONE
+    headline = h.world.reviews[1][1]["body"].splitlines()[0]
+    archive = h.cfg.state_dir / "findings" / "site" / "1" / NEW / "findings.json"
+    (coverage,) = json.loads(archive.read_text())["coverage"]
+    assert coverage["area"] == "(root)"
+    if prior_status == "reviewed":
+        assert coverage["status"] == "reviewed"
+        assert coverage["note"] == "unchanged since aaaaaaa"
+        assert "No blocking issues" in headline
+    else:
+        assert coverage["status"] == "not_reviewed"
+        assert "No verdict: coverage incomplete" in headline
+
+
+def test_a_rewritten_history_gets_a_full_review_that_says_so(h):
+    h.world.add(1)
+    h.launches.findings = result(coverage=[{"area": "(root)", "status": "reviewed"}])
+    c = h.started()
+    try:
+        cycle(c)
+        h.world.move(1, NEW)
+        h.world.fake.on(
+            "GET", f"{REPO}/compare/{SHA}...{NEW}", {"status": "diverged", "files": []}
+        )
+        cycle(c)
+    finally:
+        c.close()
+    job = h.job(1, NEW)
+    assert job.triage["full_review"] == {"since": SHA, "reason": "history_rewritten"}
+    assert h.launches.calls[1]["previous_findings"] is None
+    body = h.world.reviews[1][1]["body"]
+    assert body.splitlines()[2] == (
+        "Full review: the branch history was rewritten since `aaaaaaa`."
+    )
