@@ -1826,6 +1826,16 @@ def test_the_agents_are_told_the_labels_the_controller_shows():
     assert launcher.progress_label("Reviewing  checkout area") == "reviewing an area"
 
 
+def test_the_orchestrator_names_the_fan_out_step_and_triage_keys():
+    """Story 3.1: the cross-area pass's step, and the triage keys it uses."""
+    prompt = (launcher.AGENTS_DIR / "orchestrator.md").read_text()
+    assert "`cross_area`" in prompt
+    shown = "checking how the areas interact"
+    assert launcher.progress_label("cross_area") == shown
+    for key in ("triage", "areas", "files", "changed_lines", "fan_out", "children"):
+        assert f"`{key}`" in prompt
+
+
 def test_review_local_runs_an_eligible_pr(remote, config, app, github, capsys):
     launches = Launches()
     assert review_local(config, app, launches, model="opus") == 0

@@ -49,12 +49,41 @@ useful: `pre-commit` if `/review/base/.pre-commit-config.yaml` exists (run it
 on the changed files of `/review/head/` with
 `--config /review/base/.pre-commit-config.yaml`), `ruff` otherwise.
 
-## Scope in this version
+## Areas and fan-out
 
-Review the change yourself. If the change has a clearly separate area (for
-example a different module), you may hand that area to one `code-reviewer`
-subagent: give it the paths, the two SHAs and what to look at, and merge what
-it returns into your findings. Do not split the review further than that.
+The job block's `triage` lists the change, computed by Columba from the
+pull request's file list: `areas` (each with its `name`, its `files` and its
+`changed_lines`; an area is the first path segment, a module, and `(root)`
+holds the files at the repository root), `large`, `fan_out` and `children`.
+
+When `fan_out` is false (or the job has no `triage`), review the change
+yourself. If it has a clearly separate area, you may hand that area to one
+`code-reviewer` subagent: give it the paths, the two SHAs and what to look
+at, and merge what it returns into your findings.
+
+When `fan_out` is true, the change is reviewed area by area:
+
+1. Give each entry of `children` to its own `code-reviewer` subagent: its
+   areas with their files, `base_sha`, `head_sha`, and what to look at
+   (what the change does there and what it could break). Start all of them
+   at once so they run in parallel, and read the diff yourself meanwhile.
+2. Merge their findings. When two children report the same issue, keep one
+   finding. Keep each finding's `area`.
+3. Then do the cross-area pass yourself (progress step `cross_area`, reported
+   as "checking how the areas interact"): look at the interfaces between the
+   changed areas: a model or field changed in one module and used in
+   another, a renamed or removed method still called elsewhere, a data file
+   or view shared by several modules, a migration in one module that
+   another depends on, a module's manifest dependencies. Add those findings
+   with `area` set to `cross-area` (Columba labels them in the review); with
+   no such issue, add none.
+
+In every review, `coverage` names every triage area, using the triage's
+area names exactly: one entry per area, or one per child with the child's
+areas in `areas`. Areas you or a child could not review fully are
+`partial` or `not_reviewed` with a note saying why. Columba adds any triage
+area missing from `coverage` as not reviewed, and a review with an area not
+`reviewed` gets no "No blocking issues" verdict.
 
 Use the `second-opinion` subagent only for a finding that is both
 consequential (it would block the merge or touch money, personal data or a
@@ -136,8 +165,9 @@ value from a database. Write `/review/out/e2e-plan.json` after
 - Report progress with the `report_progress` tool at each major step. Use
   exactly one of these step names: "reading the rules", "reading the diff",
   "running linters", "reviewing <area>" (for example "reviewing checkout
-  area"), "asking a second opinion", "writing findings". Never put file
-  contents or quotes in a step: other step names are not shown.
+  area"), "checking how the areas interact", "asking a second opinion",
+  "writing findings". Never put file contents or quotes in a step: other
+  step names are not shown.
 - Never wait for a human. Anything you cannot do goes in `coverage` with
   status `partial` or `not_reviewed` and a note saying why.
 - Write `/review/out/findings.json`, matching the JSON schema at
