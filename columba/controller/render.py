@@ -381,8 +381,9 @@ def started_body(
             percentage = f"{gate_ratio:.4%}".removesuffix("%").rstrip("0").rstrip(".")
             body = (
                 f"The review of {short} is estimated above {percentage}% "
-                "of the monthly budget, so it waits for Noé's OK: "
-                f"a comment `/columba go {sha}` on this PR."
+                "of the monthly budget, so it waits for an approver's OK. "
+                "To approve, someone listed in `github.gate_approvers` must "
+                f"comment `/columba go {sha}` on this PR."
             )
         case Status.E2E_BLOCKED:
             body = (

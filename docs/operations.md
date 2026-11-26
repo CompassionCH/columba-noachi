@@ -108,16 +108,24 @@ The stack also carries `compassion-nordic` at `18.0`. Its manifests and the
 shared addons' manifests supply the Nordic impact estimate.
 
 ```sh
-uv run columba stack sync    # clone or fetch the stack at e2e.stack_branch
+uv run columba stack sync
 ```
 
-The trees are shallow; the submodules are at the SHAs the parents pin.
-CompassionCH repos are read with a short-lived read-only App token, revoked
-at the end. `revisions.json` in the stack records each tree's and submodule's
-SHA. **The stack follows the branch for now**, not production's deployed
-revisions: sync before a test session. Sync only when no review runs: a
-sync changes the trees under a running review, and a failed one leaves no
-`revisions.json`.
+To match production's Odoo core, get the commit SHA from the maintainers and
+write `odoo: <full 40-character SHA>` to `<state_dir>/stack-pins.yaml`.
+Keep this file local. The default `state_dir` is the gitignored `var/`.
+Sync fetches the pinned commit and checks it out with a detached HEAD. If
+Git refuses the direct fetch, sync fetches the configured branch history and
+checks out the same pin. Without the file, sync uses `e2e.stack_branch` for
+Odoo. A malformed file stops sync before it changes the stack.
+
+The parent repos follow `e2e.stack_branch` and their submodules follow the
+SHAs the parents pin. CompassionCH repos are read with a short-lived
+read-only App token, revoked at the end. `revisions.json` in the stack
+records each tree's and submodule's SHA and `odoo_source` as `pinned` or
+`branch`. Sync before a test session, while no review is running. Sync
+changes the checked-out trees and invalidates `revisions.json` until the
+new stack is ready.
 
 `columba odoo-run` runs Odoo in the review image, hardened as a review
 container, on a database of Columba's PostgreSQL without real data (a dev or
