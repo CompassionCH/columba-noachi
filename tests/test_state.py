@@ -30,3 +30,24 @@ def test_second_startup_is_a_no_op(tmp_path):
     State(path).record_head("site", 1, "a", "alice")
     state = State(path)
     assert not state.record_head("site", 1, "a", "alice")
+
+
+def test_jobs_gain_the_resume_columns(tmp_path):
+    """Story 3.2 D4: migration 10 on a database at version 9."""
+    path = tmp_path / "s.sqlite3"
+    db = sqlite3.connect(path)
+    for number, script in enumerate(MIGRATIONS[:9], start=1):
+        db.executescript(script)
+        db.execute(f"PRAGMA user_version = {number}")
+    db.execute(
+        "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
+        " estimate_usd, changed_lines, triage_json, enqueued_at)"
+        " VALUES ('site', 1, 'a', 'b', 'alice', 'paused', 1, 1, '{}', 'now')"
+    )
+    db.commit()
+    db.close()
+    state = State(path)
+    row = state.db.execute(
+        "SELECT review_dir, session_id, resumes, resume_from FROM jobs"
+    ).fetchone()
+    assert tuple(row) == (None, None, 0, None)

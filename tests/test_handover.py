@@ -1029,3 +1029,140 @@ def test_a_multiline_config_value_is_refused(config):
     db = ReviewDb("cr_x", "cr_x", "pw\nworkers = 8", "h", 1)
     with pytest.raises(handover.HandoverError):
         handover.odoo_conf(config, db, "/stack", "admin")
+
+
+# --- story 3.2: phase B again, and the GitHub token at the hand-over -------
+
+
+def killed_after_go(world, remote):
+    """A first attempt whose controller died during phase B: the review
+    directory as it stays (frozen phase A, no e2e.json, phase B's leftovers
+    in out/, evidence and handover)."""
+    result = world.launch(review_id="claim-1")
+    root = result.frozen.dir.parent
+    for name in ("e2e.json", "cases.json", "run.json", "phases.jsonl"):
+        (root / "frozen" / name).unlink(missing_ok=True)
+    (root / "evidence" / "seen.png").write_text("from the clone")
+    return root
+
+
+def test_phase_b_runs_again_from_the_frozen_phase_a_without_github(
+    world,
+    remote,
+    config,
+    app,  # noqa: F811
+):
+    """D5.1 and D6: the same directory, phase A's frozen files as they are
+    (never out/ again), a fresh clone, no GitHub token, an empty out/."""
+    root = killed_after_go(world, remote)
+    minted = len(app.bodies)
+    world.events.clear()
+    world.docker.phase_a = {
+        "findings.json": findings(remote, summary="rewritten after the data"),
+        "e2e-plan.json": plan(remote, tours=[]),
+    }
+    seen_out = []
+    real_start = world.docker.start
+
+    def start(cid, log=None):
+        out = Path(mounts(world.docker.args)["/review/out"][0])
+        seen_out.append(sorted(p.name for p in out.iterdir()))
+        return real_start(cid, log)
+
+    world.docker.start = start
+    result = world.launch(
+        review_id="claim-1", resume=launcher.Resume("phase_b", root, None)
+    )
+    assert (result.outcome, result.handed_over) == ("ok", True)
+    assert result.frozen.dir.parent == root
+    assert seen_out == [[]]  # out/ empty when the container starts
+    assert len(app.bodies) == minted  # no GitHub token for phase B only
+    assert (root / "github" / "token").read_text() == ""
+    assert world.events == ["clone", "modules", "connect", "phase B", "drop"]
+    # the frozen phase A stands: not what the container wrote this time
+    assert frozen(result, "findings.json")["summary"] == SAMPLE["summary"]
+    assert frozen(result, "e2e-plan.json") == plan(remote)
+    assert frozen(result, "e2e.json")["blocked"] is None
+    assert not (root / "evidence" / "seen.png").exists()
+    job = json.loads((root / "job.json").read_text())
+    assert (job["phase"], job["e2e"]) == ("B", True)
+
+
+def test_phase_b_that_cannot_run_publishes_phase_a_with_nothing_issued(
+    world,
+    remote,
+    config,
+    app,  # noqa: F811
+):
+    root = killed_after_go(world, remote)
+    minted, tokens = len(app.bodies), FakeTokens()
+    result = world.launch(
+        review_id="claim-1",
+        resume=launcher.Resume("phase_b", root, None),
+        tokens=tokens,
+        e2e_deps=deps(world.pg, status(False, "template_too_old", None, 40.0)),
+    )
+    assert (result.outcome, result.handed_over) == ("ok", True)
+    assert tokens.issued == [] and len(app.bodies) == minted
+    assert frozen(result, "findings.json")["summary"] == SAMPLE["summary"]
+    assert frozen(result, "e2e.json") == {
+        "enabled": True,
+        "dataset": "anonymized",
+        "blocked": "phase_b_interrupted",
+        "not_applicable": None,
+        "template_age_days": None,
+        "base_ref": "18.0",
+        "base_sha": remote.base_sha,
+    }
+
+
+def test_a_finished_run_publishes_its_own_e2e_status(world, remote, config):
+    """Killed while publishing: the run had ended, its status stands."""
+    result = world.launch(review_id="claim-1")
+    root = result.frozen.dir.parent
+    before = frozen(result, "e2e.json")
+    dirs = launcher.resumed_dirs(
+        pull_head(remote), config, root, "claim-1", handover.DISABLED
+    )
+    again = launcher.frozen_result(dirs)
+    assert again.outcome == "ok"
+    assert json.loads(again.frozen.files["e2e.json"].read_text()) == before
+    assert "cases.json" in again.frozen.files
+
+
+class TokenWatch(E2EDocker):
+    """Records the token file when the hand-over connects the network."""
+
+    def connect(self, network, cid):
+        github = Path(mounts(self.args)["/review/github"][0]) / "token"
+        self.at_connect = (github.read_text(), list(self.revoked))
+        self.connected.append((network, cid))
+        self.events.append("connect")
+
+
+def test_renewal_stops_at_the_hand_over_and_every_token_is_revoked_once(
+    world,
+    remote,
+    config,
+    app,  # noqa: F811
+    state,
+):
+    """D6: two tokens minted during a long phase A; the hand-over empties the
+    file, then revokes both, before the network; none is renewed after."""
+    docker = TokenWatch(remote, world.events)
+    docker.revoked = app.revoked
+    real_start = docker.start
+
+    def start(cid, log=None):
+        proc = real_start(cid, log)
+        docker.proc.steps = [None] * (41 * 60) + docker.proc.steps + [None] * 3000
+        return proc
+
+    docker.start = start
+    result = do_launch(remote, config, app, state, docker, world.pg)
+    mints = [b for b in app.bodies if "metadata" in b.get("permissions", {})]
+    assert len(mints) == 2  # at the start and at 40 minutes, none in phase B
+    assert docker.at_connect == ("", app.revoked)
+    assert len(app.revoked) == 2  # each once, at the hand-over
+    gh = [s for s in result.secrets if s.startswith("ghs_")]
+    assert len(gh) == 2

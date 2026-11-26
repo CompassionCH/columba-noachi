@@ -90,7 +90,15 @@ def recorded_job(root: Path) -> dict[str, Any] | None:
 
 
 def checkpoint(job: Job, cfg: Config) -> Checkpoint:
-    """Where the interrupted review of `job` resumes from (D4, D5)."""
+    """Where the interrupted review of `job` resumes from (D4, D5). A
+    directory that cannot be read is no checkpoint."""
+    try:
+        return _checkpoint(job, cfg)
+    except OSError:
+        return START_OVER
+
+
+def _checkpoint(job: Job, cfg: Config) -> Checkpoint:
     root = review_root(job, cfg)
     recorded = recorded_job(root) if root is not None else None
     if (

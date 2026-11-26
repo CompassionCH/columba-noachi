@@ -897,7 +897,9 @@ class Scheduler:
             if job is None or queue._finish_stop(job):
                 return
             if isinstance(error, launcher.PRMoved):
-                queue._requeue(job)
+                # a resumed review keeps its money: paused, never requeued
+                # with a second budget (story 3.2)
+                queue._reactivate(job)
             else:
                 queue._set_state(job, JobState.FAILED, str(error))
 
@@ -924,7 +926,8 @@ class Scheduler:
                 if queue._finish_stop(job):
                     return
                 if ending.state == JobState.QUEUED:
-                    queue._requeue(job, ending.reason)
+                    # a resumed review that spent before is paused again
+                    queue._reactivate(job, ending.reason)
                 else:
                     queue._set_state(job, ending.state, ending.reason)
             elif not thread_failed and (
@@ -939,7 +942,7 @@ class Scheduler:
             elif queue._finish_stop(job, warning):
                 return
             elif thread_failed:
-                queue._requeue(job)
+                queue._reactivate(job)
             elif ending is not None:
                 queue._set_state(
                     job,

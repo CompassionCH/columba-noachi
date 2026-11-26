@@ -1461,6 +1461,112 @@ def test_killed_during_the_run_after_a_call_resumes_the_same_review(h):
         c.close()
 
 
+def checkpointed(h, kw, head, *, e2e=True, session=None):
+    """What a real launch leaves when the controller dies after the
+    hand-over: its review directory, recorded through `on_review_dir`, with
+    phase A frozen and its job.json."""
+    root = h.cfg.state_dir.resolve() / "reviews" / f"{kw['review_id']}-x"
+    (root / "frozen").mkdir(parents=True)
+    (root / "session").mkdir()
+    recorded = {
+        "review_id": kw["review_id"],
+        "base_sha": head.base_sha,
+        "head_sha": head.head_sha,
+        "phase": "A",
+    }
+    if e2e:
+        recorded |= {"e2e": True, "dataset": "fixture"}
+    (root / "job.json").write_text(json.dumps(recorded))
+    data = {**result(finding()), "head_sha": head.head_sha}
+    (root / "frozen" / "findings.json").write_text(json.dumps(data))
+    plan = json.loads(
+        (
+            Path(launcher.__file__).parents[1] / "schemas" / "e2e-plan-sample.json"
+        ).read_text()
+    )
+    (root / "frozen" / "e2e-plan.json").write_text(
+        json.dumps({**plan, "head_sha": head.head_sha})
+    )
+    kw["on_review_dir"](root)
+    if session is not None:
+        kw["on_session"](session)
+    return root
+
+
+@kills
+def test_killed_after_the_hand_over_publishes_phase_a_once(h):
+    """Story 3.2 D5.1: phase A is never redone; with phase B not runnable
+    again (E2E off now), the frozen result is published with no launch,
+    E2E saying phase B was interrupted."""
+    h.world.add(1)
+    h.launches.spend = True
+
+    def die_after_the_hand_over(kw):
+        checkpointed(h, kw, h.launches.calls[-1]["head"])
+        raise Killed
+
+    h.launches.during = die_after_the_hand_over
+    c = h.started()
+    cycle(c)
+    first = h.job(1)
+    assert first.review_dir is not None
+    c = restart(h, c)
+    try:
+        assert h.job(1).state == JobState.PAUSED
+        h.launches.during = None
+        cycle(c)
+        assert len(h.launches.calls) == 1  # published without a new run
+        job = h.job(1)
+        assert (job.state, job.resume_from, job.review_id) == (
+            JobState.DONE,
+            "publish",
+            first.review_id,
+        )
+        (review,) = h.world.reviews[1]
+        assert (
+            "The end-to-end tests did not finish (they were interrupted)."
+            in review["body"]
+        )
+        cycle(c)
+        assert objects(h) == (1, 1, 1)
+    finally:
+        c.close()
+
+
+@kills
+def test_a_recorded_session_is_resumed_with_its_directory(h):
+    h.world.add(1)
+    h.launches.spend = True
+    session = "11111111-2222-3333-4444-555555555555"
+
+    def die_mid_review(kw):
+        head = h.launches.calls[-1]["head"]
+        root = checkpointed(h, kw, head, e2e=False, session=session)
+        (root / "frozen" / "findings.json").unlink()  # phase A not frozen
+        transcripts = root / "session" / "claude" / "projects" / "-review"
+        transcripts.mkdir(parents=True)
+        (transcripts / f"{session}.jsonl").write_text("{}\n")
+        raise Killed
+
+    h.launches.during = die_mid_review
+    c = h.started()
+    cycle(c)
+    first = h.job(1)
+    assert first.session_id == session
+    c = restart(h, c)
+    try:
+        h.launches.during = None
+        cycle(c)
+        second = h.launches.calls[1]
+        assert second["resume"] == launcher.Resume(
+            "session", Path(first.review_dir), session
+        )
+        assert h.job(1).state == JobState.DONE
+        assert len(h.world.reviews[1]) == 1
+    finally:
+        c.close()
+
+
 @kills
 def test_killed_before_any_spend_runs_again_with_one_of_each(h):
     h.world.add(1)
