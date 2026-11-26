@@ -18,12 +18,20 @@ import json
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from columba.config import Config
-from columba.controller.pg import SUPERUSER, PgError, Postgres, ident, literal
+from columba.controller.inventory import MODULE
+from columba.controller.pg import (
+    SUPERUSER,
+    PgError,
+    Postgres,
+    current_template,
+    ident,
+    literal,
+)
 from columba.controller.state import State
 
 # Where the server's container sees `<state_dir>/pg-import` (compose.yaml).
@@ -162,6 +170,40 @@ class Outcome:
     approved: bool
     report: dict  # what the templates row's check_json holds
     seconds: dict[str, float]
+
+
+@dataclass(frozen=True)
+class TemplateInventory:
+    modules: list[str]
+    companies: int
+
+
+def _inventory(pg: Postgres, db: str) -> TemplateInventory:
+    """Capture only technical names and a count before closing the template."""
+    rows = pg.psql(
+        "SELECT name FROM public.ir_module_module WHERE state = 'installed'"
+        f" AND name ~ {literal(MODULE.pattern)} ORDER BY name;"
+        "\nSELECT count(*) FROM public.res_company;",
+        db=db,
+        what="read the template inventory",
+    )
+    return TemplateInventory(sorted({name for (name,) in rows[:-1]}), int(rows[-1][0]))
+
+
+def approved_inventory(
+    state: State, cfg: Config, *, pg: Postgres | None = None
+) -> TemplateInventory | None:
+    """Read the current approval, without connecting to the template."""
+    row = current_template(state, cfg.e2e.template)
+    if row is None or row["inventory_json"] is None:
+        return None
+    try:
+        oid = (pg or Postgres(cfg)).database_oid(cfg.e2e.template)
+    except PgError:
+        return None
+    if oid is None or oid != json.loads(row["check_json"]).get("oid"):
+        return None
+    return TemplateInventory(**json.loads(row["inventory_json"]))
 
 
 # -- the check -----------------------------------------------------------
@@ -469,6 +511,7 @@ def _record(
     report: dict,
     created_at: str,
     now: datetime,
+    inventory: TemplateInventory | None = None,
 ) -> None:
     with state.db:
         if approved:
@@ -479,7 +522,8 @@ def _record(
             )
         state.db.execute(
             "INSERT INTO templates (name, dataset, source, source_sha256, state,"
-            " check_json, created_at, approved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " check_json, created_at, approved_at, inventory_json)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 name,
                 dataset,
@@ -489,6 +533,7 @@ def _record(
                 json.dumps(report, sort_keys=True),
                 created_at,
                 _iso(now) if approved else None,
+                json.dumps(asdict(inventory)) if approved and inventory else None,
             ),
         )
 
@@ -657,6 +702,8 @@ SELECT oid FROM pg_database WHERE datname = {literal(candidate)};
             return refuse(report, created_at, sha)
         with timer("wire"):
             report["wiring"] = wire(pg, candidate, cfg.e2e.http_port)
+        with timer("inventory"):
+            inventory = _inventory(pg, candidate)
         with timer("promote"):
             promote(pg, candidate, name, pg.import_role)
     except PgError as error:
@@ -675,6 +722,7 @@ SELECT oid FROM pg_database WHERE datname = {literal(candidate)};
         report=report,
         created_at=created_at,
         now=now,
+        inventory=inventory,
     )
     return Outcome(True, report, timer.seconds)
 
@@ -711,12 +759,15 @@ def promote_fixture(
     if owner != pg.build_role:
         raise TemplateError(f"{db} is not owned by {pg.build_role}")
     report: dict = {"oid": int(oid)}
+    inventory = None
     try:
         with timer("check"):
             passed, report["check"] = check(pg, db, (SANITY,), matviews=False)
         if passed:
             with timer("wire"):
                 report["wiring"] = wire(pg, db, cfg.e2e.http_port)
+            with timer("inventory"):
+                inventory = _inventory(pg, db)
             with timer("promote"):
                 promote(pg, db, name, pg.build_role)
     except PgError as error:
@@ -734,5 +785,6 @@ def promote_fixture(
         report=report,
         created_at=_iso(now),
         now=now,
+        inventory=inventory,
     )
     return Outcome(passed, report, timer.seconds)

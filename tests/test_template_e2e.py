@@ -132,6 +132,8 @@ CREATE TABLE ir_model_data (
 CREATE TABLE website (id serial PRIMARY KEY, domain varchar);
 CREATE TABLE queue_job (id serial PRIMARY KEY, state varchar);
 CREATE TABLE res_partner (id serial PRIMARY KEY, name varchar);
+CREATE TABLE res_company (id serial PRIMARY KEY);
+INSERT INTO res_company DEFAULT VALUES;
 
 INSERT INTO ir_module_module (name, state, latest_version)
   VALUES ('base', 'installed', '18.0.1.3'), ('sale', 'installed', '18.0.1.0');
