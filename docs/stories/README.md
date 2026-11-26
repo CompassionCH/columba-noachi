@@ -54,7 +54,8 @@ how long each phase took. Acceptance on compassion-website#456.
 | [2.4 Tours](2.4-tours.md) | Opus 5.5 medium | Done (3cb9452) | 2.3 |
 | [2.5 Browser checks](2.5-browser-checks.md) | Opus 5.5 medium | Done (12e55dc) | 2.3 |
 | [2.6 E2E section, verdict and timing](2.6-e2e-section-timing.md) | Opus 5.5 medium | Done (423b335) | contracts |
-| [2.7 Bring the clone up to the stack](2.7-catch-up-upgrade.md) | Opus 5.5 medium | Done (this merge) | 2.1–2.6 |
+| [2.7 Bring the clone up to the stack](2.7-catch-up-upgrade.md) | Opus 5.5 medium | Done (8fefff8) | 2.1–2.6 |
+| [2.8 Test the PR merged into its base branch](2.8-test-the-merge.md) | Opus 5.5 high | Done (939fd4a) | 2.7 |
 
 **Acceptance run, 2026-11-25, compassion-website#456 at a0c2126** (milestone
 fixes 699133d, template from the anonymized copy of 2026-11-11): one COMMENT
@@ -74,8 +75,21 @@ and queue_job raises `ValueError: Expecting jobs`. The review said so as
 the environment's failure ("not caused by this PR"), blocked the cases and
 kept "Changes requested" from the must-fix finding. The guard is merged
 (CompassionCH/compassion-modules#2227) and the pin bumped in
-addons-compassion-base (8a3922e); run 3 on head d2295e4 is next. Follow-up: the collapsed list's title says "brought
-up" even when the catch-up failed.
+addons-compassion-base (8a3922e).
+
+**Run 3, 19c818d (2026-11-26):** the catch-up (14 modules) and the tour
+passed, but every page then answered 500: the PR branch is 5 commits
+behind 18.0, the catch-up brought `theme_compassion_2025` up with the base
+code (a new website field used by the footer), and phase B served the
+head's older tree without it. Story 2.8: phase B tests the PR merged into
+its base, and a server that answers errors fails fast.
+
+**Run 4, 0e8a354 (2026-11-26), same stale branch: E2 accepted.** The code
+under test was the PR merged into 18.0; catch-up 83 s, upgrade 27 s, server
+up in 8 s, tour passed, both browser checks ran and failed at the planted
+bugs (forged `assign_to` sets the responsible; a non-numeric one gives a
+server error). 10.7 min and 1.15 $ in all (review 0.38 $, browser checks
+0.76 $).
 
 Wave 1 builds 2.1, 2.2, 2.3 and 2.6 in parallel; 2.3 codes against the
 interfaces below with fakes and merges main once 2.1 and 2.2 are in. Wave 2
