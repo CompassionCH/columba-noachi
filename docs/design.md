@@ -145,11 +145,16 @@ everything the agents need to dig is in the review container.
     container.
 
 A review that runs out of reservation or trips the runaway guard (3× the
-estimate) is **paused**, not dropped (FR10, FR35): container and clones are
-kept, the Agent SDK session is resumed by ID, in the same working directory,
-when funds or the approver's OK arrive; a newer head discards it (FR11). The read-only
-GitHub token (1 hour) is refreshed through the controller during long or
-resumed reviews.
+estimate) is **paused** until a newer head replaces it (FR35, FR11): its
+latch is the money rule. A review interrupted by a controller restart after
+it spent is paused too, and resumes on its own (FR10, story 3.2): the
+scheduler claims it again like any job, with the same review id and the
+unspent part of its budget, from the checkpoint in the review directory of
+its last launch. Phase A's frozen results are published or phase B runs
+again; otherwise the Agent SDK session is resumed by ID in the same
+directory, or phase A starts over. The agents' read-only GitHub token
+(1 hour) is a mounted file the controller renews every 40 minutes during
+phase A and empties at the hand-over.
 
 ## 3. The agents
 
