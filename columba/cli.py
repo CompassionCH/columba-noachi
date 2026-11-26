@@ -730,8 +730,9 @@ def cmd_stack_sync(cfg: Config) -> int:
     except (SecretFileError, GitHubError, stack.StackError, OSError) as e:
         log.error("stack sync failed: %s", e)
         return 1
+    trees = len(found.keys() - {"odoo_source"})
     print(
-        f"Stack in {cfg.e2e.stack_dir}: {len(found)} trees and submodules, "
+        f"Stack in {cfg.e2e.stack_dir}: {trees} trees and submodules, "
         f"{time.monotonic() - started:.0f}s"
     )
     return 0

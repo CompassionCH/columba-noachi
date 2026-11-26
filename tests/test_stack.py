@@ -173,6 +173,138 @@ class FakeApp:
         self.revoked.append(token)
 
 
+@pytest.fixture
+def sync_stack(cfg, tmp_path, monkeypatch):
+    state = tmp_path / "var"
+    state.mkdir()
+    cfg = replace(
+        cfg, state_dir=state, e2e=replace(cfg.e2e, stack_dir=tmp_path / "stack")
+    )
+    upstream = tmp_path / "upstream"
+    _repo(upstream)
+    _git("symbolic-ref", "HEAD", f"refs/heads/{cfg.e2e.stack_branch}", cwd=upstream)
+    pin = _commit(upstream)
+    head = _commit(upstream)
+    real_run_git = stack._run_git
+
+    def use_local_git(*, reject_pin=False):
+        git_calls = []
+
+        def run_git(env):
+            git = real_run_git(env)
+
+            def local_git(args):
+                git_calls.append(args)
+                if reject_pin and args[2:3] == ["fetch"] and args[-1] == pin:
+                    raise StackError("git fetch failed")
+                return git(
+                    [
+                        upstream.as_uri()
+                        if arg.startswith("https://github.com/")
+                        else arg
+                        for arg in args
+                    ]
+                )
+
+            return local_git
+
+        monkeypatch.setattr(stack, "_run_git", run_git)
+        return cfg, pin, head, git_calls
+
+    return use_local_git
+
+
+def test_sync_fetches_the_odoo_pin_and_checks_it_out_detached(sync_stack):
+    cfg, pin, head, git_calls = sync_stack()
+    (cfg.state_dir / "stack-pins.yaml").write_text(f"odoo: {pin}\n")
+    root = cfg.e2e.stack_dir
+
+    found = stack.sync(cfg, FakeApp())
+
+    assert (
+        found
+        == stack.revisions(cfg)
+        == {
+            "odoo": pin,
+            "odoo_source": "pinned",
+            stack.NORDIC: head,
+            **dict.fromkeys(stack.PARENTS, head),
+        }
+    )
+    assert _git("rev-parse", "HEAD", cwd=root / "odoo") == pin
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=root / "odoo") == "HEAD"
+    assert [
+        "-C",
+        str(root / "odoo"),
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--depth",
+        "1",
+        "origin",
+        pin,
+    ] in git_calls
+
+
+@pytest.mark.parametrize("existing_checkout", [False, True])
+def test_sync_fetches_the_branch_when_the_odoo_sha_fetch_is_refused(
+    sync_stack, existing_checkout
+):
+    cfg, pin, head, git_calls = sync_stack(reject_pin=True)
+    app = FakeApp()
+    if existing_checkout:
+        stack.sync(cfg, app)
+        assert stack.revisions(cfg)["odoo"] == head
+        assert stack.revisions(cfg)["odoo_source"] == "branch"
+
+    pins = cfg.state_dir / "stack-pins.yaml"
+    pins.write_text(f"odoo: {pin.upper()}\n")
+    stack.sync(cfg, app)
+    assert stack.revisions(cfg)["odoo"] == pin
+    assert stack.revisions(cfg)["odoo_source"] == "pinned"
+    odoo_fetches = [
+        args[3:]
+        for args in git_calls
+        if args[:3] == ["-C", str(cfg.e2e.stack_dir / "odoo"), "fetch"]
+    ]
+    direct, fallback = odoo_fetches
+    assert direct[-1] == pin
+    assert fallback[-1] == f"refs/heads/{cfg.e2e.stack_branch}"
+    assert ("--unshallow" in fallback) == existing_checkout
+
+    pins.unlink()
+    stack.sync(cfg, app)
+    assert stack.revisions(cfg)["odoo"] == head
+    assert stack.revisions(cfg)["odoo_source"] == "branch"
+
+
+@pytest.mark.parametrize(
+    ("contents", "error"),
+    [
+        ("odoo: deadbeef\n", "stack-pins.yaml requires a full 40-character"),
+        (f"odoo: {'z' * 40}\n", "stack-pins.yaml requires a full 40-character"),
+        ("other: no-odoo-pin\n", "stack-pins.yaml requires a full 40-character"),
+        ("odoo: [\n", "cannot read stack-pins.yaml"),
+    ],
+)
+def test_sync_rejects_an_invalid_pins_file_before_changing_the_stack(
+    stack_cfg, tmp_path, contents, error
+):
+    state = tmp_path / "var"
+    state.mkdir()
+    cfg = replace(stack_cfg, state_dir=state)
+    (state / "stack-pins.yaml").write_text(contents)
+    revisions = cfg.e2e.stack_dir / "revisions.json"
+    revisions.write_text('{"odoo": "old"}')
+    app = FakeApp()
+
+    with pytest.raises(StackError, match=error):
+        stack.sync(cfg, app)
+
+    assert stack.revisions(cfg) == {"odoo": "old"}
+    assert app.minted == []
+
+
 def test_sync_revokes_its_token_when_git_fails(cfg, tmp_path, monkeypatch):
     cfg = replace(
         cfg,
