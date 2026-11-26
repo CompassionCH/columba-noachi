@@ -62,6 +62,28 @@ def test_unknown_review_key_is_an_error():
         config.parse(data)
 
 
+def test_fan_out_keys_have_defaults_and_are_read_from_review():
+    defaults = config.parse(copy.deepcopy(BASE_CONFIG)).review
+    assert (
+        defaults.fan_out_min_areas,
+        defaults.fan_out_min_lines,
+        defaults.estimate_per_child_usd,
+    ) == (3, 30, 0.30)
+    data = {
+        **BASE_CONFIG,
+        "review": {
+            "fan_out_min_areas": 4,
+            "fan_out_min_lines": 50,
+            "estimate_per_child_usd": 0.5,
+        },
+    }
+    review = config.parse(data).review
+    assert (review.fan_out_min_areas, review.fan_out_min_lines) == (4, 50)
+    assert review.estimate_per_child_usd == 0.5
+    with pytest.raises(config.ConfigError, match="estimate_per_child_usd"):
+        config.parse({**BASE_CONFIG, "review": {"estimate_per_child_usd": -1}})
+
+
 @pytest.mark.parametrize("effort", ["highest", None, 3, ["high"]])
 def test_invalid_review_effort_is_a_config_error(effort):
     data = {**BASE_CONFIG, "review": {"effort": effort}}
