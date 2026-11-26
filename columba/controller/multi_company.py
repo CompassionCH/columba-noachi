@@ -16,6 +16,7 @@ _RULE = re.compile(
 )
 _XML_DOMAIN = re.compile(
     r"""<field\s+name=['"]domain(?:_force)?['"][^>]*>.*?</field\s*>"""
+    r"""|<attribute\s+name\s*=\s*['"]domain['"][^>]*>.*?</attribute\s*>"""
     r"""|\bdomain\s*=\s*(["']).*?\1""",
     re.DOTALL,
 )
