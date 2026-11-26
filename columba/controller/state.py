@@ -191,6 +191,8 @@ MIGRATIONS = [
     ALTER TABLE jobs ADD COLUMN resumes INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE jobs ADD COLUMN resume_from TEXT;
     """,
+    # 11: module names and company count of the approved template (story 3.5).
+    "ALTER TABLE templates ADD COLUMN inventory_json TEXT;",
 ]
 
 
