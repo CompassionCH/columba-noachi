@@ -7,8 +7,10 @@ the publisher (which renders them); change them in one place, here.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from functools import cache
 from importlib import resources
+from pathlib import Path
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -55,6 +57,46 @@ def findings_rule_problems(data: dict[str, Any]) -> list[str]:
         for index, item in enumerate(previous["findings"])
         if item["status"] == "still_present" and item["title"] not in titles
     ]
+
+
+def previous_review_head(triage: dict[str, Any] | None) -> str | None:
+    previous = triage.get("previous") if isinstance(triage, dict) else None
+    head = previous.get("head_sha") if isinstance(previous, dict) else None
+    return head if isinstance(head, str) else None
+
+
+def read_findings_archive(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_bytes())
+        validate_findings(data)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return data
+
+
+def previous_findings_problems(
+    data: dict[str, Any], previous_head: str | None, archive: dict[str, Any] | None
+) -> list[str]:
+    """Check a schema-valid result against the job and its published archive."""
+    previous = data.get("previous")
+    if previous_head is None:
+        if previous is not None:
+            return ["previous: only in a delta review (triage.previous)"]
+        return []
+    if previous is None:
+        return ["previous: required in a delta review (triage.previous)"]
+    if previous["head_sha"] != previous_head:
+        return ["previous/head_sha: must equal triage.previous.head_sha"]
+    if archive is None or archive["head_sha"] != previous_head:
+        return ["previous/findings: published archive unavailable"]
+    reported = Counter(item["title"] for item in previous["findings"])
+    published = Counter(item["title"] for item in archive["findings"])
+    if reported != published:
+        return [
+            "previous/findings: report one status per finding in"
+            " /review/previous/findings.json, copying every title verbatim"
+        ]
+    return []
 
 
 def validate_e2e_plan(data: Any) -> None:

@@ -24,7 +24,6 @@
     },
     "coverage": {
       "type": "array",
-      "minItems": 1,
       "description": "One entry per triage area, named exactly as in the triage, or one per group of areas reviewed together, with the group's areas in `areas`. The controller adds any triage area missing here as not reviewed.",
       "items": {"$ref": "#/$defs/area"}
     },
@@ -82,6 +81,10 @@
     }
   },
   "allOf": [
+    {
+      "if": {"required": ["previous"], "properties": {"schema_version": {"const": 4}}},
+      "else": {"properties": {"coverage": {"minItems": 1}}}
+    },
     {
       "if": {"properties": {"schema_version": {"type": "integer", "minimum": 3}}},
       "then": {

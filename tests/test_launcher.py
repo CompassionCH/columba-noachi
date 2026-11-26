@@ -894,6 +894,37 @@ def test_collect_freezes_valid_findings(remote, config):
     assert frozen.files["run.json"] == frozen.dir / "run.json"
 
 
+@pytest.mark.parametrize("omit_status", [False, True])
+def test_collect_checks_delta_statuses_against_the_mounted_archive(
+    remote, config, omit_status
+):
+    previous = {**SAMPLE, "head_sha": "e" * 40}
+    dirs = prepare(
+        remote,
+        config,
+        triage={"previous": {"head_sha": previous["head_sha"]}},
+        previous_findings=previous,
+    )
+    statuses = [
+        {"title": item["title"], "status": "fixed"} for item in previous["findings"]
+    ]
+    data = {
+        **valid_findings(remote),
+        "previous": {
+            "head_sha": previous["head_sha"],
+            "findings": statuses[:-1] if omit_status else statuses,
+        },
+    }
+    steps = [
+        write(dirs, "findings.json", data),
+        write(dirs, "run.json", {"outcome": "ok"}),
+    ]
+    result = do_run(dirs, FakeDocker(steps))
+    assert result.outcome == ("invalid_findings" if omit_status else "ok")
+    assert result.frozen.findings_ok is not omit_status
+    assert bool(launcher.load_phase_a(dirs).findings_problems) is omit_status
+
+
 def test_run_json_saying_ok_with_invalid_findings_is_invalid(remote, config):
     dirs = prepare(remote, config)
     bad = {**valid_findings(remote), "head_sha": remote.base_sha}

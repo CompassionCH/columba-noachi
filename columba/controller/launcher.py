@@ -61,7 +61,14 @@ from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubError
 from columba.controller.handover import DISABLED, E2EStart, Handover, PhaseAFrozen
 from columba.controller.jobs import Job
-from columba.schemas import SchemaError, validate_e2e_plan, validate_findings
+from columba.schemas import (
+    SchemaError,
+    previous_findings_problems,
+    previous_review_head,
+    read_findings_archive,
+    validate_e2e_plan,
+    validate_findings,
+)
 
 log = logging.getLogger(__name__)
 
@@ -155,6 +162,7 @@ class ReviewDirs:
     pull: PullHead
     cfg: Config = field(repr=False)
     e2e: E2EStart = DISABLED
+    previous_head: str | None = None
 
     @property
     def base(self) -> Path:
@@ -312,7 +320,7 @@ def prepare(
         root.mkdir(mode=0o700)  # fails if it exists: one directory per launch
     else:
         root = Path(tempfile.mkdtemp(prefix=f"{review_id}-", dir=reviews))
-    dirs = ReviewDirs(review_id, root, head, cfg, e2e)
+    dirs = ReviewDirs(review_id, root, head, cfg, e2e, previous_review_head(triage))
 
     url = remote_url or f"https://github.com/{cfg.github.org}/{head.repo}.git"
     mirror = state / "mirrors" / f"{head.repo}.git"
@@ -447,7 +455,9 @@ def resumed_dirs(
         recorded.get("head_sha"),
     ) != (review_id, head.base_sha, head.head_sha):
         raise LaunchError("the checkpoint is not this review's")
-    return ReviewDirs(review_id, root, head, cfg, e2e)
+    return ReviewDirs(
+        review_id, root, head, cfg, e2e, previous_review_head(recorded.get("triage"))
+    )
 
 
 def reuse(
@@ -534,7 +544,7 @@ def load_phase_a(dirs: ReviewDirs) -> PhaseAFrozen:
     head_sha = dirs.pull.head_sha
     return PhaseAFrozen(
         files,
-        check_findings_file(files.get("findings.json"), head_sha),
+        check_findings_file(files.get("findings.json"), head_sha, dirs.previous_head),
         check_plan_file(files.get("e2e-plan.json"), head_sha),
     )
 
@@ -2297,7 +2307,9 @@ def collect(dirs: ReviewDirs) -> Frozen:
     if copied is None:
         return Frozen(dirs.frozen, {}, {"out": "not a directory"}, ("out/ refused",))
     files, refused = copied
-    problems = _check_frozen(files.get("findings.json"), dirs.pull.head_sha)
+    problems = check_findings_file(
+        files.get("findings.json"), dirs.pull.head_sha, dirs.previous_head
+    )
     if "findings.json" in refused:
         problems = (f"findings.json refused: {refused['findings.json']}",)
     return Frozen(dirs.frozen, files, refused, problems)
@@ -2310,7 +2322,9 @@ def freeze_phase_a(dirs: ReviewDirs) -> PhaseAFrozen:
     if copied is None:
         return PhaseAFrozen({}, ("out/ refused",), ("out/ refused",))
     files, refused = copied
-    findings = _check_frozen(files.get("findings.json"), dirs.pull.head_sha)
+    findings = check_findings_file(
+        files.get("findings.json"), dirs.pull.head_sha, dirs.previous_head
+    )
     if "findings.json" in refused:
         findings = (f"findings.json refused: {refused['findings.json']}",)
     plan = _check_plan(files.get("e2e-plan.json"), dirs.pull.head_sha)
@@ -2379,18 +2393,10 @@ def _read_limited(dir_fd: int, name: str, limit: int) -> tuple[bytes | None, str
     return b"".join(chunks), ""
 
 
-def check_findings_file(path: Path | None, head_sha: str) -> tuple[str, ...]:
-    """Why a frozen findings file is not valid for `head_sha`; empty if
-    it is."""
-    return _check_frozen(path, head_sha)
-
-
-def check_plan_file(path: Path | None, head_sha: str) -> tuple[str, ...]:
-    """Why a frozen E2E plan is not valid for `head_sha`; empty if it is."""
-    return _check_plan(path, head_sha)
-
-
-def _check_frozen(path: Path | None, head_sha: str) -> tuple[str, ...]:
+def check_findings_file(
+    path: Path | None, head_sha: str, previous_head: str | None = None
+) -> tuple[str, ...]:
+    """Check the frozen findings against the reviewed head and mounted archive."""
     if path is None:
         return ("findings.json missing",)
     try:
@@ -2403,7 +2409,17 @@ def _check_frozen(path: Path | None, head_sha: str) -> tuple[str, ...]:
         return ("findings.json does not match the schema",)
     if data.get("head_sha") != head_sha:
         return ("findings.json head_sha is not the reviewed head",)
-    return ()
+    archive = (
+        read_findings_archive(path.parent.parent / "previous" / "findings.json")
+        if previous_head is not None
+        else None
+    )
+    return tuple(previous_findings_problems(data, previous_head, archive))
+
+
+def check_plan_file(path: Path | None, head_sha: str) -> tuple[str, ...]:
+    """Why a frozen E2E plan is not valid for `head_sha`; empty if it is."""
+    return _check_plan(path, head_sha)
 
 
 def _check_plan(path: Path | None, head_sha: str) -> tuple[str, ...]:
