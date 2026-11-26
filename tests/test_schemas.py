@@ -8,12 +8,15 @@ from columba.schemas import SchemaError, validate_findings
 SAMPLE = files("columba.schemas").joinpath("findings-sample.json")
 
 
-def sample():
-    return json.loads(SAMPLE.read_text())
+def sample(*, with_impact=False):
+    data = json.loads(SAMPLE.read_text())
+    if not with_impact:
+        data.pop("impact")
+    return data
 
 
 def test_sample_findings_are_valid():
-    validate_findings(sample())
+    validate_findings(sample(with_impact=True))
 
 
 def test_findings_of_version_1_and_group_coverage_are_valid():
@@ -30,7 +33,7 @@ def test_findings_of_version_1_and_group_coverage_are_valid():
 @pytest.mark.parametrize(
     "change, where",
     [
-        (lambda d: d.update(schema_version=5), "schema_version"),
+        (lambda d: d.update(schema_version=6), "schema_version"),
         (lambda d: d.update(head_sha="abc"), "head_sha"),
         (lambda d: d["findings"][0].update(level="blocker"), "findings/0/level"),
         (lambda d: d["findings"][0].pop("fix"), "findings/0"),
@@ -88,7 +91,7 @@ def _delta(data, statuses):
 def test_a_delta_review_reports_each_previous_finding_and_what_it_rechecked():
     """Story 3.3 D5: version 4 adds `previous` and `rechecked`; versions 1
     to 3 stay readable for archives."""
-    data = sample()
+    data = {**sample(), "schema_version": 4}
     validate_findings(_delta(data, ["still_present", "fixed", "not_applicable"]))
     for version in (1, 2, 3):
         validate_findings({**data, "schema_version": version})
@@ -108,9 +111,10 @@ def test_a_still_present_finding_missing_from_findings_is_invalid():
     validate_findings(data)
 
 
-def test_only_version_four_delta_findings_allow_empty_coverage():
+def test_delta_findings_from_version_four_allow_empty_coverage():
     delta = {**_delta(sample(), []), "coverage": []}
-    validate_findings(delta)
+    for version in (4, 5):
+        validate_findings({**delta, "schema_version": version})
     with pytest.raises(SchemaError, match="coverage"):
         validate_findings({**delta, "schema_version": 3})
     with pytest.raises(SchemaError, match="coverage"):
@@ -167,3 +171,20 @@ def test_invalid_cases_are_refused(change, where):
     change(data)
     with pytest.raises(SchemaError, match=where):
         validate_cases(data)
+
+
+def test_impact_is_optional_in_version_5_and_older_archives_still_read():
+    data = sample(with_impact=True)
+    impact = data.pop("impact")
+    assert data["schema_version"] == 5
+    validate_findings({**data, "impact": impact})
+    for version in range(1, 6):
+        validate_findings({**data, "schema_version": version})
+    with pytest.raises(SchemaError):
+        validate_findings({**data, "schema_version": 4, "impact": impact})
+    for field in ("instance", "expected", "why"):
+        with pytest.raises(SchemaError, match="impact/0"):
+            validate_findings({**data, "impact": [{**impact[0], field: ""}]})
+    with pytest.raises(SchemaError):
+        validate_findings({**data, "impact": [impact[0], impact[0]]})
+    validate_findings(_delta({**data, "coverage": []}, ["fixed"] * 3))

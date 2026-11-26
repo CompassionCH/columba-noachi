@@ -94,6 +94,9 @@ candidate gets its test wiring (local URLs, crons, mail servers and queue
 jobs off, `admin` login) and becomes the template; the one it replaces is
 kept as `<name>_prev`. Reviews refuse a template older than
 `e2e.template_max_age_days`, counted from the dump's `created_at`.
+At approval Columba also records the installed module names and company
+count for the Switzerland–Poland impact estimate. Templates approved before
+this was introduced show an unknown inventory until the next import.
 
 ## The Odoo stack and odoo-run (E2E)
 
@@ -101,6 +104,8 @@ The end-to-end tests run Odoo 18 in the review image on Columba's own
 checkout of the stack: `odoo/` and the two parent repos
 `addons-compassion-base` and `addons-compassion-switzerland` with their
 submodules, in `e2e.stack_dir`.
+The stack also carries `compassion-nordic` at `18.0`. Its manifests and the
+shared addons' manifests supply the Nordic impact estimate.
 
 ```sh
 uv run columba stack sync    # clone or fetch the stack at e2e.stack_branch

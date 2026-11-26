@@ -109,6 +109,8 @@ def test_read_revisions_records_trees_and_pinned_submodules(tmp_path):
     root = tmp_path / "stack"
     _repo(root / "odoo")
     odoo_sha = _commit(root / "odoo")
+    _repo(root / stack.NORDIC)
+    nordic_sha = _commit(root / stack.NORDIC)
     pins = {}
     for parent in stack.PARENTS:
         _repo(root / parent)
@@ -130,7 +132,11 @@ def test_read_revisions_records_trees_and_pinned_submodules(tmp_path):
             ["git", *args], check=True, capture_output=True, text=True
         ).stdout.strip()
 
-    assert stack.read_revisions(root, git) == {"odoo": odoo_sha, **pins}
+    assert stack.read_revisions(root, git) == {
+        "odoo": odoo_sha,
+        stack.NORDIC: nordic_sha,
+        **pins,
+    }
 
 
 def test_revisions_reads_the_recorded_file(cfg, tmp_path):

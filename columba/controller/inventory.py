@@ -37,7 +37,7 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -179,24 +179,43 @@ def catch_up(
 def _stack_modules(stack: Path, skip: tuple[Path, ...] = ()) -> dict[str, Path]:
     """Every module of the stack by name, first found wins (the order of
     `_stack_module`)."""
+    return modules_at(path for path in _e2e_addons_roots(stack) if path not in skip)
+
+
+def _e2e_addons_roots(stack: Path) -> list[Path]:
     roots = [stack / "odoo" / "addons", stack / "odoo" / "odoo" / "addons"]
     try:
-        parents = sorted(p for p in stack.iterdir() if p.name != "odoo" and _is_dir(p))
+        parents = sorted(
+            p
+            for p in stack.iterdir()
+            if p.name not in ("odoo", "compassion-nordic") and _is_dir(p)
+        )
     except OSError:
         parents = []
     for parent in parents:
         try:
-            roots += sorted(s for s in parent.iterdir() if _is_dir(s) and s not in skip)
+            roots += sorted(s for s in parent.iterdir() if _is_dir(s))
         except OSError:
             continue
+    return roots
+
+
+def modules_at(roots: Iterable[Path]) -> dict[str, Path]:
+    """Module directories immediately under the given addons paths."""
     found: dict[str, Path] = {}
     for root in roots:
+        if not _is_dir(root):
+            continue
         try:
             children = sorted(root.iterdir())
         except OSError:
             continue
         for child in children:
-            if child.name not in found and _is_module(child):
+            if (
+                child.name not in found
+                and MODULE.fullmatch(child.name)
+                and _is_module(child)
+            ):
                 found[child.name] = child
     return found
 
@@ -204,14 +223,8 @@ def _stack_modules(stack: Path, skip: tuple[Path, ...] = ()) -> dict[str, Path]:
 def manifest_version(module_dir: Path, series: str) -> str | None:
     """The manifest's version as Odoo stores it (`adapt_version`: the
     series prefixed when absent, `1.0` by default); None if unreadable."""
-    path = module_dir / "__manifest__.py"
-    try:
-        if os.lstat(path).st_size > MAX_TEST_FILE_BYTES:
-            return None
-        manifest = ast.literal_eval(path.read_text(encoding="utf-8"))
-    except (OSError, SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
-        return None
-    if not isinstance(manifest, dict):
+    manifest = read_manifest(module_dir)
+    if manifest is None:
         return None
     version = manifest.get("version", "1.0")
     if not isinstance(version, str):
@@ -219,6 +232,17 @@ def manifest_version(module_dir: Path, series: str) -> str | None:
     if version == series or not version.startswith(series + "."):
         version = f"{series}.{version}"
     return version
+
+
+def read_manifest(module_dir: Path) -> dict | None:
+    path = module_dir / "__manifest__.py"
+    try:
+        if not _is_file(path) or os.lstat(path).st_size > MAX_TEST_FILE_BYTES:
+            return None
+        manifest = ast.literal_eval(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
+        return None
+    return manifest if isinstance(manifest, dict) else None
 
 
 _VERSION_PART = re.compile(r"(\d+ | [a-z]+ | \.| -)", re.VERBOSE)
@@ -348,20 +372,7 @@ def _is_module(path: Path) -> bool:
 def _stack_module(stack: Path, module: str) -> Path | None:
     """Where the stack holds a module: Odoo's own addons, or one submodule of
     a parent addons repo (`<parent>/<submodule>/<module>`)."""
-    candidates = [
-        stack / "odoo" / "addons" / module,
-        stack / "odoo" / "odoo" / "addons" / module,
-    ]
-    try:
-        parents = sorted(p for p in stack.iterdir() if p.name != "odoo" and _is_dir(p))
-    except OSError:
-        parents = []
-    for parent in parents:
-        try:
-            subs = sorted(s for s in parent.iterdir() if _is_dir(s))
-        except OSError:
-            continue
-        candidates += [s / module for s in subs]
+    candidates = (root / module for root in _e2e_addons_roots(stack))
     return next((c for c in candidates if _is_module(c)), None)
 
 
