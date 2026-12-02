@@ -1,13 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "columba:e2e-plan/1",
+  "$id": "columba:e2e-plan/2",
   "title": "Columba E2E plan (phase A, out/e2e-plan.json)",
   "description": "Written by the review orchestrator in phase A, before it gets any database, and frozen with findings.json at the hand-over (ADR 0006). It declares every case phase B may report: case IDs, tour tests and the names of browser steps. Those names can reach GitHub, so they come from the code and the PR, never from data. Pertinent cases only (FR22, FR25): what the change affects, no over-testing.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "head_sha", "tours", "browser", "not_tested"],
   "properties": {
-    "schema_version": {"const": 1},
+    "schema_version": {
+      "description": "2 (story 5.5) adds company contexts on tours and browser checks. Version 1 is still read.",
+      "enum": [1, 2]
+    },
     "head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "tours": {
       "type": "array",
@@ -46,7 +49,14 @@
           "type": "string",
           "pattern": "^/[a-z0-9_]{1,80}:[A-Za-z_][A-Za-z0-9_]{0,80}(\\.test_[A-Za-z0-9_]{1,80})?$"
         },
-        "why": {"type": "string", "minLength": 1, "maxLength": 300}
+        "why": {"type": "string", "minLength": 1, "maxLength": 300},
+        "contexts": {
+          "description": "Version 2: run the tour once per company context, as the admin with both companies allowed and this one active. Absent or empty: one run as the admin is.",
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 2,
+          "items": {"enum": ["both_ch", "both_pl"]}
+        }
       }
     },
     "browser": {
@@ -69,8 +79,25 @@
           "maxItems": 10,
           "items": {"type": "string", "minLength": 1, "maxLength": 120}
         },
-        "why": {"type": "string", "minLength": 1, "maxLength": 300}
+        "why": {"type": "string", "minLength": 1, "maxLength": 300},
+        "contexts": {
+          "description": "Version 2: run the check once per company context. ch_only and pl_only log in as a user allowed only that company; both_ch and both_pl as the admin with both companies allowed and that one active. Absent or empty: one run as the admin is. At most 8 browser runs in all (checks times contexts).",
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 4,
+          "items": {"enum": ["ch_only", "pl_only", "both_ch", "both_pl"]}
+        }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"tours": {"contains": {"required": ["contexts"]}}}},
+      "then": {"properties": {"schema_version": {"const": 2}}}
+    },
+    {
+      "if": {"properties": {"browser": {"contains": {"required": ["contexts"]}}}},
+      "then": {"properties": {"schema_version": {"const": 2}}}
+    }
+  ]
 }
