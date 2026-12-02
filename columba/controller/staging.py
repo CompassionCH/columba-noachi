@@ -73,10 +73,6 @@ DEFAULT_SCOPE = "connect/read-write"  # onramp_connector.get_gmc_token's
 TOKEN_MARGIN_SECONDS = 60.0
 # D4: writes refused on the shared test system, (method, lowercased path
 # fragment). Easy to extend.
-REFUSED_WRITES: tuple[tuple[str, str], ...] = (
-    ("POST", "/dataprotection"),
-    ("PUT", "egresscontrol"),
-)
 _ROUTE = re.compile(r"^/t/([A-Za-z0-9_-]{1,200})(/.*)$")
 _DROPPED_REQUEST_HEADERS = frozenset(
     # Host is staging's; the other three are set again by the proxy
@@ -428,10 +424,6 @@ class StagingProxy:
         target = self._target(rest)
         if target is None:
             return _refusal(403, "this path leaves staging Connect")
-        path = "/" + unquote(rest).lower()
-        for method, fragment in REFUSED_WRITES:
-            if request.method == method and fragment in path:
-                return _refusal(403, "this write is refused on staging Connect")
         query = [
             (name, value)
             for name, value in request.rel_url.query.items()

@@ -308,7 +308,8 @@ def test_the_message_says_how_connect_is_reached(ctx):
     assert "is faked.\n- Nothing you write" in faked
     c.wiring = {"staging": "staging", "payments": {}}
     text_ = browser.message(c, "pw")
-    assert "is staging Connect, a shared test system" in text_
+    assert "is staging Connect, a test system where every call is allowed" in text_
+    assert "e-commerce hold" in text_
     assert "`blocked` with that reason" in text_ and "`Columba:`" in text_
     assert "is faked" not in text_ and "{{" not in text_
     c.wiring = {"staging": "something else"}

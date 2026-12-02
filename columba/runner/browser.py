@@ -341,15 +341,17 @@ def run_as(ctx: PhaseB, context: str | None) -> str | None:
 # `staging` (contract C3). Controller text only.
 CONNECT_TEXTS = {
     "staging": (
-        "- Connect, Compassion's global API, is staging Connect, a shared test"
-        " system. Calls Odoo makes to Connect while it serves a page (the"
-        " global child search, a beneficiary summary) reach it. Messages to"
-        " Connect (holds, sponsorships, gifts, letters) are queued jobs that"
-        " do not run during the checks, and letter images come from"
-        " addresses this copy cannot reach: a step that waits for them is"
-        " `blocked` with that reason, a limit of the test, not a bug of the"
-        " pull request. A call to Connect refused on the way (an error that"
-        " starts with `Columba:`) is a limit of the test too."
+        "- Connect, Compassion's global API, is staging Connect, a test system"
+        " where every call is allowed, writes included: use it freely. Calls"
+        " Odoo makes to Connect while it serves a page reach it (the global"
+        " child search, a beneficiary summary, the e-commerce hold the"
+        " website places when a visitor looks for a child, which runs"
+        " inline). Other messages to Connect (sponsorships, gifts, letters)"
+        " are queued jobs that do not run during the checks, and letter"
+        " images come from addresses this copy cannot reach: a step that"
+        " waits for them is `blocked` with that reason, a limit of the test,"
+        " not a bug of the pull request. A call to Connect refused on the way"
+        " (an error that starts with `Columba:`) is a limit of the test too."
     ),
     "connect_fake": "- Connect, Compassion's global API, is faked.",
 }

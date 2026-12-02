@@ -227,29 +227,15 @@ async def test_an_answer_echoing_a_credential_is_scrubbed(env):
     assert "columba-dummy-token" in body and "key=columba-dummy" in body
 
 
-@pytest.mark.parametrize(
-    "method, rest",
-    [
+async def test_writes_are_forwarded(env):
+    # Decisions Log 2026-12-02: everything is allowed on staging Connect.
+    token = env.token()
+    env.window.open("r1")
+    for method, rest in (
         ("POST", "/connect/v2/dataprotection/requests"),
-        ("POST", "/connect/x/DataProtection"),
         ("PUT", "/connect/fo/egressControl/settings"),
-    ],
-)
-async def test_refused_writes_send_nothing(env, method, rest):
-    token = env.token()
-    env.window.open("r1")
-    resp = await env.call(token, rest, method, json={})
-    assert resp.status == 403
-    assert (await resp.json()) == {"Error": (await resp.json())["Error"]}
-    assert (await resp.json())["Error"].startswith("Columba:")
-    assert env.upstream.seen == []
-
-
-async def test_reading_those_paths_is_forwarded(env):
-    token = env.token()
-    env.window.open("r1")
-    assert (await env.call(token, "/connect/v2/dataprotection")).status == 200
-    assert (await env.call(token, "/connect/egressControl")).status == 200
+    ):
+        assert (await env.call(token, rest, method, json={})).status == 200
 
 
 @pytest.mark.parametrize(
