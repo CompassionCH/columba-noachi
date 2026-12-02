@@ -61,6 +61,7 @@ from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubError
 from columba.controller.handover import DISABLED, E2EStart, Handover, PhaseAFrozen
 from columba.controller.jobs import Job
+from columba.controller.staging import Staging
 from columba.controller.state import State
 from columba.schemas import (
     SchemaError,
@@ -1517,6 +1518,10 @@ def _run(
                 skip_progress=skip_progress,
             )
         finally:
+            # Story 5.2 D8: phase B ends here, also on failure, kill or
+            # timeout: staging closes before anything else.
+            if handover is not None:
+                handover.end_phase_b()
             stop.finish()
         # A Docker wait can return the exit code caused by the monitor's kill.
         ended = stop.check(refresh=False) or ended
@@ -1639,6 +1644,7 @@ def _write_e2e(
         not_applicable=handover.not_applicable if handover else None,
         base_ref=dirs.pull.base,
         base_sha=dirs.pull.base_sha,
+        wiring=handover.wiring if handover else None,
     )
     path = frozen.dir / "e2e.json"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -1882,6 +1888,7 @@ def launch(
     on_review_dir: Callable[[Path], None] | None = None,
     on_session: Callable[[str], None] | None = None,
     previous_findings: dict[str, Any] | None = None,
+    staging: Staging | None = None,
     **run_kwargs: Any,
 ) -> RunResult:
     """Prepare, issue this review's credentials, run, and end them all: the
@@ -1890,7 +1897,8 @@ def launch(
     the review's phases are timed and E2E can run (story 2.3). A `resume`
     (story 3.2) runs in the directory of the last launch; `on_review_dir`
     gets the directory each launch lays out, `on_session` the Agent SDK
-    session the runner reports."""
+    session the runner reports. `staging`: the controller's staging proxy,
+    when it runs (story 5.2)."""
     db = state.db if state is not None else None
     try:
         check_agents()
@@ -1977,6 +1985,7 @@ def launch(
             e2e_deps=e2e_deps,
             resume=resume,
             on_session=on_session,
+            staging=staging,
         )
 
 
@@ -2006,6 +2015,7 @@ def _launch_prepared(
     e2e_deps: E2EDeps | None = None,
     resume: Resume | None = None,
     on_session: Callable[[str], None] | None = None,
+    staging: Staging | None = None,
 ) -> RunResult:
     cfg = dirs.cfg
     sleep = run_kwargs.get("sleep", time.sleep)
@@ -2080,6 +2090,8 @@ def _launch_prepared(
                     db=db,
                     file_mode=handover_file_mode(),
                     stopped=lambda: stop.check(refresh=False) is not None,
+                    staging=staging,
+                    proxy_token=proxy_token,
                 )
             result = _run(
                 dirs,

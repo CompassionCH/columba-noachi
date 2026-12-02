@@ -368,7 +368,9 @@ async def test_log_lines_hold_no_token_query_or_credential(env, caplog):
     assert "?" not in text and "gpid" not in text
 
 
-async def test_an_unreachable_staging_is_a_502(tmp_path, aiohttp_server, aiohttp_client):
+async def test_an_unreachable_staging_is_a_502(
+    tmp_path, aiohttp_server, aiohttp_client
+):
     down = Upstream(url="http://127.0.0.1:9")
     env = await start(tmp_path, down, aiohttp_server, aiohttp_client)
     token = env.token()
