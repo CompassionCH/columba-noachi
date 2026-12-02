@@ -247,7 +247,9 @@ class _Upstream(Exception):
 
 
 def _refusal(status: int, message: str) -> web.Response:
-    return web.json_response({"error": f"Columba: {message}"}, status=status)
+    # `Error`: where Odoo's Connect callers read an error's message
+    # (e.g. child_compassion's global child search), so the reason shows.
+    return web.json_response({"Error": f"Columba: {message}"}, status=status)
 
 
 def _variants(value: str) -> list[str]:

@@ -240,7 +240,8 @@ async def test_refused_writes_send_nothing(env, method, rest):
     env.window.open("r1")
     resp = await env.call(token, rest, method, json={})
     assert resp.status == 403
-    assert (await resp.json())["error"].startswith("Columba:")
+    assert (await resp.json()) == {"Error": (await resp.json())["Error"]}
+    assert (await resp.json())["Error"].startswith("Columba:")
     assert env.upstream.seen == []
 
 
@@ -321,7 +322,9 @@ async def test_the_call_cap(tmp_path, upstream, aiohttp_server, aiohttp_client):
     env.window.open("r1")
     assert (await env.call(token, "/connect/a")).status == 200
     assert (await env.call(token, "/connect/b")).status == 200
-    assert (await env.call(token, "/connect/c")).status == 429
+    capped = await env.call(token, "/connect/c")
+    assert capped.status == 429
+    assert (await capped.json())["Error"].startswith("Columba: this review")
     assert len(env.upstream.connect()) == 2
     # a new window (a phase B resumed) counts again
     env.window.close("r1")
@@ -377,7 +380,8 @@ async def test_an_unreachable_staging_is_a_502(
     env.window.open("r1")
     resp = await env.call(token, "/connect/x")
     assert resp.status == 502
-    assert (await resp.json())["error"].startswith("Columba:")
+    assert (await resp.json()) == {"Error": (await resp.json())["Error"]}
+    assert (await resp.json())["Error"].startswith("Columba:")
 
 
 # --- credentials ------------------------------------------------------------------
