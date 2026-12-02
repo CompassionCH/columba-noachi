@@ -411,6 +411,71 @@ def test_clean_dump_is_approved_wired_and_promoted(cfg, state, pg):
     assert [r["state"] for r in _rows(state)] == ["retired", "approved"]
 
 
+# A provider module the fixed list never heard of, an integer credential and
+# a setting that only looks like one. (Story 5.1 D3, D4.)
+CREDENTIALS = """
+ALTER TABLE payment_provider ADD COLUMN sequra_account_key varchar;
+ALTER TABLE payment_provider ADD COLUMN postfinance_api_space_id integer;
+ALTER TABLE payment_provider ADD COLUMN allow_tokenization boolean NOT NULL
+  DEFAULT true;
+UPDATE payment_provider SET sequra_account_key = 'sequra-key-1',
+  postfinance_api_space_id = 90210, allow_tokenization = true
+ WHERE state = 'test';
+"""
+
+
+def test_a_credential_no_list_names_is_cleared_and_verified(cfg, state, pg):
+    outcome = _import(cfg, state, pg, SRC, CREDENTIALS)
+
+    assert outcome.approved, outcome.report
+    # Every matched column is verified empty before the promotion (D4).
+    assert outcome.report["credentials"] == {
+        "payment_provider.postfinance_api_application_key": 0,
+        "payment_provider.postfinance_api_space_id": 0,
+        "payment_provider.postfinance_api_user_id": 0,
+        "payment_provider.sequra_account_key": 0,
+    }
+    assert outcome.report["wiring"]["payment_credentials_cleared"] == 2
+    assert "sequra-key-1" not in json.dumps(outcome.report)
+
+    clone = pg.create_review_db("cred")
+    assert pg.psql(
+        "SELECT state, sequra_account_key IS NULL"
+        " AND postfinance_api_space_id IS NULL"
+        " AND postfinance_api_application_key IS NULL,"
+        " allow_tokenization FROM payment_provider ORDER BY id;",
+        db=clone.dbname,
+    ) == [
+        # Every credential gone, the setting kept;
+        ["test", "t", "t"],
+        # a disabled provider stays disabled.
+        ["disabled", "t", "t"],
+    ]
+
+
+def test_a_credential_the_wiring_left_behind_refuses_the_import(
+    cfg, state, pg, monkeypatch
+):
+    # The clearing skipped: what D4 verifies is not the wiring's word for it.
+    monkeypatch.setattr(template, "payment_credential_columns", lambda _pg, _db: [])
+
+    outcome = _import(cfg, state, pg, SRC, CREDENTIALS)
+
+    assert not outcome.approved
+    assert outcome.report["credentials"] == {
+        # Every column the wiring matched still holds what the copy carried.
+        "payment_provider.postfinance_api_application_key": 1,
+        "payment_provider.postfinance_api_space_id": 1,
+        "payment_provider.postfinance_api_user_id": 1,
+        "payment_provider.sequra_account_key": 1,
+    }
+    assert "sequra-key-1" not in json.dumps(outcome.report)
+    assert _databases(pg) == {SRC}  # the candidate was dropped
+    (row,) = _rows(state)
+    assert row["state"] == "refused"
+    assert "sequra-key-1" not in row["check_json"]
+
+
 def test_wiring_is_idempotent(pg):
     _source(pg, SRC)
     first = template.wire(pg, SRC, 8069)

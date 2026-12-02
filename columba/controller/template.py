@@ -1,8 +1,9 @@
 """Put a template on Columba's PostgreSQL (story 2.1).
 
 `import_dump` restores a dump of the anonymized copy into a candidate
-database, checks it, wires it for tests and promotes it; `promote_fixture`
-does the same for a database Columba built itself (2.2). On any failure the
+database, checks it, wires it for tests, verifies what the wiring cleared
+and promotes it; `promote_fixture` does the same for a database Columba built
+itself (2.2). On any failure the
 last approved template stays in use.
 
 The anonymizer is the only place that cleans data (PRD Decisions Log
@@ -15,8 +16,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -41,7 +43,8 @@ IMPORT_MOUNT = "/import"
 # the tests need. Any other extension the role cannot create still fails the
 # restore, so the import refuses it.
 SKIPPED_EXTENSIONS = ("pg_stat_statements",)
-# API credentials of payment providers, cleared by the wiring (wire()).
+# API credentials of payment providers, cleared by the wiring (wire()). The
+# floor: names a pattern could miss, still cleared (story 5.1 D3).
 PAYMENT_SECRETS = (
     "postfinance_api_application_key",
     "postfinance_api_space_id",
@@ -51,6 +54,80 @@ PAYMENT_SECRETS = (
     "payu_gpo_client_secret",
     "payu_gpo_second_key",
 )
+# Story 5.1 D3: a provider module added later (seQura, Vipps, any new one)
+# brings credential columns no fixed list names, so every payment_provider
+# column whose name matches one of these LIKE patterns is one.
+CREDENTIAL_PATTERNS = (
+    "%key%",
+    "%secret%",
+    "%password%",
+    "%token%",
+    "%user_id",
+    "%userid",
+    "%space_id",
+    "%spaceid",
+    "%merchant_id%",
+    "%pos_id%",
+    "%client_id%",
+)
+# The types that hold a credential. Never `boolean`: `allow_tokenization` is
+# a provider setting, not a credential, and keeps its value.
+CREDENTIAL_TYPES = ("character varying", "text", "integer", "bigint")
+
+
+def _like(pattern: str) -> re.Pattern[str]:
+    """A SQL LIKE pattern (only `%` and `_`) as a case-insensitive regex."""
+    body = "".join(
+        ".*" if c == "%" else "." if c == "_" else re.escape(c) for c in pattern
+    )
+    return re.compile(body, re.IGNORECASE)
+
+
+_CREDENTIAL_MATCHES = tuple(_like(pattern) for pattern in CREDENTIAL_PATTERNS)
+
+
+def is_credential_column(name: str, data_type: str) -> bool:
+    """Whether a `payment_provider` column holds an API credential (D3)."""
+    return data_type in CREDENTIAL_TYPES and (
+        name in PAYMENT_SECRETS
+        or any(match.fullmatch(name) for match in _CREDENTIAL_MATCHES)
+    )
+
+
+def credential_columns(columns: Iterable[tuple[str, str]]) -> list[str]:
+    """(`column_name`, `data_type`) from `information_schema.columns` to the
+    names of the credential columns among them, sorted."""
+    return sorted(
+        name for name, data_type in columns if is_credential_column(name, data_type)
+    )
+
+
+# The payment provider's own columns: a column behind a foreign key is a
+# reference (company_id, journal_id, ...), never a credential.
+PAYMENT_PROVIDER_COLUMNS = """\
+SELECT c.column_name, c.data_type
+  FROM information_schema.columns c
+ WHERE c.table_schema = 'public' AND c.table_name = 'payment_provider'
+   AND NOT EXISTS (
+     SELECT 1 FROM pg_constraint k
+       JOIN pg_class t ON t.oid = k.conrelid
+       JOIN pg_namespace n ON n.oid = t.relnamespace
+       JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY (k.conkey)
+      WHERE k.contype = 'f' AND n.nspname = 'public'
+        AND t.relname = 'payment_provider' AND a.attname = c.column_name)
+ ORDER BY 1;"""
+
+
+def payment_credential_columns(pg: Postgres, db: str) -> list[str]:
+    """The credential columns of the `payment_provider` table: empty when the
+    table is not there at all."""
+    return credential_columns(
+        pg.psql(
+            PAYMENT_PROVIDER_COLUMNS,
+            db=db,
+            what="read the payment provider columns",
+        )
+    )
 
 
 def restore_list(toc: str) -> str:
@@ -92,6 +169,28 @@ class Item:
 
 def _non_empty(column: str) -> str:
     return f"coalesce({column}, '') <> ''"
+
+
+def _holds_a_value(column: str) -> str:
+    """The rows where a credential column still holds one. Unlike
+    `_non_empty`, this reads any type: an `integer` or `bigint` credential
+    (a PostFinance space id) has no empty string to compare to (D4)."""
+    c = ident(column)
+    return f"{c} IS NOT NULL AND {c}::text <> ''"
+
+
+def credential_check_items(columns: Iterable[str]) -> tuple[Item, ...]:
+    """Story 5.1 D4: what the wiring just cleared is verified before the
+    candidate is promoted — no provider row holds a value in any of them."""
+    return tuple(
+        Item(
+            f"payment_provider.{column}",
+            "payment_provider",
+            (column,),
+            _holds_a_value(column),
+        )
+        for column in columns
+    )
 
 
 def _parameter(key: str) -> Item:
@@ -213,8 +312,9 @@ def check(pg: Postgres, db: str, items: tuple[Item, ...], *, matviews: bool):
     """Counts only. Returns (passed, {key: count | "absent" | ...})."""
     tables = sorted({item.table for item in items})
     found: dict[str, set[str]] = {}
-    for table, column in pg.psql(
-        f"""
+    if tables:  # an empty list would leave `IN ()`, which is no SQL
+        for table, column in pg.psql(
+            f"""
 SELECT c.relname, coalesce(a.attname, '') FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
   LEFT JOIN pg_attribute a
@@ -222,10 +322,10 @@ SELECT c.relname, coalesce(a.attname, '') FROM pg_class c
  WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
    AND c.relname IN ({", ".join(literal(t) for t in tables)});
 """,
-        db=db,
-        what="read the checked tables",
-    ):
-        found.setdefault(table, set()).add(column)
+            db=db,
+            what="read the checked tables",
+        ):
+            found.setdefault(table, set()).add(column)
 
     report: dict[str, int | str] = {}
     passed = True
@@ -297,18 +397,9 @@ def wire(pg: Postgres, db: str, port: int) -> dict[str, int]:
     )
     # Payment providers' API credentials: the providers are disabled, but a
     # review agent reads its own clone, and no credential for an outside
-    # service may be readable there. Phase B needs none of them.
-    payment_columns = [
-        row[0]
-        for row in pg.psql(
-            "SELECT column_name FROM information_schema.columns"
-            " WHERE table_schema = 'public' AND table_name = 'payment_provider'"
-            f" AND column_name IN ({', '.join(literal(c) for c in PAYMENT_SECRETS)})"
-            " ORDER BY column_name;",
-            db=db,
-            what="read the payment provider columns",
-        )
-    ]
+    # service may be readable there. Phase B needs none of them. Every column
+    # that holds one, not a fixed list (D3).
+    payment_columns = payment_credential_columns(pg, db)
 
     def counted(label: str, statement: str) -> str:
         return (
@@ -702,6 +793,20 @@ SELECT oid FROM pg_database WHERE datname = {literal(candidate)};
             return refuse(report, created_at, sha)
         with timer("wire"):
             report["wiring"] = wire(pg, candidate, cfg.e2e.http_port)
+        # Story 5.1 D4: every credential column the wiring matched is verified
+        # empty on the candidate before it is promoted. The check above runs
+        # as it always did and first: a dump whose credentials only Columba
+        # clears must not be refused for holding them.
+        with timer("verify"):
+            verified, report["credentials"] = check(
+                pg,
+                candidate,
+                credential_check_items(payment_credential_columns(pg, candidate)),
+                matviews=False,
+            )
+        if not verified:
+            pg.drop_database(candidate)
+            return refuse(report, created_at, sha)
         with timer("inventory"):
             inventory = _inventory(pg, candidate)
         with timer("promote"):
