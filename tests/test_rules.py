@@ -367,3 +367,29 @@ def test_human_needed_rules_are_read_and_checked():
             columba_config.ConfigError, match=r"review\.human_needed\[0\]"
         ):
             columba_config.parse(data)
+
+
+# --- story 5.4 D3: a PR that edits an existing tour ---------------------------
+
+
+def test_tour_edits_add_their_reason_after_the_agent_docs_and_before_paths():
+    triage_json = {
+        **changed("payment_stripe/models/payment_provider.py"),
+        "agent_docs_changed": ["AGENTS.md"],
+        "tour_edits": ["site/static/tests/tours/a.js", "site/tests/test_a.py"],
+    }
+    assert rules.controller_reasons(triage_json, DEFAULT_HUMAN_NEEDED) == [
+        "The PR changes the repo's agent instructions: `AGENTS.md`.",
+        "The pull request changes the steps of an existing tour test"
+        " (`site/static/tests/tours/a.js`, `site/tests/test_a.py`). A tour that"
+        " passes may no longer test what it did.",
+        "The PR changes payment provider code.",
+    ]
+
+
+def test_no_tour_edits_no_reason_and_a_long_list_fits():
+    assert rules.controller_reasons({"tour_edits": []}, ()) == []
+    paths = [f"site/static/tests/tours/{'x' * 40}_{i}.js" for i in range(60)]
+    (reason,) = rules.controller_reasons({"tour_edits": paths}, ())
+    assert len(reason) <= 1000
+    assert "more). A tour that passes" in reason

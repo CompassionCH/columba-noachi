@@ -4,14 +4,13 @@ reviewed from the delta since the last review (story 3.3)."""
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from decimal import ROUND_CEILING, Decimal
 from os.path import commonprefix
 from typing import Any
-
-import re
 
 import httpx
 

@@ -1001,6 +1001,11 @@ class _Worker:
             base, launcher._git_env(self.cfg.state_dir.resolve())
         )
         triage = self.claim.triage or {}
+        # Story 5.4 D3: only the recorded job.json has the tour edits.
+        recorded = resumes.recorded_job(result.frozen.dir.parent) or {}
+        tour_edits = (recorded.get("triage") or {}).get("tour_edits")
+        if isinstance(tour_edits, list) and all(isinstance(p, str) for p in tour_edits):
+            triage = {**triage, "tour_edits": tour_edits}
         findings, dropped = rules.check_questions(
             findings, triage, lines, base_sha=head.base_sha, head_sha=head.head_sha
         )

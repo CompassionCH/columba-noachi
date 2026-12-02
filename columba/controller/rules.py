@@ -31,6 +31,10 @@ _CHANGED_KINDS = (
 )
 
 AGENT_DOCS_REASON = "The PR changes the repo's agent instructions: {paths}."
+TOUR_EDITS_REASON = (  # story 5.4 D3
+    "The pull request changes the steps of an existing tour test ({paths})."
+    " A tour that passes may no longer test what it did."
+)
 _REASON_MAX = 1000  # findings.schema.json, human_needed[].reason
 
 
@@ -99,12 +103,12 @@ def _changed_paths(triage: Mapping[str, Any]) -> list[str]:
     return paths
 
 
-def _agent_docs_reason(paths: list[str]) -> str:
+def _paths_reason(template: str, paths: list[str]) -> str:
     """The paths in code spans, as many as fit the schema's reason length."""
 
     def text(shown: list[str]) -> str:
         rest = len(paths) - len(shown)
-        return AGENT_DOCS_REASON.format(
+        return template.format(
             paths=", ".join(shown + ([f"{rest} more"] if rest else []))
         )
 
@@ -121,11 +125,16 @@ def controller_reasons(
     triage: Mapping[str, Any], rules: Iterable[HumanNeededRule]
 ) -> list[str]:
     """D1 and D4: the controller's human-needed reasons for this change, in
-    a fixed order, each once."""
+    a fixed order, each once: changed agent docs, edited tours (story 5.4
+    D3, `tour_edits` from the recorded `job.json`), then the config's
+    paths."""
     reasons = []
     changed_docs = triage.get("agent_docs_changed") or []
     if changed_docs:
-        reasons.append(_agent_docs_reason(list(changed_docs)))
+        reasons.append(_paths_reason(AGENT_DOCS_REASON, list(changed_docs)))
+    tour_edits = triage.get("tour_edits") or []
+    if tour_edits:
+        reasons.append(_paths_reason(TOUR_EDITS_REASON, list(tour_edits)))
     paths = _changed_paths(triage)
     for rule in rules:
         if any(glob_match(path, rule.pattern) for path in paths):
