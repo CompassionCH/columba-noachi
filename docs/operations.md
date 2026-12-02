@@ -70,6 +70,37 @@ A review held by the large-review gate waits for a comment
 `/columba go <full head sha>` on the PR from an account in
 `github.gate_approvers`.
 
+## Replay a past pull request
+
+```sh
+uv run columba review-local --pr 442 --sha <full commit sha>
+uv run columba review-local --pr 442 --sha <full sha> --base-sha <full sha>
+```
+
+`review-local --sha` reviews one commit of a PR of the first watched repo,
+whether the PR is open, closed or merged, so that Columba's review can be
+compared with one written by hand. The commit must be one of the PR's own
+commits and the PR's author must be on the roster; there is no push proof
+and no `live_prs` check. Anything else stops it with the reason before
+anything is queued or spent. The commit is reviewed, and tested, against
+the merge-base of the commit and the PR's base branch (for a PR merged with
+a merge commit, which that branch now holds, the base GitHub recorded for
+the PR), or against `--base-sha`. It is always a full review, never a delta.
+
+A replay is paid like any review: it goes through the queue, the money
+rules and the runaway guard, and its job has the mode `replay`, which
+`columba run` never claims. Its budget is the claim's grant,
+`spend.runaway_factor` times its estimate within the month's room, as for
+every review; a replay that needs more needs a higher factor.
+
+Nothing is posted on GitHub. The review as the publisher would have posted
+it, with each comment it would have put on a line written in the body
+under its file:line, is `review.md` in
+`<state_dir>/replay/<repo>/<pr>/<sha>/`, beside `findings.json`,
+`verdict.json` and the frozen files of the run (the E2E results among
+them); the command prints the path at the end. Like any head, a commit
+whose job is done or failed is not reviewed again.
+
 ## The end-to-end test database
 
 Reviews with E2E clone a template on Columba's own PostgreSQL, the
