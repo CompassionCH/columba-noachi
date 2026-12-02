@@ -495,6 +495,7 @@ def _review_local(
             return 1
         head, triage = target.head, target.triage
     replay = sha is not None
+    diff = target.diff if replay else None
 
     state = State(cfg.db_path)
     if context7_key is None:
@@ -511,6 +512,9 @@ def _review_local(
             print(f"  ... {label}")
 
     job = Queue(state).enqueue(head, triage, mode=REPLAY if replay else None)
+    if replay and job.mode != REPLAY:
+        # story 6.1: a replay never touches the controller's jobs
+        return not_reviewed("this commit has a review job of its own; not replayed")
     what = "replay" if replay else "dry run"
 
     def start(claim, should_stop):
@@ -569,17 +573,17 @@ def _review_local(
         print("Its budget stays reserved until recovery confirms the cleanup.")
         return 4
     if replay and result.outcome == "ok":
-        return _write_replay(cfg, state, ran.claim, head, result)
+        return _write_replay(cfg, state, ran.claim, head, result, diff)
     return {"ok": 0, "invalid_findings": 3}.get(result.outcome, 4)
 
 
-def _write_replay(cfg: Config, state: State, claim, head, result) -> int:
+def _write_replay(cfg: Config, state: State, claim, head, result, diff) -> int:
     """Story 6.1 D5: the review as it would have been posted, in a
     directory; 3 when its findings do not pass the publication checks."""
     from columba.controller import replay as replays
     from columba.controller.loop import replay_review
 
-    replayed = replay_review(cfg, state, claim, head, result)
+    replayed = replay_review(cfg, state, claim, head, result, diff)
     if replayed is None:
         print("Findings invalid: no review written")
         return 3
@@ -588,11 +592,14 @@ def _write_replay(cfg: Config, state: State, claim, head, result) -> int:
     replays.write(
         out,
         result.frozen.dir,
-        body=replayed.payload["body"],
+        body=None if replayed.payload is None else replayed.payload["body"],
         findings=replayed.findings,
         decision=replayed.decision.to_json(),
     )
-    print(f"Replay written: {out}")
+    if replayed.held:
+        print(f"Held by the publication guard, no review body: {out}")
+    else:
+        print(f"Replay written: {out}")
     return 0
 
 
