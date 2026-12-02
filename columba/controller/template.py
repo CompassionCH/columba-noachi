@@ -433,8 +433,9 @@ INSERT INTO ir_config_parameter (key, value)
             "DELETE FROM ir_config_parameter"
             " WHERE key IN ('recaptcha_public_key', 'recaptcha_private_key')",
         ),
-        # Review clones must be isolated from live services. Phase B runs
-        # with connect_fake.
+        # Review clones must be isolated from live services. Phase B gets
+        # dummies and the staging proxy's URLs at its hand-over (story 5.2),
+        # or connect_fake.
         counted(
             "connect_credentials_deleted",
             "DELETE FROM ir_config_parameter WHERE key IN ("

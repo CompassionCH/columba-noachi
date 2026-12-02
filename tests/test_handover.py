@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from columba import phases
-from columba.controller import handover, launcher
+from columba.controller import handover, launcher, staging
 from columba.controller.pg import clone_name
 from columba.controller.state import State
 from tests.test_launcher import (
@@ -136,6 +136,11 @@ class FakePg:
         # What production has installed (2.7): the PR's module, at the
         # base's version (no catch-up).
         self.installed = {"website_crm_request": "18.0.1.0"}
+        self.parameters: dict[str, dict] = {}
+
+    def set_parameters(self, db, values):
+        self.events.append("dummies")
+        self.parameters[db] = dict(values)
 
     def installed_modules(self, db):
         self.events.append("modules")
@@ -227,6 +232,8 @@ class E2EDocker(FakeDocker):
         self.revoked = []
         self.fail_connect = False
         self.dirs = None
+        self.staging = None  # story 5.2: the window phase B saw
+        self.staging_open_in_b = None
 
     def connect(self, network, cid):
         self.events.append("connect")
@@ -257,6 +264,10 @@ class E2EDocker(FakeDocker):
             if not (handover_dir / "go").exists():
                 return
             self.events.append("phase B")
+            if self.staging is not None:
+                self.staging_open_in_b = self.staging.window.is_open(
+                    self.dirs.review_id
+                )
             # The agent changes phase A's files after go: never published.
             (out / "findings.json").write_text(
                 json.dumps(findings(self.remote, summary="written after go"))
@@ -380,6 +391,7 @@ def test_the_hand_over_in_order_and_phase_b_collected(world, remote, config, sta
         "template_age_days": 3.2,
         "base_ref": "18.0",
         "base_sha": remote.base_sha,
+        "wiring": {"staging": "connect_fake", "payments": {}},
     }
     root = result.frozen.dir.parent
     expected = frozen(result, "expected.json")
@@ -1038,6 +1050,27 @@ def test_a_multiline_config_value_is_refused(config):
         handover.odoo_conf(config, db, "/stack", "admin")
 
 
+def test_odoo_conf_in_both_connect_modes(config):
+    """Story 5.2 D5."""
+    db = ReviewDb("cr_x", "cr_x", "pw", "h", 1)
+
+    def options(**kw):
+        conf = configparser.RawConfigParser()
+        conf.read_string(handover.odoo_conf(config, db, "/stack", "admin", **kw))
+        return dict(conf["options"])
+
+    faked = options()
+    assert faked["connect_fake"] == "True"
+    assert "connect_url" not in faked and "connect_token_server" not in faked
+    staged = options(connect=("http://p/t/tok/connect/", "http://p/t/tok/token"))
+    assert staged["connect_fake"] == "False"
+    assert staged["connect_url"] == "http://p/t/tok/connect/"
+    assert staged["connect_token_server"] == "http://p/t/tok/token"
+    assert {k: v for k, v in staged.items() if not k.startswith("connect")} == {
+        k: v for k, v in faked.items() if not k.startswith("connect")
+    }
+
+
 # --- story 3.2: phase B again, and the GitHub token at the hand-over -------
 
 
@@ -1174,3 +1207,152 @@ def test_renewal_stops_at_the_hand_over_and_every_token_is_revoked_once(
     assert len(app.revoked) == 2  # each once: at the renewal, at the hand-over
     gh = [s for s in result.secrets if s.startswith("ghs_")]
     assert len(gh) == 2
+
+
+# Story 5.2: staging Connect through the host proxy
+
+
+class FakeStaging:
+    """The controller's staging proxy as the hand-over sees it: its window
+    (the real one) and its URLs."""
+
+    def __init__(self, events):
+        self.window = staging.Window()
+        self.events = events
+        opened, closed = self.window.open, self.window.close
+
+        def open_(review_id):
+            events.append("staging open")
+            opened(review_id)
+
+        def close(review_id):
+            if self.window.is_open(review_id):
+                events.append("staging closed")
+            closed(review_id)
+
+        self.window.open, self.window.close = open_, close
+
+    def urls(self, token):
+        return f"http://proxy/t/{token}/connect/", f"http://proxy/t/{token}/token"
+
+
+@pytest.fixture
+def with_staging(world):
+    world.staging = FakeStaging(world.events)
+    world.docker.staging = world.staging
+    return world
+
+
+def test_staging_wires_the_clone_and_opens_only_for_phase_b(with_staging, config):
+    world = with_staging
+    tokens = launcher_tokens()
+    result = world.launch(staging=world.staging, tokens=tokens)
+    assert result.outcome == "ok"
+    assert world.events == [
+        "clone",
+        "modules",
+        "dummies",
+        "connect",
+        "staging open",
+        "phase B",
+        "staging closed",
+        "drop",
+    ]
+    assert world.docker.staging_open_in_b is True
+    assert not world.staging.window.is_open(result.review_id)
+    name = clone_name(result.review_id)
+    assert world.pg.parameters == {
+        name: {
+            "message_center_compassion.connect_api_key": "columba-dummy",
+            "message_center_compassion.connect_client": "columba-dummy",
+            "message_center_compassion.connect_secret": "columba-dummy",
+        }
+    }
+    root = result.frozen.dir.parent
+    token = tokens.live_token
+    for conf_name in ("odoo.conf", "odoo-catch-up.conf"):
+        conf = configparser.RawConfigParser()
+        conf.read(root / "handover" / conf_name)
+        options = conf["options"]
+        assert options["connect_url"] == f"http://proxy/t/{token}/connect/"
+        assert options["connect_token_server"] == f"http://proxy/t/{token}/token"
+        assert options["connect_fake"] == "False"
+    wiring = {"staging": "staging", "payments": {}}
+    assert json.loads((root / "handover" / "wiring.json").read_text()) == wiring
+    assert frozen(result, "e2e.json")["wiring"] == wiring
+
+
+def test_without_staging_connect_stays_faked(world):
+    result = world.launch()
+    root = result.frozen.dir.parent
+    conf = configparser.RawConfigParser()
+    conf.read(root / "handover" / "odoo.conf")
+    assert conf["options"]["connect_fake"] == "True"
+    assert "connect_url" not in conf["options"]
+    assert json.loads((root / "handover" / "wiring.json").read_text()) == {
+        "staging": "connect_fake",
+        "payments": {},
+    }
+    assert world.pg.parameters == {}
+
+
+@pytest.mark.parametrize("step", ["revoke", "connect"])
+def test_staging_stays_closed_when_phase_b_does_not_start(with_staging, fake, step):
+    world = with_staging
+    kw = {}
+    if step == "revoke":
+        fake.on("DELETE", "/installation/token", 403)
+    else:
+        world.docker.fail_connect = True
+    result = world.launch(staging=world.staging, **kw)
+    assert "staging open" not in world.events
+    assert "phase B" not in world.events
+    assert not world.staging.window.is_open(result.review_id)
+
+
+def test_staging_closes_when_phase_b_is_killed(with_staging):
+    world = with_staging
+    world.docker.after = [KeyboardInterrupt()]
+    with pytest.raises(KeyboardInterrupt):
+        world.launch(staging=world.staging)
+    assert world.events.index("staging closed") > world.events.index("phase B")
+    assert world.staging.window._open == {}
+
+
+def test_staging_closes_at_the_phase_b_timeout(with_staging, config):
+    world = with_staging
+    world.docker.after = [None] * 10_000
+    result = world.launch(staging=world.staging)
+    assert frozen(result, "e2e.json")["blocked"] == "phase_b_timeout"
+    assert "staging closed" in world.events
+    assert world.staging.window._open == {}
+
+
+def test_a_failure_after_the_window_opened_closes_it(with_staging, monkeypatch):
+    world = with_staging
+    real = handover._write
+
+    def write(path, text, mode):
+        if path.name == "go":
+            raise OSError("disk full")
+        real(path, text, mode)
+
+    monkeypatch.setattr(handover, "_write", write)
+    result = world.launch(staging=world.staging)
+    assert frozen(result, "e2e.json")["blocked"] == "handover_failed"
+    assert world.events.count("staging open") == 1
+    assert "staging closed" in world.events
+    assert world.staging.window._open == {}
+
+
+class _LiveTokens(FakeTokens):
+    live_token = None
+
+    def issue(self, review_id, **kw):
+        token = super().issue(review_id, **kw)
+        self.live_token = token
+        return token
+
+
+def launcher_tokens():
+    return _LiveTokens()

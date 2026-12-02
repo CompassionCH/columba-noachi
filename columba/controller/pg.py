@@ -169,6 +169,27 @@ class Postgres:
         )
         return {row[0]: row[1] or None for row in rows if len(row) == 2}
 
+    def set_parameters(self, db: str, values: dict[str, str]) -> None:
+        """Story 5.2 D3: set `ir_config_parameter` keys on a review's clone
+        (the Connect dummies), inserting the ones it lacks."""
+        ident(db)
+        rows = ",\n  ".join(f"({literal(k)}, {literal(v)})" for k, v in values.items())
+        self.psql(
+            f"""
+BEGIN;
+CREATE TEMP TABLE wanted (key text, value text) ON COMMIT DROP;
+INSERT INTO wanted VALUES
+  {rows};
+UPDATE ir_config_parameter p SET value = w.value FROM wanted w WHERE p.key = w.key;
+INSERT INTO ir_config_parameter (key, value)
+  SELECT key, value FROM wanted w
+   WHERE NOT EXISTS (SELECT FROM ir_config_parameter p WHERE p.key = w.key);
+COMMIT;
+""",
+            db=db,
+            what="set the clone's parameters",
+        )
+
     def drop_database(self, name: str) -> None:
         """Drop a database, template or not; nothing if it is gone."""
         n = ident(name)

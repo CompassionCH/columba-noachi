@@ -203,6 +203,11 @@ class E2EConfig:
     memory: str = "12g"
     timeout_minutes: int = 45
     http_port: int = 8069
+    # Story 5.2 (ADR 0010): the staging proxy the controller serves beside
+    # the metering proxy, on proxy.listen_host; off without staging.yaml.
+    staging_proxy_port: int = 8789
+    staging_url_in_container: str = "http://host.docker.internal:8789"
+    staging_max_calls: int = 500  # per review, then 429
 
 
 @dataclass(frozen=True)
@@ -511,8 +516,16 @@ _E2E_STR = (
     "network",
     "stack_branch",
     "memory",
+    "staging_url_in_container",
 )
-_E2E_INT = ("template_max_age_days", "postgres_port", "timeout_minutes", "http_port")
+_E2E_INT = (
+    "template_max_age_days",
+    "postgres_port",
+    "timeout_minutes",
+    "http_port",
+    "staging_proxy_port",
+    "staging_max_calls",
+)
 
 
 def _e2e(data: dict[str, Any]) -> E2EConfig:

@@ -11,11 +11,14 @@ its own clone of the template and a way to reach it:
    what production has installed, read on the clone (the template takes
    no connections), gives the catch-up (story 2.7); the inventory is
    written as `expected.json`;
-4. `handover/`: the plan, the inventory, the deadline, the database access
-   and Odoo's configuration, for the container's uid only;
+4. `handover/`: the plan, the inventory, the deadline, the database access,
+   Odoo's configuration and `wiring.json` (README E5, C3), for the
+   container's uid only; with the staging proxy on, the clone's Connect
+   dummies (story 5.2);
 5. the review's read-only GitHub token revoked (phase B needs none);
 6. the container joins the E2E network (only now can it reach PostgreSQL);
-7. `handover/go`, last.
+7. `handover/go`, last, right after the review's staging window opens
+   (story 5.2 D8); the launcher closes it when phase B ends.
 
 Any failure drops the clone and writes `handover/abort`; the review then
 publishes its phase A results. After the run, `frozen/e2e.json` says what
@@ -39,6 +42,12 @@ from typing import Any
 from columba import phases
 from columba.config import Config
 from columba.controller import inventory
+from columba.controller.staging import (
+    CONNECT_FAKE,
+    DUMMY_PARAMETERS,
+    STAGING,
+    Staging,
+)
 
 log = logging.getLogger(__name__)
 
@@ -126,10 +135,12 @@ def e2e_json(
     not_applicable: str | None = None,
     base_ref: str | None = None,
     base_sha: str | None = None,
+    wiring: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """`frozen/e2e.json`: the run's E2E status for the check and the render.
     `base_ref` and `base_sha` name the base the PR was merged into for
-    phase B (story 2.8), or did not merge into."""
+    phase B (story 2.8), or did not merge into. `wiring`: the hand-over's
+    `wiring.json` (contract C3), when it wrote one."""
     if not start.enabled:
         return {"enabled": False}
     reason = start.blocked or blocked
@@ -144,12 +155,22 @@ def e2e_json(
     }
     if base_ref is not None and base_sha is not None:
         data |= {"base_ref": base_ref, "base_sha": base_sha}
+    if wiring is not None:
+        data["wiring"] = wiring
     return data
 
 
-def odoo_conf(cfg: Config, db: Any, addons_path: str, admin_password: str) -> str:
+def odoo_conf(
+    cfg: Config,
+    db: Any,
+    addons_path: str,
+    admin_password: str,
+    connect: tuple[str, str] | None = None,
+) -> str:
     """Odoo's configuration for phase B: the review's role and its clone
-    only (no `dbfilter`, no database list), no superuser credential."""
+    only (no `dbfilter`, no database list), no superuser credential.
+    `connect`: the staging proxy's (connect_url, connect_token_server) for
+    this review (story 5.2 D5); without it Connect stays faked."""
     options = {
         "db_host": db.host,
         "db_port": str(db.port),
@@ -175,6 +196,9 @@ def odoo_conf(cfg: Config, db: Any, addons_path: str, admin_password: str) -> st
         "connect_fake": "True",
         "log_level": "info",
     }
+    if connect is not None:
+        options["connect_url"], options["connect_token_server"] = connect
+        options["connect_fake"] = "False"
     for value in options.values():
         if "\n" in value or "\r" in value:
             raise HandoverError("a configuration value spans lines")
@@ -260,6 +284,10 @@ class Handover:
     )
     git_env: Mapping[str, str] = field(repr=False, default_factory=dict)
     db: sqlite3.Connection | None = field(repr=False, default=None)
+    # Story 5.2: the staging proxy when it runs, and the review's metering
+    # token its URLs carry.
+    staging: Staging | None = field(repr=False, default=None)
+    proxy_token: str = field(repr=False, default="")
     file_mode: int = 0o600
     now: Callable[[], datetime] = field(repr=False, default=lambda: datetime.now(UTC))
     stopped: Callable[[], bool] = field(repr=False, default=lambda: False)
@@ -271,6 +299,7 @@ class Handover:
     not_applicable: str | None = None
     clone_attempted: bool = False
     go: bool = False
+    wiring: dict[str, Any] | None = None  # handover/wiring.json, once written
 
     def begin(self) -> None:
         """The container started: the absolute deadline of the whole run."""
@@ -358,14 +387,19 @@ class Handover:
         assert self.deadline is not None
         addons = self.addons_path(self.cfg, self.pr_repo)
         admin = secrets.token_urlsafe(24)
-        conf = odoo_conf(self.cfg, review_db, addons, admin)
+        connect = None
+        if self.staging is not None:
+            # Story 5.2 D3: dummies on the clone, the real values on the host.
+            self.pg.set_parameters(review_db.dbname, dict(DUMMY_PARAMETERS))
+            connect = self.staging.urls(self.proxy_token)
+        conf = odoo_conf(self.cfg, review_db, addons, admin, connect)
         # Story 2.7: the catch-up runs on the PR repo's base, never its head.
         base_addons = ",".join(
             BASE_ADDONS if entry == PR_ADDONS else entry for entry in addons.split(",")
         )
         if base_addons == addons:
             raise HandoverError("the addons path has no PR entry")
-        catch_up_conf = odoo_conf(self.cfg, review_db, base_addons, admin)
+        catch_up_conf = odoo_conf(self.cfg, review_db, base_addons, admin, connect)
         access = {
             "host": review_db.host,
             "port": review_db.port,
@@ -380,9 +414,11 @@ class Handover:
             "db.json": json.dumps(access) + "\n",
             "odoo.conf": conf,
             "odoo-catch-up.conf": catch_up_conf,
+            "wiring.json": json.dumps(wiring := self._wiring()) + "\n",
         }
         for name, text in files.items():
             _write(self.handover_dir / name, text, self.file_mode)
+        self.wiring = wiring
         # 5. Phase B needs no GitHub access.
         if not self.revoke_github():
             raise HandoverError("the GitHub token was not revoked")
@@ -390,12 +426,28 @@ class Handover:
         self.docker.connect(self.cfg.e2e.network, container_id)
         if self.stopped():
             return self._abort("phase_b_interrupted")
-        # 7. Go, last.
+        # 7. Go, last. Story 5.2 D8: staging opens only now, after the
+        # freeze, the revocation and the last stop check.
+        if self.staging is not None:
+            self.staging.window.open(self.review_id)
         self._signal("go")
         self.go = True
         return "ok"
 
+    def _wiring(self) -> dict[str, Any]:
+        """Contract C3: controller enums only. `payments` is story 5.3's."""
+        return {
+            "staging": STAGING if self.staging else CONNECT_FAKE,
+            "payments": {},
+        }
+
+    def end_phase_b(self) -> None:
+        """Phase B ended, whatever ended it: staging closes (story 5.2 D8)."""
+        if self.staging is not None:
+            self.staging.window.close(self.review_id)
+
     def _abort(self, reason: str) -> str:
+        self.end_phase_b()
         self.blocked = reason
         if self.clone_attempted:
             self.drop()
