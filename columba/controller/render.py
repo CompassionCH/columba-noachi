@@ -760,6 +760,7 @@ OUTCOME_WORDS = {
     "skipped": "skipped",
     "not_run": "not run",
 }
+PR_TEST_WORDS = {"added": "added by this PR", "changed": "changed by this PR"}
 ISSUE_WORDS = {
     "crash": "server error",
     "wrong_result": "wrong result",
@@ -880,6 +881,8 @@ def _case_line(case: Case) -> str:
         detail += f" ({ISSUE_WORDS[case.issue]})"
     if case.duration_s is not None:
         detail += f" · {duration_text(case.duration_s)}"
+    if case.pr_test in PR_TEST_WORDS:  # story 5.4 D5
+        detail += f" · {PR_TEST_WORDS[case.pr_test]}"
     return f"- {mark} {case.plan_id} {name}: {detail}"
 
 

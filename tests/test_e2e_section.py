@@ -750,3 +750,77 @@ def test_the_collapsed_list_title_follows_the_catch_up(tmp_path, step, title):
         found=cases(*ALL_PASS, setup={"catch_up": step}),
     )
     assert f"<details><summary>{title}</summary>" in section(checked)
+
+
+# --- story 5.4 D5: the tours that come from the PR's tests ------------------------
+
+TOUR_FILES = {
+    "file": "my_compassion/tests/test_contact_us.py",
+    "js_files": ["my_compassion/static/tests/tours/contact_us.js"],
+    "source": "base",
+}
+
+
+def tour_line(tmp_path, tour_files, tests_changed, expected_extra=None):
+    expected = {**EXPECTED, "schema_version": 2, **(expected_extra or {})}
+    if tour_files is not None:
+        expected["tour_files"] = {"T1": tour_files}
+    checked = e2e.load(frozen(tmp_path, expected=expected), SHA, tests_changed)
+    (case,) = [case for case in checked.cases if case.layer == "tour"]
+    line = next(line for line in section(checked).split("\n") if " T1 " in line)
+    return case.pr_test, line
+
+
+def changed_test(path, status="modified"):
+    return {"path": path, "module": "my_compassion", "status": status}
+
+
+@pytest.mark.parametrize(
+    ("tour_files", "tests_changed", "mark"),
+    [
+        (TOUR_FILES, [], None),
+        (TOUR_FILES, None, None),
+        ({**TOUR_FILES, "source": "pr"}, [], "added"),
+        (
+            TOUR_FILES,
+            [changed_test("my_compassion/static/tests/tours/contact_us.js")],
+            "changed",
+        ),
+        (
+            TOUR_FILES,
+            [changed_test("my_compassion/tests/test_contact_us.py", "deleted")],
+            "changed",
+        ),
+        (TOUR_FILES, [changed_test("my_compassion/tests/test_other.py")], None),
+        ({"file": None, "js_files": [], "source": "stack"}, [], None),
+        ("not an object", [changed_test("x")], None),
+    ],
+)
+def test_a_tour_case_is_marked_when_it_comes_from_the_prs_tests(
+    tmp_path, tour_files, tests_changed, mark
+):
+    pr_test, line = tour_line(tmp_path, tour_files, tests_changed)
+    assert pr_test == mark
+    words = {None: None, "added": "added", "changed": "changed"}[mark]
+    if words is None:
+        assert "by this PR" not in line
+    else:
+        assert line.endswith(f" · {words} by this PR")
+
+
+def test_a_version_1_inventory_is_still_read_without_marks(tmp_path):
+    pr_test, line = tour_line(
+        tmp_path,
+        None,
+        [changed_test("my_compassion/static/tests/tours/contact_us.js")],
+        {"schema_version": 1},
+    )
+    assert pr_test is None
+    assert line.startswith("- ✓ T1 `/my_compassion:TestContactUs.test_contact_us`")
+
+
+def test_a_bad_tour_files_key_does_not_refuse_the_results(tmp_path):
+    checked = e2e.load(
+        frozen(tmp_path, expected={**EXPECTED, "tour_files": ["x"]}), SHA, []
+    )
+    assert checked.ran and checked.blocked is None

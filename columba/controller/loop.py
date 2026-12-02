@@ -1024,7 +1024,9 @@ class _Worker:
         before anything is posted."""
         frozen = result.frozen
         assert frozen is not None
-        self.e2e = e2e_results.load(frozen.dir, head.head_sha)
+        self.e2e = e2e_results.load(
+            frozen.dir, head.head_sha, (self.claim.triage or {}).get("tests_changed")
+        )
         decision = decide(self.findings, (), self.e2e)
         path = frozen.dir / "verdict.json"
         path.write_text(json.dumps(decision.to_json()) + "\n", encoding="utf-8")
