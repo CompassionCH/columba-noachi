@@ -28,6 +28,16 @@ found (the case `T2` alone, expected `missing`). A method is `expected`, or
 `skipped_in_base` when the base skips it by decorator (it does not count
 against the verdict). A module outside the PR's repo is read from the
 stack, which follows the base branch: its skips count as the base's.
+
+Version 2 (story 5.4 D4, README E5 contract C2) adds `tour_files`: for each
+found tour, the file that defines its class and the JavaScript files of the
+same module that register the tours its methods start, with where the class
+was read (`base`, `pr` when only the head has it, or `stack`; a stack class
+gives no paths):
+
+    "tour_files": {"T1": {"file": "my_site/tests/test_flow.py",
+                          "js_files": ["my_site/static/tests/tours/flow.js"],
+                          "source": "base"}}
 """
 
 from __future__ import annotations
@@ -49,6 +59,7 @@ SELECTOR = re.compile(
 )
 MAX_TEST_FILE_BYTES = 1024 * 1024
 MAX_TEST_FILES = 300  # per module
+MAX_JS_FILES = 2000  # per module, read for tour registrations
 MAX_TOUR_CASES = 190  # cases.schema.json allows 200 cases, browser ones included
 EXPECTED, SKIPPED_IN_BASE, NOT_FOUND = "expected", "skipped_in_base", "not_found"
 
@@ -77,8 +88,17 @@ class Inventory:
         for case in self.cases:
             if case["status"] != NOT_FOUND:
                 tours[case["plan_id"]][case["method"]] = case["status"]
+        tour_files = {
+            t["plan_id"]: {
+                "file": t.get("file"),
+                "js_files": t.get("js_files", []),
+                "source": "pr" if t["source"] == "head" else t["source"],
+            }
+            for t in self.tours
+            if t["source"] is not None and tours.get(t["plan_id"])
+        }
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "head_sha": self.head_sha,
             "upgrade": self.upgrade,
             "install": self.install,
@@ -86,6 +106,7 @@ class Inventory:
             "not_installed": self.not_installed,
             "missing_in_stack": self.missing_in_stack,
             "tours": tours,
+            "tour_files": tour_files,
         }
 
 
@@ -308,20 +329,28 @@ def _plan_tour(
     if _is_module(base / module) or _is_module(head / module):
         # The PR's repo: the base decides, a new class is read from the head.
         for source, root in (("base", base), ("head", head)):
-            methods = _class_methods(root / module, cls)
-            if methods is not None:
-                found = source, methods
+            info = _class_methods(root / module, cls)
+            if info is not None:
+                found = source, info
+                # Story 5.4 D4: paths relative to the PR's repository.
+                entry["file"] = info.file.relative_to(root).as_posix()
+                entry["js_files"] = [
+                    js.relative_to(root).as_posix()
+                    for js in _tour_js(root / module, info.tours)
+                ]
                 break
     elif stack is not None:
         where = _stack_module(stack, module)
         if where is not None:
-            methods = _class_methods(where, cls)
-            if methods is not None:
-                found = "stack", methods
+            info = _class_methods(where, cls)
+            if info is not None:
+                found = "stack", info
+                entry["file"], entry["js_files"] = None, []
     if found is None:
         _not_found(inventory, plan_id)
         return
-    source, methods = found
+    source, info = found
+    methods = info.methods
     entry["source"] = source
     if method is not None:
         # Only the named method; one the class lacks will be reported missing.
@@ -376,16 +405,84 @@ def _stack_module(stack: Path, module: str) -> Path | None:
     return next((c for c in candidates if _is_module(c)), None)
 
 
-def _class_methods(module_dir: Path, cls: str) -> dict[str, bool] | None:
+@dataclass(frozen=True)
+class _ClassInfo:
+    methods: dict[str, bool]  # test method -> skipped by decorator
+    file: Path  # the file that defines the class
+    tours: list[str]  # tour names its methods pass to start_tour (literals)
+
+
+def _class_methods(module_dir: Path, cls: str) -> _ClassInfo | None:
     """The class's test methods (own and inherited from classes of the same
-    module) -> skipped by decorator; None when the module has no such class."""
-    classes = _test_classes(module_dir / "tests")
+    module) -> skipped by decorator, its file and the tours it starts; None
+    when the module has no such class."""
+    files: dict[str, Path] = {}
+    classes = _test_classes(module_dir / "tests", files)
     if cls not in classes:
         return None
-    return _methods(cls, classes, set())
+    return _ClassInfo(
+        _methods(cls, classes, set()), files[cls], _tour_names(cls, classes, set())
+    )
 
 
-def _test_classes(tests: Path) -> dict[str, ast.ClassDef]:
+def _tour_names(
+    name: str, classes: dict[str, ast.ClassDef], seen: set[str]
+) -> list[str]:
+    """String literals passed as the tour name to `start_tour(` in the class
+    and its bases of the same module: the second argument or `tour_name=`."""
+    seen.add(name)
+    found: list[str] = []
+    for node in ast.walk(classes[name]):
+        if not isinstance(node, ast.Call) or _name(node.func) != "start_tour":
+            continue
+        args = [
+            *node.args[1:2],
+            *(k.value for k in node.keywords if k.arg == "tour_name"),
+        ]
+        found += [
+            a.value
+            for a in args
+            if isinstance(a, ast.Constant) and isinstance(a.value, str)
+        ]
+    for base in classes[name].bases:
+        base_name = _name(base)
+        if base_name in classes and base_name not in seen:
+            found += _tour_names(base_name, classes, seen)
+    return list(dict.fromkeys(found))
+
+
+def _tour_js(module_dir: Path, names: list[str]) -> list[Path]:
+    """The module's JavaScript files that register one of `names` in
+    `web_tour.tours`, in path order."""
+    # A PR may commit a link for the module or its static directory.
+    if not names or not _is_dir(module_dir) or not _is_dir(module_dir / "static"):
+        return []
+    added = re.compile(
+        r"\.add\(\s*(['\"`])(" + "|".join(re.escape(n) for n in names) + r")\1"
+    )
+    files: list[str] = []
+    for top, dirs, found in os.walk(module_dir / "static", followlinks=False):
+        dirs.sort()
+        files += [os.path.join(top, n) for n in sorted(found) if n.endswith(".js")]
+    registering = []
+    for name in files[:MAX_JS_FILES]:
+        path = Path(name)
+        try:
+            if not _is_file(path) or os.lstat(path).st_size > MAX_TEST_FILE_BYTES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "web_tour.tours" in text and added.search(text):
+            registering.append(path)
+    return registering
+
+
+def _test_classes(
+    tests: Path, where: dict[str, Path] | None = None
+) -> dict[str, ast.ClassDef]:
+    """Top-level classes of the module's tests by name; `where`, when given,
+    gets the file that defines each."""
     classes: dict[str, ast.ClassDef] = {}
     if not _is_dir(tests):
         return classes
@@ -398,8 +495,10 @@ def _test_classes(tests: Path) -> dict[str, ast.ClassDef]:
         if tree is None:
             continue
         for node in tree.body:
-            if isinstance(node, ast.ClassDef):
-                classes.setdefault(node.name, node)
+            if isinstance(node, ast.ClassDef) and node.name not in classes:
+                classes[node.name] = node
+                if where is not None:
+                    where[node.name] = Path(path)
     return classes
 
 

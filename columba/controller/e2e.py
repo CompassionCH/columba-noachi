@@ -23,7 +23,10 @@ then `T<n>` alone, expected `missing`). The three lists of story 2.7 (the
 modules first brought up to the stack, the PR's modules production has not
 installed, the installed modules the stack lacks) may be absent.
 `schema_version` and `head_sha` may be present; a `head_sha` must be the
-reviewed head.
+reviewed head. Version 2 (story 5.4) adds `tour_files`, each found tour's
+`file`, `js_files` and `source`: with the triage's `tests_changed`, it marks
+the tour cases that come from a test the PR adds or changes. A version 1
+inventory has none, and a malformed `tour_files` is ignored.
 """
 
 from __future__ import annotations
@@ -101,6 +104,8 @@ class Case:
     step_text: str | None = None  # the plan's text of failed_step
     issue: str | None = None
     duration_s: float | None = None
+    # story 5.4 D5: the tour comes from a test this PR adds or changes
+    pr_test: str | None = None  # added | changed
 
 
 @dataclass(frozen=True)
@@ -280,10 +285,48 @@ def _selector(test: str, method: str | None) -> str:
     return f"{test}.{method}"
 
 
-def _slots(plan: dict[str, Any], expected: dict[str, Any]) -> dict[str, dict]:
+def _pr_test(files: Any, tests_changed: set[str]) -> str | None:
+    """Story 5.4 D5: `added` when the tour's class exists only in the PR's
+    head, `changed` when its file or one of its JavaScript files is among
+    the tests the PR changes (deleted included)."""
+    if not isinstance(files, dict):
+        return None
+    if files.get("source") == "pr":
+        return "added"
+    paths = [files.get("file")]
+    if isinstance(files.get("js_files"), list):
+        paths += files["js_files"]
+    if any(isinstance(path, str) and path in tests_changed for path in paths):
+        return "changed"
+    return None
+
+
+def _tests_changed(triage_tests: Any) -> set[str]:
+    if not isinstance(triage_tests, list):
+        return set()
+    # A renamed test counts by its new and its old path: `tour_files` may
+    # be read from the base, before the rename.
+    return {
+        path
+        for test in triage_tests
+        if isinstance(test, dict)
+        for path in (test.get("path"), test.get("previous_path"))
+        if isinstance(path, str)
+    }
+
+
+def _slots(
+    plan: dict[str, Any],
+    expected: dict[str, Any],
+    tests_changed: set[str] = frozenset(),
+) -> dict[str, dict]:
     """Every case the review expects, by case ID, in plan order."""
     slots: dict[str, dict] = {}
+    tour_files = expected.get("tour_files")
+    if not isinstance(tour_files, dict):
+        tour_files = {}
     for tour in plan["tours"]:
+        pr_test = _pr_test(tour_files.get(tour["id"]), tests_changed)
         methods = expected["tours"].get(tour["id"], {})
         if not methods:
             slots[tour["id"]] = {
@@ -298,6 +341,7 @@ def _slots(plan: dict[str, Any], expected: dict[str, Any]) -> dict[str, dict]:
                 "layer": "tour",
                 "name": _selector(tour["test"], method),
                 "skipped_in_base": status == "skipped_in_base",
+                "pr_test": pr_test,
             }
     for check in plan["browser"]:
         slots[check["id"]] = {
@@ -382,14 +426,16 @@ def _rows(
                 else None,
                 issue=found.get("issue") if slot["layer"] == "browser" else None,
                 duration_s=found.get("duration_s"),
+                pr_test=slot.get("pr_test"),
             )
         )
     return tuple(rows)
 
 
-def load(frozen: Path, head_sha: str) -> E2E:
+def load(frozen: Path, head_sha: str, tests_changed: Any = None) -> E2E:
     """The checked E2E part of a review from its frozen files. No `e2e.json`:
-    E2E was off (an E1 review)."""
+    E2E was off (an E1 review). `tests_changed` is the triage's list of the
+    tests the PR changes (story 5.4 D2)."""
     raw = _read(frozen / E2E_FILE)
     if raw is MISSING:
         return E2E(enabled=False, head_sha=head_sha)
@@ -439,7 +485,7 @@ def load(frozen: Path, head_sha: str) -> E2E:
     base["not_installed"] = tuple(expected.get("not_installed", ()))
     base["missing_in_stack"] = tuple(expected.get("missing_in_stack", ()))
     cases = _read(frozen / CASES_FILE)
-    slots = _slots(plan, expected)
+    slots = _slots(plan, expected, _tests_changed(tests_changed))
     if cases is MISSING and base["blocked"]:
         # stopped before phase B wrote its results: show what did not run
         return E2E(**base, cases=_rows(slots, [], missing="not_run"))

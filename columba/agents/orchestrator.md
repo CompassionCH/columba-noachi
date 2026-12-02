@@ -219,10 +219,17 @@ branch at `base_sha`, not its copy under `/stack/`. What you change in
 Plan only what the change can affect, without over-testing:
 
 - `tours`: existing Odoo tour tests (`HttpCase` classes that call
-  `start_tour`) of the changed modules and of the modules that call or
-  depend on the changed code. Find them under `/stack/` and `/review/head/`.
-  Select by class, `/module:Class`, or one method,
-  `/module:Class.test_method`. None is fine when no tour touches the change.
+  `start_tour`) of the changed modules and of the modules that depend on
+  them. `triage.dependents` gives, for each changed module, the modules
+  installed in production that depend on it (when it is `null`, search
+  `/stack/` for them). Find the tours under `/stack/` and `/review/head/`.
+  Always consider the tours in `triage.tests_changed`, the tests the pull
+  request adds, changes or deletes. `triage.tour_edits` lists the existing
+  tours whose own steps the pull request changes: a passing tour may no
+  longer test what it did, so when it matters, plan the base version's
+  intent as a browser check. Select by class, `/module:Class`, or one
+  method, `/module:Class.test_method`. None is fine when no tour touches
+  the change.
 - `browser`: checks you will run yourself in a real browser (`agent-browser`)
   on that database: the page or flow the change touches, and the edge case it
   opens (a public form abused, a wrong amount, a missing permission). Short,

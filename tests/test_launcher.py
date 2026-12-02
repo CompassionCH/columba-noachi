@@ -1887,6 +1887,13 @@ def test_the_orchestrator_names_the_fan_out_step_and_triage_keys():
         assert f"`{key}`" in prompt
 
 
+def test_the_orchestrator_names_the_story_5_4_triage_keys_once():
+    """Story 5.4 D6: the affected flows' keys, each named once."""
+    prompt = (launcher.AGENTS_DIR / "orchestrator.md").read_text()
+    for key in ("dependents", "tests_changed", "tour_edits"):
+        assert prompt.count(f"`triage.{key}`") == 1
+
+
 def test_review_local_runs_an_eligible_pr(remote, config, app, github, capsys):
     launches = Launches()
     assert review_local(config, app, launches, model="opus") == 0
@@ -2493,6 +2500,9 @@ def test_launch_uses_the_claims_id_triage_and_budget_with_unique_attempt_dirs(
             },
             "companies": None,
             "mc_hints": [],
+            "dependents": None,
+            "dependents_more": {},
+            "tour_edits": [],
         }
         assert job["review_id"] == review_id
     assert tokens.issued == [(review_id, 1.23, (90 + 15) * 60)] * 2
