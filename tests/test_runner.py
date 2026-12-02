@@ -1084,3 +1084,25 @@ def test_a_resumed_session_keeps_the_known_mcp_versions():
         "columba": "0.1.0",
         "context7": "1.2.3",
     }
+
+
+def test_expected_cases_read_a_version_2_inventory_and_ignore_tour_files():
+    """Story 5.4 D4: `tour_files` is for the controller only."""
+    from columba.runner.e2e import expected_cases
+
+    tours = {"T1": {"test_a": "expected", "test_b": "skipped_in_base"}, "T2": {}}
+    version_1 = {"schema_version": 1, "tours": tours}
+    version_2 = {
+        "schema_version": 2,
+        "tours": tours,
+        "tour_files": {"T1": {"file": "m/tests/t.py", "js_files": [], "source": "pr"}},
+    }
+    assert (
+        expected_cases(version_2)
+        == expected_cases(version_1)
+        == [
+            ("T1.test_a", "T1", "expected"),
+            ("T1.test_b", "T1", "skipped_in_base"),
+            ("T2", "T2", None),
+        ]
+    )
