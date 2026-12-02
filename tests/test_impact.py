@@ -290,3 +290,128 @@ def test_inventory_belongs_to_the_current_approved_database(cfg):
         new_inventory = template.TemplateInventory(["base"], 1)
         record(43, inventory=new_inventory)
         assert template.approved_inventory(state, cfg, pg=pg) == new_inventory
+
+
+# --- story 5.4 D1: installed modules that depend on the changed ones ----------
+
+
+def test_dependents_are_transitive_installed_sorted_and_survive_a_cycle():
+    graph = {
+        "shared": ["base"],
+        "site": ["shared"],
+        "shop": ["site"],
+        "loop_a": ["shop", "loop_b"],
+        "loop_b": ["loop_a"],
+        "not_installed": ["shared"],
+        "other": ["base"],
+    }
+    installed = {"shared", "site", "shop", "loop_a", "loop_b", "other", "base"}
+    found, more = impact._dependents({"shared", "other"}, graph, installed)
+    assert found == {
+        "other": [],
+        "shared": ["loop_a", "loop_b", "shop", "site"],
+    }
+    assert more == {}
+
+
+def test_dependents_stop_at_forty_and_count_the_rest():
+    graph = {f"user_{i:02}": ["core"] for i in range(45)}
+    found, more = impact._dependents({"core"}, graph, set(graph))
+    assert found["core"] == [f"user_{i:02}" for i in range(40)]
+    assert more == {"core": 5}
+
+
+def tour_repo(tmp_path):
+    """A PR repository whose head edits a JS tour, a Python tour test, a test
+    without a tour and adds a tour; and a module that depends on another."""
+    work = tmp_path / "work"
+    git("init", "-q", "-b", "18.0", str(work))
+    manifest(work, "site", "shared")
+    manifest(work, "shared", "base")
+    write(
+        work,
+        "site/static/tests/tours/flow.js",
+        """
+        import {registry} from "@web/core/registry";
+        registry.category("web_tour.tours").add("flow", {steps: () => []});
+        """,
+    )
+    write(
+        work,
+        "site/tests/test_flow.py",
+        """
+        class TestFlow(HttpCase):
+            def test_flow(self):
+                self.start_tour("/", "flow", login="admin")
+        """,
+    )
+    write(work, "site/tests/test_model.py", "def test_x():\n    pass\n")
+    write(work, "site/tests/test_old_name.py", "self.start_tour('/', 'x')\n")
+    git("add", ".", cwd=work)
+    git("commit", "-qm", "base", cwd=work)
+    base_sha = git("rev-parse", "HEAD", cwd=work)
+    git("checkout", "-qb", "feature", cwd=work)
+    write(work, "site/static/tests/tours/flow.js", "// steps changed\n")
+    write(work, "site/tests/test_flow.py", "# changed\n")
+    write(work, "site/tests/test_model.py", "# changed\n")
+    write(work, "site/static/tests/tours/new.js", '"web_tour.tours"\n')
+    git("mv", "site/tests/test_old_name.py", "site/tests/test_new_name.py", cwd=work)
+    manifest(work, "shop", "site")
+    git("add", ".", cwd=work)
+    git("commit", "-qm", "feature", cwd=work)
+    head_sha = git("rev-parse", "HEAD", cwd=work)
+    return work, Remote(str(work), base_sha, head_sha, "")
+
+
+def test_context_gives_dependents_and_tour_edits(cfg, tmp_path, monkeypatch):
+    import os
+
+    from columba.controller.triage import triage as triage_of
+
+    stack_dir = tmp_path / "stack"
+    manifest(stack_dir, "addons-compassion-base/web/portal_site", "site")
+    manifest(stack_dir, "odoo/addons/base")
+    cfg = replace(cfg, e2e=replace(cfg.e2e, stack_dir=stack_dir))
+    work, remote = tour_repo(tmp_path)
+    head = pull_head(remote)
+    files = [
+        {"filename": path, "status": status, "additions": 1, "deletions": 1}
+        for path, status in (
+            ("site/static/tests/tours/flow.js", "modified"),
+            ("site/tests/test_flow.py", "modified"),
+            ("site/tests/test_model.py", "modified"),
+            ("site/static/tests/tours/new.js", "added"),
+            ("shop/__manifest__.py", "added"),
+        )
+    ]
+    files.append(
+        {
+            "filename": "site/tests/test_new_name.py",
+            "previous_filename": "site/tests/test_old_name.py",
+            "status": "renamed",
+            "additions": 0,
+            "deletions": 0,
+        }
+    )
+    queued = triage_of(files, cfg).to_json()
+    env = {"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1"}
+    state = State(":memory:")
+    with closing(state.db):
+        found = impact.context(cfg, state, head, work, env, queued)
+        assert found["dependents"] is None  # no approved inventory
+        assert found["dependents_more"] == {}
+        assert found["tour_edits"] == [
+            "site/static/tests/tours/flow.js",
+            "site/tests/test_flow.py",
+            "site/tests/test_new_name.py",
+        ]
+        monkeypatch.setattr(
+            template,
+            "approved_inventory",
+            lambda *_: template.TemplateInventory(
+                ["base", "portal_site", "shared", "shop", "site"], 1
+            ),
+        )
+        found = impact.context(cfg, state, head, work, env, queued)
+    # shop exists only in the head; portal_site only in the stack
+    assert found["dependents"] == {"shop": [], "site": ["portal_site", "shop"]}

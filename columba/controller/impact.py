@@ -1,14 +1,19 @@
-"""Phase A's instance inventory and multi-company hints (story 3.5)."""
+"""Phase A's instance inventory and multi-company hints (story 3.5), the
+installed modules that depend on the changed ones and the PR's edits of
+existing tours (story 5.4)."""
 
 from __future__ import annotations
 
+import ast
 import logging
 import re
 import subprocess
+from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from columba.config import Config
 from columba.controller import inventory, multi_company, stack, template
@@ -18,6 +23,7 @@ from columba.controller.state import State
 log = logging.getLogger(__name__)
 _HUNK = re.compile(rb"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _UNKNOWN = "unknown"
+MAX_DEPENDENTS = 40  # per changed module (story 5.4 D1)
 
 
 def nordic_modules(cfg: Config) -> set[str] | None:
@@ -66,6 +72,7 @@ def context(
     pull: PullHead,
     repo: Path,
     env: Mapping[str, str],
+    triage: Mapping[str, Any] | None = None,
 ) -> dict:
     """Read the verified revisions from the controller's mirror, including on resume."""
     changed: set[str] = set()
@@ -76,6 +83,15 @@ def context(
         log.warning("review impact: could not read the PR diff")
     ch_pl = template.approved_inventory(state, cfg) if state is not None else None
     nordic = nordic_modules(cfg)
+    dependents: dict[str, list[str]] | None = None
+    more: dict[str, int] = {}
+    if ch_pl is not None:
+        try:
+            graph = _manifest_depends(cfg, repo, env, pull.head_sha)
+        except (OSError, subprocess.SubprocessError):
+            log.warning("review impact: could not read the head's manifests")
+            graph = _stack_depends(cfg)
+        dependents, more = _dependents(changed, graph, set(ch_pl.modules))
     return {
         "instances": {
             "ch_pl": _instance(changed, ch_pl.modules if ch_pl else None, "template"),
@@ -83,7 +99,104 @@ def context(
         },
         "companies": ch_pl.companies if ch_pl else None,
         "mc_hints": hints,
+        "dependents": dependents,
+        "dependents_more": more,
+        "tour_edits": tour_edits(repo, env, pull.base_sha, triage or {}),
     }
+
+
+def _depends(manifest: Any) -> list[str]:
+    depends = manifest.get("depends", ()) if isinstance(manifest, dict) else ()
+    if not isinstance(depends, (list, tuple)):
+        return []
+    return [d for d in depends if isinstance(d, str) and inventory.MODULE.fullmatch(d)]
+
+
+def _stack_depends(cfg: Config) -> dict[str, list[str]]:
+    """Each module of the stack -> its manifest's `depends`."""
+    found = inventory.modules_at(inventory._e2e_addons_roots(cfg.e2e.stack_dir))
+    return {
+        name: _depends(inventory.read_manifest(path)) for name, path in found.items()
+    }
+
+
+def _manifest_depends(
+    cfg: Config, repo: Path, env: Mapping[str, str], head_sha: str
+) -> dict[str, list[str]]:
+    """The stack's manifests, those of the PR's repository at its head
+    replacing the stack's copy."""
+    graph = _stack_depends(cfg)
+    head = _Tree(repo, env, head_sha)
+    for module in sorted(head._modules):
+        try:
+            manifest = ast.literal_eval(
+                head.source(f"{module}/__manifest__.py").decode("utf-8")
+            )
+        except (SyntaxError, ValueError, TypeError, RecursionError, MemoryError):
+            manifest = None
+        graph[module.name] = _depends(manifest)
+    return graph
+
+
+def _dependents(
+    changed: set[str], graph: Mapping[str, list[str]], installed: set[str]
+) -> tuple[dict[str, list[str]], dict[str, int]]:
+    """Story 5.4 D1: for each changed module, the installed modules that
+    depend on it through manifests, transitively; at most MAX_DEPENDENTS by
+    name, the rest counted."""
+    users: dict[str, set[str]] = defaultdict(set)
+    for name, depends in graph.items():
+        for dependency in depends:
+            users[dependency].add(name)
+    found: dict[str, list[str]] = {}
+    more: dict[str, int] = {}
+    for module in sorted(changed):
+        reached: set[str] = set()
+        pending = list(users.get(module, ()))
+        while pending:
+            name = pending.pop()
+            if name in reached or name == module:
+                continue
+            reached.add(name)
+            pending.extend(users.get(name, ()))
+        names = sorted(reached & installed)
+        found[module] = names[:MAX_DEPENDENTS]
+        if len(names) > MAX_DEPENDENTS:
+            more[module] = len(names) - MAX_DEPENDENTS
+    return found, more
+
+
+def tour_edits(
+    repo: Path, env: Mapping[str, str], base_sha: str, triage: Mapping[str, Any]
+) -> list[str]:
+    """Story 5.4 D3: the changed or deleted tests whose version at `base_sha`
+    defines a tour (JavaScript registered in `web_tour.tours`) or runs one
+    (Python calling `start_tour(`)."""
+    previous = {
+        file.get("path"): file.get("previous_path")
+        for file in triage.get("files") or ()
+        if isinstance(file, dict)
+    }
+    edits = []
+    for test in triage.get("tests_changed") or ():
+        path = test.get("path") if isinstance(test, dict) else None
+        if not isinstance(path, str) or test.get("status") not in (
+            "modified",
+            "deleted",
+        ):
+            continue
+        at_base = previous.get(path) or path
+        try:
+            source = _git(repo, env, "cat-file", "blob", f"{base_sha}:{at_base}")
+        except (OSError, subprocess.SubprocessError):
+            continue  # not in the base
+        if len(source) > inventory.MAX_TEST_FILE_BYTES:
+            continue
+        if (path.endswith(".js") and b"web_tour.tours" in source) or (
+            path.endswith(".py") and b"start_tour(" in source
+        ):
+            edits.append(path)
+    return edits
 
 
 def _git(repo: Path, env: Mapping[str, str], *args: str) -> bytes:

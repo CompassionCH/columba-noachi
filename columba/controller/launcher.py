@@ -413,7 +413,7 @@ def _write_job(
         job["triage"] = {
             **triage,
             "agent_docs": _agent_docs(dirs, triage, env),
-            **impact.context(cfg, state, head, mirror, env),
+            **impact.context(cfg, state, head, mirror, env, triage),
         }
     if e2e.runs:
         job["e2e"] = True
