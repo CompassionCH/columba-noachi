@@ -387,23 +387,82 @@ Shared rules for E5:
 - **Only enums reach GitHub** (ADR 0006): company contexts are `ch_only`,
   `pl_only`, `both_ch`, `both_pl`, never names read from the clone.
 
-Shared contracts, landed on `main` before builders start:
+Shared contracts, landed on `main` before builders start (milestone
+review 2026-12-02, `docs/_collab/e5/milestone-1-decisions.md`):
 
-- Triage keys (5.4): `dependents` (null without an approved inventory),
-  `dependents_more`, `tests_changed`, `tests_changed_more`, `tour_edits`.
-- `columba/schemas/e2e-plan.schema.json` version 2 (5.5): optional
-  `contexts` on tour and browser items (tours take only `both_*`).
-- `columba/schemas/cases.schema.json` version 2 (5.5): `context` on a case
-  (enum or null), `id` may end in `@<context>`.
-- Inventory hand-over JSON version 2 (5.4): `file` and `source` per tour.
-- `e2e.json` (5.2, 5.3): `staging` (`staging` or `connect_fake`) and
-  `payments` (`payu`: `sandbox`; `postfinance`: `no_credentials`).
+- **C1 Schemas accept both versions during E5.**
+  `columba/schemas/e2e-plan.schema.json` and `cases.schema.json` take
+  `"schema_version": {"enum": [1, 2]}`; every new field is optional. The
+  runner keeps writing version 1 until 5.5 switches it to 2, so no live
+  review breaks between the contract commit and 5.5's merge. Version 2
+  adds: on plan tour and browser items an optional `contexts` array (enum
+  `ch_only`, `pl_only`, `both_ch`, `both_pl`; tours take only `both_*`);
+  on a case an optional `context` (that enum or null) and an `id` that may
+  end in `@<context>`; on the cases file an optional `setup.contexts`
+  (C4).
+- **Triage keys (5.4).** In `triage.triage()` (stored in the job row):
+  `tests_changed`, `tests_changed_more`. In `impact.context` (`job.json`
+  only): `dependents` (null without an approved inventory),
+  `dependents_more`, `tour_edits`. The controller reads `tour_edits` from
+  the recorded `job.json`, never from the queue row.
+- **C2 Inventory (`expected.json`) version 2 (5.4).** `tours` (the method
+  map) is unchanged; a sibling key gives each tour's files. Readers accept
+  version 1 without it.
+
+  ```json
+  {
+    "schema_version": 2,
+    "tours": {"T1": {"test_contact_us": "expected"}},
+    "tour_files": {
+      "T1": {
+        "file": "my_compassion/tests/test_contact_us.py",
+        "js_files": ["my_compassion/static/tests/tours/contact_us.js"],
+        "source": "base"
+      }
+    }
+  }
+  ```
+- **C3 `handover/wiring.json` (5.2, 5.3).** Written by the hand-over in
+  the hand-over directory, read by `PhaseB`, copied into the final
+  `e2e.json`. Controller enums only. `e2e-browser.md` gets two
+  placeholders, `{{connect}}` (filled by 5.2) and `{{payments}}` (filled
+  by 5.3); the contract commit adds them with today's texts (Connect is
+  faked; nothing about payments) so `main` works before either story.
+
+  ```json
+  {
+    "staging": "staging",
+    "payments": {"payu": "sandbox", "postfinance": "no_credentials"}
+  }
+  ```
+
+  `staging` is `"staging"` or `"connect_fake"`; each `payments` key is
+  `null` when its module is not installed on the clone.
+- **C4 Effective runs in `expected.json` (5.5).** The hand-over, which
+  gets the job's triage, writes the contexts it kept per plan item and
+  why it dropped the others; the runner and `e2e._slots` expand case ids
+  only from it. The runner reports each context's status in the cases
+  file.
+
+  ```json
+  "contexts": {
+    "B1": {"runs": ["ch_only", "pl_only"], "dropped": {}},
+    "T1": {"runs": [], "dropped": {"both_ch": "no_company_hint"}}
+  }
+  ```
+
+  and in the cases file: `"setup": {"contexts": {"ch_only": "ok",
+  "pl_only": "company_not_found"}}`. An item absent from `contexts` runs
+  once with no context.
 - 5.4 merges before 5.5: both edit the orchestrator's "End-to-end plan"
-  section and `render.py`'s `_case_line` and `e2e_section`.
+  section and `render.py`'s `_case_line` and `e2e_section`. 5.2 and 5.3
+  each fill only their own key of C3 and their own placeholder.
 
 Acceptance: on the test PR, a PR touching a shared module runs tours of a
-dependent module (5.4); a company-dependent change is tested in the CH and
-PL contexts and the report names them (5.5); a sponsorship or letter flow
-calls staging Connect through the proxy (5.2); a PL donation is paid with a
-PayU sandbox card (5.3); no queued job runs after the upgrade and every
-provider is in test mode (5.1).
+dependent module, and a JS-only edit of a tour's steps is flagged and its
+case marked "changed by this PR" (5.4); a company-dependent change is
+tested in the CH and PL contexts and the report names them (5.5); a page
+that searches children or shows a beneficiary summary calls staging
+Connect through the proxy (5.2); a PL donation is paid with a PayU sandbox
+card (5.3); no queued job runs after the upgrade and every provider is in
+test mode (5.1).
