@@ -304,7 +304,7 @@ only.
 | [3.4 Rules from the base, questions, human-needed](3.4-rules-and-human-needed.md) | Opus 5.5 medium | Done (ebd3dfa) | E2 |
 | [3.5 Impact per instance, multi-company hints](3.5-instance-impact.md) | Opus 5.5 medium | Ready (cut first) | 3.1, 3.4 |
 | [3.6 Odoo core at production's revision, neutral wording](3.6-odoo-pin-and-wording.md) | Opus 5.5 medium | Ready | 3.5 |
-| [3.7 A cut call costs what it used](3.7-cut-calls.md) | Opus 5.5 medium | Ready | E3 runs 5-6 |
+| [3.7 A cut call costs what it used](3.7-cut-calls.md) | Opus 5.5 medium | Done (merged 2026-12-02) | E3 runs 5-6 |
 
 Waves: 3.1 and 3.2 in parallel (prompt, triage and render against queue,
 loop and launcher); 3.4 started early beside 3.2 and merged before 3.3
