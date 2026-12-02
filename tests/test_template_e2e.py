@@ -661,6 +661,7 @@ PAYU_SCHEMA = """
 INSERT INTO ir_module_module (name, state)
   VALUES ('payment_payu_gpo', 'installed');
 ALTER TABLE res_company ADD COLUMN partner_id int;
+ALTER TABLE res_company ADD COLUMN active boolean NOT NULL DEFAULT true;
 ALTER TABLE res_partner ADD COLUMN country_id int;
 CREATE TABLE res_country (id serial PRIMARY KEY, code varchar);
 INSERT INTO res_country (code) VALUES ('PL'), ('CH');
@@ -732,6 +733,25 @@ def test_wiring_is_idempotent_and_leaves_the_other_company(pg):
     assert pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS) == "wired"
 
     assert pg.psql(PROVIDERS, db=PAYU_DB) == before
+
+
+def test_an_archived_second_poland_company_does_not_block_the_wiring(pg):
+    _payu_db(pg)
+    pg.psql(
+        "INSERT INTO res_partner (name, country_id) VALUES ('PL archived', 1);\n"
+        "INSERT INTO res_company (partner_id, active)\n"
+        "  VALUES ((SELECT max(id) FROM res_partner), false);",
+        db=PAYU_DB,
+        what="archive a second Poland company",
+    )
+
+    assert pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS) == "wired"
+
+    pos = handover.PAYU_SANDBOX_POS["payu_gpo_pos_id"]
+    assert pg.psql(
+        f"SELECT count(*) FROM payment_provider WHERE payu_gpo_pos_id = '{pos}';",
+        db=PAYU_DB,
+    ) == [["1"]]
 
 
 @pytest.mark.parametrize(
