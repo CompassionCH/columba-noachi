@@ -11,6 +11,8 @@ from decimal import ROUND_CEILING, Decimal
 from os.path import commonprefix
 from typing import Any
 
+import re
+
 import httpx
 
 from columba.config import Config
@@ -21,6 +23,15 @@ from columba.controller.rules import agent_docs_changed
 
 MAX_FILES = 3000
 ROOT_AREA = "(root)"  # files at the repository root
+MAX_TESTS_CHANGED = 50
+# Story 5.4 D2: Python tests, and JavaScript tours under static/tests or a
+# `tours` directory of static/src.
+_TEST_PATHS = (
+    re.compile(r"([^/]+)/tests/.*\.py"),
+    re.compile(r"([^/]+)/static/tests/.*\.js"),
+    re.compile(r"([^/]+)/static/src/(?:.*/)?tours/.*\.js"),
+)
+_TEST_STATUS = {"added": "added", "removed": "deleted"}  # any other: modified
 
 
 class TriageIncomplete(RuntimeError):
@@ -76,6 +87,9 @@ class Triage:
     delta_areas: list[str] = field(default_factory=list)
     # Areas the previous review left incomplete: reviewed afresh (D4).
     previously_incomplete: list[str] = field(default_factory=list)
+    # Story 5.4 D2: the test files the PR changes, and how many were cut.
+    tests_changed: list[dict[str, str]] = field(default_factory=list)
+    tests_changed_more: int = 0
 
     def to_json(self) -> dict[str, Any]:
         data = {
@@ -87,7 +101,10 @@ class Triage:
             "fan_out": self.fan_out,
             "children": [asdict(child) for child in self.children],
             "agent_docs_changed": self.agent_docs_changed,
+            "tests_changed": self.tests_changed,
         }
+        if self.tests_changed_more:
+            data["tests_changed_more"] = self.tests_changed_more
         if self.delta_files is not None and self.previous_head is not None:
             data["previous"] = {
                 "head_sha": self.previous_head,
@@ -115,6 +132,19 @@ def _files_json(files: list[ChangedFile]) -> list[dict[str, Any]]:
             del entry["previous_path"]
         listed.append(entry)
     return listed
+
+
+def tests_changed(files: Iterable[ChangedFile]) -> list[dict[str, str]]:
+    """Story 5.4 D2: the changed files that are tests or tours, with their
+    module and `added`, `modified` or `deleted` (a rename is `modified`)."""
+    found = []
+    for file in files:
+        for pattern in _TEST_PATHS:
+            if match := pattern.fullmatch(file.path):
+                status = _TEST_STATUS.get(file.status, "modified")
+                found.append({"path": file.path, "module": match[1], "status": status})
+                break
+    return found
 
 
 def _area_of(path: str) -> str:
@@ -228,6 +258,7 @@ def triage(
         ]
         review_lines = sum(file.changed_lines for file in delta)
     large, fan_out, children = _review_plan(reviewed, review_lines, cfg)
+    tests = tests_changed(changes)
     estimate = _estimate(review_lines, children, cfg)
     if delta is not None:  # D7: re-reading the previous findings
         estimate += Decimal(str(cfg.review.delta_base_usd))
@@ -252,6 +283,8 @@ def triage(
         delta_files=delta,
         delta_areas=delta_areas,
         previously_incomplete=sorted(incomplete),
+        tests_changed=tests[:MAX_TESTS_CHANGED],
+        tests_changed_more=max(0, len(tests) - MAX_TESTS_CHANGED),
     )
 
 
