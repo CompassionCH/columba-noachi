@@ -343,7 +343,11 @@ address (fixed). Run 6 (ea9708f): published with the delta block (3.3),
 controller human-needed reasons for payment and crowdfunding paths (3.4),
 the expected-impact table for both instances (3.5), coverage per area with
 the untouched module carried forward (3.1), and E2E on the merged code.
-Each run cost about 9 USD (fan-out children on the review's model):
-calibrate before go-live. Still open: a fix pushed for one finding reported
-as fixed (3.3).
+The ledger booked about 9 USD per run, but most of it was the
+worst-case reservation of four cut streams; Anthropic's cost export shows
+about 2 USD per run (story 3.7 books a cut call at the usage it showed).
+Run 7 (a970965, 2026-12-02): a fix for two findings (the deadline guard and
+the end-of-file newlines) was reported "Fixed" in the delta block, the three
+others "Still present", the three changed areas re-checked in full; 1.70
+USD and 12 minutes (3.3). **E3 accepted on 2026-12-02.**
 
