@@ -59,6 +59,7 @@ ODOO_CONF = "odoo.conf"
 # base (/review/base): the catch-up runs on base code only, so its failure
 # is never the PR's.
 CATCH_UP_CONF = "odoo-catch-up.conf"
+WIRING = "wiring.json"  # README E5, contract C3
 # D3: the runner waits this long for go or abort (the clone of a
 # production-sized template, after waiting for the server's lock).
 HANDOVER_WAIT_SECONDS = 20 * 60
@@ -133,6 +134,8 @@ class PhaseB:
     deadline: datetime  # absolute; cases.json is written before it
     db: dict[str, Any] = field(repr=False, default_factory=dict)  # db.json
     catch_up_conf: Path | None = None  # CATCH_UP_CONF
+    # The hand-over's wiring.json (contract C3): controller enums only.
+    wiring: dict[str, Any] = field(default_factory=dict)
     agent: AgentSession | None = field(repr=False, default=None)
     contexts: Contexts = field(repr=False, default_factory=Contexts)
     python: str = ODOO_PYTHON
@@ -374,6 +377,12 @@ def load(job: Any, paths: Any, agent: AgentSession | None = None) -> PhaseB:
         raise ValueError("deadline: no time zone")
     conf = configparser.RawConfigParser()
     conf.read(handover / ODOO_CONF, encoding="utf-8")
+    wiring_file = handover / WIRING
+    wiring = (
+        json.loads(wiring_file.read_text(encoding="utf-8"))
+        if wiring_file.is_file()
+        else {}
+    )
     return PhaseB(
         job=job,
         paths=paths,
@@ -386,6 +395,7 @@ def load(job: Any, paths: Any, agent: AgentSession | None = None) -> PhaseB:
         deadline=deadline,
         db=db,
         agent=agent,
+        wiring=wiring if isinstance(wiring, dict) else {},
     )
 
 

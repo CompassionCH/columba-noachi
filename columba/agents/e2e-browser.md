@@ -49,8 +49,9 @@ record each outcome with the tools below.
   whose result comes from a queued job (an invoice generated later, a
   synchronisation) is `blocked` at that step, never `fail`.
 - Use invented values in forms, such as `example.org` e-mail addresses.
-  Never send real e-mail or make a real payment. Outgoing mail is off and
-  Connect is faked.
+  Never send real e-mail or make a real payment. Outgoing mail is off.
+{{connect}}
+{{payments}}
 - Nothing you write now reaches GitHub except the outcomes you record. Do
   not edit anything in `/review/out/`.
 - Never wait for a human. A case you cannot carry out is `blocked` at the
