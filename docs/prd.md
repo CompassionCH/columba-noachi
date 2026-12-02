@@ -338,6 +338,19 @@ from the code).
 
 ## Decisions Log
 
+- 2026-12-02 — (Build) **The live session's limits and what is never lost.**
+  The reviewer works up to 60 minutes (target) with a hard stop at 120;
+  Opus 5.5 high reviews, Sonnet reviews areas, Opus medium drives the
+  browser. Its work is never lost: it keeps its findings and its
+  investigation notes current as it goes, gets a final turn before the hard
+  stop or the budget runs out, and a stopped review is published as
+  unfinished with everything found so far, what was investigated and what
+  is left (no verdict unless a Must fix). The agent creates no database
+  beyond the three it is given; companion pull requests from outside the
+  team are read, never run; the read-only GitHub token stays live during
+  the session. Monthly budget at go-live: 250 USD; the per-review estimate
+  comes from measured sessions. A hold on names and addresses from the
+  copy is not built now, but is required before the repository goes public.
 - 2026-12-02 — (Build) **One live review session; no freeze.** The replay
   of three past pull requests showed that a reviewer who runs the code
   (scripts, the modules' tests, a real browser, on the anonymized copy and a
