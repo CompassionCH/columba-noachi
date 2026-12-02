@@ -8,6 +8,7 @@ against the README's interfaces.
 import configparser
 import dataclasses
 import json
+import logging
 import os
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -137,10 +138,18 @@ class FakePg:
         # base's version (no catch-up).
         self.installed = {"website_crm_request": "18.0.1.0"}
         self.parameters: dict[str, dict] = {}
+        # Story 5.3: what set_payu_sandbox answers, and its calls.
+        self.payu = "wired"
+        self.payu_calls: list[tuple[str, dict]] = []
 
     def set_parameters(self, db, values):
         self.events.append("dummies")
         self.parameters[db] = dict(values)
+
+    def set_payu_sandbox(self, db, values):
+        self.events.append("payu")
+        self.payu_calls.append((db, dict(values)))
+        return self.payu
 
     def installed_modules(self, db):
         self.events.append("modules")
@@ -391,7 +400,10 @@ def test_the_hand_over_in_order_and_phase_b_collected(world, remote, config, sta
         "template_age_days": 3.2,
         "base_ref": "18.0",
         "base_sha": remote.base_sha,
-        "wiring": {"staging": "connect_fake", "payments": {}},
+        "wiring": {
+            "staging": "connect_fake",
+            "payments": {"payu": None, "postfinance": None},
+        },
     }
     root = result.frozen.dir.parent
     expected = frozen(result, "expected.json")
@@ -1277,7 +1289,10 @@ def test_staging_wires_the_clone_and_opens_only_for_phase_b(with_staging, config
         assert options["connect_url"] == f"http://proxy/t/{token}/connect/"
         assert options["connect_token_server"] == f"http://proxy/t/{token}/token"
         assert options["connect_fake"] == "False"
-    wiring = {"staging": "staging", "payments": {}}
+    wiring = {
+        "staging": "staging",
+        "payments": {"payu": None, "postfinance": None},
+    }
     assert json.loads((root / "handover" / "wiring.json").read_text()) == wiring
     assert frozen(result, "e2e.json")["wiring"] == wiring
 
@@ -1291,7 +1306,7 @@ def test_without_staging_connect_stays_faked(world):
     assert "connect_url" not in conf["options"]
     assert json.loads((root / "handover" / "wiring.json").read_text()) == {
         "staging": "connect_fake",
-        "payments": {},
+        "payments": {"payu": None, "postfinance": None},
     }
     assert world.pg.parameters == {}
 
@@ -1343,6 +1358,65 @@ def test_a_failure_after_the_window_opened_closes_it(with_staging, monkeypatch):
     assert world.events.count("staging open") == 1
     assert "staging closed" in world.events
     assert world.staging.window._open == {}
+
+
+# Story 5.3: PayU's public sandbox at the hand-over
+
+
+def install(world, *modules):
+    """Production has these modules installed, so the clone does."""
+    world.pg.installed = {
+        **world.pg.installed,
+        **{name: "18.0.1.0" for name in modules},
+    }
+
+
+def handover_wiring(result):
+    root = result.frozen.dir.parent
+    return json.loads((root / "handover" / "wiring.json").read_text())
+
+
+def test_payu_sandbox_is_wired_when_its_module_is_installed(world):
+    install(world, handover.PAYU_MODULE, handover.POSTFINANCE_MODULE)
+
+    result = world.launch()
+
+    assert (result.outcome, result.error) == ("ok", None)
+    # On the clone, after it was made.
+    assert world.events.index("payu") > world.events.index("clone")
+    db, values = world.pg.payu_calls[0]
+    assert db == clone_name(result.review_id)
+    assert values == handover.PAYU_SANDBOX_POS
+    wiring = handover_wiring(result)
+    assert wiring["payments"] == {"payu": "sandbox", "postfinance": "no_credentials"}
+    assert frozen(result, "e2e.json")["wiring"] == wiring
+
+
+def test_postfinance_without_credentials_needs_no_payu(world):
+    install(world, handover.POSTFINANCE_MODULE)
+
+    result = world.launch()
+
+    assert world.pg.payu_calls == []
+    payments = handover_wiring(result)["payments"]
+    assert payments == {"payu": None, "postfinance": "no_credentials"}
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["no_poland_company", "several_poland_companies", "no_payu_provider"],
+)
+def test_no_single_polish_company_sets_nothing_but_says_so(world, caplog, outcome):
+    install(world, handover.PAYU_MODULE)
+    world.pg.payu = outcome
+
+    with caplog.at_level(logging.INFO, logger="columba.controller.handover"):
+        result = world.launch()
+
+    assert (result.outcome, result.error) == ("ok", None)
+    payments = handover_wiring(result)["payments"]
+    assert payments == {"payu": None, "postfinance": None}
+    assert f"PayU sandbox not wired ({outcome})" in caplog.text
 
 
 class _LiveTokens(FakeTokens):
