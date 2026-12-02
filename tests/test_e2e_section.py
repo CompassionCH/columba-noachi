@@ -834,3 +834,198 @@ def test_a_bad_tour_files_key_does_not_refuse_the_results(tmp_path):
         frozen(tmp_path, expected={**EXPECTED, "tour_files": ["x"]}), SHA, []
     )
     assert checked.ran and checked.blocked is None
+
+
+# --- Story 5.5: company contexts ------------------------------------------------------
+
+B1_RUNS = {"B1": {"runs": ["ch_only", "pl_only"], "dropped": {}}}
+BROWSER_CASE = {
+    "layer": "browser",
+    "plan_id": "B1",
+    "failed_step": None,
+    "issue": None,
+    "duration_s": 60.0,
+}
+
+
+def in_contexts(outcomes, statuses=None, tour_context=None):
+    """cases.json version 2 with B1 run in each context of `outcomes`."""
+    data = cases()
+    tour = {**data["cases"][0], "context": tour_context}
+    if tour_context:
+        tour["id"] += f"@{tour_context}"
+    runs = [
+        {
+            **BROWSER_CASE,
+            "id": f"B1@{context}",
+            "context": context,
+            "outcome": outcome,
+            **({"failed_step": 2, "issue": "access"} if outcome == "fail" else {}),
+        }
+        for context, outcome in outcomes.items()
+    ]
+    data["cases"] = [tour, *runs]
+    data["setup"]["contexts"] = statuses or dict.fromkeys(outcomes, "ok")
+    return data
+
+
+def test_case_ids_are_expanded_only_from_the_inventorys_contexts(tmp_path):
+    """D7: the plan asks for B1 in two contexts; expected.json decides."""
+    expected = {**EXPECTED, "contexts": B1_RUNS}
+    checked = load(
+        tmp_path,
+        expected=expected,
+        found=in_contexts({"ch_only": "pass", "pl_only": "fail"}),
+    )
+    assert checked.ran and checked.blocked is None
+    assert [(c.plan_id, c.context, c.outcome) for c in checked.cases] == [
+        ("T1", None, "pass"),
+        ("B1", "ch_only", "pass"),
+        ("B1", "pl_only", "fail"),
+    ]
+    assert checked.contexts == ("ch_only", "pl_only")
+    assert checked.failed
+
+
+def test_a_dropped_context_expects_the_plain_id(tmp_path, caplog):
+    dropped = {
+        "B1": {
+            "runs": [],
+            "dropped": {"ch_only": "no_company_hint", "pl_only": "no_company_hint"},
+        }
+    }
+    checked = load(tmp_path, expected={**EXPECTED, "contexts": dropped})
+    assert checked.ran and [c.context for c in checked.cases] == [None, None]
+    assert checked.cases[1].plan_id == "B1" and checked.contexts == ()
+    with caplog.at_level(logging.WARNING):
+        refused = load(
+            tmp_path,
+            expected={**EXPECTED, "contexts": dropped},
+            found=in_contexts({"ch_only": "pass"}),
+        )
+    assert refused.blocked == "results_invalid"
+    assert "cases/1/id: not an expected or planned case" in caplog.text
+
+
+def test_tour_methods_run_once_per_tour_context(tmp_path):
+    expected = {
+        **EXPECTED,
+        "contexts": {"T1": {"runs": ["both_pl"], "dropped": {}}},
+    }
+    found = in_contexts({}, tour_context="both_pl")
+    found["cases"].append({**cases()["cases"][1], "context": None})
+    found["setup"]["contexts"] = {"both_pl": "ok"}
+    checked = load(tmp_path, expected=expected, found=found)
+    assert checked.ran and checked.blocked is None
+    assert [(c.plan_id, c.context) for c in checked.cases] == [
+        ("T1", "both_pl"),
+        ("B1", None),
+    ]
+    assert checked.contexts == ("both_pl",)
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (
+            lambda c: c["cases"][1].update(context="pl_only"),
+            "cases/1/context: not the case's run",
+        ),
+        (
+            lambda c: c["cases"][2].update(context=None),
+            "cases/2/context: not the case's run",
+        ),
+        (
+            lambda c: c["setup"]["contexts"].update(pl_only="company_not_found"),
+            "cases/2/outcome: its context was not set up",
+        ),
+    ],
+)
+def test_a_case_in_the_wrong_context_refuses_the_results(
+    tmp_path, caplog, change, problem
+):
+    data = in_contexts({"ch_only": "pass", "pl_only": "fail"})
+    change(data)
+    with caplog.at_level(logging.WARNING):
+        checked = load(tmp_path, expected={**EXPECTED, "contexts": B1_RUNS}, found=data)
+    assert checked.blocked == "results_invalid"
+    assert problem in caplog.text
+
+
+@pytest.mark.parametrize(
+    "contexts",
+    [
+        ["x"],
+        {"B9": {"runs": [], "dropped": {}}},
+        {"B1": {"runs": ["nordic"], "dropped": {}}},
+        {"B1": {"runs": ["ch_only", "ch_only"], "dropped": {}}},
+        {"B1": {"runs": [], "dropped": {"ch_only": "Zürich"}}},
+        {"T1": {"runs": ["ch_only"], "dropped": {}}},
+        {"B1": {"runs": []}},
+    ],
+)
+def test_a_bad_contexts_map_is_not_an_inventory(tmp_path, contexts):
+    checked = load(tmp_path, expected={**EXPECTED, "contexts": contexts})
+    assert checked.blocked == "results_invalid"
+
+
+def test_a_company_not_found_blocks_its_runs_and_says_why(tmp_path):
+    """D3: the runner blocks the context's cases; the render says why in
+    controller text."""
+    found = in_contexts(
+        {"ch_only": "pass", "pl_only": "blocked"},
+        statuses={"ch_only": "ok", "pl_only": "company_not_found"},
+    )
+    checked = load(tmp_path, expected={**EXPECTED, "contexts": B1_RUNS}, found=found)
+    assert checked.ran and checked.contexts == ("ch_only",)
+    blocked = checked.cases[2]
+    assert (blocked.context, blocked.context_status) == ("pl_only", "company_not_found")
+    assert checked.incomplete() == e2e.CASES_INCOMPLETE  # FR8 unchanged
+    text = section(checked)
+    assert (
+        "- – B1 (Poland only) A visitor cannot choose who handles a contact request:"
+        " blocked (the company for this context was not found on the copy)"
+    ) in text
+    assert "- ✓ B1 (Switzerland only) A visitor" in text
+    assert "Company contexts tested: Switzerland only. Nordic: untested" in text
+
+
+def test_the_section_names_each_context_and_says_nordic_is_untested(tmp_path):
+    found = in_contexts({"ch_only": "pass", "pl_only": "fail"})
+    checked = load(tmp_path, expected={**EXPECTED, "contexts": B1_RUNS}, found=found)
+    text = section(checked)
+    lines = text.splitlines()
+    data_line = next(i for i, line in enumerate(lines) if line.startswith("On an "))
+    assert lines[data_line + 1] == (
+        "Company contexts tested: Switzerland only; Poland only."
+        " Nordic: untested (no Nordic test database)."
+    )
+    assert "- ✗ B1 (Poland only) A visitor cannot choose" in text
+    assert "failed at step 2" in text
+
+
+def test_both_company_labels_on_tours(tmp_path):
+    expected = {
+        **EXPECTED,
+        "contexts": {"T1": {"runs": ["both_ch", "both_pl"], "dropped": {}}},
+    }
+    found = cases()
+    tour = found["cases"][0]
+    found["cases"] = [
+        {**tour, "id": f"{tour['id']}@{c}", "context": c}
+        for c in ("both_ch", "both_pl")
+    ] + [found["cases"][1]]
+    found["setup"]["contexts"] = {"both_ch": "ok", "both_pl": "ok"}
+    text = section(load(tmp_path, expected=expected, found=found))
+    assert "- ✓ T1 (both companies, Switzerland active) `/my_compassion:" in text
+    assert "- ✓ T1 (both companies, Poland active) `/my_compassion:" in text
+    assert (
+        "Company contexts tested: both companies, Switzerland active;"
+        " both companies, Poland active. Nordic" in text
+    )
+
+
+def test_a_case_without_context_renders_as_before(tmp_path):
+    text = section(load(tmp_path))
+    assert "Company contexts" not in text and "Nordic: untested" not in text
+    assert "- ✗ B1 A visitor cannot choose" in text
