@@ -338,6 +338,9 @@ from the code).
 
 ## Decisions Log
 
+- 2026-12-02 — (Build) **Everything is allowed on staging Connect.**
+  End-to-end tests may write to staging Connect (e-commerce holds and any
+  other call); the staging proxy refuses nothing on that ground.
 - 2026-12-02 — (Build) **E5 comes before the rest of E4.** E5 (complete
   end-to-end tests) is built next and takes from E4 the staging wiring
   (E4.4) and the cancelling of jobs queued during an upgrade. E4's import

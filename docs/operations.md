@@ -177,8 +177,8 @@ proxy stays off and phase B keeps `connect_fake`. The controller says so once
 at start.
 
 A review's token opens staging only from the hand-over's `go` until phase B
-ends. The proxy refuses a POST to a path with `/dataprotection` and any PUT
-to a path with `egressControl`, and it answers 429 after
+ends. Every call is forwarded (all writes are allowed on staging), and the
+proxy answers 429 after
 `e2e.staging_max_calls` calls of one review.
 
 To tell whether a review ran against staging, look at `wiring.staging` in
