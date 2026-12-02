@@ -364,7 +364,7 @@ tests (FR28).
 
 | Story | Builder | Status | Depends on |
 |---|---|---|---|
-| [5.1 Queued jobs off, test mode, every provider credential cleared](5.1-phase-b-hygiene.md) | pi | Draft | E3 |
+| [5.1 Queued jobs off, test mode, every provider credential cleared](5.1-phase-b-hygiene.md) | pi | Done (merged 2026-12-02) | E3 |
 | [5.2 Staging Connect through a host proxy](5.2-staging-connect-proxy.md) | Opus 5.5 medium | Draft | 5.1 |
 | [5.3 Payments through PayU's sandbox](5.3-payu-sandbox.md) | pi | Draft | 5.1 |
 | [5.4 Tests by affected flow](5.4-tests-by-affected-flow.md) | Opus 5.5 medium | Done (merged 2026-12-02) | E3 |
