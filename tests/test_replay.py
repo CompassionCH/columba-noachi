@@ -1,0 +1,364 @@
+"""Story 6.1: replay a past pull request at a chosen commit.
+
+`review-local --sha` with the fakes review-local's tests use: GitHub is a
+fake that records every request, the launch is a fake that writes the
+frozen files. The launcher's own check of the commit runs real git.
+"""
+
+import dataclasses
+import json
+from importlib.resources import files
+
+import pytest
+
+from columba import cli
+from columba.controller import launcher
+from columba.controller.eligibility import PullHead
+from columba.controller.launcher import PRMoved
+from columba.controller.state import State
+from tests.test_launcher import (
+    TEAM_PATH,
+    FakeTokens,
+    NoContainers,
+    app,  # noqa: F401 - a fixture, shadowed by its argument below
+    git,
+    local_jobs,
+    review_mints,
+)
+
+SAMPLE = json.loads(
+    files("columba.schemas").joinpath("findings-sample.json").read_text()
+)
+PR_PATH = "/repos/acme/site/pulls/7"
+COMPARE = "/repos/acme/site/compare/"
+OTHER_BASE = "b" * 40
+
+
+@dataclasses.dataclass
+class History:
+    url: str
+    base_sha: str  # on 18.0, where the PR branched
+    tip_sha: str  # 18.0 now
+    first_sha: str  # the PR's first commit: the one replayed
+    head_sha: str  # the PR's last commit, refs/pull/7/head
+    stray_sha: str  # in no PR
+
+
+@pytest.fixture(scope="module")
+def history(tmp_path_factory):
+    root = tmp_path_factory.mktemp("replay")
+    work, bare = root / "work", root / "site.git"
+    git("init", "-q", "-b", "18.0", str(work))
+    (work / "a.py").write_text("base\n")
+    git("add", ".", cwd=work)
+    git("commit", "-q", "-m", "base", cwd=work)
+    base_sha = git("rev-parse", "HEAD", cwd=work)
+    git("checkout", "-q", "-b", "feature", cwd=work)
+    (work / "a.py").write_text("first\n")
+    git("commit", "-q", "-am", "first", cwd=work)
+    first_sha = git("rev-parse", "HEAD", cwd=work)
+    (work / "a.py").write_text("second\n")
+    git("commit", "-q", "-am", "second", cwd=work)
+    head_sha = git("rev-parse", "HEAD", cwd=work)
+    git("checkout", "-q", "18.0", cwd=work)
+    (work / "b.py").write_text("later\n")
+    git("add", ".", cwd=work)
+    git("commit", "-q", "-m", "later on 18.0", cwd=work)
+    tip_sha = git("rev-parse", "HEAD", cwd=work)
+    git("checkout", "-q", "--orphan", "stray", cwd=work)
+    git("commit", "-q", "-m", "stray", cwd=work)
+    stray_sha = git("rev-parse", "HEAD", cwd=work)
+    git("init", "-q", "--bare", str(bare))
+    git("push", "-q", str(bare), "18.0:refs/heads/18.0", cwd=work)
+    git("push", "-q", str(bare), "feature:refs/pull/7/head", cwd=work)
+    return History(str(bare), base_sha, tip_sha, first_sha, head_sha, stray_sha)
+
+
+@pytest.fixture
+def config(cfg, tmp_path):
+    return dataclasses.replace(cfg, state_dir=tmp_path / "state")
+
+
+def merged_pr(history, **changes):
+    pr = {
+        "number": 7,
+        "state": "closed",
+        "merged": True,
+        "draft": False,
+        "title": "t",
+        "user": {"login": "alice", "type": "User"},
+        "head": {
+            "sha": history.head_sha,
+            "ref": "feature",
+            "repo": {"full_name": "acme/site"},
+        },
+        "base": {"ref": "18.0", "sha": history.tip_sha},
+        "changed_files": 1,
+    }
+    return pr | changes
+
+
+def compared(merge_base, lines=10):
+    return {
+        "status": "ahead",
+        "merge_base_commit": {"sha": merge_base},
+        "files": [
+            {
+                "filename": "a.py",
+                "status": "modified",
+                "additions": lines,
+                "deletions": 0,
+                "patch": "@@ -1 +1 @@\n-base\n+first",
+            }
+        ],
+    }
+
+
+@pytest.fixture
+def github(fake, history, monkeypatch):
+    # review-local recovers abandoned claims first: never the real daemon
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    fake.on("GET", PR_PATH, merged_pr(history))
+    fake.on(
+        "GET",
+        PR_PATH + "/commits",
+        [{"sha": history.first_sha}, {"sha": history.head_sha}],
+    )
+    fake.on("GET", TEAM_PATH, [{"login": "alice"}])
+    fake.on("GET", f"{COMPARE}18.0...{history.first_sha}", compared(history.base_sha))
+    return fake
+
+
+class Launches:
+    """Writes valid findings for the replayed commit and an E2E file."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, head, cfg, **kwargs):
+        self.calls.append((head, kwargs))
+        frozen = cfg.state_dir / "reviews/x/frozen"
+        frozen.mkdir(parents=True, exist_ok=True)
+        (frozen / "findings.json").write_text(
+            json.dumps(dict(SAMPLE, head_sha=head.head_sha))
+        )
+        (frozen / "e2e-plan.json").write_text("{}")
+        return launcher.RunResult(
+            review_id="x",
+            outcome="ok",
+            error=None,
+            exit_code=0,
+            frozen=launcher.Frozen(
+                dir=frozen,
+                files={"findings.json": frozen / "findings.json"},
+                refused={},
+                problems=(),
+            ),
+            session_dir=cfg.state_dir / "reviews/x/session",
+            secrets=("sekret-proxy-token",),
+        )
+
+
+def replay(config, app, launches, sha, base_sha=None, tokens=None):  # noqa: F811
+    return cli.cmd_review_local(
+        config,
+        7,
+        None,
+        app=app,
+        tokens=tokens or FakeTokens(),
+        launch_fn=launches,
+        context7_key="c7",
+        staging_fn=lambda cfg: None,
+        sha=sha,
+        base_sha=base_sha,
+    )
+
+
+def no_github_write(github):
+    """Only reads and token mints: no comment, check or review."""
+    assert {r.method for r in github.requests} <= {"GET", "POST"}
+    assert all(
+        r.url.path.endswith("/access_tokens")
+        for r in github.requests
+        if r.method == "POST"
+    )
+
+
+def test_a_merged_pr_replays_at_one_of_its_commits(
+    history,
+    config,
+    app,  # noqa: F811
+    github,
+    capsys,
+):
+    launches = Launches()
+    assert replay(config, app, launches, history.first_sha) == 0
+
+    ((head, kwargs),) = launches.calls
+    assert (head.head_sha, head.base_sha) == (history.first_sha, history.base_sha)
+    assert kwargs["replay"] is True
+    # D3: a full review of the files from the merge-base, never a delta
+    assert [area["files"] for area in kwargs["triage"]["areas"]] == [["a.py"]]
+    assert "previous" not in kwargs["triage"] and "delta" not in kwargs["triage"]
+    (job,) = local_jobs(config)
+    assert (job["mode"], job["state"]) == ("replay", "done")
+    assert job["head_sha"] == history.first_sha
+    assert job["budget_usd"] == 1.56  # D4: the claim's grant, 3x the estimate
+
+    out = config.state_dir / "replay/site/7" / history.first_sha
+    assert f"Replay written: {out}" in capsys.readouterr().out
+    body = (out / "review.md").read_text()
+    assert f"Columba review of `{history.first_sha[:7]}`" in body
+    # D5: the inline comments' text is in the body, under its file:line
+    assert "website_compassion/controllers/checkout.py:42" in body
+    assert "The amount comes straight from the form" in body
+    assert "Done by: " in body
+    assert json.loads((out / "verdict.json").read_text())["verdict"]
+    findings = json.loads((out / "findings.json").read_text())
+    assert findings["head_sha"] == history.first_sha
+    # story 3.1 D4: the coverage completed as a publication's
+    assert "(root)" in {entry["area"] for entry in findings["coverage"]}
+    assert (out / "e2e-plan.json").read_text() == "{}"
+    no_github_write(github)
+
+
+def test_a_merge_commit_merge_takes_the_base_github_recorded(
+    history,
+    config,
+    app,  # noqa: F811
+    github,
+):
+    """Once merged with a merge commit, 18.0 holds the commit itself."""
+    github.on(
+        "GET", f"{COMPARE}18.0...{history.first_sha}", compared(history.first_sha)
+    )
+    github.on(
+        "GET",
+        f"{COMPARE}{history.tip_sha}...{history.first_sha}",
+        compared(history.base_sha),
+    )
+    launches = Launches()
+    assert replay(config, app, launches, history.first_sha) == 0
+    ((head, _),) = launches.calls
+    assert head.base_sha == history.base_sha
+
+
+def test_the_base_sha_given_reaches_the_hand_over(
+    history,
+    config,
+    app,  # noqa: F811
+    github,
+):
+    github.on(
+        "GET", f"{COMPARE}{OTHER_BASE}...{history.first_sha}", compared(OTHER_BASE)
+    )
+    launches = Launches()
+    assert replay(config, app, launches, history.first_sha, OTHER_BASE) == 0
+    ((head, _),) = launches.calls
+    assert head.base_sha == OTHER_BASE
+    assert github.calls("GET", f"{COMPARE}18.0...{history.first_sha}") == []
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("not_in_pr", "is not one of the PR's commits"),
+        ("outsider", "author mallory is not in the roster"),
+        ("short_sha", "is not a full commit sha"),
+        ("bad_base", "is not a full commit sha"),
+        ("no_compare", "cannot compare"),
+    ],
+)
+def test_a_replay_refused_issues_nothing_and_queues_nothing(
+    history,
+    config,
+    app,  # noqa: F811
+    github,
+    capsys,
+    case,
+    reason,
+):
+    sha, base_sha = history.first_sha, None
+    if case == "not_in_pr":
+        sha = history.stray_sha
+    elif case == "outsider":
+        github.on(
+            "GET",
+            PR_PATH,
+            merged_pr(history, user={"login": "mallory", "type": "User"}),
+        )
+    elif case == "short_sha":
+        sha = history.first_sha[:10]
+    elif case == "bad_base":
+        base_sha = "HEAD~1"
+    elif case == "no_compare":
+        github.on("GET", f"{COMPARE}18.0...{history.first_sha}", 404)
+    launches, tokens = Launches(), FakeTokens()
+    assert replay(config, app, launches, sha, base_sha, tokens=tokens) == 2
+    assert reason in capsys.readouterr().out
+    assert launches.calls == [] and tokens.issued == [] and review_mints(app) == []
+    assert local_jobs(config) == []
+    db = State(config.db_path).db
+    assert db.execute("SELECT count(*) FROM calls").fetchone()[0] == 0
+    assert not (config.state_dir / "replay").exists()
+    no_github_write(github)
+
+
+def test_base_sha_needs_sha(capsys):
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["review-local", "--pr", "7", "--base-sha", OTHER_BASE])
+    assert exit_.value.code == 2
+    assert "--base-sha needs --sha" in capsys.readouterr().err
+
+
+# The launcher accepts a commit of the PR's history only in a replay.
+
+
+def replay_head(history, sha):
+    return PullHead(
+        repo="site",
+        number=7,
+        head_sha=sha,
+        head_repo="acme/site",
+        head_ref="feature",
+        author="alice",
+        author_is_bot=False,
+        base="18.0",
+        base_sha=history.base_sha,
+        draft=False,
+        title="t",
+        state="closed",
+    )
+
+
+def test_prepare_checks_out_a_past_commit_of_the_pr(history, config):
+    dirs = launcher.prepare(
+        replay_head(history, history.first_sha),
+        config,
+        "reader-token",
+        remote_url=history.url,
+        replay=True,
+    )
+    assert git("rev-parse", "HEAD", cwd=dirs.head) == history.first_sha
+    assert git("rev-parse", "HEAD", cwd=dirs.base) == history.base_sha
+
+
+def test_prepare_refuses_a_past_commit_outside_a_replay(history, config):
+    with pytest.raises(PRMoved, match="moved"):
+        launcher.prepare(
+            replay_head(history, history.first_sha),
+            config,
+            "reader-token",
+            remote_url=history.url,
+        )
+
+
+def test_prepare_refuses_a_replayed_commit_outside_the_pr(history, config):
+    with pytest.raises(PRMoved, match="not in the PR's history"):
+        launcher.prepare(
+            replay_head(history, history.stray_sha),
+            config,
+            "reader-token",
+            remote_url=history.url,
+            replay=True,
+        )
