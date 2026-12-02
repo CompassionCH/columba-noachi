@@ -516,8 +516,23 @@ def test_a_grouped_coverage_entry_states_its_note_once():
     ]
     body = render_review(result(coverage=coverage), Diff({}, ""), fan_out=True)["body"]
     assert body.count("Long note about all three areas.") == 1
-    assert "| b | reviewed | `b/y.py` — Reviewed together with `a`. |" in body
-    assert "| c | reviewed | `c/z.py` — Reviewed together with `a`. |" in body
+    assert "| b | reviewed | `b/y.py` — Same note as `a`. |" in body
+    assert "| c | reviewed | `c/z.py` — Same note as `a`. |" in body
+
+
+def test_a_pointer_yields_when_another_entry_holds_the_first_area():
+    coverage = [
+        {
+            "area": "a, b",
+            "areas": ["a", "b"],
+            "status": "partial",
+            "note": "Skipped migrations in both.",
+        },
+        {"area": "a", "status": "not_reviewed", "note": "Area a: no time."},
+    ]
+    body = render_review(result(coverage=coverage), Diff({}, ""), fan_out=True)["body"]
+    assert "| b | partial | Skipped migrations in both. |" in body
+    assert "Same note as" not in body
 
 
 def test_a_fanned_out_review_of_more_than_five_areas_collapses_its_coverage():
