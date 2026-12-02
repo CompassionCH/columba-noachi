@@ -76,6 +76,10 @@ The block below is your own plan from phase A: the case IDs, titles, start
 paths and steps you wrote from the code. A step is numbered by its place in
 `steps`, from 1.
 
+A case whose ID ends in `@` and a company context (`B1@pl_only`) is one run
+of a planned check in that context: log in as its `run_as` says, in a fresh
+`agent-browser` session, and record it under that full ID.
+
 <cases>
 {{cases}}
 </cases>
