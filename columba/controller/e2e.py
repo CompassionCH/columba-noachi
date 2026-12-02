@@ -142,7 +142,7 @@ class E2E:
     upgrade: str | None = None  # setup.upgrade from cases.json
     server: str | None = None  # setup.server from cases.json (or error, 2.8)
     cases: tuple[Case, ...] = ()
-    # story 5.5 D6: the company contexts that were set up and ran
+    # story 5.5 D6: the company contexts in which a case actually ran
     contexts: tuple[str, ...] = ()
     ran: bool = False  # cases.json was read, checked and used
     not_tested: tuple[tuple[str, str], ...] = ()
@@ -496,10 +496,16 @@ def _rows(
     return tuple(rows)
 
 
-def _ran_contexts(slots: dict[str, dict], statuses: dict[str, str]) -> tuple[str, ...]:
-    """D6: the contexts of the expected runs that were set up, in enum order."""
-    used = {slot.get("context") for slot in slots.values()}
-    return tuple(c for c in company.CONTEXTS if c in used and statuses.get(c) == "ok")
+def _ran_contexts(rows: tuple[Case, ...]) -> tuple[str, ...]:
+    """D6: the contexts in which a case actually ran (passed, failed, or a
+    browser check blocked at a recorded step), in enum order."""
+    ran = {
+        case.context
+        for case in rows
+        if case.outcome in ("pass", "fail")
+        or (case.layer == "browser" and case.outcome == "blocked" and case.failed_step)
+    }
+    return tuple(c for c in company.CONTEXTS if c in ran)
 
 
 def load(frozen: Path, head_sha: str, tests_changed: Any = None) -> E2E:
@@ -567,12 +573,13 @@ def load(frozen: Path, head_sha: str, tests_changed: Any = None) -> E2E:
     if problems:
         return invalid(problems)
     statuses = cases["setup"].get("contexts") or {}
+    rows = _rows(slots, cases["cases"], statuses=statuses)
     return E2E(
         **base,
         catch_up=cases["setup"].get("catch_up"),
         upgrade=cases["setup"]["upgrade"],
         server=cases["setup"]["server"],
-        cases=_rows(slots, cases["cases"], statuses=statuses),
-        contexts=_ran_contexts(slots, statuses),
+        cases=rows,
+        contexts=_ran_contexts(rows),
         ran=True,
     )
