@@ -7,8 +7,9 @@ once the controller has written `/review/handover/go`:
    installed modules the base branch has in a higher version upgraded
    (`expected.json`'s `catch_up`); its failure is the environment's;
    `upgrade`: the PR's modules upgraded (new ones installed) from
-   `/review/pr`, the PR merged into its base (story 2.8); after each,
-   every cron set inactive again (FR27);
+   `/review/pr`, the PR merged into its base (story 2.8); after each, the
+   clone isolated again: crons inactive (FR27), queued jobs cancelled and
+   every payment provider in test mode (story 5.1);
 2. `tours.run(ctx)` (story 2.4);
 3. `odoo_start`: the server, until `/web/login` answers (`error` when it
    answers only server errors, story 2.8);
@@ -37,7 +38,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -569,7 +570,7 @@ def catch_up(ctx: PhaseB, results: Results) -> None:
 
 
 def _odoo_step(ctx: PhaseB, args: list[str], log: Path) -> str:
-    """One `--stop-after-init` run, then the crons off: ok, failed or timeout."""
+    """One `--stop-after-init` run, then the isolation: ok, failed or timeout."""
     timeout = min(UPGRADE_TIMEOUT_SECONDS, ctx.remaining())
     try:
         code = ctx.run(args, log, timeout)
@@ -577,13 +578,13 @@ def _odoo_step(ctx: PhaseB, args: list[str], log: Path) -> str:
         return "failed"
     if code is None:
         return "timeout"
-    if code != 0 or not crons_off(ctx):
+    if code != 0 or not isolate(ctx):
         return "failed"
     return "ok"
 
 
 def upgrade(ctx: PhaseB, results: Results) -> None:
-    """D6.1: -u the changed modules, -i the new ones, then the crons off."""
+    """D6.1: -u the changed modules, -i the new ones, then isolate."""
     upgraded = results.setup["modules_upgraded"]
     installed = results.setup["modules_installed"]
     with ctx.phase("upgrade") as step:
@@ -601,12 +602,52 @@ def upgrade(ctx: PhaseB, results: Results) -> None:
         )
 
 
+# Story 5.1 (D1, D2) on top of FR27: what keeps the clone away from live
+# systems after each step. `ir_cron` is core; the other two tables exist only
+# when their module is installed in the copy.
 CRONS_OFF = "UPDATE ir_cron SET active = false WHERE active"
+JOBS_CANCELLED = (
+    "UPDATE queue_job SET state = 'cancelled' WHERE state IN"
+    " ('wait_dependencies', 'pending', 'enqueued', 'started')"
+)
+PROVIDERS_IN_TEST_MODE = (
+    "UPDATE payment_provider SET state = 'test' WHERE state = 'enabled'"
+)
+OPTIONAL_ISOLATION: tuple[tuple[str, str], ...] = (
+    ("queue_job", JOBS_CANCELLED),
+    ("payment_provider", PROVIDERS_IN_TEST_MODE),
+)
 
 
-def crons_off(ctx: PhaseB) -> bool:
-    """FR27: an upgrade can turn crons on again; the review's role turns
-    them off. The password goes in the environment, never in argv."""
+def isolate_sql(tables: Iterable[str] | None = None) -> str:
+    """The script `isolate` sends: the crons inactive, the jobs the catch-up
+    or the upgrade queued cancelled (tours run jobs inline, so a job queued
+    by the upgrade would otherwise run during a tour) and every provider live
+    in the copy put in test mode.
+
+    `tables`, when given, is what the caller knows the database holds: only
+    those optional statements are built, plain. With nothing known — the
+    review's case, where the copy's modules are none of its business — every
+    optional statement is built under a guard on its table, so one call
+    answers for every clone.
+    """
+    known = None if tables is None else set(tables)
+    parts = [CRONS_OFF]
+    for table, statement in OPTIONAL_ISOLATION:
+        if known is None:
+            parts.append(
+                f"DO $iso$BEGIN IF to_regclass('public.{table}') IS NOT NULL THEN"
+                f" EXECUTE $sql${statement}$sql$; END IF; END$iso$"
+            )
+        elif table in known:
+            parts.append(statement)
+    return ";\n".join(parts) + ";"
+
+
+def isolate(ctx: PhaseB) -> bool:
+    """FR27 and story 5.1 D1/D2: an upgrade can turn crons on again, queue
+    jobs and switch a payment provider back to live; the review's role undoes
+    all three. The password goes in the environment, never in argv."""
     db = ctx.db
     args = [
         "psql",
@@ -623,7 +664,7 @@ def crons_off(ctx: PhaseB) -> bool:
         "-d",
         ctx.db_name,
         "-c",
-        CRONS_OFF,
+        isolate_sql(),
     ]
     env = {**odoo_env(), "PGPASSWORD": str(db["password"]), "PGCONNECT_TIMEOUT": "10"}
     timeout = min(CRON_TIMEOUT_SECONDS, ctx.remaining())
