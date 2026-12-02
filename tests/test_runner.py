@@ -1101,8 +1101,8 @@ def test_expected_cases_read_a_version_2_inventory_and_ignore_tour_files():
         expected_cases(version_2)
         == expected_cases(version_1)
         == [
-            ("T1.test_a", "T1", "expected"),
-            ("T1.test_b", "T1", "skipped_in_base"),
-            ("T2", "T2", None),
+            ("T1.test_a", "T1", "expected", None),
+            ("T1.test_b", "T1", "skipped_in_base", None),
+            ("T2", "T2", None, None),
         ]
     )

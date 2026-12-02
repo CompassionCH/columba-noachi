@@ -37,11 +37,12 @@ CONTROLLER_PHASES = (
 CONTAINER_PHASES = (
     "catch_up",  # odoo-bin -u of the installed modules behind the stack (2.7)
     "upgrade",  # odoo-bin -u/-i of the PR's modules, --stop-after-init
+    "contexts",  # the company contexts' users and companies (5.5)
     "tours",  # the whole tour run
-    "tour",  # one tour test method (case_id T<n>.<method>)
+    "tour",  # one tour test method (case_id T<n>.<method>[@<context>])
     "odoo_start",  # the server until /web/login answers
     "browser",  # the agent's whole browser session
-    "browser_case",  # one planned browser check (case_id B<n>)
+    "browser_case",  # one planned browser check (case_id B<n>[@<context>])
 )
 PHASES = CONTROLLER_PHASES + CONTAINER_PHASES
 OUTCOMES = ("ok", "failed", "timeout", "skipped", "blocked", "pass", "fail", "missing")
@@ -49,7 +50,10 @@ OUTCOMES = ("ok", "failed", "timeout", "skipped", "blocked", "pass", "fail", "mi
 EVENTS_FILE = "phases.jsonl"
 MAX_EVENTS = 500
 MAX_LINE_BYTES = 512
-CASE_ID = re.compile(r"^[TB][0-9]{1,2}(\.[A-Za-z_][A-Za-z0-9_]{0,80})?$")
+CASE_ID = re.compile(
+    r"^[TB][0-9]{1,2}(\.[A-Za-z_][A-Za-z0-9_]{0,80})?"
+    r"(@(ch_only|pl_only|both_ch|both_pl))?$"  # story 5.5: a company context
+)
 
 
 @dataclass(frozen=True)

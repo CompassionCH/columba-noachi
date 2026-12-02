@@ -7,6 +7,11 @@ planned browser cases with `agent-browser` and reports each through two
 tools of the runner's MCP server, `start_case` and `record_case`: the
 outcomes are enums and numbers only, so nothing it sees reaches GitHub.
 
+Story 5.5: a check the hand-over kept in company contexts runs once per
+context, its case ID suffixed `@<context>` (`B1@pl_only`); the message says
+how to log in for each run. The runs of a context that was not set up are
+recorded `blocked` before the session.
+
 A turn that ends with cases not recorded gets one reminder; cases still not
 recorded after it are `missing`. The session is interrupted
 `STOP_MARGIN_SECONDS` before the deadline, and the cases left are `blocked`.
@@ -25,7 +30,8 @@ from datetime import timedelta
 from importlib.resources import files
 from typing import Any
 
-from columba.runner.e2e import SERVER_TIMEOUT_SECONDS, PhaseB, odoo_env
+from columba.contexts import ACTIVE, USERS
+from columba.runner.e2e import SERVER_TIMEOUT_SECONDS, PhaseB, browser_runs, odoo_env
 
 TEMPLATE = "e2e-browser.md"
 STOP_MARGIN_SECONDS = 5 * 60  # D5: the session ends this long before the deadline
@@ -69,9 +75,12 @@ class Cases:
     def __init__(self, ctx: PhaseB, monotonic: Callable[[], float] = time.monotonic):
         self.ctx = ctx
         self.monotonic = monotonic
-        self.planned: dict[str, dict[str, Any]] = {
-            case["id"]: case for case in ctx.plan.get("browser") or ()
-        }
+        # Each run by its case ID: the planned check, its context.
+        self.planned: dict[str, dict[str, Any]] = {}
+        self.contexts: dict[str, str | None] = {}
+        for case_id, check, context in browser_runs(ctx.plan, ctx.expected):
+            self.planned[case_id] = check
+            self.contexts[case_id] = context
         self.done: dict[str, dict[str, Any]] = {}
         # The started case: its ID, start time, phase context and step.
         self.open: tuple[str, float, Any, Any] | None = None
@@ -166,8 +175,9 @@ class Cases:
             cm.__exit__(None, None, None)
         case = {
             "id": case_id,
-            "plan_id": case_id,
+            "plan_id": self.planned[case_id]["id"],
             "layer": "browser",
+            "context": self.contexts[case_id],
             "outcome": outcome,
             "failed_step": failed_step,
             "issue": issue,
@@ -181,11 +191,20 @@ class Cases:
         for case_id in self.unrecorded():
             self._finish(case_id, outcome)
 
+    def block_not_ready(self) -> None:
+        """Story 5.5 D3: the runs of a context that was not set up."""
+        for case_id, context in self.contexts.items():
+            if case_id not in self.done and not self.ctx.contexts.ready(context):
+                self._finish(case_id, "blocked")
+
     def results(self) -> list[dict[str, Any]]:
         return [self.done[i] for i in self.planned if i in self.done]
 
 
-ID = {"description": "The case ID from the plan, such as B1 (a string)."}
+ID = {
+    "description": "The case ID from the plan, such as B1, or B1@pl_only for a"
+    " run in a company context (a string)."
+}
 
 
 def case_tools(cases: Cases) -> list[Any]:
@@ -293,16 +312,41 @@ DATASETS = {
 CASE_FIELDS = ("id", "title", "website", "start_path", "steps")
 
 
-def message(ctx: PhaseB, password: str | None) -> str:
-    """The template filled with the frozen plan's cases, the port, the
-    dataset and the login; nothing else."""
+def run_as(ctx: PhaseB, context: str | None) -> str | None:
+    """Story 5.5 D5: how a run in a company context logs in."""
+    if context is None:
+        return None
+    login = USERS.get(context)
+    if login is not None:
+        return (
+            f"log in at `http://localhost:{ctx.http_port}/web/login` with login"
+            f" `{login}` and password `{ctx.contexts.passwords.get(login, '')}`:"
+            " a user allowed only one company"
+        )
+    company = ctx.contexts.companies.get(ACTIVE[context])
+    return (
+        "the back-office admin login above, with both companies allowed: make"
+        f" company id {company} the active one (the company switcher, or the"
+        f" `cids` cookie set to `{company}`) before the first step"
+    )
+
+
+def message(ctx: PhaseB, password: str | None, cases: Cases | None = None) -> str:
+    """The template filled with the frozen plan's cases (each run not yet
+    recorded, story 5.5), the port, the dataset and the login; nothing
+    else."""
     from columba.runner import load_agent
 
     _, text = load_agent(ctx.paths.agents / TEMPLATE)
-    planned = [
-        {k: case[k] for k in CASE_FIELDS if k in case}
-        for case in ctx.plan.get("browser") or ()
-    ]
+    cases = cases or Cases(ctx)
+    planned = []
+    for case_id in cases.unrecorded():
+        check = cases.planned[case_id]
+        item = {k: check[k] for k in CASE_FIELDS if k in check}
+        item["id"] = case_id
+        if (how := run_as(ctx, cases.contexts[case_id])) is not None:
+            item["run_as"] = how
+        planned.append(item)
     block = json.dumps(planned, indent=2, ensure_ascii=False).replace("</", "<\\/")
     if password is None:
         login = (
@@ -345,6 +389,9 @@ def run(ctx: PhaseB) -> list[dict[str, Any]]:
     cases = Cases(ctx)
     if not cases.planned:
         return []
+    cases.block_not_ready()
+    if not cases.unrecorded():
+        return cases.results()
     if ctx.agent is None or ctx.agent.session_id is None:
         cases.close("blocked")
         return cases.results()
@@ -356,7 +403,9 @@ def run(ctx: PhaseB) -> list[dict[str, Any]]:
         (ctx.evidence / "browser").mkdir(parents=True, exist_ok=True)
         password = set_admin_password(ctx)
         try:
-            step.outcome = asyncio.run(session(ctx, cases, message(ctx, password)))
+            step.outcome = asyncio.run(
+                session(ctx, cases, message(ctx, password, cases))
+            )
         except Exception:  # noqa: BLE001 - the cases left are blocked
             step.outcome = "failed"
         cases.close("blocked")
