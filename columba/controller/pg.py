@@ -22,7 +22,7 @@ import re
 import secrets
 import sqlite3
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -189,6 +189,46 @@ COMMIT;
             db=db,
             what="set the clone's parameters",
         )
+
+    def set_payu_sandbox(self, db: str, values: Mapping[str, str]) -> str:
+        """Story 5.3 D1 and D5: the clone's PayU providers of the Poland
+        company (the one whose partner's country is PL) get the public
+        sandbox POS `values` (column -> value), `state = 'test'` and
+        `is_published`; every other company's rows keep their settings.
+        Nothing is written unless exactly one company is in Poland; the
+        return says what was found: "wired", "no_poland_company",
+        "several_poland_companies" or "no_payu_provider"."""
+        ident(db)
+        columns = ",\n       ".join(
+            f"{ident(column)} = {literal(value)}" for column, value in values.items()
+        )
+        rows = self.psql(
+            f"""
+WITH pl AS (
+  SELECT c.id FROM res_company c
+    JOIN res_partner p ON p.id = c.partner_id
+    JOIN res_country co ON co.id = p.country_id
+   WHERE co.code = 'PL'
+), upd AS (
+  UPDATE payment_provider
+     SET {columns},
+         state = 'test', is_published = true
+   WHERE code = 'payu_gpo'
+     AND (SELECT count(*) FROM pl) = 1
+     AND company_id IN (SELECT id FROM pl)
+  RETURNING 1
+)
+SELECT (SELECT count(*) FROM pl), (SELECT count(*) FROM upd);
+""",
+            db=db,
+            what="wire the clone's PayU sandbox",
+        )
+        companies, wired = (int(value) for value in rows[0])
+        if companies == 0:
+            return "no_poland_company"
+        if companies > 1:
+            return "several_poland_companies"
+        return "wired" if wired else "no_payu_provider"
 
     def drop_database(self, name: str) -> None:
         """Drop a database, template or not; nothing if it is gone."""
