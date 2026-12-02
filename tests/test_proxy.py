@@ -474,8 +474,16 @@ async def test_the_reservation_is_the_worst_case(env):
     await (await task).read()
 
 
-async def test_an_incomplete_call_keeps_its_reservation(env):
-    env.upstream.respond = chunks(stream(stop=False))
+# --- story 3.7: a cut call costs what it used --------------------------------
+
+# START_USAGE's input side at the Sonnet 5.5 prices, in USD
+START_INPUT_USD = (100 * 2 + 1000 * 2.5 + 2000 * 4 + 5000 * 0.1) / 1e6
+FLOOR = 4096
+
+
+async def test_a_stream_cut_after_its_usage_costs_that_usage(env, caplog):
+    caplog.set_level(logging.INFO, logger="columba")
+    env.upstream.respond = chunks(stream(stop=False))  # one delta, no stop
     token = env.token(budget=1.5)
     body = msg(max_tokens=100_000, stream=True)
     resp = await env.post(token, body)
@@ -483,9 +491,72 @@ async def test_an_incomplete_call_keeps_its_reservation(env):
     await resp.read()
     (row,) = env.rows()
     assert row["state"] == "incomplete"
+    assert (row["input_tokens"], row["output_tokens"]) == (100, FLOOR)
+    assert row["cost_usd"] == pytest.approx(START_INPUT_USD + FLOOR * 10 / 1e6)
+    assert row["cost_usd"] < row["reserved_usd"]
+    assert "incomplete (usage seen)" in caplog.text
+    # the review's budget holds what the call used, not its reservation
+    resp = await env.post(token, body)
+    assert resp.status == 200
+    await resp.read()
+
+
+async def test_a_cut_stream_counts_its_seen_output_above_the_floor(env):
+    deltas = ({"output_tokens": 6000},)
+    env.upstream.respond = chunks(stream(stop=False, deltas=deltas))
+    resp = await env.post(env.token(), msg(max_tokens=100_000, stream=True))
+    await resp.read()
+    (row,) = env.rows()
+    assert (row["state"], row["output_tokens"]) == ("incomplete", 6000)
+    assert row["cost_usd"] == pytest.approx(START_INPUT_USD + 6000 * 10 / 1e6)
+
+
+async def test_a_cut_stream_with_a_web_search_tool_keeps_its_reservation(env):
+    """Later search rounds bill input that only the final delta shows."""
+    env.upstream.respond = chunks(stream(stop=False))
+    tools = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 2}]
+    resp = await env.post(
+        env.token(), msg(max_tokens=100_000, stream=True, tools=tools)
+    )
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
     assert row["cost_usd"] == pytest.approx(row["reserved_usd"])
     assert row["cost_usd"] > 1.0
-    assert (await env.post(token, body)).status == 403
+
+
+async def test_a_cut_stream_with_iterations_keeps_its_reservation(env):
+    deltas = ({"output_tokens": 5, "iterations": [{"output_tokens": 5}]},)
+    env.upstream.respond = chunks(stream(deltas=deltas, stop=False))
+    resp = await env.post(env.token(), msg(max_tokens=100_000, stream=True))
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert row["cost_usd"] == pytest.approx(row["reserved_usd"])
+    assert row["cost_usd"] > 1.0
+
+
+async def test_a_connection_lost_before_any_event_keeps_its_reservation(env, caplog):
+    caplog.set_level(logging.INFO, logger="columba")
+
+    async def drop(request, body):
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        await resp.prepare(request)
+        await resp.write(b"event: message_start\ndata: {")
+        assert request.transport is not None
+        request.transport.close()
+        return resp
+
+    env.upstream.respond = drop
+    resp = await env.post(env.token(), msg(max_tokens=100_000, stream=True))
+    with contextlib.suppress(aiohttp.ClientPayloadError):
+        await resp.read()
+    await until(lambda: env.rows()[0]["state"] != "pending")
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert row["cost_usd"] == pytest.approx(row["reserved_usd"])
+    assert row["cost_usd"] > 1.0
+    assert "incomplete (reservation)" in caplog.text
 
 
 # --- story 1.5 AC5: the runaway latch ----------------------------------------
@@ -515,8 +586,10 @@ async def test_a_refused_first_call_latches_the_review(env):
 
 async def test_a_waiting_call_that_still_does_not_fit_latches(env):
     gate = asyncio.Event()
-    # the first call's stream is cut: incomplete, it keeps its ~1.0 reservation
-    env.upstream.respond = chunks(stream(stop=False), gate=gate)
+    # the first call's stream ends before its usage: incomplete, it keeps its
+    # ~1.0 reservation
+    parts = [sse("ping", {"type": "ping"}), sse("ping", {"type": "ping"})]
+    env.upstream.respond = chunks(parts, gate=gate)
     body = msg(max_tokens=100_000, stream=True)
     token = env.token(budget=1.5)
     first = asyncio.create_task(env.post(token, body))
@@ -1032,14 +1105,15 @@ async def test_error_event_after_200_makes_the_call_incomplete(env):
         {"type": "error", "error": {"type": "overloaded_error", "message": "x"}},
     )
     env.upstream.respond = chunks(stream(stop=False)[:3] + [error])
-    resp = await env.post(env.token(), msg(stream=True))
+    resp = await env.post(env.token(), msg(max_tokens=100_000, stream=True))
     assert resp.status == 200
     await resp.read()
     (row,) = env.rows()
     assert row["state"] == "incomplete"
-    assert row["input_tokens"] == 100  # the usage seen so far is kept
-    # at least its reservation (here the usage seen costs more)
-    assert row["cost_usd"] >= row["reserved_usd"] > 0
+    # story 3.7: the usage seen, with the floor for output never seen
+    assert (row["input_tokens"], row["output_tokens"]) == (100, FLOOR)
+    assert row["cost_usd"] == pytest.approx(START_INPUT_USD + FLOOR * 10 / 1e6)
+    assert row["cost_usd"] < row["reserved_usd"]
 
 
 async def test_garbled_usage_makes_the_call_incomplete(env):
@@ -1910,8 +1984,8 @@ async def test_a_stream_cut_after_a_usage_event_keeps_that_usage(env):
     await resp.read()
     (row,) = env.rows()
     assert row["state"] == "incomplete"
-    assert (row["input_tokens"], row["output_tokens"]) == (18_000, 50)
-    assert row["cost_usd"] == pytest.approx((18_000 * 2 + 50 * 10) / 1e6)
+    assert (row["input_tokens"], row["output_tokens"]) == (18_000, FLOOR)
+    assert row["cost_usd"] == pytest.approx((18_000 * 2 + FLOOR * 10) / 1e6)
 
 
 async def test_cumulative_iterations_merge_by_position_and_field(env):

@@ -116,6 +116,20 @@ def test_bad_spend_values_are_errors(key, value):
         config.parse(data)
 
 
+def test_incomplete_output_floor_defaults_and_is_checked():
+    """Story 3.7: output a cut stream may have produced unseen."""
+    assert config.parse(BASE_CONFIG).spend.incomplete_output_floor_tokens == 4096
+    repo = config.load(Path(__file__).parent.parent / "config" / "columba.yaml")
+    assert repo.spend.incomplete_output_floor_tokens == 4096
+    data = copy.deepcopy(BASE_CONFIG)
+    data["spend"]["incomplete_output_floor_tokens"] = 8000
+    assert config.parse(data).spend.incomplete_output_floor_tokens == 8000
+    for bad in (0, -1, 1.5, "4096", True, None):
+        data["spend"]["incomplete_output_floor_tokens"] = bad
+        with pytest.raises(config.ConfigError, match="incomplete_output_floor"):
+            config.parse(data)
+
+
 def test_max_resumes_defaults_to_two_and_is_checked():
     """Story 3.2 D2."""
     assert config.parse(BASE_CONFIG).review.max_resumes == 2

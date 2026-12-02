@@ -423,6 +423,21 @@ def test_incomplete_call_keeps_its_reservation(state):
     assert book.row(other)["cost_usd"] == pytest.approx(0.25)
 
 
+def test_a_measured_incomplete_call_costs_what_was_measured(state):
+    """Story 3.7 D3: only measured=True skips the reservation floor."""
+    book = Ledger(state)
+    call = book.start_call("r1", "/v1/messages")
+    book.reserve(call, 3.40)
+    _settle(book, call, state="incomplete", cost_usd=0.05, measured=True)
+    row = book.row(call)
+    assert (row["state"], row["cost_usd"]) == ("incomplete", pytest.approx(0.05))
+    assert book.committed_usd("r1") == Decimal("0.05")
+    unmeasured = book.start_call("r1", "/v1/messages")
+    book.reserve(unmeasured, 3.40)
+    _settle(book, unmeasured, state="incomplete", cost_usd=0.05)
+    assert book.row(unmeasured)["cost_usd"] == pytest.approx(3.40)
+
+
 def test_committed_counts_settled_incomplete_and_in_flight(state):
     book = Ledger(state)
     a = book.start_call("r1", "/v1/messages")

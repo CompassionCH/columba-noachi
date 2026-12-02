@@ -79,6 +79,9 @@ class SpendConfig:
     # Estimate = base + per changed line (FR15); recalibrated after the replay.
     estimate_base_usd: float = 0.50
     estimate_per_line_usd: float = 0.002
+    # Output a cut stream may have produced after the proxy stopped seeing it
+    # (story 3.7): a cut call is booked at no less output than this.
+    incomplete_output_floor_tokens: int = 4096
 
 
 @dataclass(frozen=True)
@@ -325,11 +328,19 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
             "admit_ratio",
             "gate_ratio",
             "runaway_factor",
+            "incomplete_output_floor_tokens",
         },
     )
     _require(sp, "spend", "monthly_cap_usd")
-    spend = SpendConfig(**{k: float(v) for k, v in sp.items()})
+    floor = sp.pop("incomplete_output_floor_tokens", 4096)
+    if isinstance(floor, bool) or not isinstance(floor, int) or floor <= 0:
+        raise ConfigError("spend.incomplete_output_floor_tokens must be an int > 0")
+    spend = SpendConfig(
+        **{k: float(v) for k, v in sp.items()}, incomplete_output_floor_tokens=floor
+    )
     for key, value in vars(spend).items():
+        if key == "incomplete_output_floor_tokens":
+            continue
         if not math.isfinite(value) or value < 0:
             raise ConfigError(f"spend.{key} must be a finite number >= 0")
     if spend.monthly_cap_usd <= 0:

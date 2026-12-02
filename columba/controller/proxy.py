@@ -398,6 +398,9 @@ class Outcome:
     complete: bool
     model: str | None
     usage: dict[str, Any] | None
+    # story 3.7: a stream's message_start stated its input side and nothing
+    # in the stream was malformed, so a cut call can be booked at its usage
+    seen: bool = False
 
 
 _NOTHING = Outcome(False, None, None)
@@ -442,6 +445,7 @@ class SseUsage:
         self._model: str | None = None
         self._usage: dict[str, Any] = {}
         self._started = False
+        self._input_seen = False
         self._stopped = False
         self._errored = False
         self._malformed = False
@@ -519,6 +523,7 @@ class SseUsage:
             model = message.get("model")
             self._model = model if isinstance(model, str) else None
             self._merge(message.get("usage"))
+            self._input_seen = "input_tokens" in self._usage
         elif kind == "message_delta":
             if payload.get("usage") is not None:
                 self._merge(payload["usage"])
@@ -535,7 +540,8 @@ class SseUsage:
             and not self._malformed
             and has_totals(self._usage)
         )
-        return Outcome(complete, self._model, self._usage or None)
+        seen = self._started and self._input_seen and not self._malformed
+        return Outcome(complete, self._model, self._usage or None, seen)
 
 
 class JsonUsage:
@@ -720,6 +726,8 @@ class _Call:
     review_id: str
     endpoint: str
     started: float
+    # the forwarded request carried a web search tool (story 3.7)
+    web_search: bool = False
 
 
 def _loggable(model: str | None) -> str:
@@ -838,6 +846,7 @@ class Proxy:
             raise ValueError("proxy.upstream_url must be a bare http(s) origin")
         self._origin = upstream.origin()
         self._prices = cfg.prices
+        self._output_floor = cfg.spend.incomplete_output_floor_tokens
         self._key = api_key
         self.ledger = Ledger(state)
         self.tokens = TokenStore(state)
@@ -1017,6 +1026,7 @@ class Proxy:
                 if isinstance(verdict, Refusal):
                     return verdict, b""
                 if verdict is None:
+                    call.web_search = bool(_web_searches(sent))
                     return None, data
                 if not isinstance(verdict, Wait):
                     raise TypeError("admit must return None, Refusal or WAIT")
@@ -1145,7 +1155,20 @@ class Proxy:
             self._settle(call, "settled", status, request_id, Usage(), 0.0)
             return
         outcome = reader.outcome() if reader is not None else _NOTHING
+        ok = relayed and outcome.complete and status is not None
         evidence = outcome.usage or {}
+        # story 3.7: a cut stream whose usage was seen costs that usage, with
+        # output it may have produced after the cut; unless later server-side
+        # rounds (web searches, iterations) may hide input it never showed
+        measurable = (
+            not ok
+            and outcome.seen
+            and not call.web_search
+            and "iterations" not in evidence
+        )
+        if measurable:
+            seen = evidence.get("output_tokens", 0)
+            evidence = {**evidence, "output_tokens": max(seen, self._output_floor)}
         usage, cost, readable = Usage(), 0.0, True
         if evidence:
             try:
@@ -1155,7 +1178,7 @@ class Proxy:
                 readable = not dropped
             except ValueError:
                 usage, cost, readable = Usage(), 0.0, False
-        ok = relayed and readable and outcome.complete and status is not None
+        ok = ok and readable
         self._settle(
             call,
             "settled" if ok else "incomplete",
@@ -1164,6 +1187,7 @@ class Proxy:
             usage,
             cost,
             response_model=outcome.model,
+            measured=measurable and readable,
         )
 
     def _settle(
@@ -1176,6 +1200,7 @@ class Proxy:
         cost: float,
         *,
         response_model: str | None = None,
+        measured: bool = False,
     ) -> None:
         fields = {
             "http_status": status,
@@ -1184,12 +1209,17 @@ class Proxy:
         }
         try:
             settled = self.ledger.settle(
-                call.id, state=state, usage=usage, cost_usd=cost, **fields
+                call.id,
+                state=state,
+                usage=usage,
+                cost_usd=cost,
+                measured=measured,
+                **fields,
             )
         except (ValueError, OverflowError, sqlite3.Error) as e:
             # never leave the row pending: incomplete at its reservation
             log.error("call %d: usage not recordable (%s)", call.id, type(e).__name__)
-            state, usage = "incomplete", Usage()
+            state, usage, measured = "incomplete", Usage(), False
             settled = self.ledger.settle(
                 call.id, state=state, usage=usage, cost_usd=0.0, **fields
             )
@@ -1198,13 +1228,16 @@ class Proxy:
         if not settled:
             return
         row = self.ledger.row(call.id)
+        booked = row["state"]
+        if booked == "incomplete":
+            booked += " (usage seen)" if measured else " (reservation)"
         log.info(
             "review=%s call=%d %s %s status=%s model=%s in=%d cw5m=%d cw1h=%d"
             " cr=%d out=%d ws=%d cost=%.6f reserved=%.6f %.2fs",
             call.review_id,
             call.id,
             call.endpoint,
-            row["state"],
+            booked,
             status if status is not None else "-",
             _loggable(response_model),
             usage.input_tokens,
