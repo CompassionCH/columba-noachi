@@ -541,10 +541,15 @@ def _area_files(name: str, files: list[str]) -> list[str]:
 
 def _per_area(coverage: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One row per area: a group entry gives each of its `areas` its status,
-    note and files; an area named twice keeps its least complete status."""
+    files and note, and its other areas' rows point to the first area's note
+    only while that row still shows it; an area named twice keeps its least
+    complete status."""
     rows: dict[str, dict[str, Any]] = {}
+    # (area, row) per area of a grouped entry whose note is worth pointing at
+    noted_groups: list[list[tuple[str, dict[str, Any]]]] = []
     for entry in coverage:
         grouped = entry.get("areas")
+        members: list[tuple[str, dict[str, Any]]] = []
         for name in grouped or [entry["area"]]:
             row = {"area": name, "status": entry["status"]}
             files = entry.get("files", [])
@@ -554,11 +559,22 @@ def _per_area(coverage: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 row["files"] = files
             if entry.get("note"):
                 row["note"] = entry["note"]
+            members.append((name, row))
             prior = rows.get(name)
             if prior is None or (
                 _STATUS_RANK[row["status"]] > _STATUS_RANK[prior["status"]]
             ):
                 rows[name] = row
+        if grouped and len(grouped) > 1 and entry.get("note"):
+            noted_groups.append(members)
+    for members in noted_groups:
+        (first_name, first_row), others = members[0], members[1:]
+        if rows.get(first_name) is not first_row:
+            continue  # another entry took the first area's row over
+        pointer = f"Same note as `{first_name}`."
+        for name, row in others:
+            if rows.get(name) is row:
+                row["note"] = pointer
     return list(rows.values())
 
 
