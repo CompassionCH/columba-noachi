@@ -79,7 +79,8 @@ REFUSED_WRITES: tuple[tuple[str, str], ...] = (
 )
 _ROUTE = re.compile(r"^/t/([A-Za-z0-9_-]{1,200})(/.*)$")
 _DROPPED_REQUEST_HEADERS = frozenset(
-    {"host", "authorization", "accept-encoding", "content-length", "cookie"}
+    # Host is staging's; the other three are set again by the proxy
+    {"host", "authorization", "accept-encoding", "content-length"}
 )
 
 
@@ -466,7 +467,8 @@ class StagingProxy:
             log.warning("staging Connect unreachable (%s)", type(error).__name__)
             return _refusal(502, "staging Connect unreachable")
         secrets = self._secrets(bearer)
-        drop = _hop_by_hop(upstream_headers) | {"content-encoding", "set-cookie"}
+        # the body comes back decoded: its encoding and length are new
+        drop = _hop_by_hop(upstream_headers) | {"content-encoding"}
         out: CIMultiDict[str] = CIMultiDict()
         for name, value in upstream_headers.items():
             if name.lower() not in drop:
