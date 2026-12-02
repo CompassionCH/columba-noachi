@@ -338,6 +338,15 @@ from the code).
 
 ## Decisions Log
 
+- 2026-12-02 — (Build) **One live review session; no freeze.** The replay
+  of three past pull requests showed that a reviewer who runs the code
+  (scripts, the modules' tests, a real browser, on the anonymized copy and a
+  fresh database) finds what a static review misses. Columba's review becomes
+  one live session with full power on its databases from the start; the
+  freeze of phase A before any data is seen is dropped. GitHub is protected
+  by an instruction (never copy values from a database) and the publication
+  guard. The maintainer accepts the residual risk: a leak would be an
+  anonymizer gap to fix in `CompassionCH/tools`.
 - 2026-12-02 — (Build) **Everything is allowed on staging Connect.**
   End-to-end tests may write to staging Connect (e-commerce holds and any
   other call); the staging proxy refuses nothing on that ground.
