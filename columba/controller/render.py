@@ -540,12 +540,13 @@ def _area_files(name: str, files: list[str]) -> list[str]:
 
 
 def _per_area(coverage: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One row per area: a group entry gives each of its `areas` its status,
-    note and files; an area named twice keeps its least complete status."""
+    """One row per area: a group entry gives each of its `areas` its status
+    and files, its note to the first area alone (the others say so); an area
+    named twice keeps its least complete status."""
     rows: dict[str, dict[str, Any]] = {}
     for entry in coverage:
         grouped = entry.get("areas")
-        for name in grouped or [entry["area"]]:
+        for index, name in enumerate(grouped or [entry["area"]]):
             row = {"area": name, "status": entry["status"]}
             files = entry.get("files", [])
             if grouped:
@@ -553,7 +554,11 @@ def _per_area(coverage: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if files:
                 row["files"] = files
             if entry.get("note"):
-                row["note"] = entry["note"]
+                if grouped and len(grouped) > 1 and index > 0:
+                    shared = entry["area"]
+                    row["note"] = f"Reviewed together with `{shared}`."[:512]
+                else:
+                    row["note"] = entry["note"]
             prior = rows.get(name)
             if prior is None or (
                 _STATUS_RANK[row["status"]] > _STATUS_RANK[prior["status"]]

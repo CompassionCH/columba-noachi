@@ -504,6 +504,23 @@ def test_file_paths_never_crowd_an_area_out_of_the_coverage():
     assert "`module_0/deep/" in body  # what is left still shows files
 
 
+def test_a_grouped_coverage_entry_states_its_note_once():
+    coverage = [
+        {
+            "area": "a, b, c",
+            "areas": ["a", "b", "c"],
+            "files": ["a/x.py", "b/y.py", "c/z.py"],
+            "status": "reviewed",
+            "note": "Long note about all three areas.",
+        }
+    ]
+    body = render_review(result(coverage=coverage), Diff({}, ""), fan_out=True)["body"]
+    assert body.count("Long note about all three areas.") == 1
+    shared = "Reviewed together with `a, b, c`."
+    assert f"| b | reviewed | `b/y.py` — {shared} |" in body
+    assert f"| c | reviewed | `c/z.py` — {shared} |" in body
+
+
 def test_a_fanned_out_review_of_more_than_five_areas_collapses_its_coverage():
     coverage = [{"area": f"module_{i}", "status": "reviewed"} for i in range(5)]
     coverage.append(
