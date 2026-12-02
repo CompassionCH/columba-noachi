@@ -20,6 +20,7 @@ from tests.test_launcher import (
     TEAM_PATH,
     FakeTokens,
     NoContainers,
+    add_job,
     app,  # noqa: F401 - a fixture, shadowed by its argument below
     git,
     local_jobs,
@@ -132,20 +133,22 @@ def github(fake, history, monkeypatch):
 class Launches:
     """Writes valid findings for the replayed commit and an E2E file."""
 
-    def __init__(self):
+    def __init__(self, outcome="ok", **findings):
         self.calls = []
+        self.outcome = outcome
+        self.findings = findings
 
     def __call__(self, head, cfg, **kwargs):
         self.calls.append((head, kwargs))
         frozen = cfg.state_dir / "reviews/x/frozen"
         frozen.mkdir(parents=True, exist_ok=True)
         (frozen / "findings.json").write_text(
-            json.dumps(dict(SAMPLE, head_sha=head.head_sha))
+            json.dumps(dict(SAMPLE, head_sha=head.head_sha, **self.findings))
         )
         (frozen / "e2e-plan.json").write_text("{}")
         return launcher.RunResult(
             review_id="x",
-            outcome="ok",
+            outcome=self.outcome,
             error=None,
             exit_code=0,
             frozen=launcher.Frozen(
@@ -362,3 +365,73 @@ def test_prepare_refuses_a_replayed_commit_outside_the_pr(history, config):
             remote_url=history.url,
             replay=True,
         )
+
+
+# Fix round: a replay leaves the controller's jobs alone, runs again, and
+# goes through the publication guard.
+
+
+def test_a_replay_supersedes_no_job_of_the_controller(
+    history,
+    config,
+    app,  # noqa: F811
+    github,
+):
+    add_job(config, pr=7, sha=history.head_sha)
+    assert replay(config, app, Launches(), history.first_sha) == 0
+    by_sha = {row["head_sha"]: row for row in local_jobs(config)}
+    assert by_sha[history.head_sha]["state"] == "queued"
+    assert by_sha[history.first_sha]["state"] == "done"
+
+
+def test_a_commit_with_a_job_of_the_controller_is_not_replayed(
+    history,
+    config,
+    app,  # noqa: F811
+    github,
+    capsys,
+):
+    add_job(config, pr=7, sha=history.first_sha)
+    before = local_jobs(config)
+    launches, tokens = Launches(), FakeTokens()
+    assert replay(config, app, launches, history.first_sha, tokens=tokens) == 2
+    assert "has a review job of its own" in capsys.readouterr().out
+    assert launches.calls == [] and tokens.issued == [] and review_mints(app) == []
+    assert local_jobs(config) == before
+    no_github_write(github)
+
+
+def test_a_failed_replay_runs_again(
+    history,
+    config,
+    app,  # noqa: F811
+    github,
+    capsys,
+):
+    assert replay(config, app, Launches("error"), history.first_sha) == 4
+    (failed,) = local_jobs(config)
+    assert (failed["state"], failed["mode"]) == ("failed", "replay")
+
+    launches = Launches()
+    assert replay(config, app, launches, history.first_sha) == 0
+    assert len(launches.calls) == 1
+    (job,) = local_jobs(config)
+    assert (job["id"], job["state"], job["mode"]) == (failed["id"], "done", "replay")
+    assert job["review_id"] != failed["review_id"]
+    assert "Replay written" in capsys.readouterr().out
+
+
+def test_a_replay_the_guard_holds_gets_no_review_body(
+    history,
+    config,
+    app,  # noqa: F811
+    github,
+    capsys,
+):
+    launches = Launches(summary="The token is sekret-proxy-token, as planned.")
+    assert replay(config, app, launches, history.first_sha) == 0
+    out = config.state_dir / "replay/site/7" / history.first_sha
+    assert "Held by the publication guard" in capsys.readouterr().out
+    assert not (out / "review.md").exists()
+    assert json.loads((out / "verdict.json").read_text())["held"] is True
+    no_github_write(github)

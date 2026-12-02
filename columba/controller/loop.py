@@ -48,7 +48,7 @@ from columba.controller.jobs import (
 )
 from columba.controller.ledger import TokenStore, usd
 from columba.controller.poller import poll_once
-from columba.controller.publisher import Outcome, Publisher
+from columba.controller.publisher import Outcome, Publisher, guard_hits
 from columba.controller.queue import (
     _UNRESOLVED,
     ClaimTokens,
@@ -1214,9 +1214,15 @@ class _Worker:
 class Replayed:
     """A replay's review as the publisher would post it (story 6.1 D5)."""
 
-    payload: dict[str, Any]  # render_review's: body, and no inline comments
+    # render_review's: body, and no inline comments; None when held
+    payload: dict[str, Any] | None
     findings: dict[str, Any]  # as they publish: coverage completed, rules applied
     decision: Decision
+
+    @property
+    def held(self) -> bool:
+        """The publication guard would have held it: nothing posted."""
+        return self.payload is None
 
 
 class _NoController:
@@ -1227,12 +1233,18 @@ class _NoController:
 
 
 def replay_review(
-    cfg: Config, state: State, claim: Job, head: PullHead, result: launcher.RunResult
+    cfg: Config,
+    state: State,
+    claim: Job,
+    head: PullHead,
+    result: launcher.RunResult,
+    diff: Diff,
 ) -> Replayed | None:
     """Story 6.1 D5: the review of a replayed run, through the same checks,
-    verdict and rendering as a publication, with each inline comment in the
-    body under its file:line. None when the findings are invalid. Reads
-    nothing from GitHub and writes nothing there."""
+    verdict, publication guard (`diff`: the replayed commit's changes) and
+    rendering as a publication, with each inline comment in the body under
+    its file:line. None when the findings are invalid. Reads nothing from
+    GitHub and writes nothing there."""
     # no controller and no publisher: a replay posts nothing
     controller: Any = _NoController(cfg)
     publisher: Any = None
@@ -1240,10 +1252,13 @@ def replay_review(
     findings = worker.checked(head, result)
     if findings is None:
         return None
+    prose = worker.e2e.prose if worker.e2e is not None else None
+    if guard_hits(cfg, findings, diff, result.secrets, prose):
+        return Replayed(None, findings, worker.decision)
     payload = render_review(
         findings,
-        Diff.from_files(()),  # nothing is commented on a line
-        inline=False,
+        diff,
+        inline=False,  # nothing is commented on a line
         done_by=worker._done_by(result),
         e2e=worker.e2e,
         decision=worker.decision,

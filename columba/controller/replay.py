@@ -24,6 +24,7 @@ import httpx
 
 from columba.config import Config, RepoConfig
 from columba.controller.delta import COMPARE_FILE_LIMIT
+from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead, author_refusal
 from columba.controller.github import GitHub, GitHubError
 from columba.controller.triage import Triage, TriageIncomplete, triage
@@ -37,10 +38,12 @@ class Refused(Exception):
 
 @dataclass(frozen=True)
 class Target:
-    """The commit to review, as a head with its base, and its triage."""
+    """The commit to review, as a head with its base, its triage, and its
+    changes for the publication guard."""
 
     head: PullHead
     triage: Triage | TriageIncomplete
+    diff: Diff
 
 
 def target(
@@ -90,7 +93,7 @@ def target(
     )
     if not FULL_SHA.fullmatch(head.base_sha):
         raise Refused("GitHub gave no merge-base for the commit")
-    return Target(head, _triage(compared, cfg))
+    return Target(head, _triage(compared, cfg), _diff(compared))
 
 
 def _compare(
@@ -128,6 +131,14 @@ def _triage(compared: dict[str, Any], cfg: Config) -> Triage | TriageIncomplete:
         return TriageIncomplete("the comparison's file data was invalid")
 
 
+def _diff(compared: dict[str, Any]) -> Diff:
+    files = compared.get("files")
+    try:
+        return Diff.from_files(files if isinstance(files, list) else ())
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return Diff.from_files(())
+
+
 def _describe(error: BaseException) -> str:
     if isinstance(error, GitHubError):
         return str(error.status)
@@ -143,13 +154,14 @@ def write(
     out: Path,
     frozen: Path,
     *,
-    body: str,
+    body: str | None,
     findings: dict[str, Any],
     decision: dict[str, Any],
 ) -> None:
     """D5: the frozen files (E2E results among them), then the findings as
     they publish, the verdict and the review body, which holds every
-    comment the publisher would have put on a line."""
+    comment the publisher would have put on a line. No body: the guard
+    held the review, and the verdict says so."""
     if out.exists():
         shutil.rmtree(out)  # the last replay of this commit wins
     out.mkdir(parents=True, mode=0o700)
@@ -159,5 +171,8 @@ def write(
     (out / "findings.json").write_text(
         json.dumps(findings, indent=2) + "\n", encoding="utf-8"
     )
+    if body is None:
+        decision = {**decision, "held": True}
     (out / "verdict.json").write_text(json.dumps(decision) + "\n", encoding="utf-8")
-    (out / "review.md").write_text(body + "\n", encoding="utf-8")
+    if body is not None:
+        (out / "review.md").write_text(body + "\n", encoding="utf-8")
