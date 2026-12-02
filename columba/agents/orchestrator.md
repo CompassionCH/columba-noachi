@@ -250,6 +250,12 @@ Plan only what the change can affect, without over-testing:
 - Queued jobs do not run during the browser checks: a step whose result
   comes from a queued job is recorded `blocked` at that step, never `fail`.
   Prefer checks whose result the request itself produces.
+- Connect, Compassion's global API, is staging Connect during the checks:
+  a test system where every call is allowed, writes included (the website's
+  e-commerce hold of a child, which runs inline, the global child search, a
+  beneficiary summary). Plan the flows that call Connect as browser checks
+  like any other; do not leave them to a human tester because they reach
+  Connect.
 
 Titles and steps never contain a person's name, an e-mail address or any
 value from a database. Write `/review/out/e2e-plan.json` after
