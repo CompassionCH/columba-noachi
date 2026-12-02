@@ -466,3 +466,21 @@ that searches children or shows a beneficiary summary calls staging
 Connect through the proxy (5.2); a PL donation is paid with a PayU sandbox
 card (5.3); no queued job runs after the upgrade and every provider is in
 test mode (5.1).
+
+**Acceptance runs on compassion-website#456 (2026-12-02).** Run 8
+(dcebc73, a tour step dropped and the PayU provider lookup without its
+company): the tour-edit reason under "Human review needed", `T1` marked
+"changed by this PR" (5.4); the planted company bug a Must fix, confirmed by
+a failed browser check on the Swiss website because the Polish PayU
+provider is now published on the clone, the Polish check passing (5.3,
+5.1); `wiring.json` with `payu: sandbox` and `postfinance:
+no_credentials`. Runs 9 and 10 (the child search with its age bounds
+swapped): company contexts ran for a browser check (5.5), but the planner
+left the Connect flow to a human tester; the browser and planner texts now
+say that every call to staging Connect is allowed (Decisions Log
+2026-12-02). Run 11 (cb842e6): 11 calls through the staging proxy (token,
+child searches, an e-commerce hold, child details, all 200), the sponsorship
+search check failing for the planted bug (5.2), the donation tour in both
+company contexts (5.5). About 1.8 to 2.8 USD and 13 to 19 minutes per run.
+**E5 accepted on 2026-12-02.** Not yet seen live: a PayU sandbox card
+payment, and a back-office company context (`ch_only`, `pl_only`).
