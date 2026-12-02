@@ -555,8 +555,7 @@ def _per_area(coverage: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 row["files"] = files
             if entry.get("note"):
                 if grouped and len(grouped) > 1 and index > 0:
-                    shared = entry["area"]
-                    row["note"] = f"Reviewed together with `{shared}`."[:512]
+                    row["note"] = f"Reviewed together with `{grouped[0]}`."
                 else:
                     row["note"] = entry["note"]
             prior = rows.get(name)
