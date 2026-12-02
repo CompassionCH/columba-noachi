@@ -176,6 +176,27 @@ def test_a_pending_call_that_becomes_incomplete(state, cfg):
     assert position.room == D("186.5")
 
 
+def test_a_measured_incomplete_call_counts_at_its_measured_cost(state, cfg):
+    """Story 3.7: a cut call whose usage was seen holds what it used, in the
+    month and in its review's budget."""
+    book = Ledger(state, clock=at(NOW))
+    add_job(state, job_state="running", budget=6, review_id="r1")
+    book.settle(
+        pending(book, "r1", 3.5),
+        state="incomplete",
+        http_status=200,
+        model="claude-sonnet-5-5",
+        request_id=None,
+        usage=Usage(input_tokens=1000, output_tokens=4096),
+        cost_usd=0.05,
+        measured=True,
+    )
+    position = month_position(state.db, cfg, NOW)
+    assert (position.incomplete, position.pending) == (D("0.05"), 0)
+    assert position.grants == D("5.95")
+    assert book.committed_usd("r1") == D("0.05")
+
+
 def test_a_stopped_job_with_an_outstanding_call(state, cfg):
     book = Ledger(state, clock=at(NOW))
     add_job(state, job_state="superseded", budget=6, review_id="r1")

@@ -4,8 +4,9 @@ rows, prices and month totals.
 Tokens are stored as SHA-256 only, expire, and carry a hard per-review budget.
 Every forwarded call gets a row written 'pending' before it leaves and settled
 exactly once: 'settled' with its real cost, or 'incomplete' when its usage is
-unknown; an incomplete call costs at least its reservation (money assumed
-spent).
+not fully known. An incomplete call costs at least its reservation (money
+assumed spent), unless the proxy measured it: a stream cut after its usage was
+seen costs that usage (story 3.7).
 
 SQLite runs on the proxy's event loop thread through the one State connection
 of the process: every write is a single short statement, so it never blocks
@@ -656,9 +657,11 @@ class Ledger:
         request_id: str | None,
         usage: Usage,
         cost_usd: Decimal | float,
+        measured: bool = False,
     ) -> bool:
         """Settle a pending row once. An incomplete call costs at least its
-        reservation. Replace the pending request model with the provider's
+        reservation, unless `measured` says its cost was measured from the
+        usage the proxy saw (story 3.7). Replace the pending request model with the provider's
         model, or NULL if the response did not identify one. A settlement
         that leaves the review above its token's
         budget stamps its runaway latch in the same transaction (story 1.5).
@@ -672,7 +675,8 @@ class Ledger:
         amount = usd(cost_usd)
         if not amount.is_finite() or amount < 0:
             raise ValueError("cost must be finite")
-        cost = "MAX(reserved_usd, ?)" if state == "incomplete" else "?"
+        floored = state == "incomplete" and not measured
+        cost = "MAX(reserved_usd, ?)" if floored else "?"
         with self._db:
             cursor = self._db.execute(
                 "UPDATE calls SET state = ?, finished_at = ?, http_status = ?,"
