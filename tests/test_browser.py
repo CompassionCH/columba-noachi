@@ -297,6 +297,24 @@ def test_the_message_holds_the_frozen_plan_the_port_and_the_login(ctx, paths):  
     assert text_.count("</cases>") == 1
 
 
+def test_the_message_says_how_connect_is_reached(ctx):
+    """Story 5.2 D7: from wiring.json's `staging` (contract C3)."""
+    c = ctx()
+    faked = browser.message(c, "pw")  # no wiring.json: Connect is faked
+    assert "Connect, Compassion's global API, is faked." in faked
+    assert "staging" not in faked
+    # {{payments}} is story 5.3's: empty, it leaves no line behind
+    assert "Outgoing mail is off.\n- Connect" in faked
+    assert "is faked.\n- Nothing you write" in faked
+    c.wiring = {"staging": "staging", "payments": {}}
+    text_ = browser.message(c, "pw")
+    assert "is staging Connect, a shared test system" in text_
+    assert "`blocked` with that reason" in text_ and "`Columba:`" in text_
+    assert "is faked" not in text_ and "{{" not in text_
+    c.wiring = {"staging": "something else"}
+    assert "is faked." in browser.message(c, "pw")
+
+
 def test_without_a_password_the_message_says_there_is_no_login(ctx):
     c = ctx()
     c.job = dataclasses.replace(c.job, dataset="fixture")

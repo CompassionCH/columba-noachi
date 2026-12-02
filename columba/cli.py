@@ -385,13 +385,14 @@ def cmd_review_local(
     tokens=None,
     launch_fn=None,
     context7_key: str | None = None,
+    staging_fn=None,
 ) -> int:
     """Review one PR of the first watched repo in a local container (story 1.4b).
 
     Posts nothing on GitHub. Refused, unreadable or unproven: exit 2 and no
     review credential issued. Otherwise 0 ok, 3 invalid findings, 4 error.
     """
-    from columba.controller import money
+    from columba.controller import money, staging
     from columba.controller.queue import Scheduler
 
     app = app or GitHubApp.from_config(cfg, new_http_client())
@@ -417,18 +418,25 @@ def cmd_review_local(
         except BlockingIOError:
             print("Not reviewed: the scheduler is in use (the controller runs)")
             return 2
-        return _review_local(
-            cfg,
-            number,
-            model,
-            app=app,
-            reader=reader,
-            scheduler=scheduler,
-            run=run,
-            tokens=tokens,
-            launch_fn=launch_fn,
-            context7_key=context7_key,
-        )
+        # Story 5.2: the staging proxy and its window live in this process.
+        served = staging_fn(cfg) if staging_fn is not None else staging.start(cfg)
+        try:
+            return _review_local(
+                cfg,
+                number,
+                model,
+                app=app,
+                reader=reader,
+                scheduler=scheduler,
+                run=run,
+                tokens=tokens,
+                launch_fn=launch_fn,
+                context7_key=context7_key,
+                staging=served,
+            )
+        finally:
+            if served is not None:
+                served.stop()
     finally:
         scheduler.close()
 
@@ -445,6 +453,7 @@ def _review_local(
     tokens,
     launch_fn,
     context7_key: str | None,
+    staging=None,
 ) -> int:
     from decimal import Decimal
 
@@ -534,6 +543,7 @@ def _review_local(
                 budget_usd=Decimal(str(claim.budget_usd)),
                 should_stop=should_stop,
                 state=worker,
+                staging=staging,
             )
         finally:
             worker.db.close()

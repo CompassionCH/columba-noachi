@@ -129,6 +129,18 @@ def test_installed_modules_reads_only_module_metadata(cfg):
         pg.installed_modules("bad name")
 
 
+def test_set_parameters_upserts_on_the_clone(cfg):
+    fake = FakeDocker(lambda argv, stdin: (0, "", ""))
+    pg = Postgres(cfg, run=fake)
+    pg.set_parameters("cr_0123456789abcdef", {"a.key": "it's", "b": "x"})
+    ((argv, stdin),) = fake.calls
+    assert argv[argv.index("-d") + 1] == "cr_0123456789abcdef"
+    assert "('a.key', 'it''s'),\n  ('b', 'x');" in stdin
+    assert "UPDATE ir_config_parameter" in stdin and "COMMIT;" in stdin
+    with pytest.raises(PgError):
+        pg.set_parameters("bad name", {"a": "b"})
+
+
 def test_ensure_server_makes_roles_and_revokes_public_connect(cfg):
     fake = FakeDocker()
     pg = Postgres(cfg, run=fake)
