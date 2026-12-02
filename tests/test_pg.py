@@ -141,6 +141,46 @@ def test_set_parameters_upserts_on_the_clone(cfg):
         pg.set_parameters("bad name", {"a": "b"})
 
 
+def test_set_payu_sandbox_wires_only_poland_test_published_and_paid(cfg):
+    """Story 5.3 D1 and D5: the sandbox values, `state = 'test'` and
+    `is_published`, on the PayU rows of the one Poland company only."""
+    fake = FakeDocker(lambda argv, stdin: (0, rows((1, 2)), ""))
+    pg = Postgres(cfg, run=fake)
+
+    outcome = pg.set_payu_sandbox(
+        "cr_0123456789abcdef",
+        {"payu_gpo_pos_id": "300746", "payu_gpo_client_secret": "pub-sandbox-key"},
+    )
+
+    assert outcome == "wired"
+    ((argv, stdin),) = fake.calls
+    assert argv[argv.index("-d") + 1] == "cr_0123456789abcdef"
+    assert "\"payu_gpo_pos_id\" = '300746'" in stdin
+    assert "\"payu_gpo_client_secret\" = 'pub-sandbox-key'" in stdin
+    assert "state = 'test', is_published = true" in stdin
+    assert "code = 'payu_gpo'" in stdin
+    assert "co.code = 'PL'" in stdin
+    # Archived companies are not Poland's for this purpose.
+    assert "c.active AND co.code = 'PL'" in stdin
+    with pytest.raises(PgError):
+        pg.set_payu_sandbox("bad name", {"payu_gpo_pos_id": "x"})
+
+
+@pytest.mark.parametrize(
+    ("companies", "wired", "outcome"),
+    [
+        (0, 0, "no_poland_company"),
+        (2, 0, "several_poland_companies"),
+        (1, 0, "no_payu_provider"),
+        (1, 3, "wired"),
+    ],
+)
+def test_set_payu_sandbox_reports_what_it_found(cfg, companies, wired, outcome):
+    fake = FakeDocker(lambda argv, stdin: (0, rows((companies, wired)), ""))
+
+    assert Postgres(cfg, run=fake).set_payu_sandbox("x", {}) == outcome
+
+
 def test_ensure_server_makes_roles_and_revokes_public_connect(cfg):
     fake = FakeDocker()
     pg = Postgres(cfg, run=fake)
