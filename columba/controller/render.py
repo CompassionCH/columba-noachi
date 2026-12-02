@@ -12,6 +12,7 @@ from functools import partial
 from itertools import chain
 from typing import Any
 
+from columba.contexts import LABELS as CONTEXT_LABELS
 from columba.controller.delta import (
     DELTA_TOO_LARGE,
     HISTORY_REWRITTEN,
@@ -761,6 +762,12 @@ OUTCOME_WORDS = {
     "not_run": "not run",
 }
 PR_TEST_WORDS = {"added": "added by this PR", "changed": "changed by this PR"}
+# Story 5.5 D3: why a case's company context did not run, controller text.
+CONTEXT_STATUS_WORDS = {
+    "company_not_found": "the company for this context was not found on the copy",
+    "failed": "the company contexts could not be set up on the copy",
+}
+NORDIC_UNTESTED = "Nordic: untested (no Nordic test database)."
 ISSUE_WORDS = {
     "crash": "server error",
     "wrong_result": "wrong result",
@@ -879,11 +886,24 @@ def _case_line(case: Case) -> str:
         detail += f" at step {case.failed_step}, {_fit(case.step_text, 120)}"
     if case.issue in ISSUE_WORDS:
         detail += f" ({ISSUE_WORDS[case.issue]})"
+    if case.context_status in CONTEXT_STATUS_WORDS:  # story 5.5 D3
+        detail += f" ({CONTEXT_STATUS_WORDS[case.context_status]})"
     if case.duration_s is not None:
         detail += f" · {duration_text(case.duration_s)}"
     if case.pr_test in PR_TEST_WORDS:  # story 5.4 D5
         detail += f" · {PR_TEST_WORDS[case.pr_test]}"
-    return f"- {mark} {case.plan_id} {name}: {detail}"
+    label = (
+        f" ({CONTEXT_LABELS[case.context]})" if case.context in CONTEXT_LABELS else ""
+    )
+    return f"- {mark} {case.plan_id}{label} {name}: {detail}"
+
+
+def _contexts_line(e2e: E2E) -> list[str]:
+    """Story 5.5 D6: the company contexts that ran, and Nordic untested."""
+    names = [CONTEXT_LABELS[c] for c in e2e.contexts if c in CONTEXT_LABELS]
+    if not names:
+        return []
+    return [f"Company contexts tested: {'; '.join(names)}. {NORDIC_UNTESTED}"]
 
 
 def e2e_section(e2e: E2E | None) -> list[str]:
@@ -903,6 +923,7 @@ def e2e_section(e2e: E2E | None) -> list[str]:
     else:
         if e2e.ran or e2e.cases:
             lines.append(_data_line(e2e))
+            lines.extend(_contexts_line(e2e))
             lines.extend(_caught_up_list(e2e))
         if e2e.blocked:
             lines.append(_sentence(e2e_reason(e2e, e2e.blocked)))
