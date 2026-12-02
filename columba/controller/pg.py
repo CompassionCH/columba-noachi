@@ -195,7 +195,8 @@ COMMIT;
         company (the one whose partner's country is PL) get the public
         sandbox POS `values` (column -> value), `state = 'test'` and
         `is_published`; every other company's rows keep their settings.
-        Nothing is written unless exactly one company is in Poland; the
+        Archived companies count for nothing. Nothing is written unless
+        exactly one active company is in Poland; the
         return says what was found: "wired", "no_poland_company",
         "several_poland_companies" or "no_payu_provider"."""
         ident(db)
@@ -208,7 +209,7 @@ WITH pl AS (
   SELECT c.id FROM res_company c
     JOIN res_partner p ON p.id = c.partner_id
     JOIN res_country co ON co.id = p.country_id
-   WHERE co.code = 'PL'
+   WHERE c.active AND co.code = 'PL'
 ), upd AS (
   UPDATE payment_provider
      SET {columns},

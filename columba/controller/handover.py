@@ -78,7 +78,7 @@ MERGE_CONFLICT = "merge_conflict"
 # Story 5.3 D1: PayU's public sandbox POS (PLN), the values PayU publishes
 # for testing at
 # https://developers.payu.com/europe/docs/testing/sandbox/ (fetched
-# 2026-12-04). They are public test values, not secrets. The keys are the
+# 2026-12-02). They are public test values, not secrets. The keys are the
 # credential fields of payment_payu_gpo's provider.
 PAYU_SANDBOX_POS = {
     "payu_gpo_pos_id": "300746",

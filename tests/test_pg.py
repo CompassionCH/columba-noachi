@@ -160,6 +160,8 @@ def test_set_payu_sandbox_wires_only_poland_test_published_and_paid(cfg):
     assert "state = 'test', is_published = true" in stdin
     assert "code = 'payu_gpo'" in stdin
     assert "co.code = 'PL'" in stdin
+    # Archived companies are not Poland's for this purpose.
+    assert "c.active AND co.code = 'PL'" in stdin
     with pytest.raises(PgError):
         pg.set_payu_sandbox("bad name", {"payu_gpo_pos_id": "x"})
 
