@@ -1,13 +1,16 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "columba:cases/1",
+  "$id": "columba:cases/2",
   "title": "Columba E2E results (phase B, out/cases.json)",
   "description": "Written by the runner's code in phase B, never by the agent: tour results from Odoo's log, browser results from the agent's record_case tool calls. No free text: every value is an ID from the frozen plan, a module name from the code, an enum or a number, so nothing derived from the anonymized clone reaches GitHub (FR9, ADR 0006). The controller checks every case against the frozen plan.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "head_sha", "dataset", "setup", "cases"],
   "properties": {
-    "schema_version": {"const": 1},
+    "schema_version": {
+      "description": "2 (story 5.5) adds company contexts: a case's context and id suffix, and setup.contexts. Version 1 is still read.",
+      "enum": [1, 2]
+    },
     "head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "dataset": {"enum": ["anonymized", "fixture"]},
     "setup": {
@@ -21,6 +24,14 @@
           "description": "error (story 2.8): Odoo listened but /web/login answered 5xx on every poll; failed: it never listened, exited or could not start.",
           "enum": ["ok", "failed", "error", "timeout", "not_run"]
         },
+        "contexts": {
+          "description": "Version 2 (story 5.5): each company context the expected runs use. ok: set up; company_not_found: not exactly one company of its country on the copy; failed: the setup did not finish. The cases of a context that is not ok are blocked.",
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^(ch_only|pl_only|both_ch|both_pl)$": {"enum": ["ok", "company_not_found", "failed"]}
+          }
+        },
         "modules_upgraded": {"$ref": "#/$defs/modules"},
         "modules_installed": {"$ref": "#/$defs/modules"}
       }
@@ -31,6 +42,20 @@
       "items": {"$ref": "#/$defs/case"}
     }
   },
+  "allOf": [
+    {
+      "if": {
+        "anyOf": [
+          {"properties": {"setup": {"required": ["contexts"]}}, "required": ["setup"]},
+          {"properties": {"cases": {"contains": {"anyOf": [
+            {"required": ["context"]},
+            {"properties": {"id": {"pattern": "@"}}, "required": ["id"]}
+          ]}}}, "required": ["cases"]}
+        ]
+      },
+      "then": {"properties": {"schema_version": {"const": 2}}}
+    }
+  ],
   "$defs": {
     "step": {"enum": ["ok", "failed", "timeout", "not_run"]},
     "modules": {
@@ -44,9 +69,13 @@
       "required": ["id", "plan_id", "layer", "outcome"],
       "properties": {
         "id": {
-          "description": "T<n>.<test method> for a tour method; T<n> alone when the planned class was not found (outcome missing); B<n> for a browser check.",
+          "description": "T<n>.<test method> for a tour method; T<n> alone when the planned class was not found (outcome missing); B<n> for a browser check. Version 2: @<context> after it for a run in a company context.",
           "type": "string",
-          "pattern": "^(T[0-9]{1,2}(\\.test_[A-Za-z0-9_]{1,80})?|B[0-9]{1,2})$"
+          "pattern": "^(T[0-9]{1,2}(\\.test_[A-Za-z0-9_]{1,80})?|B[0-9]{1,2})(@(ch_only|pl_only|both_ch|both_pl))?$"
+        },
+        "context": {
+          "description": "Version 2: the company context of the run, or null for a run without one.",
+          "enum": ["ch_only", "pl_only", "both_ch", "both_pl", null]
         },
         "plan_id": {"type": "string", "pattern": "^[TB][0-9]{1,2}$"},
         "layer": {"enum": ["tour", "browser"]},

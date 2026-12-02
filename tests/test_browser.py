@@ -241,6 +241,7 @@ def test_a_case_is_timed_from_start_to_record(ctx, paths):  # noqa: F811
             "id": "B1",
             "plan_id": "B1",
             "layer": "browser",
+            "context": None,
             "outcome": "fail",
             "failed_step": 2,
             "issue": "crash",

@@ -23,6 +23,13 @@ the next class's `setUpClass` time counts in the previous method.
 
 Case IDs are `T<n>.<method>`; `failed_step` and `issue` stay null: the
 details stay in the log, on the machine.
+
+Story 5.5: a tour the hand-over kept in company contexts (`both_ch`,
+`both_pl`) runs once per context, its case IDs suffixed `@<context>`: one
+Odoo run per context, after the admin's active company is set to the
+context's, and the admin's company is set back after the last one. The runs
+without a context come first, as before. The runs of a context that was not
+set up are blocked.
 """
 
 from __future__ import annotations
@@ -37,12 +44,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from columba.runner.e2e import PhaseB, expected_cases, odoo_env
+from columba.contexts import ACTIVE
+from columba.runner.e2e import (
+    PhaseB,
+    expected_cases,
+    odoo_env,
+    set_admin_company,
+)
 
 TIMEOUT_SECONDS = 20 * 60  # D2
 POLL_SECONDS = 2.0
-LOG = "tours.log"
-SCREENSHOTS = "tours"  # Odoo writes evidence/tours/<db>/screenshots/
+# evidence/tours.log; Odoo writes evidence/tours/<db>/screenshots/. A run
+# in a company context uses tours@<context> (story 5.5).
+NAME = "tours"
 
 SELECTOR = re.compile(
     r"^/([a-z0-9_]{1,80}):([A-Za-z_][A-Za-z0-9_]{0,80})(?:\.(test_[A-Za-z0-9_]{1,80}))?$"
@@ -161,6 +175,7 @@ class Planned:
     plan_id: str
     key: Key | None  # None: the class was not found, or no plan selector
     status: str | None  # expected | skipped_in_base | None (not found)
+    context: str | None = None  # story 5.5: both_ch | both_pl
 
 
 def planned(ctx: PhaseB) -> list[Planned]:
@@ -172,11 +187,12 @@ def planned(ctx: PhaseB) -> list[Planned]:
         if match is not None:
             where[str(tour.get("id"))] = (match.group(1), match.group(2))
     found: list[Planned] = []
-    for case_id, plan_id, status in expected_cases(ctx.expected):
+    for case_id, plan_id, status, context in expected_cases(ctx.expected):
         key = None
         if status is not None and plan_id in where:
-            key = (*where[plan_id], case_id.split(".", 1)[1])
-        found.append(Planned(case_id, plan_id, key, status))
+            method = case_id.split("@", 1)[0].split(".", 1)[1]
+            key = (*where[plan_id], method)
+        found.append(Planned(case_id, plan_id, key, status, context))
     return found
 
 
@@ -197,6 +213,7 @@ def case(
         "id": planned_case.case_id,
         "plan_id": planned_case.plan_id,
         "layer": "tour",
+        "context": planned_case.context,
         "outcome": outcome,
         "failed_step": None,
         "issue": None,
@@ -284,8 +301,56 @@ def run(
     poll: float = POLL_SECONDS,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> list[dict[str, Any]]:
-    """Run the planned tours on the clone; one case per expected method."""
-    cases = planned(ctx)
+    """Run the planned tours on the clone; one case per expected method and
+    context, one Odoo run per context (story 5.5 D4)."""
+    groups: dict[str | None, list[Planned]] = {}
+    for planned_case in planned(ctx):
+        groups.setdefault(planned_case.context, []).append(planned_case)
+    results: list[dict[str, Any]] = []
+    in_context = False
+    try:
+        for context in sorted(groups, key=lambda c: (c is not None, c or "")):
+            cases = groups[context]
+            if context is None:
+                results += run_once(ctx, cases, timeout, poll, monotonic)
+                continue
+            company = ctx.contexts.companies.get(ACTIVE.get(context, ""))
+            if not ctx.contexts.ready(context):
+                results += _blocked(ctx, cases)
+                continue
+            in_context = True
+            if not set_admin_company(ctx, company):
+                results += _blocked(ctx, cases)
+                continue
+            name = f"tours@{context}"
+            results += run_once(ctx, cases, timeout, poll, monotonic, name)
+    finally:
+        if in_context:
+            set_admin_company(ctx, ctx.contexts.admin_company)
+    return results
+
+
+def _blocked(ctx: PhaseB, cases: list[Planned]) -> list[dict[str, Any]]:
+    """A context that was not set up: none of its runs has a result; a
+    class not found stays `missing`, as the controller expects."""
+    found = [
+        case(planned_case, "missing" if planned_case.status is None else "blocked")
+        for planned_case in cases
+    ]
+    for result in found:
+        ctx.record(result)
+    return found
+
+
+def run_once(
+    ctx: PhaseB,
+    cases: list[Planned],
+    timeout: float,
+    poll: float,
+    monotonic: Callable[[], float],
+    name: str = NAME,
+) -> list[dict[str, Any]]:
+    """One Odoo run of `cases`; its log is `evidence/<name>.log`."""
     tags = selectors(cases)
     tours = Run(ctx, cases)
     with ctx.phase("tours") as step:
@@ -298,8 +363,8 @@ def run(
             tours.update(ended=True, cut=True)
             step.outcome = "timeout"
             return tours.results()
-        log_path = ctx.evidence / LOG
-        shots = ctx.evidence / SCREENSHOTS
+        log_path = ctx.evidence / f"{name}.log"
+        shots = ctx.evidence / name
         args = ctx.odoo_args(
             "--test-enable",
             "--test-tags",

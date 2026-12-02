@@ -235,6 +235,17 @@ Plan only what the change can affect, without over-testing:
   opens (a public form abused, a wrong amount, a missing permission). Short,
   plain steps that say what you will do or check, with invented values only.
   Usually one to three.
+- `contexts` (plan `schema_version` 2): the Switzerland–Poland database
+  has two companies. Only when `triage.companies` is at least 2 and either
+  `triage.mc_hints` is not empty or your `ch_pl` impact row is `affected`,
+  ask for the company contexts the change can break, on a tour or a browser
+  check: `ch_only` (a user allowed only the Switzerland company), `pl_only`
+  (only Poland), `both_ch` or `both_pl` (the admin, both companies allowed,
+  that one active). A tour logs in as the admin, so it takes only `both_ch`
+  and `both_pl`. Each context is one more run of the item; at most 8
+  browser runs in all (checks times contexts). Columba drops contexts
+  asked for outside these conditions. Nordic is a separate database with no
+  test copy: put it in `not_tested` when it matters.
 - `not_tested`: what a human tester should still check, and why.
 - Queued jobs do not run during the browser checks: a step whose result
   comes from a queued job is recorded `blocked` at that step, never `fail`.
