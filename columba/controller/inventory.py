@@ -454,7 +454,8 @@ def _tour_names(
 def _tour_js(module_dir: Path, names: list[str]) -> list[Path]:
     """The module's JavaScript files that register one of `names` in
     `web_tour.tours`, in path order."""
-    if not names:
+    # A PR may commit a link for the module or its static directory.
+    if not names or not _is_dir(module_dir) or not _is_dir(module_dir / "static"):
         return []
     added = re.compile(
         r"\.add\(\s*(['\"`])(" + "|".join(re.escape(n) for n in names) + r")\1"

@@ -135,13 +135,17 @@ def _files_json(files: list[ChangedFile]) -> list[dict[str, Any]]:
 
 def tests_changed(files: Iterable[ChangedFile]) -> list[dict[str, str]]:
     """Story 5.4 D2: the changed files that are tests or tours, with their
-    module and `added`, `modified` or `deleted` (a rename is `modified`)."""
+    module and `added`, `modified` or `deleted` (a rename is `modified`,
+    with its `previous_path`)."""
     found = []
     for file in files:
         for pattern in _TEST_PATHS:
             if match := pattern.fullmatch(file.path):
                 status = _TEST_STATUS.get(file.status, "modified")
-                found.append({"path": file.path, "module": match[1], "status": status})
+                entry = {"path": file.path, "module": match[1], "status": status}
+                if file.previous_path is not None:
+                    entry["previous_path"] = file.previous_path
+                found.append(entry)
                 break
     return found
 
