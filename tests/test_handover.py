@@ -385,7 +385,7 @@ def test_the_hand_over_in_order_and_phase_b_collected(world, remote, config, sta
     expected = frozen(result, "expected.json")
     assert expected == json.loads((root / "handover" / "expected.json").read_text())
     assert expected == {
-        "schema_version": 1,
+        "schema_version": 2,
         "head_sha": remote.head_sha,
         "upgrade": ["website_crm_request"],
         "install": ["new_module"],
@@ -393,6 +393,13 @@ def test_the_hand_over_in_order_and_phase_b_collected(world, remote, config, sta
         "not_installed": [],
         "missing_in_stack": [],
         "tours": {"T1": {"test_request": "expected"}, "T2": {}},
+        "tour_files": {
+            "T1": {
+                "file": "website_crm_request/tests/test_tour.py",
+                "js_files": [],
+                "source": "base",
+            }
+        },
     }
     # handover/plan.json is the frozen plan.
     handed = json.loads((root / "handover" / "plan.json").read_text())
