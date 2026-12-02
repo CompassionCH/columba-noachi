@@ -338,6 +338,19 @@ from the code).
 
 ## Decisions Log
 
+- 2026-12-02 — (Build) **E5 comes before the rest of E4.** E5 (complete
+  end-to-end tests) is built next and takes from E4 the staging wiring
+  (E4.4) and the cancelling of jobs queued during an upgrade. E4's import
+  checks (wider credential and endpoint counts, schema block, planted value
+  per build) wait for the automated dumps. E4.4's "read-only user" is
+  dropped: each review already gets a throwaway clone it owns (FR31).
+- 2026-12-02 — (Build) **Staging systems use staging credentials, payments
+  always in test mode.** End-to-end tests reach staging Connect and the
+  payment providers with the team's staging credentials.
+  Some providers have one set of credentials for both test and live use,
+  told apart only by test mode, so these credentials never reach the agent
+  or its clone, and every payment provider runs in test mode, enforced by
+  Columba, not only by the copy's settings.
 - 2026-12-02 — (Build) **An older test copy is accepted until the dumps are
   automated.** The template from the 2026-11-11 dump stays in use past
   FR30's 28 days (`template_max_age_days: 90`); no fresh dump is made by
