@@ -338,6 +338,10 @@ from the code).
 
 ## Decisions Log
 
+- 2026-12-02 — (Build) **An older test copy is accepted until the dumps are
+  automated.** The template from the 2026-11-11 dump stays in use past
+  FR30's 28 days (`template_max_age_days: 90`); no fresh dump is made by
+  hand. Automating anonymized dumps is complex and comes later, with E4.
 - 2026-11-26 — (Build) **A review resumes only after an interruption, not
   after its money latch.** FR10 is narrowed: a review interrupted by a
   controller restart resumes from its checkpoint within the money it was

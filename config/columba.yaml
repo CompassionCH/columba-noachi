@@ -111,7 +111,9 @@ review:
 e2e:
   enabled: true
   template: columba_template
-  template_max_age_days: 28 # FR30
+  # FR30 says 28 days; the maintainer accepts an older copy until E4 automates
+  # the anonymized dumps (PRD Decisions Log 2026-12-02).
+  template_max_age_days: 90
   postgres_container: columba-pg
   postgres_host: columba-pg
   postgres_port: 5432
