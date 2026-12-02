@@ -73,9 +73,16 @@ A review held by the large-review gate waits for a comment
 ## Replay a past pull request
 
 ```sh
+uv run columba proxy         # first, in a second terminal: the metering proxy
 uv run columba review-local --pr 442 --sha <full commit sha>
 uv run columba review-local --pr 442 --sha <full sha> --base-sha <full sha>
 ```
+
+`review-local` runs only while `columba run` is stopped, and it does not
+serve the metering proxy that `columba run` serves: without
+`columba proxy` running (on `proxy.listen_host:listen_port`), the review's
+model calls have nowhere to go. Stop the proxy with Ctrl-C once the replay
+is done. `review-local` serves the staging proxy itself.
 
 `review-local --sha` reviews one commit of a PR of the first watched repo,
 whether the PR is open, closed or merged, so that Columba's review can be
@@ -98,8 +105,11 @@ it, with each comment it would have put on a line written in the body
 under its file:line, is `review.md` in
 `<state_dir>/replay/<repo>/<pr>/<sha>/`, beside `findings.json`,
 `verdict.json` and the frozen files of the run (the E2E results among
-them); the command prints the path at the end. Like any head, a commit
-whose job is done or failed is not reviewed again.
+them); the command prints the path at the end. A review the publication
+guard would have held gets no `review.md`: its `verdict.json` says
+`"held": true` and the command says so. A replay asked again replaces the
+last one, with a new budget. A replay never supersedes, changes or runs a
+job of the controller: a commit that already has one is not replayed.
 
 ## The end-to-end test database
 
