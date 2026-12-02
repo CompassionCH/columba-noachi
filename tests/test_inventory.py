@@ -509,3 +509,18 @@ def test_a_tour_no_js_file_registers_gives_no_js_file(tmp_path):
     assert inv.to_json()["tour_files"] == {
         "T1": {"file": "web_x/tests/test_a.py", "js_files": [], "source": "base"}
     }
+
+
+def test_a_linked_static_directory_is_not_read(tmp_path):
+    outside = tmp_path / "outside"
+    write(outside, {"tours/flow.js": FLOW_JS})
+    test = (
+        "class TestOnly(HttpCase):\n"
+        "    def test_a(self):\n"
+        '        self.start_tour("/", "flow")\n'
+    )
+    root = tmp_path / "repo"
+    write(root, module("web_x", {"tests/test_a.py": test}))
+    (root / "web_x" / "static").symlink_to(outside)
+    inv = inventory.build(plan("/web_x:TestOnly"), [], base=root, head=root, stack=None)
+    assert inv.to_json()["tour_files"]["T1"]["js_files"] == []

@@ -372,6 +372,7 @@ def test_tests_changed_lists_python_tests_and_js_tours_with_their_status(cfg):
             "path": "my_site/static/src/js/tours/donate.js",
             "module": "my_site",
             "status": "modified",
+            "previous_path": "old/x.js",
         },
         {
             "path": "my_site/static/src/tours/pay.js",

@@ -792,6 +792,16 @@ def changed_test(path, status="modified"):
             "changed",
         ),
         (TOUR_FILES, [changed_test("my_compassion/tests/test_other.py")], None),
+        (  # renamed: tour_files has the base's path
+            TOUR_FILES,
+            [
+                {
+                    **changed_test("my_compassion/static/tests/tours/contact_form.js"),
+                    "previous_path": "my_compassion/static/tests/tours/contact_us.js",
+                }
+            ],
+            "changed",
+        ),
         ({"file": None, "js_files": [], "source": "stack"}, [], None),
         ("not an object", [changed_test("x")], None),
     ],

@@ -304,10 +304,14 @@ def _pr_test(files: Any, tests_changed: set[str]) -> str | None:
 def _tests_changed(triage_tests: Any) -> set[str]:
     if not isinstance(triage_tests, list):
         return set()
+    # A renamed test counts by its new and its old path: `tour_files` may
+    # be read from the base, before the rename.
     return {
-        test["path"]
+        path
         for test in triage_tests
-        if isinstance(test, dict) and isinstance(test.get("path"), str)
+        if isinstance(test, dict)
+        for path in (test.get("path"), test.get("previous_path"))
+        if isinstance(path, str)
     }
 
 
