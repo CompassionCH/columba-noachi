@@ -457,7 +457,7 @@ def test_a_credential_the_wiring_left_behind_refuses_the_import(
     cfg, state, pg, monkeypatch
 ):
     # The clearing skipped: what D4 verifies is not the wiring's word for it.
-    monkeypatch.setattr(template, "payment_credential_columns", lambda _pg, _db: [])
+    monkeypatch.setattr(template, "wire", lambda _pg, _db, _port: {})
 
     outcome = _import(cfg, state, pg, SRC, CREDENTIALS)
 
