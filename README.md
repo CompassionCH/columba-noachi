@@ -7,17 +7,11 @@
 
 <sub>*Latin for "Noah's dove"*</sub>
 
-> And behold, the dove returned to him in the evening with a freshly plucked
-> olive leaf in her beak. So Noah knew that the waters had receded from the
-> earth.
->
-> Genesis 8:11, Berean Standard Bible
-
-After the flood, Noah sent a dove out over the water, and the bird came back
-with a leaf, so Noah knew the land was dry. Columba Noachi has the same
-purpose. It is sent into each proposed code change, across our ocean of code,
-to see whether it is safe, and it comes back with what it found before anyone
-merges.
+In the well-known Bible story, after the flood, Noah sent a dove out over
+the water, and the bird came back with a leaf, so Noah knew the land was
+dry. Columba Noachi has the same purpose. It is sent into each proposed code
+change, across our ocean of code, to see whether it is safe, and it comes
+back with what it found before anyone merges.
 
 ## Why it exists
 
@@ -34,62 +28,43 @@ So I built Columba, an always-on reviewer made for Compassion Switzerland.
 ## What it does on a pull request
 
 When a team member opens a pull request or pushes to one, Columba posts a
-short comment to say it has started and adds a **Columba review** check that
-shows each step as it happens. It then reviews the change in an isolated
-container with Claude Code, the way a senior Odoo 18 developer would. It
-looks at correctness, security and Odoo conventions, follows the code that
-calls what changed, and checks the effect on each instance
-(Switzerland–Poland and Nordic).
+short comment to say it has started. It reviews the change in an isolated
+container with Claude Code, the way a senior Odoo 18 developer would, and
+follows the team's own rules: each repository's agent docs, its ADRs and the
+team's code rules. Then Odoo runs the pull request's code on an anonymized
+copy of the database: the tour tests that matter run, and an agent drives a
+real browser through the flows the change touches, in each company where it
+matters.
 
-It then publishes one review on the pull request. The review opens with a
-plain verdict, *No blocking issues* or *Changes requested*. Right below it
-comes **Human review needed before merge**, but only when a person really
-has to decide something, such as a business rule, a public donation or
-sponsorship flow, or a question only the team can answer. The findings
-follow, ranked **Must fix**, **Should fix** and **Suggestion**, each written
-on the exact line it is about and explaining what is wrong, why it matters
-and how to fix it. When end-to-end tests are on, a section
-before the last line says what ran, on which data and what came out, and
-what is still for a human tester. The last line says who did the work, what
-it cost and how long it took, for example
-`Done by: Claude Opus 5.5 · high effort · Claude Code 2.1.330 · 0.68 $ · 14 min`.
+It publishes one review. A plain verdict comes first, then
+**Human review needed before merge** when a person must decide something,
+then the findings ranked **Must fix**, **Should fix** and **Suggestion** on the lines
+they are about. The end-to-end section says what ran and what came out, and
+the last line says who did the work, what it cost and how long it took, for
+example `Done by: Claude Opus 5.5 · high effort · Claude Code 2.1.332 ·
+1.84 $ · 13 min`. A new push gets a shorter review of what changed since the
+last one.
 
-Columba never approves, never merges and never uses GitHub's "request
-changes" state, so people stay in charge of the merge. A new push replaces
-the review of the previous commit.
+Columba never approves and never merges: people stay in charge.
 
-## Made for Compassion Switzerland
+## Safe by design
 
-Columba follows our rules rather than its own. It reads each repository's
-agent docs, ADRs and the team's code rules, ranks its findings with the
-team's levels, and asks the team whenever a change touches a business rule.
-
-It reviews pull requests from team members only, and it runs code only from
-a branch whose latest push came from a team member, so an outside
-contribution to a public repository can't reach anything sensitive.
-
-The review agents never hold a key that could post on GitHub or spend money
-freely. Every model call goes through a metering proxy that keeps each review
-within its own budget, and the whole system stays within about 200 $ a
-month, with an alert at 75% and an explicit OK for any unusually large
-review. A review costs well under a dollar today.
-
-Personal data stays at home too. The end-to-end tests will run on an
-anonymized copy of the database, and nothing derived from it ever reaches
-GitHub.
+Columba reviews pull requests from team members only, and runs code only
+from a branch whose latest push came from a team member. The review agents
+hold no key that could post on GitHub or spend money freely: every model
+call goes through a metering proxy that keeps each review within its budget
+and the whole system within a monthly budget. Real credentials never enter
+the review container, payments run only in their providers' test systems,
+and nothing derived from the anonymized data ever reaches GitHub.
 
 ## Where it stands
 
-The first full slice is done. Columba polls GitHub, queues and budgets the
-work, reviews in containers, publishes, and recovers cleanly after a
-restart. It was tested end to end on a test pull request and then, on
-23 November 2026, previewed on four real `compassion-website` pull requests.
-
-End-to-end tests come next. Odoo will run the pull request's code on an
-anonymized copy of the database, the tour tests will run, and an agent will
-drive a real browser through the flows the change touches.
-
-Until go-live, Columba only reviews the pull requests it is told to.
+Columba reviews code, follows a pull request from push to push, and tests
+it end to end on the anonymized copy, with staging Connect, PayU's sandbox
+and both companies. A review costs about 2 $ and takes about 15 minutes.
+Until go-live it only reviews the test pull requests it is told to; going
+live on `compassion-website` comes next, after a replay of past pull
+requests the team reviewed by hand.
 
 ## For maintainers
 
