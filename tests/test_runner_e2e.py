@@ -301,9 +301,13 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 """
 
-FAKE_PSQL = """#!/bin/sh
-echo "$@ PGPASSWORD=${PGPASSWORD:+set}" >> "$FAKE_PSQL_CALLS"
-exit "${FAKE_PSQL_EXIT:-0}"
+FAKE_PSQL = f"""#!{sys.executable}
+import json, os, sys
+with open(os.environ["FAKE_PSQL_CALLS"], "a") as f:
+    # the password is recorded as a yes/no: it may never reach argv
+    f.write(json.dumps({{"args": sys.argv[1:],
+                        "password": bool(os.environ.get("PGPASSWORD"))}}) + "\\n")
+sys.exit(int(os.environ.get("FAKE_PSQL_EXIT", "0")))
 """
 
 
@@ -363,7 +367,12 @@ def odoo(paths, tmp_path, monkeypatch):
         )
 
     make.calls = lambda: [json.loads(x) for x in calls.read_text().splitlines()]
-    make.psql = lambda: psql_calls.read_text() if psql_calls.exists() else ""
+    make.psql_calls = lambda: (
+        [json.loads(x) for x in psql_calls.read_text().splitlines()]
+        if psql_calls.exists()
+        else []
+    )
+    make.psql = lambda: "\n".join(" ".join(call["args"]) for call in make.psql_calls())
     make.port = port
     return make
 
@@ -421,7 +430,8 @@ def test_phase_b_upgrades_runs_the_stubs_and_starts_the_server(paths, odoo):
     assert not any(c["secret"] for c in (upgrade, tour, server))  # no credential
     psql = odoo.psql()
     assert "UPDATE ir_cron SET active = false WHERE active" in psql
-    assert "PGPASSWORD=set" in psql and "role-pw" not in psql
+    assert [call["password"] for call in odoo.psql_calls()] == [True]  # in the env
+    assert "role-pw" not in psql  # never in argv
     assert events(paths) == [
         ("catch_up", "skipped"),
         ("upgrade", "ok"),
@@ -533,6 +543,66 @@ def test_a_catch_up_alone_still_turns_the_crons_off(paths, odoo):
     assert data["setup"]["catch_up"] == "ok" and data["setup"]["upgrade"] == "ok"
     assert odoo.psql().count("UPDATE ir_cron") == 1
     assert events(paths)[:2] == [("catch_up", "ok"), ("upgrade", "skipped")]
+
+
+# Story 5.1: after each step the clone is isolated again (D1, D2)
+
+
+def isolate_scripts(odoo):
+    """The `-c` script of each psql call the review made."""
+    return [
+        call["args"][call["args"].index("-c") + 1]
+        for call in odoo.psql_calls()
+        if "-c" in call["args"]
+    ]
+
+
+def test_each_step_isolates_the_clone_in_one_call(paths, odoo):
+    ctx = odoo(expected={**odoo().expected, "catch_up": CATCH_UP})
+    data = e2e.run(ctx)
+
+    assert (data["setup"]["catch_up"], data["setup"]["upgrade"]) == ("ok", "ok")
+    scripts = isolate_scripts(odoo)
+    assert len(scripts) == 2  # one psql call per step, crons and all
+    for script in scripts:
+        assert e2e.CRONS_OFF in script
+        assert e2e.JOBS_CANCELLED in script  # queued work never runs in a tour
+        assert e2e.PROVIDERS_IN_TEST_MODE in script
+        assert "state = 'enabled'" in script  # a disabled provider stays so
+    for call in odoo.psql_calls():
+        assert call["password"]  # the role's password goes in the environment
+        assert not any("role-pw" in arg for arg in call["args"])
+    assert (paths.review / "evidence" / "crons.log").exists()
+
+
+def test_the_optional_statements_run_only_where_their_table_is(paths, odoo):
+    e2e.run(odoo())
+
+    (script,) = isolate_scripts(odoo)
+    for table, statement in e2e.OPTIONAL_ISOLATION:
+        guard = f"to_regclass('public.{table}') IS NOT NULL"
+        assert script.index(guard) < script.index(statement)
+        assert f"EXECUTE $sql${statement}$sql$" in script
+    assert "UPDATE ir_cron" in script.split("DO")[0]  # core, never guarded
+
+
+@pytest.mark.parametrize(
+    ("tables", "statements"),
+    [
+        ([], [e2e.CRONS_OFF]),
+        (["queue_job"], [e2e.CRONS_OFF, e2e.JOBS_CANCELLED]),
+        (["payment_provider"], [e2e.CRONS_OFF, e2e.PROVIDERS_IN_TEST_MODE]),
+        (
+            ["payment_provider", "queue_job"],
+            [e2e.CRONS_OFF, e2e.JOBS_CANCELLED, e2e.PROVIDERS_IN_TEST_MODE],
+        ),
+    ],
+)
+def test_isolate_sql_builds_only_what_was_asked_for(tables, statements):
+    script = e2e.isolate_sql(tables)
+
+    assert [part.rstrip(";") for part in script.split(";\n")] == statements
+    assert "to_regclass" not in script  # the caller said what is there
 
 
 def test_a_server_that_does_not_start_blocks_the_browser_cases(
