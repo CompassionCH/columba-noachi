@@ -351,3 +351,59 @@ the end-of-file newlines) was reported "Fixed" in the delta block, the three
 others "Still present", the three changed areas re-checked in full; 1.70
 USD and 12 minutes (3.3). **E3 accepted on 2026-12-02.**
 
+
+## E5: complete end-to-end tests
+
+Goal (PRD epic E5, Decisions Log 2026-12-02): phase B tests what a PR
+affects across modules and companies, and reaches staging systems without
+any real credential in the review container (ADR 0010). E5 takes from E4
+the staging wiring and the cancelling of jobs queued during an upgrade.
+Cut for now: the fixture template per stack revision (FR23's fresh install;
+new modules keep getting `-i` on the anonymized clone) and draft tour
+tests (FR28).
+
+| Story | Builder | Status | Depends on |
+|---|---|---|---|
+| [5.1 Queued jobs off, test mode, every provider credential cleared](5.1-phase-b-hygiene.md) | pi | Draft | E3 |
+| [5.2 Staging Connect through a host proxy](5.2-staging-connect-proxy.md) | Opus 5.5 medium | Draft | 5.1 |
+| [5.3 Payments through PayU's sandbox](5.3-payu-sandbox.md) | pi | Draft | 5.1 |
+| [5.4 Tests by affected flow](5.4-tests-by-affected-flow.md) | Opus 5.5 medium | Draft | E3 |
+| [5.5 Company contexts](5.5-company-contexts.md) | Opus 5.5 medium | Draft | 5.4 |
+
+Waves: 5.1 and 5.4 in parallel; then 5.2 and 5.3 (both after 5.1) and 5.5
+(after 5.4); 5.2 and 5.5 touch different files.
+
+Shared rules for E5:
+
+- **No real credential in the container.** Staging credentials live in
+  `$COLUMBA_SECRETS_DIR/staging.yaml` and are used only by the controller's
+  staging proxy (5.2). The clone holds dummies (Connect) or public sandbox
+  values (PayU, 5.3). PostFinance gets nothing until a test space exists.
+- **Test mode is set by Columba** after every catch-up and upgrade (5.1),
+  whatever the PR's data does.
+- **Controller text, not model text,** for every new reason, label and
+  limit (5.4's tour-edit reason, 5.5's context labels and blocked reasons,
+  5.2 and 5.3's `e2e.json` states).
+- **Only enums reach GitHub** (ADR 0006): company contexts are `ch_only`,
+  `pl_only`, `both_ch`, `both_pl`, never names read from the clone.
+
+Shared contracts, landed on `main` before builders start:
+
+- Triage keys (5.4): `dependents` (null without an approved inventory),
+  `dependents_more`, `tests_changed`, `tests_changed_more`, `tour_edits`.
+- `columba/schemas/e2e-plan.schema.json` version 2 (5.5): optional
+  `contexts` on tour and browser items (tours take only `both_*`).
+- `columba/schemas/cases.schema.json` version 2 (5.5): `context` on a case
+  (enum or null), `id` may end in `@<context>`.
+- Inventory hand-over JSON version 2 (5.4): `file` and `source` per tour.
+- `e2e.json` (5.2, 5.3): `staging` (`staging` or `connect_fake`) and
+  `payments` (`payu`: `sandbox`; `postfinance`: `no_credentials`).
+- 5.4 merges before 5.5: both edit the orchestrator's "End-to-end plan"
+  section and `render.py`'s `_case_line` and `e2e_section`.
+
+Acceptance: on the test PR, a PR touching a shared module runs tours of a
+dependent module (5.4); a company-dependent change is tested in the CH and
+PL contexts and the report names them (5.5); a sponsorship or letter flow
+calls staging Connect through the proxy (5.2); a PL donation is paid with a
+PayU sandbox card (5.3); no queued job runs after the upgrade and every
+provider is in test mode (5.1).
