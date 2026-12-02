@@ -14,6 +14,10 @@ from typing import Any
 
 from columba.controller.state import State
 
+# A job's mode for `review-local --sha` (story 6.1): a past commit of a PR
+# reviewed for comparison; nothing is posted and the controller never claims it.
+REPLAY = "replay"
+
 
 class JobState(StrEnum):
     QUEUED = "queued"  # admitted by nobody yet, or admitted and waiting for a slot
@@ -63,6 +67,7 @@ class Job:
     session_id: str | None = None  # the Agent SDK session the runner reported
     resumes: int = 0  # resumed attempts so far (the attempt is resumes + 1)
     resume_from: str | None = None  # publish | phase_b | session | start
+    mode: str | None = None  # None, or REPLAY (story 6.1)
 
     @classmethod
     def from_row(cls, row: Any) -> Job:
@@ -89,6 +94,7 @@ class Job:
             session_id=row["session_id"],
             resumes=int(row["resumes"]),
             resume_from=row["resume_from"],
+            mode=row["mode"],
         )
 
 

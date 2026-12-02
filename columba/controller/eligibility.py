@@ -92,6 +92,15 @@ def refusal(
         return "draft"
     if head.base not in repo.base_branches:
         return f"base {head.base} is not an approved branch"
+    return author_refusal(head, roster, bot_allowlist)
+
+
+def author_refusal(
+    head: PullHead, roster: frozenset[str], bot_allowlist: tuple[str, ...]
+) -> str | None:
+    """Why the PR's author may not have it reviewed, or None: a roster
+    member, or an allowlisted bot. Also the one check a replay makes of the
+    PR itself (story 6.1 D2)."""
     author = head.author.lower()
     if head.author_is_bot:
         if author not in {b.lower() for b in bot_allowlist}:

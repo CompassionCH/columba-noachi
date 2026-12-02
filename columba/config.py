@@ -147,7 +147,8 @@ class ReviewConfig:
     effort: ReviewEffort = DEFAULT_REVIEW_EFFORT
     background_model: str = "claude-haiku-5-5"
     proxy_url_in_container: str = "http://host.docker.internal:8788"
-    # Hard spend limit of one review's proxy token until story 1.5 sizes it.
+    # The proxy token's limit when the launcher is given no budget; every
+    # scheduler claim passes its own (runaway_factor x estimate, story 1.5).
     budget_usd: float = 2.0
     # The review image is rebuilt when older than this (FR45).
     image_max_age_hours: int = 24
