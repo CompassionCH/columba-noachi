@@ -960,7 +960,7 @@ class _Worker:
                 and model != self.cfg.review.background_model
             ):
                 models[model] = None
-            # Incomplete rows already retain the reservation in cost_usd.
+            # An incomplete row's cost_usd is already its booked cost.
             total += usd(reserved if status == "pending" else cost)
             unsettled |= status != "settled"
         # Apply the publication guard to the provider's labels before formatting.

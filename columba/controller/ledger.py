@@ -661,10 +661,10 @@ class Ledger:
     ) -> bool:
         """Settle a pending row once. An incomplete call costs at least its
         reservation, unless `measured` says its cost was measured from the
-        usage the proxy saw (story 3.7). Replace the pending request model with the provider's
-        model, or NULL if the response did not identify one. A settlement
-        that leaves the review above its token's
-        budget stamps its runaway latch in the same transaction (story 1.5).
+        usage the proxy saw (story 3.7). Replace the pending request model
+        with the provider's model, or NULL if the response did not identify
+        one. A settlement that leaves the review above its token's budget
+        stamps its runaway latch in the same transaction (story 1.5).
         False if the row was already settled. Raises ValueError, touching
         nothing, on a value the row cannot hold."""
         if state not in ("settled", "incomplete"):
