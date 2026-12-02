@@ -35,10 +35,17 @@ from columba.controller import delta as deltas
 from columba.controller import e2e as e2e_results
 from columba.controller import handover, image, launcher, money, rules
 from columba.controller import resume as resumes
+from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead, recheck
 from columba.controller.github import GitHubApp, GitHubError, Role
 from columba.controller.guard import scan
-from columba.controller.jobs import UNFINISHED_STATES, Job, JobState, load_jobs
+from columba.controller.jobs import (
+    REPLAY,
+    UNFINISHED_STATES,
+    Job,
+    JobState,
+    load_jobs,
+)
 from columba.controller.ledger import TokenStore, usd
 from columba.controller.poller import poll_once
 from columba.controller.publisher import Outcome, Publisher
@@ -60,6 +67,7 @@ from columba.controller.render import (
     decide,
     done_by_line,
     duration_text,
+    render_review,
 )
 from columba.controller.state import State
 from columba.controller.triage import (
@@ -222,8 +230,9 @@ class Controller:
     def _claimable(self, job: Job) -> bool:
         """Listed PRs only (D5). A paused review whose findings were
         archived or held is the publication reconciliation's to finish,
-        never a resume's (story 3.2)."""
-        if not listed(self.cfg, job.repo, job.pr):
+        never a resume's (story 3.2). A replay is review-local's only
+        (story 6.1)."""
+        if job.mode == REPLAY or not listed(self.cfg, job.repo, job.pr):
             return False
         if job.state == JobState.PAUSED and self._publisher is not None:
             return not self._publisher.publication_attempted(
@@ -1045,29 +1054,40 @@ class _Worker:
         path.write_text(json.dumps(decision.to_json()) + "\n", encoding="utf-8")
         return decision
 
+    def checked(
+        self, head: PullHead, result: launcher.RunResult
+    ) -> dict[str, Any] | None:
+        """The findings as they publish, with the E2E results and the
+        verdict decided and stored (`self.e2e`, `self.decision`); None when
+        they are invalid. Shared with a replay (story 6.1)."""
+        findings = self._frozen_findings(result)
+        previous_head = previous_review_head(self.claim.triage)
+        previous = (
+            self._previous_findings(previous_head)
+            if previous_head is not None
+            else None
+        )
+        if findings is None or previous_findings_problems(
+            findings, previous_head, previous
+        ):
+            return None
+        # story 3.3 D4b: areas the delta left alone keep their review
+        if previous is not None:
+            findings = deltas.carry_coverage(findings, self.claim.triage, previous)
+        # story 3.1 D4: every triage area is in the coverage
+        findings = complete_coverage(findings, self.claim.triage)
+        findings = self._apply_rules(head, findings, result)
+        self.findings = findings
+        self.decision = self._check(head, result)
+        return findings
+
     def publish(self, head: PullHead, result: launcher.RunResult) -> Ending:
         """AC3.4 for outcome ok: retried with backoff for up to the window."""
         with phases.timed(self.state.db, self.review_id, "check") as row:
-            findings = self._frozen_findings(result)
-            previous_head = previous_review_head(self.claim.triage)
-            previous = (
-                self._previous_findings(previous_head)
-                if previous_head is not None
-                else None
-            )
-            if findings is None or previous_findings_problems(
-                findings, previous_head, previous
-            ):
+            findings = self.checked(head, result)
+            if findings is None:
                 phases.finish(self.state.db, row, "failed")
                 return Ending(JobState.FAILED, INVALID_FINDINGS, result)
-            # story 3.3 D4b: areas the delta left alone keep their review
-            if previous is not None:
-                findings = deltas.carry_coverage(findings, self.claim.triage, previous)
-            # story 3.1 D4: every triage area is in the coverage
-            findings = complete_coverage(findings, self.claim.triage)
-            findings = self._apply_rules(head, findings, result)
-            self.findings = findings
-            self.decision = self._check(head, result)
         with phases.timed(self.state.db, self.review_id, "publish") as row:
             ending = self._publish(head, findings, result)
             if ending.state == JobState.FAILED:
@@ -1188,3 +1208,45 @@ class _Worker:
         except (GitHubError, httpx.HTTPError, KeyError, TypeError):
             return None
         return sha if isinstance(sha, str) and sha != head.head_sha else None
+
+
+@dataclass(frozen=True)
+class Replayed:
+    """A replay's review as the publisher would post it (story 6.1 D5)."""
+
+    payload: dict[str, Any]  # render_review's: body, and no inline comments
+    findings: dict[str, Any]  # as they publish: coverage completed, rules applied
+    decision: Decision
+
+
+class _NoController:
+    """What a worker that only checks a result needs of a controller."""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+
+
+def replay_review(
+    cfg: Config, state: State, claim: Job, head: PullHead, result: launcher.RunResult
+) -> Replayed | None:
+    """Story 6.1 D5: the review of a replayed run, through the same checks,
+    verdict and rendering as a publication, with each inline comment in the
+    body under its file:line. None when the findings are invalid. Reads
+    nothing from GitHub and writes nothing there."""
+    # no controller and no publisher: a replay posts nothing
+    controller: Any = _NoController(cfg)
+    publisher: Any = None
+    worker = _Worker(controller, claim, lambda: None, state, publisher)
+    findings = worker.checked(head, result)
+    if findings is None:
+        return None
+    payload = render_review(
+        findings,
+        Diff.from_files(()),  # nothing is commented on a line
+        inline=False,
+        done_by=worker._done_by(result),
+        e2e=worker.e2e,
+        decision=worker.decision,
+        fan_out=claim.triage.get("fan_out") is True,
+    )
+    return Replayed(payload, findings, worker.decision)

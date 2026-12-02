@@ -22,7 +22,7 @@ import pytest
 from columba import cli
 from columba.config import ProxyConfig, RepoConfig
 from columba.controller import launcher, proxy, stats
-from columba.controller.jobs import JobState, load_jobs
+from columba.controller.jobs import REPLAY, Job, JobState, load_jobs
 from columba.controller.ledger import Ledger, TokenStore, Usage
 from columba.controller.loop import NO_POLL, Controller, Poll, listed
 from columba.controller.publisher import Publisher
@@ -428,6 +428,30 @@ def test_only_listed_prs_are_live(base_cfg):
     assert listed(base_cfg, "site", 1)
     assert not listed(base_cfg, "site", 9)
     assert not listed(base_cfg, "elsewhere", 1)
+
+
+def test_the_controller_never_claims_a_replay(h):
+    """Story 6.1: a replay is review-local's, even of a listed PR."""
+    job = Job(
+        id=1,
+        repo="site",
+        pr=1,
+        head_sha=SHA,
+        base_sha="e" * 40,
+        author="alice",
+        state=JobState.QUEUED,
+        reason=None,
+        estimate_usd=0.5,
+        changed_lines=1,
+        triage={},
+        review_id=None,
+        enqueued_at="2026-12-01T10:00:00+00:00",
+        started_at=None,
+        finished_at=None,
+    )
+    controller = h.controller()
+    assert controller._claimable(job)
+    assert not controller._claimable(replace(job, mode=REPLAY))
 
 
 # --- AC1: command and process ---------------------------------------------------------

@@ -75,7 +75,15 @@ class Queue:
     def __init__(self, state: State):
         self.state = state
 
-    def enqueue(self, head: PullHead, triage: Triage | TriageIncomplete) -> Job:
+    def enqueue(
+        self,
+        head: PullHead,
+        triage: Triage | TriageIncomplete,
+        *,
+        mode: str | None = None,
+    ) -> Job:
+        """`mode`: REPLAY for `review-local --sha` (story 6.1), recorded on
+        a new row."""
         incomplete = isinstance(triage, TriageIncomplete)
         now = _stamp()
         with _write(self.state):
@@ -87,7 +95,8 @@ class Queue:
                 job_id = self.state.db.execute(
                     "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
                     " reason, estimate_usd, changed_lines, triage_json, enqueued_at,"
-                    " finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " finished_at, mode)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         head.repo,
                         head.number,
@@ -101,6 +110,7 @@ class Queue:
                         json.dumps({} if incomplete else triage.to_json()),
                         now,
                         now if incomplete else None,
+                        mode,
                     ),
                 ).lastrowid
                 _log_transition(
