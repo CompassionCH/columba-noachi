@@ -9,7 +9,8 @@ For the people who run and maintain Columba. What it is and why: the
 Needs [uv](https://docs.astral.sh/uv/) and Docker. The secrets are files in
 `~/.config/columba/` (or `$COLUMBA_SECRETS_DIR`), each readable by its owner
 only: `github-app.pem` (the GitHub App's private key), `anthropic.key`,
-`context7.key`. Settings are in [`config/columba.yaml`](../config/columba.yaml).
+`context7.key`, and `staging.yaml` for staging Connect (see below).
+Settings are in [`config/columba.yaml`](../config/columba.yaml).
 
 ```sh
 uv sync
@@ -159,3 +160,29 @@ Never use `--pr-head` on code from outside the team: Odoo runs that code in
 a container where the build role's password is readable.
 Each step prints how long it took. Drop a database you no longer need with
 `docker exec columba-pg dropdb -U columba NAME`.
+
+## Staging Connect (E2E)
+
+Phase B reaches Compassion's staging Connect API through the staging
+proxy that `columba run` and `review-local` serve beside the metering
+proxy, on `e2e.staging_proxy_port`. The review container reaches it at
+`e2e.staging_url_in_container`. Its credentials are `staging.yaml` in the
+secrets directory, readable by its owner only, with these keys under `connect:`: `connect_url`, `connect_api_key`,
+`connect_client`, `connect_secret` and `connect_token_server`
+(`connect_token_cert` may be there too; phase B does not use it). They never
+enter the review container: the clone gets the dummy `columba-dummy` for the
+API key, client and secret, and the proxy puts the real values back on the
+way out (ADR 0010). Without the file, or with a key missing or empty, the
+proxy stays off and phase B keeps `connect_fake`. The controller says so once
+at start.
+
+A review's token opens staging only from the hand-over's `go` until phase B
+ends. The proxy refuses a POST to a path with `/dataprotection` and any PUT
+to a path with `egressControl`, and it answers 429 after
+`e2e.staging_max_calls` calls of one review.
+
+To tell whether a review ran against staging, look at `wiring.staging` in
+the review's `frozen/e2e.json`, `staging` or `connect_fake`. The controller
+log also has `staging window open` and `staging window closed after N
+call(s)` for the review, and one `staging review=<id> <method> <route>
+<status>` line per call.
