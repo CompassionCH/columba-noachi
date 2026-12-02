@@ -1029,3 +1029,16 @@ def test_a_case_without_context_renders_as_before(tmp_path):
     text = section(load(tmp_path))
     assert "Company contexts" not in text and "Nordic: untested" not in text
     assert "- ✗ B1 A visitor cannot choose" in text
+
+
+def test_a_context_counts_as_tested_only_when_a_case_ran_in_it(tmp_path):
+    """D6: setup ok is not enough; a pass, a fail or a browser check blocked
+    at a recorded step is."""
+    found = in_contexts({"ch_only": "blocked", "pl_only": "blocked"})
+    found["cases"][2].update(failed_step=1)  # pl_only stopped at step 1
+    checked = load(tmp_path, expected={**EXPECTED, "contexts": B1_RUNS}, found=found)
+    assert checked.contexts == ("pl_only",)
+    nothing = in_contexts({"ch_only": "blocked", "pl_only": "blocked"})
+    checked = load(tmp_path, expected={**EXPECTED, "contexts": B1_RUNS}, found=nothing)
+    assert checked.contexts == ()
+    assert "Company contexts tested" not in section(checked)

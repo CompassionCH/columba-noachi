@@ -232,17 +232,96 @@ def _events(paths):  # noqa: F811
     return [(e.phase, e.outcome) for e in found]
 
 
-def test_the_script_finds_companies_by_country_and_copies_the_admins_groups():
-    script = e2e.CONTEXTS_SCRIPT
-    compile(script, "contexts", "exec")
-    assert '("country_id.code", "=", code)' in script
-    assert "len(companies) == 1" in script
-    assert '"groups_id": [(6, 0, admin.groups_id.ids)]' in script
-    assert "os.environ[variable]" in script
-    assert '"company_ids": [(6, 0, [found[code]])]' in script
-    assert (
-        'admin.write({"company_ids": [(4, found["CH"]), (4, found["PL"])]})' in script
+class Records(list):
+    """A tiny Odoo recordset: what the contexts script uses."""
+
+    @property
+    def id(self):
+        assert len(self) == 1
+        return self[0].id
+
+    @property
+    def ids(self):
+        return [r.id for r in self]
+
+    def filtered(self, keep):
+        return Records(r for r in self if keep(r))
+
+
+class FakeModel:
+    """`search` ignores its domain, as Odoo 18 does for a domain on the
+    computed, non-searchable `res.company.country_id`."""
+
+    def __init__(self, records):
+        self.records = records
+        self.created = []
+
+    def sudo(self):
+        return self
+
+    def with_context(self, **kw):
+        return self
+
+    def search(self, domain):
+        return Records(self.records)
+
+    def create(self, values):
+        self.created.append(values)
+
+
+def run_script(companies):
+    from types import SimpleNamespace as NS
+
+    company_model = FakeModel(
+        [NS(id=i, country_id=NS(code=code)) for i, code in companies]
     )
+    users = FakeModel([])
+    writes = []
+    admin = NS(
+        id=2,
+        company_id=NS(id=1),
+        groups_id=Records([NS(id=7), NS(id=9)]),
+        write=writes.append,
+    )
+    models = {"res.company": company_model, "res.users": users}
+
+    class Env:
+        ref = staticmethod(lambda xmlid: admin)
+        cr = NS(commit=lambda: None)
+
+        def __getitem__(self, name):
+            return models[name]
+
+    printed = []
+    passwords = {"COLUMBA_CH_PASSWORD": "a", "COLUMBA_PL_PASSWORD": "b"}
+    import os
+    from unittest import mock
+
+    with mock.patch.dict(os.environ, passwords):
+        exec(e2e.CONTEXTS_SCRIPT, {"env": Env(), "print": printed.append})
+    (line,) = printed
+    assert line.startswith(e2e.CONTEXTS_MARK)
+    return json.loads(line[len(e2e.CONTEXTS_MARK) :]), users.created, writes
+
+
+def test_the_script_filters_companies_by_country_in_python():
+    """Odoo 18 cannot search `res.company.country_id`: the script must not
+    rely on a domain on it (the fake search returns every company)."""
+    found, created, writes = run_script([(1, None), (3, "CH"), (5, "PL")])
+    assert found == {"companies": {"CH": 3, "PL": 5}, "admin": 2, "admin_company": 1}
+    assert [(u["login"], u["company_id"], u["company_ids"]) for u in created] == [
+        ("columba_ch", 3, [(6, 0, [3])]),
+        ("columba_pl", 5, [(6, 0, [5])]),
+    ]
+    assert all(u["groups_id"] == [(6, 0, [7, 9])] for u in created)
+    assert [u["password"] for u in created] == ["a", "b"]
+    assert writes == [{"company_ids": [(4, 3), (4, 5)]}]
+
+
+def test_the_script_wants_exactly_one_company_per_country():
+    found, created, writes = run_script([(1, "CH"), (3, "CH"), (5, None)])
+    assert found["companies"] == {"CH": None, "PL": None}
+    assert created == [] and writes == []
 
 
 def test_a_missing_pl_company_blocks_its_runs(paths, odoo, phase_b, monkeypatch):  # noqa: F811
@@ -336,3 +415,64 @@ def test_a_run_without_context_is_listed_as_before(odoo, phase_b):  # noqa: F811
     block = json.loads(text.split("<cases>\n", 1)[1].split("\n</cases>", 1)[0])
     assert [item["id"] for item in block] == ["B1"]
     assert "run_as" not in block[0]
+
+
+def test_a_tour_class_not_found_stays_missing_in_an_unset_context(
+    odoo,  # noqa: F811
+    phase_b,
+):
+    from columba.runner import tours
+
+    ctx = phase_b(tour_contexts=["both_pl"])
+    ctx.expected = {**inventory({"T1": {"runs": ["both_pl"], "dropped": {}}})}
+    ctx.expected["tours"] = {"T1": {}}
+    ctx.contexts = e2e.Contexts(statuses={"both_pl": "company_not_found"})
+    found = tours.run(ctx)
+    assert [(c["id"], c["outcome"]) for c in found] == [("T1@both_pl", "missing")]
+    slots = checks._slots(ctx.plan, ctx.expected)
+    data = {
+        "schema_version": 2,
+        "head_sha": HEAD,
+        "dataset": "anonymized",
+        "setup": {
+            "upgrade": "ok",
+            "server": "ok",
+            "contexts": {"both_pl": "company_not_found"},
+        },
+        "cases": found,
+    }
+    assert (
+        checks.check_cases(data, head_sha=HEAD, dataset="anonymized", slots=slots) == []
+    )
+
+
+def test_the_admin_company_is_restored_when_a_context_run_fails(
+    odoo,  # noqa: F811
+    phase_b,
+    monkeypatch,
+):
+    from columba.runner import tours
+
+    ctx = phase_b(tour_contexts=["both_ch", "both_pl"])
+    ctx.contexts = e2e.Contexts(
+        statuses={"both_ch": "ok", "both_pl": "ok"},
+        companies={"CH": 1, "PL": 3},
+        admin=2,
+        admin_company=4,
+    )
+    real = tours.run_once
+
+    def run_once(ctx_, cases, *args):
+        if cases[0].context == "both_pl":
+            raise RuntimeError("cut")
+        return real(ctx_, cases, *args)
+
+    monkeypatch.setattr(tours, "run_once", run_once)
+    with pytest.raises(RuntimeError):
+        tours.run(ctx)
+    updates = [line for line in odoo.psql().splitlines() if "res_users" in line]
+    assert [u.split("-c ", 1)[1] for u in updates] == [
+        "UPDATE res_users SET company_id = 1 WHERE id = 2;",
+        "UPDATE res_users SET company_id = 3 WHERE id = 2;",
+        "UPDATE res_users SET company_id = 4 WHERE id = 2;",  # restored
+    ]

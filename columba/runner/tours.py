@@ -308,25 +308,35 @@ def run(
         groups.setdefault(planned_case.context, []).append(planned_case)
     results: list[dict[str, Any]] = []
     in_context = False
-    for context in sorted(groups, key=lambda c: (c is not None, c or "")):
-        cases = groups[context]
-        if context is None:
-            results += run_once(ctx, cases, timeout, poll, monotonic)
-            continue
-        company = ctx.contexts.companies.get(ACTIVE.get(context, ""))
-        if not ctx.contexts.ready(context) or not set_admin_company(ctx, company):
-            results += _blocked(ctx, cases)
-            continue
-        in_context = True
-        results += run_once(ctx, cases, timeout, poll, monotonic, f"tours@{context}")
-    if in_context:
-        set_admin_company(ctx, ctx.contexts.admin_company)
+    try:
+        for context in sorted(groups, key=lambda c: (c is not None, c or "")):
+            cases = groups[context]
+            if context is None:
+                results += run_once(ctx, cases, timeout, poll, monotonic)
+                continue
+            company = ctx.contexts.companies.get(ACTIVE.get(context, ""))
+            if not ctx.contexts.ready(context):
+                results += _blocked(ctx, cases)
+                continue
+            in_context = True
+            if not set_admin_company(ctx, company):
+                results += _blocked(ctx, cases)
+                continue
+            name = f"tours@{context}"
+            results += run_once(ctx, cases, timeout, poll, monotonic, name)
+    finally:
+        if in_context:
+            set_admin_company(ctx, ctx.contexts.admin_company)
     return results
 
 
 def _blocked(ctx: PhaseB, cases: list[Planned]) -> list[dict[str, Any]]:
-    """A context that was not set up: none of its runs has a result."""
-    found = [case(planned_case, "blocked") for planned_case in cases]
+    """A context that was not set up: none of its runs has a result; a
+    class not found stays `missing`, as the controller expects."""
+    found = [
+        case(planned_case, "missing" if planned_case.status is None else "blocked")
+        for planned_case in cases
+    ]
     for result in found:
         ctx.record(result)
     return found

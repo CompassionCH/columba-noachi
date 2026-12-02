@@ -689,15 +689,19 @@ PASSWORD_ENVS = {
     "columba_ch": "COLUMBA_CH_PASSWORD",
     "columba_pl": "COLUMBA_PL_PASSWORD",
 }
-# Run by `odoo-bin shell` from its stdin (D3, D4): the companies by country,
-# exactly one each; a user allowed only each company found, with the admin's
-# groups and the password from its environment; the admin allowed both.
+# Run by `odoo-bin shell` from its stdin (D3, D4): the active companies by
+# country, exactly one each (filtered in Python: `res.company.country_id` is
+# a computed field a domain cannot search); a user allowed only each
+# company found, with the admin's groups and the password from its
+# environment; the admin allowed both.
 # One line on stdout (the evidence log) says what was found.
 CONTEXTS_SCRIPT = """\
 import json, os
 found = {}
+# country_id is computed from the partner and not searchable: filter here.
+active = env["res.company"].sudo().search([])
 for code in ("CH", "PL"):
-    companies = env["res.company"].sudo().search([("country_id.code", "=", code)])
+    companies = active.filtered(lambda c: c.country_id.code == code)
     found[code] = companies.id if len(companies) == 1 else None
 admin = env.ref("base.user_admin")
 users = env["res.users"].sudo().with_context(no_reset_password=True, active_test=False)
