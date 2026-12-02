@@ -98,7 +98,13 @@ def shell(
     """`odoo-bin shell` on the fixture in the review image, `script` on its
     stdin; `env` reaches the container by name only (`-e NAME`), never in
     argv. Returns the exit code and the output."""
-    monkeypatch.setattr(odoo_run, "_ONCE", 'odoo shell "$@" --no-http\n')
+    # `odoo` puts `-c` before its arguments; the subcommand must come first.
+    monkeypatch.setattr(
+        odoo_run,
+        "_ONCE",
+        '/opt/odoo/bin/python /stack/odoo/odoo-bin shell -c /tmp/odoo.conf "$@"'
+        " --no-http\n",
+    )
     output: list[str] = []
 
     def run_cmd(cmd, **kw):
