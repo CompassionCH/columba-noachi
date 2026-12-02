@@ -75,6 +75,24 @@ NOT_INSTALLED = "modules_not_installed"
 # Story 2.8 D3: the PR does not merge cleanly into its base (the PR's state).
 MERGE_CONFLICT = "merge_conflict"
 
+# Story 5.3 D1: PayU's public sandbox POS (PLN), the values PayU publishes
+# for testing at
+# https://developers.payu.com/europe/docs/testing/sandbox/ (fetched
+# 2026-12-02). They are public test values, not secrets. The keys are the
+# credential fields of payment_payu_gpo's provider.
+PAYU_SANDBOX_POS = {
+    "payu_gpo_pos_id": "300746",
+    "payu_gpo_client_id": "300746",
+    "payu_gpo_client_secret": "2ee86a66e5d97e3fadc400c9f19b065d",
+    "payu_gpo_second_key": "b6ca15b0d1020e8094d9b5f8d163db54",
+}
+# The modules whose installation a `payments` key speaks of (D3).
+PAYU_MODULE, POSTFINANCE_MODULE = "payment_payu_gpo", "payment_postfinance_flex"
+# The `payments` values of wiring.json (contract C3); a key is null when its
+# module is not installed on the clone. PostFinance gets no credentials until
+# the team has a test space (ADR 0010).
+SANDBOX, NO_CREDENTIALS = "sandbox", "no_credentials"
+
 
 @dataclass(frozen=True)
 class E2EStart:
@@ -362,9 +380,10 @@ class Handover:
                 raise HandoverError("the template changed before the clone")
         # 3b. Story 2.7: what the next deployment of the base branch would
         # upgrade, from what production has installed.
+        installed = self.pg.installed_modules(review_db.dbname)
         inventory.catch_up(
             found,
-            self.pg.installed_modules(review_db.dbname),
+            installed,
             base=self.base_dir,
             stack=stack,
             series=self.cfg.e2e.stack_branch,
@@ -395,6 +414,9 @@ class Handover:
             # Story 5.2 D3: dummies on the clone, the real values on the host.
             self.pg.set_parameters(review_db.dbname, dict(DUMMY_PARAMETERS))
             connect = self.staging.urls(self.proxy_token)
+        # Story 5.3: PayU's public sandbox values on the clone, after the
+        # import's clearing has run (the template takes no connections).
+        payments = self._payments(review_db.dbname, installed)
         conf = odoo_conf(self.cfg, review_db, addons, admin, connect)
         # Story 2.7: the catch-up runs on the PR repo's base, never its head.
         base_addons = ",".join(
@@ -417,7 +439,7 @@ class Handover:
             "db.json": json.dumps(access) + "\n",
             "odoo.conf": conf,
             "odoo-catch-up.conf": catch_up_conf,
-            "wiring.json": json.dumps(wiring := self._wiring()) + "\n",
+            "wiring.json": json.dumps(wiring := self._wiring(payments)) + "\n",
         }
         for name, text in files.items():
             _write(self.handover_dir / name, text, self.file_mode)
@@ -457,11 +479,31 @@ class Handover:
                 )
         return decided
 
-    def _wiring(self) -> dict[str, Any]:
-        """Contract C3: controller enums only. `payments` is story 5.3's."""
+    def _payments(self, dbname: str, installed: Mapping[str, str | None]) -> dict:
+        """Story 5.3 D1 and D3: the clone's PayU provider of the Poland
+        company gets the public sandbox values; PostFinance stays without
+        credentials. Each `payments` key is null when its module is not
+        installed, and nothing else ever sets a value."""
+        payments: dict[str, str | None] = {
+            "payu": None,
+            "postfinance": NO_CREDENTIALS if POSTFINANCE_MODULE in installed else None,
+        }
+        if PAYU_MODULE not in installed:
+            return payments
+        outcome = self.pg.set_payu_sandbox(dbname, PAYU_SANDBOX_POS)
+        if outcome == "wired":
+            payments["payu"] = SANDBOX
+        else:
+            # D1: none, or more than one, Poland company (or no PayU row at
+            # all): set nothing and say so in the hand-over log.
+            log.info("review %s: PayU sandbox not wired (%s)", self.review_id, outcome)
+        return payments
+
+    def _wiring(self, payments: dict[str, str | None]) -> dict[str, Any]:
+        """Contract C3: controller enums only."""
         return {
             "staging": STAGING if self.staging else CONNECT_FAKE,
-            "payments": {},
+            "payments": payments,
         }
 
     def end_phase_b(self) -> None:

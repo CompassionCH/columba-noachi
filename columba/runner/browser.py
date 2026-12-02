@@ -361,9 +361,42 @@ def connect_text(ctx: PhaseB) -> str:
     )
 
 
+# Story 5.3 D4: what the agent is told about payments, by wiring.json's
+# `payments` (contract C3). Controller text only; a null key says nothing,
+# and with both keys null there is no payments section at all.
+PAYMENTS_TEXTS = {
+    "payu": (
+        "- PayU runs on its sandbox, PayU's own test system: a PayU payment"
+        " may run to the end with one of PayU's test cards"
+        " (https://developers.payu.com/europe/docs/testing/sandbox/"
+        "#sandbox-test-cards). The sandbox cannot notify Odoo on this copy:"
+        " a payment that stays pending in Odoo after the sandbox payment"
+        " succeeded is a limit of the test, not a bug."
+    ),
+    "postfinance": (
+        "- PostFinance has no credentials on this copy: a PostFinance"
+        " payment stops where Odoo calls PostFinance. A case that cannot get"
+        " past that point is `blocked` with that reason, a limit of the"
+        " test, not a bug."
+    ),
+}
+
+
+# The `payments` value each line is told for (contract C3).
+PAYMENTS_EXPECTED = {"payu": "sandbox", "postfinance": "no_credentials"}
+
+
 def payments_text(ctx: PhaseB) -> str:
-    """Story 5.3 fills this from wiring.json's `payments`; empty until then."""
-    return ""
+    """The `payments` lines of the message, in contract order; empty when no
+    key holds its enum (contract C3)."""
+    payments = ctx.wiring.get("payments")
+    if not isinstance(payments, dict):
+        return ""
+    return "\n".join(
+        text
+        for module, text in PAYMENTS_TEXTS.items()
+        if payments.get(module) == PAYMENTS_EXPECTED[module]
+    )
 
 
 def message(ctx: PhaseB, password: str | None, cases: Cases | None = None) -> str:

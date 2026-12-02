@@ -315,6 +315,37 @@ def test_the_message_says_how_connect_is_reached(ctx):
     assert "is faked." in browser.message(c, "pw")
 
 
+def test_the_message_says_what_payments_may_do(ctx):
+    """Story 5.3 D4: from wiring.json's `payments` (contract C3)."""
+    c = ctx()
+    c.wiring = {"payments": {"payu": "sandbox", "postfinance": "no_credentials"}}
+    text_ = browser.message(c, "pw")
+    assert "PayU runs on its sandbox" in text_
+    assert (
+        "https://developers.payu.com/europe/docs/testing/sandbox/#sandbox-test-cards"
+    ) in text_
+    assert "stays pending in Odoo" in text_ and "limit of the test" in text_
+    assert "PostFinance has no credentials" in text_
+    assert "stops where Odoo calls PostFinance" in text_
+    assert "{{" not in text_
+
+
+def test_each_payments_line_is_told_only_for_its_enum(ctx):
+    c = ctx()
+    c.wiring = {"payments": {"payu": "sandbox", "postfinance": None}}
+    text_ = browser.message(c, "pw")
+    assert "PayU runs on its sandbox" in text_ and "PostFinance" not in text_
+    c.wiring = {"payments": {"payu": None, "postfinance": "no_credentials"}}
+    text_ = browser.message(c, "pw")
+    assert "PayU" not in text_ and "PostFinance has no credentials" in text_
+    # Unknown enums say nothing; with both keys null there is no section.
+    for payments in ({"payu": "live", "postfinance": "sandbox"}, {}, None):
+        c.wiring = {"payments": payments}
+        text_ = browser.message(c, "pw")
+        assert "PayU" not in text_ and "PostFinance" not in text_
+        assert "is faked.\n- Nothing you write" in text_  # no line left behind
+
+
 def test_without_a_password_the_message_says_there_is_no_login(ctx):
     c = ctx()
     c.job = dataclasses.replace(c.job, dataset="fixture")

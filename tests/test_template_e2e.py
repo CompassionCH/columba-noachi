@@ -16,8 +16,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from columba import config
+from columba.controller import handover, template
 from columba.controller import pg as pg_mod
-from columba.controller import template
 from columba.controller.pg import PgError, Postgres, template_status
 from columba.controller.state import State
 from tests.conftest import BASE_CONFIG
@@ -56,10 +56,15 @@ class T21Postgres(Postgres):
     build_role = BUILD
 
 
+# Story 5.3's own databases ride on this module's server and cleanup.
+LIKE_53 = r"t53\_%"
+
+
 def _cleanup() -> None:
     admin = T21Postgres(config.parse(BASE_CONFIG))
     for (db,) in admin.psql(
-        f"SELECT datname FROM pg_database WHERE datname LIKE '{LIKE_RUN}';",
+        f"SELECT datname FROM pg_database WHERE datname LIKE '{LIKE_RUN}'"
+        f" OR datname LIKE '{LIKE_53}';",
         what="cleanup databases",
     ):
         admin.drop_database(db)
@@ -643,3 +648,129 @@ def test_concurrent_acl_changes_are_serialized(cfg, state, pg):
         list(pool.map(churn, range(12)))  # XX000 would raise here
 
     assert pg.orphan_review_dbs(set()) == []
+
+
+# -- story 5.3: the hand-over wires PayU's sandbox (databases t53_*) ---------
+
+PAYU_DB = f"t53_{RUN}_payu"
+
+# payment_payu_gpo's provider fields over 2.1's synthetic schema: one PayU
+# row on the Poland company and one on a second company (story 5.3 D5),
+# production having left them without credentials.
+PAYU_SCHEMA = """
+INSERT INTO ir_module_module (name, state)
+  VALUES ('payment_payu_gpo', 'installed');
+ALTER TABLE res_company ADD COLUMN partner_id int;
+ALTER TABLE res_company ADD COLUMN active boolean NOT NULL DEFAULT true;
+ALTER TABLE res_partner ADD COLUMN country_id int;
+CREATE TABLE res_country (id serial PRIMARY KEY, code varchar);
+INSERT INTO res_country (code) VALUES ('PL'), ('CH');
+-- Two new companies, Poland's and Switzerland's, on new partners.
+INSERT INTO res_partner (name, country_id) VALUES
+  ('The Poland company', 1), ('The Switzerland company', 2);
+INSERT INTO res_company (partner_id) VALUES (3), (4);
+ALTER TABLE payment_provider
+  ADD COLUMN code varchar,
+  ADD COLUMN company_id int,
+  ADD COLUMN is_published boolean NOT NULL DEFAULT false,
+  ADD COLUMN payu_gpo_pos_id varchar,
+  ADD COLUMN payu_gpo_client_id varchar,
+  ADD COLUMN payu_gpo_client_secret varchar,
+  ADD COLUMN payu_gpo_second_key varchar;
+UPDATE payment_provider
+   SET code = 'payu_gpo', company_id = (SELECT min(id) FROM res_company
+                                        WHERE partner_id = 3) WHERE id = 1;
+INSERT INTO payment_provider (state, code, company_id, is_published,
+                              payu_gpo_pos_id)
+  VALUES ('disabled', 'payu_gpo',
+          (SELECT min(id) FROM res_company WHERE partner_id = 4), false, '999');
+"""
+
+PROVIDERS = (
+    "SELECT id, state, is_published, coalesce(payu_gpo_pos_id, '-'),"
+    " coalesce(payu_gpo_client_id, '-'), payu_gpo_client_secret IS NULL,"
+    " payu_gpo_second_key IS NULL FROM payment_provider ORDER BY id;"
+)
+
+
+def _payu_db(pg: Postgres) -> None:
+    _source(pg, PAYU_DB, PAYU_SCHEMA)
+
+
+def test_payu_sandbox_lands_on_the_poland_company_only(pg):
+    _payu_db(pg)
+
+    assert pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS) == "wired"
+
+    pos = handover.PAYU_SANDBOX_POS["payu_gpo_pos_id"]
+    client = handover.PAYU_SANDBOX_POS["payu_gpo_client_id"]
+    assert pg.psql(PROVIDERS, db=PAYU_DB) == [
+        # The Poland company's row: sandbox values, test mode, published.
+        ["1", "test", "t", pos, client, "f", "f"],
+        # A PostFinance-shaped row keeps everything it had.
+        ["2", "disabled", "f", "-", "-", "t", "t"],
+        # The second company's PayU row keeps its settings (D5).
+        ["3", "disabled", "f", "999", "-", "t", "t"],
+    ]
+    # What `_get_compatible_providers` searches for, a public user of the
+    # Poland company paying in the company's currency: state, publication
+    # and company all hold now (the story's D5 conditions).
+    assert pg.psql(
+        "SELECT count(*) FROM payment_provider WHERE company_id ="
+        " (SELECT c.id FROM res_company c"
+        "    JOIN res_partner p ON p.id = c.partner_id"
+        "    JOIN res_country co ON co.id = p.country_id AND co.code = 'PL')"
+        " AND state IN ('enabled', 'test') AND is_published;",
+        db=PAYU_DB,
+    ) == [["1"]]
+
+
+def test_wiring_is_idempotent_and_leaves_the_other_company(pg):
+    _payu_db(pg)
+    pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS)
+    before = pg.psql(PROVIDERS, db=PAYU_DB)
+
+    assert pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS) == "wired"
+
+    assert pg.psql(PROVIDERS, db=PAYU_DB) == before
+
+
+def test_an_archived_second_poland_company_does_not_block_the_wiring(pg):
+    _payu_db(pg)
+    pg.psql(
+        "INSERT INTO res_partner (name, country_id) VALUES ('PL archived', 1);\n"
+        "INSERT INTO res_company (partner_id, active)\n"
+        "  VALUES ((SELECT max(id) FROM res_partner), false);",
+        db=PAYU_DB,
+        what="archive a second Poland company",
+    )
+
+    assert pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS) == "wired"
+
+    pos = handover.PAYU_SANDBOX_POS["payu_gpo_pos_id"]
+    assert pg.psql(
+        f"SELECT count(*) FROM payment_provider WHERE payu_gpo_pos_id = '{pos}';",
+        db=PAYU_DB,
+    ) == [["1"]]
+
+
+@pytest.mark.parametrize(
+    ("fix", "outcome"),
+    [
+        ("DELETE FROM res_company WHERE partner_id IN (3, 4);", "no_poland_company"),
+        (
+            "INSERT INTO res_partner (name, country_id) VALUES ('PL two', 1);\n"
+            "INSERT INTO res_company (partner_id) VALUES"
+            " ((SELECT max(id) FROM res_partner));",
+            "several_poland_companies",
+        ),
+    ],
+)
+def test_no_single_poland_company_sets_nothing(pg, fix, outcome):
+    _payu_db(pg)
+    pg.psql(fix, db=PAYU_DB, what="move the companies")
+    before = pg.psql(PROVIDERS, db=PAYU_DB)
+
+    assert pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS) == outcome
+
+    assert pg.psql(PROVIDERS, db=PAYU_DB) == before
