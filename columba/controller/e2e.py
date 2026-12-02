@@ -27,6 +27,11 @@ reviewed head. Version 2 (story 5.4) adds `tour_files`, each found tour's
 `file`, `js_files` and `source`: with the triage's `tests_changed`, it marks
 the tour cases that come from a test the PR adds or changes. A version 1
 inventory has none, and a malformed `tour_files` is ignored.
+
+Story 5.5 adds `contexts` (contract C4): for each plan item that asked for
+company contexts, the runs the hand-over kept and why it dropped the
+others. Case IDs are expanded only from it (`B1@pl_only`), as the runner
+does; an item absent from it runs once with no context.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from columba import contexts as company
 from columba.schemas import SchemaError, error_paths, validate_e2e_plan
 
 log = logging.getLogger(__name__)
@@ -106,6 +112,10 @@ class Case:
     duration_s: float | None = None
     # story 5.4 D5: the tour comes from a test this PR adds or changes
     pr_test: str | None = None  # added | changed
+    # story 5.5: the company context of the run, and its setup status when
+    # it was not set up (company_not_found | failed)
+    context: str | None = None
+    context_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -132,6 +142,8 @@ class E2E:
     upgrade: str | None = None  # setup.upgrade from cases.json
     server: str | None = None  # setup.server from cases.json (or error, 2.8)
     cases: tuple[Case, ...] = ()
+    # story 5.5 D6: the company contexts that were set up and ran
+    contexts: tuple[str, ...] = ()
     ran: bool = False  # cases.json was read, checked and used
     not_tested: tuple[tuple[str, str], ...] = ()
     # the plan's prose by field path, for the publication guard
@@ -276,7 +288,35 @@ def _expected(data: Any, head_sha: str, plan: dict[str, Any]) -> dict[str, Any] 
             for m, status in methods.items()
         ):
             return None
+    if "contexts" in data and not _contexts_map(data["contexts"], plan):
+        return None
     return data
+
+
+def _contexts_map(data: Any, plan: dict[str, Any]) -> bool:
+    """Story 5.5 D7: one entry per planned item, its kept runs unique and
+    from the enum (tours: both_* only), its dropped contexts with a reason."""
+    if not isinstance(data, dict):
+        return False
+    tours = {tour["id"] for tour in plan["tours"]}
+    planned = tours | {check["id"] for check in plan["browser"]}
+    for plan_id, entry in data.items():
+        if plan_id not in planned or not isinstance(entry, dict):
+            return False
+        allowed = company.TOUR_CONTEXTS if plan_id in tours else company.CONTEXTS
+        runs, dropped = entry.get("runs"), entry.get("dropped")
+        if (
+            not isinstance(runs, list)
+            or len(set(runs)) != len(runs)
+            or not all(isinstance(c, str) and c in allowed for c in runs)
+            or not isinstance(dropped, dict)
+            or not all(
+                c in company.CONTEXTS and reason in company.DROPPED
+                for c, reason in dropped.items()
+            )
+        ):
+            return False
+    return True
 
 
 def _selector(test: str, method: str | None) -> str:
@@ -328,28 +368,35 @@ def _slots(
     for tour in plan["tours"]:
         pr_test = _pr_test(tour_files.get(tour["id"]), tests_changed)
         methods = expected["tours"].get(tour["id"], {})
+        runs = company.runs(expected, tour["id"])
         if not methods:
-            slots[tour["id"]] = {
-                "plan_id": tour["id"],
-                "layer": "tour",
-                "name": tour["test"],
-                "not_found": True,
-            }
+            for context in runs:
+                slots[company.case_id(tour["id"], context)] = {
+                    "plan_id": tour["id"],
+                    "layer": "tour",
+                    "name": tour["test"],
+                    "not_found": True,
+                    "context": context,
+                }
         for method, status in methods.items():
-            slots[f"{tour['id']}.{method}"] = {
-                "plan_id": tour["id"],
-                "layer": "tour",
-                "name": _selector(tour["test"], method),
-                "skipped_in_base": status == "skipped_in_base",
-                "pr_test": pr_test,
-            }
+            for context in runs:
+                slots[company.case_id(f"{tour['id']}.{method}", context)] = {
+                    "plan_id": tour["id"],
+                    "layer": "tour",
+                    "name": _selector(tour["test"], method),
+                    "skipped_in_base": status == "skipped_in_base",
+                    "pr_test": pr_test,
+                    "context": context,
+                }
     for check in plan["browser"]:
-        slots[check["id"]] = {
-            "plan_id": check["id"],
-            "layer": "browser",
-            "name": check["title"],
-            "steps": check["steps"],
-        }
+        for context in company.runs(expected, check["id"]):
+            slots[company.case_id(check["id"], context)] = {
+                "plan_id": check["id"],
+                "layer": "browser",
+                "name": check["title"],
+                "steps": check["steps"],
+                "context": context,
+            }
     return slots
 
 
@@ -373,6 +420,7 @@ def check_cases(
     # A failed catch-up blocks every case, a tour class not found included.
     catch_up_failed = cases["setup"].get("catch_up") in ("failed", "timeout")
     not_found_outcomes = ("missing", "blocked") if catch_up_failed else ("missing",)
+    statuses = cases["setup"].get("contexts") or {}
     seen: set[str] = set()
     for index, case in enumerate(cases["cases"]):
         where = f"cases/{index}"
@@ -388,6 +436,14 @@ def check_cases(
             problems.append(f"{where}/plan_id: not the case's plan entry")
         if case["layer"] != slot["layer"]:
             problems.append(f"{where}/layer: not the planned layer")
+        if case.get("context") != slot.get("context"):
+            problems.append(f"{where}/context: not the case's run")
+        elif (
+            slot.get("context")
+            and statuses.get(slot["context"], "ok") != "ok"
+            and case["outcome"] in ("pass", "fail")
+        ):
+            problems.append(f"{where}/outcome: its context was not set up")
         if slot.get("not_found") and case["outcome"] not in not_found_outcomes:
             problems.append(f"{where}/outcome: the class was not found, not missing")
         step = _int(case.get("failed_step"))
@@ -402,13 +458,19 @@ def _int(value: Any) -> int | None:
 
 
 def _rows(
-    slots: dict[str, dict], cases: list[dict], missing: str = "missing"
+    slots: dict[str, dict],
+    cases: list[dict],
+    missing: str = "missing",
+    statuses: dict[str, str] | None = None,
 ) -> tuple[Case, ...]:
     """One row per expected case; `missing` is the outcome of a case
-    `cases` does not report."""
+    `cases` does not report; `statuses` is `setup.contexts`."""
     by_id = {case["id"]: case for case in cases}
+    statuses = statuses or {}
     rows = []
     for case_id, slot in slots.items():
+        context = slot.get("context")
+        status = statuses.get(context) if context else None
         found = by_id.get(case_id, {})
         step = _int(found.get("failed_step"))
         steps = slot.get("steps", ())
@@ -427,9 +489,17 @@ def _rows(
                 issue=found.get("issue") if slot["layer"] == "browser" else None,
                 duration_s=found.get("duration_s"),
                 pr_test=slot.get("pr_test"),
+                context=context,
+                context_status=status if status not in (None, "ok") else None,
             )
         )
     return tuple(rows)
+
+
+def _ran_contexts(slots: dict[str, dict], statuses: dict[str, str]) -> tuple[str, ...]:
+    """D6: the contexts of the expected runs that were set up, in enum order."""
+    used = {slot.get("context") for slot in slots.values()}
+    return tuple(c for c in company.CONTEXTS if c in used and statuses.get(c) == "ok")
 
 
 def load(frozen: Path, head_sha: str, tests_changed: Any = None) -> E2E:
@@ -496,11 +566,13 @@ def load(frozen: Path, head_sha: str, tests_changed: Any = None) -> E2E:
     )
     if problems:
         return invalid(problems)
+    statuses = cases["setup"].get("contexts") or {}
     return E2E(
         **base,
         catch_up=cases["setup"].get("catch_up"),
         upgrade=cases["setup"]["upgrade"],
         server=cases["setup"]["server"],
-        cases=_rows(slots, cases["cases"]),
+        cases=_rows(slots, cases["cases"], statuses=statuses),
+        contexts=_ran_contexts(slots, statuses),
         ran=True,
     )

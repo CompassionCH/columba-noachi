@@ -52,7 +52,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from columba import phases
+from columba import contexts, phases
 from columba.config import Config
 from columba.controller import handover as handovers
 from columba.controller import rules
@@ -425,6 +425,17 @@ def _write_job(
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(json.dumps(job, indent=2) + "\n")
+
+
+def job_triage(dirs: ReviewDirs) -> dict[str, Any] | None:
+    """The triage recorded in `job.json` (controller-written): the hand-over
+    reads its company count and hints there (story 5.5 D7)."""
+    try:
+        data = json.loads(dirs.job.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    triage = data.get("triage") if isinstance(data, dict) else None
+    return triage if isinstance(triage, dict) else None
 
 
 # --- resume (story 3.2) -----------------------------------------------------
@@ -2077,6 +2088,7 @@ def _launch_prepared(
                     addons_path=e2e_deps.addons_path,
                     pr_in_stack=e2e_deps.pr_in_stack,
                     git_env=_git_env(cfg.state_dir.resolve()),
+                    triage=lambda: job_triage(dirs),
                     db=db,
                     file_mode=handover_file_mode(),
                     stopped=lambda: stop.check(refresh=False) is not None,
@@ -2459,4 +2471,10 @@ def _check_plan(path: Path | None, head_sha: str) -> tuple[str, ...]:
     ids = [c["id"] for c in (*data["tours"], *data["browser"])]
     if len(ids) != len(set(ids)):
         return ("e2e-plan.json case ids are not unique",)
+    if contexts.browser_runs(data) > contexts.MAX_BROWSER_RUNS:
+        # Story 5.5 D2: checks times contexts, as a seventh check is refused
+        return (
+            f"e2e-plan.json asks for more than {contexts.MAX_BROWSER_RUNS}"
+            " browser runs",
+        )
     return ()
