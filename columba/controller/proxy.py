@@ -523,10 +523,7 @@ class SseUsage:
             model = message.get("model")
             self._model = model if isinstance(model, str) else None
             self._merge(message.get("usage"))
-            self._input_seen = all(
-                "input_tokens" in part
-                for part in self._usage.get("iterations") or [self._usage]
-            )
+            self._input_seen = "input_tokens" in self._usage
         elif kind == "message_delta":
             if payload.get("usage") is not None:
                 self._merge(payload["usage"])
@@ -696,22 +693,6 @@ class ProxyLockError(RuntimeError):
     pass
 
 
-def _with_output_floor(usage: dict[str, Any], floor: int) -> dict[str, Any]:
-    """The usage with at least `floor` output tokens in all: what is missing
-    goes to the top level, or to the last iteration when it has iterations."""
-    parts = usage.get("iterations") or []
-    seen = sum(
-        p.get("output_tokens", 0) for p in (parts or [usage]) if isinstance(p, dict)
-    )
-    if seen >= floor:
-        return usage
-    if not parts:
-        return {**usage, "output_tokens": floor}
-    last = {**parts[-1], "output_tokens": parts[-1].get("output_tokens", 0)}
-    last["output_tokens"] += floor - seen
-    return {**usage, "iterations": [*parts[:-1], last]}
-
-
 def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
@@ -745,6 +726,8 @@ class _Call:
     review_id: str
     endpoint: str
     started: float
+    # the forwarded request carried a web search tool (story 3.7)
+    web_search: bool = False
 
 
 def _loggable(model: str | None) -> str:
@@ -1043,6 +1026,7 @@ class Proxy:
                 if isinstance(verdict, Refusal):
                     return verdict, b""
                 if verdict is None:
+                    call.web_search = bool(_web_searches(sent))
                     return None, data
                 if not isinstance(verdict, Wait):
                     raise TypeError("admit must return None, Refusal or WAIT")
@@ -1173,10 +1157,18 @@ class Proxy:
         outcome = reader.outcome() if reader is not None else _NOTHING
         ok = relayed and outcome.complete and status is not None
         evidence = outcome.usage or {}
-        if not ok and outcome.seen:
-            # story 3.7: a cut stream whose usage was seen costs that usage,
-            # with output it may have produced after the cut
-            evidence = _with_output_floor(evidence, self._output_floor)
+        # story 3.7: a cut stream whose usage was seen costs that usage, with
+        # output it may have produced after the cut; unless later server-side
+        # rounds (web searches, iterations) may hide input it never showed
+        measurable = (
+            not ok
+            and outcome.seen
+            and not call.web_search
+            and "iterations" not in evidence
+        )
+        if measurable:
+            seen = evidence.get("output_tokens", 0)
+            evidence = {**evidence, "output_tokens": max(seen, self._output_floor)}
         usage, cost, readable = Usage(), 0.0, True
         if evidence:
             try:
@@ -1195,7 +1187,7 @@ class Proxy:
             usage,
             cost,
             response_model=outcome.model,
-            measured=not ok and outcome.seen and readable,
+            measured=measurable and readable,
         )
 
     def _settle(
