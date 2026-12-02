@@ -246,6 +246,42 @@ class _Reconciliation:
     reserved_here: bool = False
 
 
+def guard_hits(
+    cfg: Config,
+    findings: Payload,
+    diff: Diff,
+    secrets: Iterable[str],
+    prose: dict[str, str] | None = None,
+    published_titles: Collection[str] = (),
+) -> bool:
+    """Whether the publication guard holds this review: a hit of `scan` in
+    the model's words. Also applied to a replay (story 6.1)."""
+    fields = dict(_model_fields(findings))
+    fields.pop("head_sha", None)
+    fields.update(prose or {})  # the E2E plan's words (story 2.6)
+    fields = {path: raw for path, raw in fields.items() if raw not in published_titles}
+    normalized = {}
+    for path, raw in fields.items():
+        value = plain_text(raw)
+        if value != raw:
+            normalized[path] = value
+    for index, item in enumerate(findings["findings"]):
+        if finding_paragraph(item, str) not in published_titles:
+            normalized[f"findings/{index}/paragraph"] = finding_paragraph(
+                item, lambda text: plain_text(text).strip()
+            )
+    secret_values = tuple(secrets)
+    return any(
+        scan(
+            values,
+            diff_text=diff.text,
+            secrets=secret_values,
+            allowed_email_domains=cfg.guard.allowed_email_domains,
+        )
+        for values in (fields, normalized)
+    )
+
+
 class Publisher:
     def __init__(
         self,
@@ -1128,32 +1164,7 @@ class Publisher:
         prose: dict[str, str] | None = None,
         published_titles: Collection[str] = (),
     ) -> bool:
-        fields = dict(_model_fields(findings))
-        fields.pop("head_sha", None)
-        fields.update(prose or {})  # the E2E plan's words (story 2.6)
-        fields = {
-            path: raw for path, raw in fields.items() if raw not in published_titles
-        }
-        normalized = {}
-        for path, raw in fields.items():
-            value = plain_text(raw)
-            if value != raw:
-                normalized[path] = value
-        for index, item in enumerate(findings["findings"]):
-            if finding_paragraph(item, str) not in published_titles:
-                normalized[f"findings/{index}/paragraph"] = finding_paragraph(
-                    item, lambda text: plain_text(text).strip()
-                )
-        secret_values = tuple(secrets)
-        return any(
-            scan(
-                values,
-                diff_text=diff.text,
-                secrets=secret_values,
-                allowed_email_domains=self.cfg.guard.allowed_email_domains,
-            )
-            for values in (fields, normalized)
-        )
+        return guard_hits(self.cfg, findings, diff, secrets, prose, published_titles)
 
     def _create_review(
         self,

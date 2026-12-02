@@ -193,6 +193,10 @@ MIGRATIONS = [
     """,
     # 11: module names and company count of the approved template (story 3.5).
     "ALTER TABLE templates ADD COLUMN inventory_json TEXT;",
+    # 12: how a job was asked for (story 6.1): NULL for a review of the PR's
+    # head, 'replay' for `review-local --sha`, a past commit reviewed for
+    # comparison only.
+    "ALTER TABLE jobs ADD COLUMN mode TEXT;",
 ]
 
 

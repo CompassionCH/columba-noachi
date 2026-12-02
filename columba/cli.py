@@ -386,11 +386,15 @@ def cmd_review_local(
     launch_fn=None,
     context7_key: str | None = None,
     staging_fn=None,
+    sha: str | None = None,
+    base_sha: str | None = None,
 ) -> int:
     """Review one PR of the first watched repo in a local container (story 1.4b).
 
     Posts nothing on GitHub. Refused, unreadable or unproven: exit 2 and no
     review credential issued. Otherwise 0 ok, 3 invalid findings, 4 error.
+    With `sha`, a replay of that commit of the PR (story 6.1), on top of
+    `base_sha` when given; its review is written to a directory.
     """
     from columba.controller import money, staging
     from columba.controller.queue import Scheduler
@@ -433,6 +437,8 @@ def cmd_review_local(
                 launch_fn=launch_fn,
                 context7_key=context7_key,
                 staging=served,
+                sha=sha,
+                base_sha=base_sha,
             )
         finally:
             if served is not None:
@@ -454,54 +460,42 @@ def _review_local(
     launch_fn,
     context7_key: str | None,
     staging=None,
+    sha: str | None = None,
+    base_sha: str | None = None,
 ) -> int:
     from decimal import Decimal
 
     from columba.controller import launcher
-    from columba.controller.eligibility import PullHead, recheck, refusal
-    from columba.controller.jobs import JobState, load_job
+    from columba.controller import replay as replays
+    from columba.controller.jobs import REPLAY, JobState, load_job
     from columba.controller.ledger import TokenStore
     from columba.controller.queue import ClaimTokens, Queue
-    from columba.controller.triage import TriageIncomplete, fetch_triage
-
-    repo = cfg.repos[0]
-    path = f"/repos/{cfg.github.org}/{repo.name}/pulls/{number}"
 
     def not_reviewed(reason: str) -> int:
         print(f"Not reviewed: {reason}")
         return 2
 
-    try:
-        head = PullHead.from_api(repo.name, reader.get(path))
-        roster = read_roster(reader, cfg.github.org, cfg.github.roster_team)
-    except RosterUnreadable as e:
-        return not_reviewed(str(e))
-    except GitHubError as e:
-        print(f"Cannot read the PR: {e}")
-        return 1
-
-    if head.state != "open":
-        return not_reviewed(head.state)
-    reason = refusal(head, repo, roster, cfg.github.bot_allowlist)
-    if reason:
-        return not_reviewed(reason)
-
-    # Right before launch, read the PR again and judge that copy only: the
-    # same head, still eligible, and its branch's code may run (FR3). E1 has
-    # no review path that cannot execute PR code, so a failed proof stops.
-    fresh = recheck(reader, cfg, repo, number, head_sha=head.head_sha, roster=roster)
-    match fresh.kind:
-        case "unreadable":
-            print(f"Cannot read the PR: {fresh.problem}")
+    if sha is None:
+        found = _review_local_head(cfg, number, reader, not_reviewed)
+        if isinstance(found, int):
+            return found
+        head, triage = found
+    else:
+        # story 6.1 D2: no push proof and no live_prs check
+        repo = cfg.repos[0]
+        try:
+            roster = read_roster(reader, cfg.github.org, cfg.github.roster_team)
+            target = replays.target(
+                reader, cfg, repo, number, sha, base_sha=base_sha, roster=roster
+            )
+        except (RosterUnreadable, replays.Refused) as e:
+            return not_reviewed(str(e))
+        except GitHubError as e:
+            print(f"Cannot read the PR: {e}")
             return 1
-        case "moved":
-            return not_reviewed("the PR head moved; run it again")
-        case "no_proof":
-            return not_reviewed(f"no push proof: {fresh.problem}")
-        case "closed" | "refused":
-            return not_reviewed(fresh.problem or fresh.kind)
-    assert fresh.head is not None
-    head = fresh.head
+        head, triage = target.head, target.triage
+    replay = sha is not None
+    diff = target.diff if replay else None
 
     state = State(cfg.db_path)
     if context7_key is None:
@@ -517,18 +511,18 @@ def _review_local(
         if label:
             print(f"  ... {label}")
 
-    try:
-        found: object = fetch_triage(reader, cfg, head)
-    except TriageIncomplete as e:
-        found = e
-    job = Queue(state).enqueue(head, found)  # type: ignore[arg-type]
+    job = Queue(state).enqueue(head, triage, mode=REPLAY if replay else None)
+    if replay and job.mode != REPLAY:
+        # story 6.1: a replay never touches the controller's jobs
+        return not_reviewed("this commit has a review job of its own; not replayed")
+    what = "replay" if replay else "dry run"
 
     def start(claim, should_stop):
         worker = State(cfg.db_path)
         try:
             # the claim's issuance joins the worker's own transaction
             issuer = tokens if tokens is not None else TokenStore(worker)
-            print(f"Reviewing {repo.name}#{number} at {head.head_sha[:7]} (dry run).")
+            print(f"Reviewing {head.repo}#{number} at {head.head_sha[:7]} ({what}).")
             return (launch_fn or launcher.launch)(
                 head,
                 cfg,
@@ -544,6 +538,7 @@ def _review_local(
                 should_stop=should_stop,
                 state=worker,
                 staging=staging,
+                **({"replay": True} if replay else {}),
             )
         finally:
             worker.db.close()
@@ -577,7 +572,80 @@ def _review_local(
     if ended is not None and ended.state == JobState.RUNNING:
         print("Its budget stays reserved until recovery confirms the cleanup.")
         return 4
+    if replay and result.outcome == "ok":
+        return _write_replay(cfg, state, ran.claim, head, result, diff)
     return {"ok": 0, "invalid_findings": 3}.get(result.outcome, 4)
+
+
+def _write_replay(cfg: Config, state: State, claim, head, result, diff) -> int:
+    """Story 6.1 D5: the review as it would have been posted, in a
+    directory; 3 when its findings do not pass the publication checks."""
+    from columba.controller import replay as replays
+    from columba.controller.loop import replay_review
+
+    replayed = replay_review(cfg, state, claim, head, result, diff)
+    if replayed is None:
+        print("Findings invalid: no review written")
+        return 3
+    assert result.frozen is not None
+    out = replays.directory(cfg, head)
+    replays.write(
+        out,
+        result.frozen.dir,
+        body=None if replayed.payload is None else replayed.payload["body"],
+        findings=replayed.findings,
+        decision=replayed.decision.to_json(),
+    )
+    if replayed.held:
+        print(f"Held by the publication guard, no review body: {out}")
+    else:
+        print(f"Replay written: {out}")
+    return 0
+
+
+def _review_local_head(cfg: Config, number: int, reader, not_reviewed):
+    """The PR's head, eligible and proven, with its triage; or the exit code."""
+    from columba.controller.eligibility import PullHead, recheck, refusal
+    from columba.controller.triage import TriageIncomplete, fetch_triage
+
+    repo = cfg.repos[0]
+    path = f"/repos/{cfg.github.org}/{repo.name}/pulls/{number}"
+    try:
+        head = PullHead.from_api(repo.name, reader.get(path))
+        roster = read_roster(reader, cfg.github.org, cfg.github.roster_team)
+    except RosterUnreadable as e:
+        return not_reviewed(str(e))
+    except GitHubError as e:
+        print(f"Cannot read the PR: {e}")
+        return 1
+
+    if head.state != "open":
+        return not_reviewed(head.state)
+    reason = refusal(head, repo, roster, cfg.github.bot_allowlist)
+    if reason:
+        return not_reviewed(reason)
+
+    # Right before launch, read the PR again and judge that copy only: the
+    # same head, still eligible, and its branch's code may run (FR3). E1 has
+    # no review path that cannot execute PR code, so a failed proof stops.
+    fresh = recheck(reader, cfg, repo, number, head_sha=head.head_sha, roster=roster)
+    match fresh.kind:
+        case "unreadable":
+            print(f"Cannot read the PR: {fresh.problem}")
+            return 1
+        case "moved":
+            return not_reviewed("the PR head moved; run it again")
+        case "no_proof":
+            return not_reviewed(f"no push proof: {fresh.problem}")
+        case "closed" | "refused":
+            return not_reviewed(fresh.problem or fresh.kind)
+    assert fresh.head is not None
+    head = fresh.head
+    try:
+        found: object = fetch_triage(reader, cfg, head)
+    except TriageIncomplete as e:
+        found = e
+    return head, found
 
 
 def cmd_run(cfg: Config, once: bool, *, controller=None) -> int:
@@ -779,6 +847,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     review.add_argument("--pr", type=int, required=True, help="PR number")
     review.add_argument("--model", help="model alias (default: review.model)")
+    review.add_argument(
+        "--sha", help="replay: review this commit of the PR (full sha), post nothing"
+    )
+    review.add_argument(
+        "--base-sha",
+        help="with --sha: the base to review against (default: the merge-base)",
+    )
     run = sub.add_parser("run", help="run the controller: poll, review, publish")
     run.add_argument(
         "--once", action="store_true", help="one iteration, its reviews, then exit"
@@ -827,6 +902,8 @@ def main(argv: list[str] | None = None) -> int:
         "--pr-head", metavar="DIR", help="mounted read-only at /review/pr"
     )
     args = parser.parse_args(argv)
+    if args.command == "review-local" and args.base_sha and not args.sha:
+        parser.error("--base-sha needs --sha")
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     for noisy in ("httpx", "httpx2"):  # httpx2: the Anthropic SDK's client
@@ -843,7 +920,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "publish-test":
         return cmd_publish_test(cfg, args)
     if args.command == "review-local":
-        return cmd_review_local(cfg, args.pr, args.model)
+        return cmd_review_local(
+            cfg, args.pr, args.model, sha=args.sha, base_sha=args.base_sha
+        )
     if args.command == "run":
         return cmd_run(cfg, args.once)
     if args.command == "queue":

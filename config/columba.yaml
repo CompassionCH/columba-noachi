@@ -73,7 +73,7 @@ review:
   effort: high
   background_model: claude-haiku-5-5
   proxy_url_in_container: http://host.docker.internal:8788
-  budget_usd: 2 # per-review token limit for review-local (the loop uses runaway_factor x estimate)
+  budget_usd: 2 # the launcher's fallback token limit when no budget is passed; every claim (run, review-local, replay) passes runaway_factor x estimate
   image_max_age_hours: 24 # rebuild the review image when older (FR45)
   large_change_lines: 1500 # triage flags a larger change as large (E3 fan-out)
   # Fan-out (story 3.1): a large change or one of fan_out_min_areas areas is

@@ -299,13 +299,15 @@ def prepare(
     e2e: E2EStart = DISABLED,
     previous_findings: dict[str, Any] | None = None,
     state: State | None = None,
+    replay: bool = False,
 ) -> ReviewDirs:
     """Lay out a private directory for one launch attempt. With E2E, also
     the read-only tree for phase B, the PR merged into `base_sha` (story
     2.8), and the hand-over directories (D2). A PR that does not merge
     cleanly gets no E2E (`merge_conflict`); its code review still runs.
     `previous_findings`: a delta review's previous findings (story 3.3),
-    written to `previous/findings.json`."""
+    written to `previous/findings.json`. `replay` (story 6.1): the head is
+    a commit of the PR's history, not necessarily its latest."""
     _check_launchable(head, cfg, e2e)
     state_dir = cfg.state_dir.resolve()
     reviews = state_dir / "reviews"
@@ -330,7 +332,7 @@ def prepare(
     env = _git_env(state_dir)
     with _mirror_lock(mirror):
         _fetch(mirror, url, head, env, reader_token)
-        _verify(mirror, head, env)
+        _verify(mirror, head, env, replay=replay)
         _clone(mirror, dirs.base, head.base_sha, env)
         _clone(mirror, dirs.head, head.head_sha, env)
         if e2e.runs:
@@ -789,13 +791,19 @@ def _fetch(
     )
 
 
-def _verify(mirror: Path, head: PullHead, env: Mapping[str, str]) -> None:
-    pulled = _git(
-        ["-C", str(mirror), "rev-parse", "--verify", f"refs/pull/{head.number}/head"],
-        env=env,
-    )
-    if pulled != head.head_sha:
-        raise PRMoved("the PR head moved since it was judged eligible")
+def _verify(
+    mirror: Path, head: PullHead, env: Mapping[str, str], *, replay: bool = False
+) -> None:
+    pull_ref = f"refs/pull/{head.number}/head"
+    if replay:
+        # story 6.1: one of the PR's commits, in the history of its head
+        within = ["-C", str(mirror), "merge-base", "--is-ancestor", head.head_sha]
+        if not _git_ok([*within, pull_ref], env):
+            raise PRMoved("the commit is not in the PR's history")
+    else:
+        pulled = _git(["-C", str(mirror), "rev-parse", "--verify", pull_ref], env=env)
+        if pulled != head.head_sha:
+            raise PRMoved("the PR head moved since it was judged eligible")
     contains = [
         "-C",
         str(mirror),
@@ -1900,6 +1908,7 @@ def launch(
     on_session: Callable[[str], None] | None = None,
     previous_findings: dict[str, Any] | None = None,
     staging: Staging | None = None,
+    replay: bool = False,
     **run_kwargs: Any,
 ) -> RunResult:
     """Prepare, issue this review's credentials, run, and end them all: the
@@ -1909,7 +1918,8 @@ def launch(
     (story 3.2) runs in the directory of the last launch; `on_review_dir`
     gets the directory each launch lays out, `on_session` the Agent SDK
     session the runner reports. `staging`: the controller's staging proxy,
-    when it runs (story 5.2)."""
+    when it runs (story 5.2). `replay`: a past commit of the PR (story
+    6.1)."""
     db = state.db if state is not None else None
     try:
         check_agents()
@@ -1949,6 +1959,7 @@ def launch(
                     e2e=e2e,
                     previous_findings=previous_findings,
                     state=state,
+                    replay=replay,
                 )
             else:
                 assert review_id is not None
