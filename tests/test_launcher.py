@@ -2493,6 +2493,9 @@ def test_launch_uses_the_claims_id_triage_and_budget_with_unique_attempt_dirs(
             },
             "companies": None,
             "mc_hints": [],
+            "dependents": None,
+            "dependents_more": {},
+            "tour_edits": [],
         }
         assert job["review_id"] == review_id
     assert tokens.issued == [(review_id, 1.23, (90 + 15) * 60)] * 2
