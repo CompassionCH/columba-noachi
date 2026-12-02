@@ -504,6 +504,37 @@ def test_file_paths_never_crowd_an_area_out_of_the_coverage():
     assert "`module_0/deep/" in body  # what is left still shows files
 
 
+def test_a_grouped_coverage_entry_states_its_note_once():
+    coverage = [
+        {
+            "area": "a, b, c",
+            "areas": ["a", "b", "c"],
+            "files": ["a/x.py", "b/y.py", "c/z.py"],
+            "status": "reviewed",
+            "note": "Long note about all three areas.",
+        }
+    ]
+    body = render_review(result(coverage=coverage), Diff({}, ""), fan_out=True)["body"]
+    assert body.count("Long note about all three areas.") == 1
+    assert "| b | reviewed | `b/y.py` — Same note as `a`. |" in body
+    assert "| c | reviewed | `c/z.py` — Same note as `a`. |" in body
+
+
+def test_a_pointer_yields_when_another_entry_holds_the_first_area():
+    coverage = [
+        {
+            "area": "a, b",
+            "areas": ["a", "b"],
+            "status": "partial",
+            "note": "Skipped migrations in both.",
+        },
+        {"area": "a", "status": "not_reviewed", "note": "Area a: no time."},
+    ]
+    body = render_review(result(coverage=coverage), Diff({}, ""), fan_out=True)["body"]
+    assert "| b | partial | Skipped migrations in both. |" in body
+    assert "Same note as" not in body
+
+
 def test_a_fanned_out_review_of_more_than_five_areas_collapses_its_coverage():
     coverage = [{"area": f"module_{i}", "status": "reviewed"} for i in range(5)]
     coverage.append(
