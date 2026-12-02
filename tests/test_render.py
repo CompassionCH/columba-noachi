@@ -516,9 +516,8 @@ def test_a_grouped_coverage_entry_states_its_note_once():
     ]
     body = render_review(result(coverage=coverage), Diff({}, ""), fan_out=True)["body"]
     assert body.count("Long note about all three areas.") == 1
-    shared = "Reviewed together with `a, b, c`."
-    assert f"| b | reviewed | `b/y.py` — {shared} |" in body
-    assert f"| c | reviewed | `c/z.py` — {shared} |" in body
+    assert "| b | reviewed | `b/y.py` — Reviewed together with `a`. |" in body
+    assert "| c | reviewed | `c/z.py` — Reviewed together with `a`. |" in body
 
 
 def test_a_fanned_out_review_of_more_than_five_areas_collapses_its_coverage():
