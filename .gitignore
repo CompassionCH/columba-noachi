@@ -13,3 +13,4 @@ __pycache__/
 
 # Controller state (SQLite, archives): local to each machine.
 var/
+.DS_Store
