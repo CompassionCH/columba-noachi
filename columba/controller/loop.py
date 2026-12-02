@@ -162,6 +162,7 @@ class Controller:
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         publication_window: float = PUBLICATION_WINDOW_SECONDS,
         postgres_factory: Callable[[Config], Any] | None = None,
+        staging_factory: Callable[[Config], Any] | None = None,
     ):
         self.cfg = cfg
         self.app = app
@@ -175,6 +176,13 @@ class Controller:
 
             proxy_factory = ProxyThread
         self.proxy_factory = proxy_factory
+        if staging_factory is None:
+            from columba.controller import staging
+
+            staging_factory = staging.start
+        # Story 5.2: None when staging.yaml is missing or the proxy failed.
+        self.staging_factory = staging_factory
+        self.staging: Any = None
         self.publisher_factory = publisher_factory or (
             lambda state: Publisher(cfg, app, state)
         )
@@ -270,6 +278,7 @@ class Controller:
             self.scheduler.close()
             return False
         self._served = served
+        self.staging = self._step("staging proxy", self.staging_factory, self.cfg)
         try:
             self._state = State(self.cfg.db_path)
             self._publisher = self.publisher_factory(self._state)
@@ -307,6 +316,9 @@ class Controller:
         if self._served is not None:
             self._served.stop()
             self._served = None
+        if self.staging is not None:
+            self.staging.stop()
+            self.staging = None
 
     def request_stop(self) -> None:
         """D7, first signal: no more polls or claims; running reviews finish."""
@@ -753,6 +765,7 @@ class _Worker:
                 on_review_dir=self._record_review_dir,
                 on_session=self._record_session,
                 previous_findings=previous,
+                staging=self.c.staging,
             )
         finally:
             try:
