@@ -2019,6 +2019,35 @@ def test_review_local_queues_the_head_and_claims_it_through_the_scheduler(
     assert launches.position.grants == Decimal("1.56")
     (after,) = local_jobs(config)
     assert after["state"] == "done"
+    assert kwargs["staging"] is None  # no staging.yaml in the test's secrets
+
+
+def test_review_local_serves_staging_and_stops_it(config, app, github):
+    """Story 5.2 D1: review-local serves its own staging proxy."""
+
+    class Served:
+        stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    served = Served()
+    launches = Watching()
+    assert (
+        cli.cmd_review_local(
+            config,
+            7,
+            None,
+            app=app,
+            tokens=FakeTokens(),
+            launch_fn=launches,
+            context7_key="c7",
+            staging_fn=lambda cfg: served,
+        )
+        == 0
+    )
+    ((_, _, kwargs),) = launches.calls
+    assert kwargs["staging"] is served and served.stopped
 
 
 def test_review_local_waits_for_a_free_slot(config, app, github, capsys, monkeypatch):

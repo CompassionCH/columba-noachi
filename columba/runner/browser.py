@@ -293,9 +293,39 @@ DATASETS = {
 CASE_FIELDS = ("id", "title", "website", "start_path", "steps")
 
 
+# Story 5.2 D7: what the agent is told about Connect, by wiring.json's
+# `staging` (contract C3). Controller text only.
+CONNECT_TEXTS = {
+    "staging": (
+        "- Connect, Compassion's global API, is staging Connect, a shared test"
+        " system. Calls Odoo makes to Connect while it serves a page (the"
+        " global child search, a beneficiary summary) reach it. Messages to"
+        " Connect (holds, sponsorships, gifts, letters) are queued jobs that"
+        " do not run during the checks, and letter images come from"
+        " addresses this copy cannot reach: a step that waits for them is"
+        " `blocked` with that reason, a limit of the test, not a bug of the"
+        " pull request. A call to Connect refused on the way (an error that"
+        " starts with `Columba:`) is a limit of the test too."
+    ),
+    "connect_fake": "- Connect, Compassion's global API, is faked.",
+}
+
+
+def connect_text(ctx: PhaseB) -> str:
+    return CONNECT_TEXTS.get(
+        str(ctx.wiring.get("staging")), CONNECT_TEXTS["connect_fake"]
+    )
+
+
+def payments_text(ctx: PhaseB) -> str:
+    """Story 5.3 fills this from wiring.json's `payments`; empty until then."""
+    return ""
+
+
 def message(ctx: PhaseB, password: str | None) -> str:
     """The template filled with the frozen plan's cases, the port, the
-    dataset and the login; nothing else."""
+    dataset, the login and the wiring; nothing else. A field left empty
+    takes its line with it."""
     from columba.runner import load_agent
 
     _, text = load_agent(ctx.paths.agents / TEMPLATE)
@@ -319,9 +349,13 @@ def message(ctx: PhaseB, password: str | None) -> str:
         "port": str(ctx.http_port),
         "dataset": DATASETS.get(str(ctx.job.dataset), DATASETS["fixture"]),
         "login": login,
+        "connect": connect_text(ctx),
+        "payments": payments_text(ctx),
         "cases": block,
     }
     for name, value in fields.items():
+        if not value:
+            text = text.replace("{{" + name + "}}\n", "")
         text = text.replace("{{" + name + "}}", value)
     return text
 

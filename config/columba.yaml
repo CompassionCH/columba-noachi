@@ -126,6 +126,11 @@ e2e:
   memory: 12g
   timeout_minutes: 45 # phase B, on top of review.timeout_minutes
   http_port: 8069
+  # Story 5.2: staging Connect through the controller's staging proxy, off
+  # (connect_fake) without $COLUMBA_SECRETS_DIR/staging.yaml.
+  staging_proxy_port: 8789
+  staging_url_in_container: http://host.docker.internal:8789
+  staging_max_calls: 500 # per review
 
 # USD per million tokens (platform.claude.com pricing, checked 2026-11-19).
 # A model missing here is priced as the most expensive one (FR45).

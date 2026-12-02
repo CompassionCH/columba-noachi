@@ -764,6 +764,10 @@ def test_load_reads_the_hand_over(paths):
     assert ctx.http_port == 8077 and ctx.db["password"] == "role-pw"
     assert ctx.deadline.tzinfo is not None
     assert "role-pw" not in repr(ctx)
+    assert ctx.wiring == {}  # a hand-over from before story 5.2
+    wiring = {"staging": "staging", "payments": {}}
+    (paths.review / "handover" / "wiring.json").write_text(json.dumps(wiring))
+    assert e2e.load(runner.load_job(paths.job), paths).wiring == wiring
 
 
 def test_odoo_gets_no_review_credential(monkeypatch):
