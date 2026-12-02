@@ -342,3 +342,61 @@ def test_a_fanned_out_review_must_name_each_area_a_file_is_not_enough():
 def test_coverage_completion_without_triage_areas_changes_nothing():
     findings = findings_with({"area": "anything", "status": "reviewed"})
     assert complete_coverage(findings, {}) is findings
+
+
+# Story 5.4 D2: the tests the PR changes
+
+
+def pr_file(path, status="modified", previous=None):
+    file = {"filename": path, "status": status, "additions": 1, "deletions": 0}
+    if previous is not None:
+        file["previous_filename"] = previous
+    return file
+
+
+def test_tests_changed_lists_python_tests_and_js_tours_with_their_status(cfg):
+    files = [
+        pr_file("my_site/tests/test_flow.py", "added"),
+        pr_file("my_site/tests/common/helpers.py"),
+        pr_file("my_site/static/tests/tours/flow.js", "removed"),
+        pr_file("my_site/static/src/js/tours/donate.js", "renamed", "old/x.js"),
+        pr_file("my_site/static/src/tours/pay.js", "changed"),
+        pr_file("my_site/static/src/js/widget.js"),
+        pr_file("my_site/models/tests.py"),
+        pr_file("my_site/static/tests/data.json"),
+        pr_file("tests/test_root.py"),
+    ]
+    data = triage(files, cfg).to_json()
+    assert data["tests_changed"] == [
+        {
+            "path": "my_site/static/src/js/tours/donate.js",
+            "module": "my_site",
+            "status": "modified",
+            "previous_path": "old/x.js",
+        },
+        {
+            "path": "my_site/static/src/tours/pay.js",
+            "module": "my_site",
+            "status": "modified",
+        },
+        {
+            "path": "my_site/static/tests/tours/flow.js",
+            "module": "my_site",
+            "status": "deleted",
+        },
+        {
+            "path": "my_site/tests/common/helpers.py",
+            "module": "my_site",
+            "status": "modified",
+        },
+        {"path": "my_site/tests/test_flow.py", "module": "my_site", "status": "added"},
+    ]
+    assert "tests_changed_more" not in data
+
+
+def test_tests_changed_stops_at_fifty_and_counts_the_rest(cfg):
+    files = [pr_file(f"m/tests/test_{i:03}.py") for i in range(53)]
+    data = triage(files, cfg).to_json()
+    assert len(data["tests_changed"]) == 50
+    assert data["tests_changed"][-1]["path"] == "m/tests/test_049.py"
+    assert data["tests_changed_more"] == 3

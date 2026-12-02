@@ -326,7 +326,7 @@ def test_one_review_through_phase_a_the_hand_over_and_phase_b(
     e2e = json.loads(result.frozen.files["e2e.json"].read_text())
     assert e2e["blocked"] is None and e2e["dataset"] == "fixture", e2e
     assert json.loads(result.frozen.files["expected.json"].read_text()) == {
-        "schema_version": 1,
+        "schema_version": 2,
         "head_sha": head_sha,
         "upgrade": [MODULE],
         "install": [],
@@ -334,6 +334,7 @@ def test_one_review_through_phase_a_the_hand_over_and_phase_b(
         "not_installed": [],
         "missing_in_stack": [],
         "tours": {"T1": {}},
+        "tour_files": {},
     }
     cases = json.loads(result.frozen.files["cases.json"].read_text())
     assert cases["setup"] == {

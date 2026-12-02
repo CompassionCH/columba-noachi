@@ -2240,6 +2240,47 @@ def test_critical_paths_and_changed_agent_docs_ask_for_a_human(h):
     )
 
 
+def test_a_recorded_tour_edit_asks_for_a_human_after_the_agent_docs(h):
+    """Story 5.4 D3: `tour_edits` is read from the review's recorded
+    job.json (the queue row does not have it)."""
+    h.world.add(1, changed_files=2)
+    files = [
+        {"filename": name, "status": "modified", "additions": 2, "deletions": 0}
+        for name in ("AGENTS.md", "site/static/tests/tours/flow.js")
+    ]
+    h.world.fake.on("GET", f"{REPO}/pulls/1/files", files)
+    h.launches.findings = result(
+        coverage=[
+            {"area": "(root)", "status": "reviewed"},
+            {"area": "site", "status": "reviewed"},
+        ]
+    )
+    # The fake launcher freezes into <tmp>/frozen/<review id>: its parent
+    # stands for the review directory.
+    (h.tmp_path / "frozen").mkdir()
+    (h.tmp_path / "frozen" / "job.json").write_text(
+        json.dumps({"triage": {"tour_edits": ["site/static/tests/tours/flow.js"]}})
+    )
+    assert h.controller().run(once=True) == 0
+    assert "tour_edits" not in h.job(1).triage
+    assert h.job(1).triage["tests_changed"] == [
+        {
+            "path": "site/static/tests/tours/flow.js",
+            "module": "site",
+            "status": "modified",
+        }
+    ]
+    (review,) = h.world.reviews[1]
+    _, body = review["body"].split("\n\n", 1)
+    assert body.startswith(
+        "**Human review needed before merge:**\n"
+        "- The PR changes the repo's agent instructions: `AGENTS.md`.\n"
+        "- The pull request changes the steps of an existing tour test"
+        " (`site/static/tests/tours/flow.js`). A tour that passes may no longer"
+        " test what it did.\n"
+    )
+
+
 def test_a_question_that_points_nowhere_is_dropped_and_logged(h, caplog):
     h.world.add(1)  # a.py
     h.launches.findings = result(

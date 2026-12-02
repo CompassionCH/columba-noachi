@@ -188,6 +188,8 @@ def test_tour_class_in_the_base_with_inherited_and_skipped_methods(tmp_path):
         "class": "TestFlow",
         "method": None,
         "source": "base",
+        "file": "web_x/tests/test_tour.py",
+        "js_files": [],
     }
 
 
@@ -275,7 +277,7 @@ def test_expected_json_has_the_readme_shape(tmp_path):
         stack=None,
     )
     assert inv.to_json() == {
-        "schema_version": 1,
+        "schema_version": 2,
         "head_sha": HEAD,
         "upgrade": ["web_x"],
         "install": [],
@@ -283,13 +285,16 @@ def test_expected_json_has_the_readme_shape(tmp_path):
         "not_installed": [],
         "missing_in_stack": [],
         "tours": {"T1": {"test_a": "skipped_in_base"}, "T2": {}},
+        "tour_files": {
+            "T1": {"file": "web_x/tests/test_tour.py", "js_files": [], "source": "base"}
+        },
     }
 
 
 def test_expected_json_with_nothing_planned(tmp_path):
     inv = inventory.build(plan(), [], base=tmp_path, head=tmp_path, stack=None)
     assert inv.to_json() == {
-        "schema_version": 1,
+        "schema_version": 2,
         "head_sha": HEAD,
         "upgrade": [],
         "install": [],
@@ -297,6 +302,7 @@ def test_expected_json_with_nothing_planned(tmp_path):
         "not_installed": [],
         "missing_in_stack": [],
         "tours": {},
+        "tour_files": {},
     }
 
 
@@ -407,3 +413,114 @@ def test_versions_compare_the_way_odoo_does(low, high):
 
 def test_trailing_zeros_do_not_count():
     assert inventory.parse_version("18.0.1.0") == inventory.parse_version("18.0.1")
+
+
+# Story 5.4 D4: each tour's files
+
+TOUR_TEST = """
+from odoo.tests import HttpCase
+
+
+class Common(HttpCase):
+    def _go(self):
+        self.start_tour("/", tour_name="shared_steps", login="admin")
+
+
+class TestFlow(Common):
+    def test_flow(self):
+        self.start_tour("/shop", "flow", login="admin")
+        self.start_tour("/", name)  # not a literal: ignored
+
+    def test_unregistered(self):
+        self.start_tour("/", "nobody_registers_me")
+"""
+
+FLOW_JS = """
+import {registry} from "@web/core/registry";
+registry
+    .category("web_tour.tours")
+    .add("flow", {steps: () => []});
+"""
+SHARED_JS = "registry.category('web_tour.tours').add(`shared_steps`, {});\n"
+OTHER_JS = 'registry.category("web_tour.tours").add("flow_other", {});\n'
+NOT_A_TOUR = 'registry.category("actions").add("flow", {});\n'
+
+
+def test_tour_files_per_source_with_the_js_that_registers_its_tours(tmp_path):
+    base, head, stack = tmp_path / "base", tmp_path / "head", tmp_path / "stack"
+    in_base = module(
+        "web_x",
+        {
+            "tests/test_flow.py": TOUR_TEST,
+            "static/tests/tours/flow.js": FLOW_JS,
+            "static/src/js/tours/shared.js": SHARED_JS,
+            "static/tests/tours/other.js": OTHER_JS,
+            "static/src/js/action.js": NOT_A_TOUR,
+        },
+    )
+    write(base, in_base)
+    new_test = TOUR_TEST.replace("TestFlow", "TestNew")
+    write(head, {**in_base, "web_x/tests/test_new.py": new_test})
+    write(
+        stack,
+        {
+            f"odoo/addons/{k}": v
+            for k, v in module("web_y", {"tests/test_flow.py": TOUR_TEST}).items()
+        },
+    )
+    inv = inventory.build(
+        plan("/web_x:TestFlow", "/web_x:TestNew.test_flow", "/web_y:TestFlow", "/x:N"),
+        [],
+        base=base,
+        head=head,
+        stack=stack,
+    )
+    assert inv.to_json()["tour_files"] == {
+        "T1": {
+            "file": "web_x/tests/test_flow.py",
+            "js_files": [
+                "web_x/static/src/js/tours/shared.js",
+                "web_x/static/tests/tours/flow.js",
+            ],
+            "source": "base",
+        },
+        "T2": {
+            "file": "web_x/tests/test_new.py",
+            "js_files": [
+                "web_x/static/src/js/tours/shared.js",
+                "web_x/static/tests/tours/flow.js",
+            ],
+            "source": "pr",
+        },
+        "T3": {"file": None, "js_files": [], "source": "stack"},
+    }
+
+
+def test_a_tour_no_js_file_registers_gives_no_js_file(tmp_path):
+    test = (
+        "class TestOnly(HttpCase):\n"
+        "    def test_a(self):\n"
+        '        self.start_tour("/", "ghost")\n'
+    )
+    write(tmp_path, module("web_x", {"tests/test_a.py": test, "static/a.js": FLOW_JS}))
+    inv = inventory.build(
+        plan("/web_x:TestOnly"), [], base=tmp_path, head=tmp_path, stack=None
+    )
+    assert inv.to_json()["tour_files"] == {
+        "T1": {"file": "web_x/tests/test_a.py", "js_files": [], "source": "base"}
+    }
+
+
+def test_a_linked_static_directory_is_not_read(tmp_path):
+    outside = tmp_path / "outside"
+    write(outside, {"tours/flow.js": FLOW_JS})
+    test = (
+        "class TestOnly(HttpCase):\n"
+        "    def test_a(self):\n"
+        '        self.start_tour("/", "flow")\n'
+    )
+    root = tmp_path / "repo"
+    write(root, module("web_x", {"tests/test_a.py": test}))
+    (root / "web_x" / "static").symlink_to(outside)
+    inv = inventory.build(plan("/web_x:TestOnly"), [], base=root, head=root, stack=None)
+    assert inv.to_json()["tour_files"]["T1"]["js_files"] == []
