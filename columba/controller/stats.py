@@ -2,7 +2,8 @@
 
 Reads the `phases` and `calls` tables only. A phase's cost is the cost of
 the review's settled and incomplete calls that started inside its window
-(an incomplete call already holds its reservation in `cost_usd`).
+(an incomplete call's `cost_usd` is its booked cost: its usage seen or its
+reservation).
 """
 
 from __future__ import annotations

@@ -208,7 +208,7 @@ def cmd_spend(cfg: Config) -> int:
     from columba.controller.ledger import Ledger
 
     totals = Ledger(State(cfg.db_path)).month_totals()
-    print(f"Model spend in {totals.month} (UTC), USD; incomplete = assumed spent")
+    print(f"Model spend in {totals.month} (UTC), USD; incomplete = cut or unread")
     if not totals.reviews:
         print("  no calls")
         return 0

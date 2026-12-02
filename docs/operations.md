@@ -54,6 +54,15 @@ uv run columba money    # the month's budget position and the 75% alert
 uv run columba spend    # model spend per review this month
 ```
 
+`spend` shows settled and incomplete calls apart. An incomplete call's
+answer did not finish. When the proxy saw the call's usage before the cut
+(the stream's `message_start`), it books that usage at the settled prices,
+with at least `spend.incomplete_output_floor_tokens` of output for what the
+model may have written after the cut; the controller log's settle line says
+`incomplete (usage seen)`. When it saw no usage (no answer, a cut or
+unreadable JSON answer, a row a crash left pending), the call costs its
+worst-case reservation and the line says `incomplete (reservation)`.
+
 A review held by the large-review gate waits for a comment
 `/columba go <full head sha>` on the PR from an account in
 `github.gate_approvers`.

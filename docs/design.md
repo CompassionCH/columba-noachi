@@ -226,7 +226,9 @@ accepts only `/v1/messages` and token counting, with a per-review bearer token.
 Before forwarding a call it reserves the call's worst case from the review's
 reservation: input tokens at the cache-write price, `max_tokens` of output,
 and the maximum web searches the call allows (it caps them). After the call it
-settles the real usage; if usage is missing, the reservation stays held. Prices come from the config
+settles the real usage; if usage is missing, the reservation stays held. A
+stream cut after its `message_start` is booked at the usage it showed, with a
+floor for the output it may have produced unseen. Prices come from the config
 table. Ledger, reservations and the 75% / 95% thresholds live in SQLite; the
 Anthropic workspace spend limit is set to the same cap (FR36).
 
