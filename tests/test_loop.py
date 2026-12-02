@@ -811,6 +811,38 @@ def test_the_launch_gets_the_claim_and_only_fixed_labels(h):
         c.close()
 
 
+def test_the_staging_proxy_reaches_the_launch_and_stops_at_close(h):
+    """Story 5.2 D1: served beside the metering proxy; off is None."""
+
+    class Served:
+        stopped = False
+
+        def stop(self):
+            Served.stopped = True
+
+    served = Served()
+    h.world.add(1)
+    c = h.started(staging_factory=lambda cfg: served)
+    try:
+        cycle(c)
+        (call,) = h.launches.calls
+        assert call["staging"] is served
+    finally:
+        c.close()
+    assert Served.stopped and c.staging is None
+
+
+def test_without_staging_yaml_reviews_launch_with_no_staging(h):
+    h.world.add(1)
+    c = h.started()  # the real factory: the test's secrets hold no staging.yaml
+    try:
+        cycle(c)
+        (call,) = h.launches.calls
+        assert call["staging"] is None
+    finally:
+        c.close()
+
+
 def test_a_latched_review_with_outcome_ok_pauses_and_publishes_nothing(h):
     h.world.add(1)
     h.launches.latch = True
