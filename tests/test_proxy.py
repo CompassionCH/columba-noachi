@@ -511,21 +511,29 @@ async def test_a_cut_stream_counts_its_seen_output_above_the_floor(env):
     assert row["cost_usd"] == pytest.approx(START_INPUT_USD + 6000 * 10 / 1e6)
 
 
-async def test_a_cut_stream_with_iterations_gets_the_floor_once(env):
-    start = {
-        "input_tokens": 1,
-        "output_tokens": 1,
-        "iterations": [
-            {"input_tokens": 10_000, "output_tokens": 100},
-            {"input_tokens": 20_000, "output_tokens": 1},
-        ],
-    }
-    env.upstream.respond = chunks(stream(start=start, deltas=(), stop=False))
+async def test_a_cut_stream_with_a_web_search_tool_keeps_its_reservation(env):
+    """Later search rounds bill input that only the final delta shows."""
+    env.upstream.respond = chunks(stream(stop=False))
+    tools = [{"type": "web_search_20250305", "name": "web_search", "max_uses": 2}]
+    resp = await env.post(
+        env.token(), msg(max_tokens=100_000, stream=True, tools=tools)
+    )
+    await resp.read()
+    (row,) = env.rows()
+    assert row["state"] == "incomplete"
+    assert row["cost_usd"] == pytest.approx(row["reserved_usd"])
+    assert row["cost_usd"] > 1.0
+
+
+async def test_a_cut_stream_with_iterations_keeps_its_reservation(env):
+    deltas = ({"output_tokens": 5, "iterations": [{"output_tokens": 5}]},)
+    env.upstream.respond = chunks(stream(deltas=deltas, stop=False))
     resp = await env.post(env.token(), msg(max_tokens=100_000, stream=True))
     await resp.read()
     (row,) = env.rows()
-    assert (row["input_tokens"], row["output_tokens"]) == (30_000, FLOOR)
-    assert row["cost_usd"] == pytest.approx((30_000 * 2 + FLOOR * 10) / 1e6)
+    assert row["state"] == "incomplete"
+    assert row["cost_usd"] == pytest.approx(row["reserved_usd"])
+    assert row["cost_usd"] > 1.0
 
 
 async def test_a_connection_lost_before_any_event_keeps_its_reservation(env, caplog):
