@@ -1050,6 +1050,27 @@ def test_a_multiline_config_value_is_refused(config):
         handover.odoo_conf(config, db, "/stack", "admin")
 
 
+def test_odoo_conf_in_both_connect_modes(config):
+    """Story 5.2 D5."""
+    db = ReviewDb("cr_x", "cr_x", "pw", "h", 1)
+
+    def options(**kw):
+        conf = configparser.RawConfigParser()
+        conf.read_string(handover.odoo_conf(config, db, "/stack", "admin", **kw))
+        return dict(conf["options"])
+
+    faked = options()
+    assert faked["connect_fake"] == "True"
+    assert "connect_url" not in faked and "connect_token_server" not in faked
+    staged = options(connect=("http://p/t/tok/connect/", "http://p/t/tok/token"))
+    assert staged["connect_fake"] == "False"
+    assert staged["connect_url"] == "http://p/t/tok/connect/"
+    assert staged["connect_token_server"] == "http://p/t/tok/token"
+    assert {k: v for k, v in staged.items() if not k.startswith("connect")} == {
+        k: v for k, v in faked.items() if not k.startswith("connect")
+    }
+
+
 # --- story 3.2: phase B again, and the GitHub token at the hand-over -------
 
 
