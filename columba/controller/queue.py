@@ -23,6 +23,7 @@ from columba.controller import resume as resumes
 from columba.controller.eligibility import PullHead
 from columba.controller.jobs import (
     OPEN_STATES,
+    REPLAY,
     UNFINISHED_STATES,
     Job,
     JobState,
@@ -83,7 +84,9 @@ class Queue:
         mode: str | None = None,
     ) -> Job:
         """`mode`: REPLAY for `review-local --sha` (story 6.1), recorded on
-        a new row."""
+        a new row. A replay leaves every other job alone: it supersedes
+        none, and a row of this head that is not a replay is returned as
+        it is. A replay done or failed is asked again: requeued."""
         incomplete = isinstance(triage, TriageIncomplete)
         now = _stamp()
         with _write(self.state):
@@ -124,14 +127,43 @@ class Queue:
             else:
                 job = Job.from_row(row)
                 job_id = job.id
-                self._enqueue_existing(job, head, triage)
-            for other in self._unfinished(head.repo, head.number):
-                if other.id != job_id:
-                    self._stop(other, JobState.SUPERSEDED, head.head_sha)
+                if mode != REPLAY:
+                    self._enqueue_existing(job, head, triage)
+                elif job.mode == REPLAY:
+                    self._enqueue_replay(job, head, triage)
+            if mode != REPLAY:
+                for other in self._unfinished(head.repo, head.number):
+                    if other.id != job_id:
+                        self._stop(other, JobState.SUPERSEDED, head.head_sha)
 
             job = load_job(self.state, job_id)
             assert job is not None
             return job
+
+    def _enqueue_replay(
+        self, job: Job, head: PullHead, triage: Triage | TriageIncomplete
+    ) -> None:
+        """Story 6.1: a replay asked again. Done or failed: a new attempt
+        with this base and triage, under a new claim and budget. Still
+        waiting: this base and triage replace the last ones."""
+        if job.state not in {JobState.DONE, JobState.FAILED, *_DISPATCHABLE}:
+            return  # running or paused: that attempt stands
+        if isinstance(triage, TriageIncomplete):
+            fields: dict = dict(estimate_usd=0, changed_lines=0, triage_json="{}")
+            self._set_state(
+                job, JobState.FAILED, triage.reason, base_sha=head.base_sha, **fields
+            )
+            return
+        fields = dict(
+            base_sha=head.base_sha,
+            estimate_usd=float(round(triage.estimate_usd, 6)),
+            changed_lines=triage.changed_lines,
+            triage_json=json.dumps(triage.to_json()),
+        )
+        if job.state in _DISPATCHABLE:
+            self._set_state(job, job.state, job.reason, **fields)
+        else:
+            self._requeue(job, **fields)
 
     def _enqueue_existing(
         self, job: Job, head: PullHead, triage: Triage | TriageIncomplete
