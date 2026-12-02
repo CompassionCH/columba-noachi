@@ -78,8 +78,12 @@ paths and steps you wrote from the code. A step is numbered by its place in
 `steps`, from 1.
 
 A case whose ID ends in `@` and a company context (`B1@pl_only`) is one run
-of a planned check in that context: log in as its `run_as` says, in a fresh
-`agent-browser` session, and record it under that full ID.
+of a planned check in that context, in a fresh `agent-browser` session,
+recorded under that full ID. Odoo's session cookie belongs to one host: first
+find the host the case runs on (its website's `domain`, as above, or
+`localhost` for a back-office case), then log in at `/web/login` on that same
+host as its `run_as` says, choose the company there, and only then start the
+case's steps. A run logged in on another host runs as an anonymous visitor.
 
 <cases>
 {{cases}}

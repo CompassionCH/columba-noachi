@@ -313,21 +313,27 @@ CASE_FIELDS = ("id", "title", "website", "start_path", "steps")
 
 
 def run_as(ctx: PhaseB, context: str | None) -> str | None:
-    """Story 5.5 D5: how a run in a company context logs in."""
+    """Story 5.5 D5: how a run in a company context logs in. The session
+    cookie is per host, so the login happens on the case's own host."""
     if context is None:
         return None
+    host = (
+        "on the host the case runs on (its website's domain, or `localhost`"
+        f" for the back office), port {ctx.http_port}, before the first step:"
+    )
     login = USERS.get(context)
     if login is not None:
         return (
-            f"log in at `http://localhost:{ctx.http_port}/web/login` with login"
-            f" `{login}` and password `{ctx.contexts.passwords.get(login, '')}`:"
-            " a user allowed only one company"
+            f"{host} log in at `/web/login` there with login `{login}` and"
+            f" password `{ctx.contexts.passwords.get(login, '')}`, a user"
+            " allowed only one company"
         )
     company = ctx.contexts.companies.get(ACTIVE[context])
     return (
-        "the back-office admin login above, with both companies allowed: make"
-        f" company id {company} the active one (the company switcher, or the"
-        f" `cids` cookie set to `{company}`) before the first step"
+        f"{host} log in at `/web/login` there with the back-office admin login"
+        " above (both companies allowed), then make company id"
+        f" {company} the active one on that host (the company switcher, or the"
+        f" `cids` cookie for that host set to `{company}`)"
     )
 
 
