@@ -399,6 +399,12 @@ def test_the_browser_message_lists_each_run_with_its_login(odoo, phase_b):  # no
     assert "login `columba_ch` and password `ch-pw-1`" in block[0]["run_as"]
     assert "pl-pw-2" not in text  # its run is blocked, not listed
     assert "company id 3" in block[1]["run_as"] and "`cids`" in block[1]["run_as"]
+    # The session cookie is per host: log in on the case's own host first.
+    for item in block:
+        assert item["run_as"].startswith("on the host the case runs on")
+        assert "log in at `/web/login` there" in item["run_as"]
+    assert "on that host" in block[1]["run_as"]
+    assert "Odoo's session cookie belongs to one host" in text
     assert "admin-pw" in text  # the admin login, as before
     # The tools take the suffixed id, in order.
     assert cases.start({"id": "B1@both_pl"})["is_error"]

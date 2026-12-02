@@ -4,8 +4,8 @@ runner's company-contexts step on a real Odoo fixture database.
 A fixture with `base` gets two companies, of countries CH and PL; the
 runner's `setup_contexts` runs its script through `odoo-bin shell` in the
 review image (the way `columba odoo-run` runs Odoo), creates `columba_ch`
-and `columba_pl` and allows the admin both companies. With the Poland
-company archived, the `pl_only` runs are blocked.
+and `columba_pl` and allows the admin both companies. On a second fixture
+with a Swiss company and no Polish one, the `pl_only` runs are blocked.
 
 Needs `columba-pg`, a synced stack and a review image with the Odoo layer
 (COLUMBA_TEST_IMAGE, default `columba-review:dev`). Every database and role
@@ -34,21 +34,15 @@ pytestmark = pytest.mark.e2e
 IMAGE = os.environ.get("COLUMBA_TEST_IMAGE", "columba-review:dev")
 CONFIG = os.environ.get("COLUMBA_TEST_CONFIG", "config/columba.yaml")
 PG = "columba-pg"
-FIX = "t55_fix"
+TWO, SWISS = "t55_two", "t55_ch"
 
-COMPANIES = """\
-ch = env["res.company"].create(
-    {"name": "Test CH", "country_id": env.ref("base.ch").id}
-)
-pl = env["res.company"].create(
-    {"name": "Test PL", "country_id": env.ref("base.pl").id}
-)
-env.cr.commit()
+SWISS_COMPANY = """\
+env["res.company"].create({"name": "Test CH", "country_id": env.ref("base.ch").id})
 """
-ARCHIVE_PL = """\
-env["res.company"].search([("country_id.code", "=", "PL")]).write({"active": False})
-env.cr.commit()
+POLISH_COMPANY = """\
+env["res.company"].create({"name": "Test PL", "country_id": env.ref("base.pl").id})
 """
+COMMIT = "env.cr.commit()\n"
 
 
 class T55Postgres(Postgres):
@@ -98,7 +92,9 @@ def pg(cfg):
     _cleanup(pg)
 
 
-def shell(cfg, pg, monkeypatch, script: str, env: dict[str, str]) -> tuple[int, str]:
+def shell(
+    cfg, pg, monkeypatch, db: str, script: str, env: dict[str, str]
+) -> tuple[int, str]:
     """`odoo-bin shell` on the fixture in the review image, `script` on its
     stdin; `env` reaches the container by name only (`-e NAME`), never in
     argv. Returns the exit code and the output."""
@@ -119,19 +115,34 @@ def shell(cfg, pg, monkeypatch, script: str, env: dict[str, str]) -> tuple[int, 
         output.append(done.stdout + done.stderr)
         return done
 
-    request = odoo_run.Request(db=FIX)
+    request = odoo_run.Request(db=db)
     code = odoo_run.run(cfg, request, role=pg.build_role, run_cmd=run_cmd, out=print)
     return code, "".join(output)
 
 
-@pytest.fixture(scope="module")
-def fixture_db(cfg, pg):
+def _fixture(cfg, pg, monkeypatch, db: str, companies: str) -> str:
     pg.ensure_server()
     lines: list[str] = []
-    request = odoo_run.Request(db=FIX, create=True, init="base")
+    request = odoo_run.Request(db=db, create=True, init="base")
     code = odoo_run.run(cfg, request, role=pg.build_role, out=lines.append)
     assert code == 0, lines[-20:]
-    return FIX
+    code, out = shell(cfg, pg, monkeypatch, db, companies + COMMIT, {})
+    assert code == 0, out[-2000:]
+    return db
+
+
+@pytest.fixture(scope="module")
+def two_companies(cfg, pg):
+    """Its own database: a Swiss and a Polish company."""
+    with pytest.MonkeyPatch.context() as monkeypatch:  # undone before the tests
+        return _fixture(cfg, pg, monkeypatch, TWO, SWISS_COMPANY + POLISH_COMPANY)
+
+
+@pytest.fixture(scope="module")
+def swiss_only(cfg, pg):
+    """Its own database: a Swiss company and no Polish one."""
+    with pytest.MonkeyPatch.context() as monkeypatch:  # undone before the tests
+        return _fixture(cfg, pg, monkeypatch, SWISS, SWISS_COMPANY)
 
 
 class DockerPhaseB(e2e.PhaseB):
@@ -144,12 +155,14 @@ class DockerPhaseB(e2e.PhaseB):
         }
         assert args[2] == "shell" and stdin is not None
         assert not any(v in " ".join(args) for v in names.values())
-        code, out = shell(self.cfg, self.pg, self.monkeypatch, stdin.decode(), names)
+        code, out = shell(
+            self.cfg, self.pg, self.monkeypatch, self.db_name, stdin.decode(), names
+        )
         log.write_text(out)
         return code
 
 
-def phase_b(cfg, pg, monkeypatch, tmp_path) -> DockerPhaseB:
+def phase_b(cfg, pg, monkeypatch, tmp_path, db: str) -> DockerPhaseB:
     review = tmp_path / "review"
     for sub in ("out", "evidence", "handover"):
         (review / sub).mkdir(parents=True, exist_ok=True)
@@ -182,7 +195,7 @@ def phase_b(cfg, pg, monkeypatch, tmp_path) -> DockerPhaseB:
         plan=plan,
         expected=expected,
         odoo_conf=review / "handover" / "odoo.conf",
-        db_name=FIX,
+        db_name=db,
         http_port=cfg.e2e.http_port,
         deadline=datetime.now(UTC) + timedelta(hours=1),
     )
@@ -191,11 +204,9 @@ def phase_b(cfg, pg, monkeypatch, tmp_path) -> DockerPhaseB:
 
 
 def test_the_contexts_step_creates_the_users_and_allows_the_admin_both(
-    cfg, pg, fixture_db, monkeypatch, tmp_path
+    cfg, pg, two_companies, monkeypatch, tmp_path
 ):
-    code, out = shell(cfg, pg, monkeypatch, COMPANIES, {})
-    assert code == 0, out[-2000:]
-    ctx = phase_b(cfg, pg, monkeypatch, tmp_path)
+    ctx = phase_b(cfg, pg, monkeypatch, tmp_path, two_companies)
     results = e2e.Results(ctx)
     e2e.setup_contexts(ctx, results)
     assert results.setup["contexts"] == {
@@ -210,7 +221,7 @@ def test_the_contexts_step_creates_the_users_and_allows_the_admin_both(
         " FROM res_users u JOIN res_company_users_rel r ON r.user_id = u.id"
         " WHERE u.login IN ('columba_ch', 'columba_pl') OR u.id = 2"
         " GROUP BY u.login, u.company_id ORDER BY u.login;",
-        db=FIX,
+        db=two_companies,
         what="t55 users",
     )
     users = {login: (int(company), cids) for login, company, cids in rows}
@@ -220,17 +231,15 @@ def test_the_contexts_step_creates_the_users_and_allows_the_admin_both(
     # Not in the users' table in clear: Odoo hashed the passwords.
     for login, password in ctx.contexts.passwords.items():
         (stored,) = pg.psql(
-            f"SELECT password FROM res_users WHERE login = '{login}';", db=FIX
+            f"SELECT password FROM res_users WHERE login = '{login}';", db=two_companies
         )[0]
         assert stored.startswith("$pbkdf2") and password not in stored
 
 
 def test_a_missing_pl_company_blocks_the_pl_only_runs(
-    cfg, pg, fixture_db, monkeypatch, tmp_path
+    cfg, pg, swiss_only, monkeypatch, tmp_path
 ):
-    code, out = shell(cfg, pg, monkeypatch, ARCHIVE_PL, {})
-    assert code == 0, out[-2000:]
-    ctx = phase_b(cfg, pg, monkeypatch, tmp_path)
+    ctx = phase_b(cfg, pg, monkeypatch, tmp_path, swiss_only)
     results = e2e.Results(ctx)
     e2e.setup_contexts(ctx, results)
     assert results.setup["contexts"] == {
