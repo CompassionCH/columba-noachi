@@ -368,7 +368,7 @@ tests (FR28).
 | [5.2 Staging Connect through a host proxy](5.2-staging-connect-proxy.md) | Opus 5.5 medium | Done (merged 2026-12-02) | 5.1 |
 | [5.3 Payments through PayU's sandbox](5.3-payu-sandbox.md) | pi | Draft | 5.1 |
 | [5.4 Tests by affected flow](5.4-tests-by-affected-flow.md) | Opus 5.5 medium | Done (merged 2026-12-02) | E3 |
-| [5.5 Company contexts](5.5-company-contexts.md) | Opus 5.5 medium | Draft | 5.4 |
+| [5.5 Company contexts](5.5-company-contexts.md) | Opus 5.5 medium | Done (merged 2026-12-02) | 5.4 |
 
 Waves: 5.1 and 5.4 in parallel; then 5.2 and 5.3 (both after 5.1) and 5.5
 (after 5.4); 5.2 and 5.5 touch different files.
