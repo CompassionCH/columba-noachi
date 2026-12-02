@@ -10,6 +10,9 @@ once the controller has written `/review/handover/go`:
    `/review/pr`, the PR merged into its base (story 2.8); after each, the
    clone isolated again: crons inactive (FR27), queued jobs cancelled and
    every payment provider in test mode (story 5.1);
+   `contexts` (story 5.5), when a planned run asks for a company context:
+   the Switzerland and Poland companies found by country, one user allowed
+   only each, the admin allowed both;
 2. `tours.run(ctx)` (story 2.4);
 3. `odoo_start`: the server, until `/web/login` answers (`error` when it
    answers only server errors, story 2.8);
@@ -30,6 +33,7 @@ import configparser
 import contextlib
 import json
 import os
+import secrets
 import signal
 import stat
 import subprocess
@@ -44,6 +48,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from columba import contexts as company
 from columba import phases
 from columba.schemas import SchemaError, validate_cases
 
@@ -70,7 +75,16 @@ SECRET_ENV = (
     "GH_TOKEN",
     "CONTEXT7_API_KEY",
 )
-CASE_KEYS = ("id", "plan_id", "layer", "outcome", "failed_step", "issue", "duration_s")
+CASE_KEYS = (
+    "id",
+    "plan_id",
+    "layer",
+    "context",
+    "outcome",
+    "failed_step",
+    "issue",
+    "duration_s",
+)
 
 
 @dataclass
@@ -91,6 +105,22 @@ class Step:
 
 
 @dataclass
+class Contexts:
+    """What the `contexts` step set up on the clone (story 5.5 D3, D4): each
+    context's status, the companies found by country, the one-company users'
+    passwords, the admin's id and its company before. Ids stay in phase B."""
+
+    statuses: dict[str, str] = field(default_factory=dict)
+    companies: dict[str, int] = field(default_factory=dict)  # CH, PL -> id
+    passwords: dict[str, str] = field(repr=False, default_factory=dict)  # by login
+    admin: int | None = None
+    admin_company: int | None = None
+
+    def ready(self, context: str | None) -> bool:
+        return context is None or self.statuses.get(context) == "ok"
+
+
+@dataclass
 class PhaseB:
     """What phase B's steps get (README, "2.3 -> 2.4, 2.5")."""
 
@@ -107,6 +137,7 @@ class PhaseB:
     # The hand-over's wiring.json (contract C3): controller enums only.
     wiring: dict[str, Any] = field(default_factory=dict)
     agent: AgentSession | None = field(repr=False, default=None)
+    contexts: Contexts = field(repr=False, default_factory=Contexts)
     python: str = ODOO_PYTHON
     odoo_bin: str = ODOO_BIN
     clock: Callable[[], datetime] = field(repr=False, default=lambda: datetime.now(UTC))
@@ -371,24 +402,55 @@ def load(job: Any, paths: Any, agent: AgentSession | None = None) -> PhaseB:
 # --- the results ---------------------------------------------------------------
 
 
-def expected_cases(expected: dict[str, Any]) -> list[tuple[str, str, str | None]]:
-    """(case ID, plan ID, status) of every expected tour case: `T<n>.<method>`
-    with `expected` or `skipped_in_base`, or `T<n>` alone with None when the
-    class was not found."""
-    found: list[tuple[str, str, str | None]] = []
+def expected_cases(
+    expected: dict[str, Any],
+) -> list[tuple[str, str, str | None, str | None]]:
+    """(case ID, plan ID, status, context) of every expected tour case:
+    `T<n>.<method>` with `expected` or `skipped_in_base`, or `T<n>` alone
+    with None when the class was not found; once per context the hand-over
+    kept (story 5.5 D7), the ID then suffixed `@<context>`."""
+    found: list[tuple[str, str, str | None, str | None]] = []
     for plan_id, methods in (expected.get("tours") or {}).items():
+        runs = company.runs(expected, plan_id)
         if not methods:
-            found.append((plan_id, plan_id, None))
+            for context in runs:
+                found.append(
+                    (company.case_id(plan_id, context), plan_id, None, context)
+                )
         for method, status in methods.items():
-            found.append((f"{plan_id}.{method}", plan_id, status))
+            for context in runs:
+                case_id = company.case_id(f"{plan_id}.{method}", context)
+                found.append((case_id, plan_id, status, context))
     return found
 
 
-def _case(case_id: str, plan_id: str, layer: str, outcome: str) -> dict[str, Any]:
+def browser_runs(
+    plan: dict[str, Any], expected: dict[str, Any]
+) -> list[tuple[str, dict[str, Any], str | None]]:
+    """(case ID, planned check, context) of every browser run: each check
+    once per context the hand-over kept, or once (story 5.5 D7)."""
+    return [
+        (company.case_id(check["id"], context), check, context)
+        for check in plan.get("browser") or ()
+        for context in company.runs(expected, check["id"])
+    ]
+
+
+def used_contexts(ctx: PhaseB) -> list[str]:
+    """The contexts the expected runs use, in the enum's order."""
+    used = {context for *_, context in expected_cases(ctx.expected)}
+    used |= {context for *_, context in browser_runs(ctx.plan, ctx.expected)}
+    return [c for c in company.CONTEXTS if c in used]
+
+
+def _case(
+    case_id: str, plan_id: str, layer: str, outcome: str, context: str | None = None
+) -> dict[str, Any]:
     return {
         "id": case_id,
         "plan_id": plan_id,
         "layer": layer,
+        "context": context,
         "outcome": outcome,
         "failed_step": None,
         "issue": None,
@@ -412,11 +474,13 @@ class Results:
             "modules_installed": list(ctx.expected.get("install") or ()),
         }
         self.cases: dict[str, dict[str, Any]] = {}
-        for case_id, plan_id, status in expected_cases(ctx.expected):
+        for case_id, plan_id, status, context in expected_cases(ctx.expected):
             outcome = "missing" if status is None else "blocked"
-            self.cases[case_id] = _case(case_id, plan_id, "tour", outcome)
-        for case in ctx.plan.get("browser") or ():
-            self.cases[case["id"]] = _case(case["id"], case["id"], "browser", "blocked")
+            self.cases[case_id] = _case(case_id, plan_id, "tour", outcome, context)
+        for case_id, check, context in browser_runs(ctx.plan, ctx.expected):
+            self.cases[case_id] = _case(
+                case_id, check["id"], "browser", "blocked", context
+            )
         self._lock = threading.Lock()
         self._written = False
 
@@ -440,12 +504,16 @@ class Results:
                 if known is None or known["layer"] != layer:
                     continue
                 merged = {**known, **{k: case[k] for k in CASE_KEYS if k in case}}
-                if merged["plan_id"] == known["plan_id"] and self._valid([merged]):
+                if (
+                    merged["plan_id"] == known["plan_id"]
+                    and merged["context"] == known["context"]
+                    and self._valid([merged])
+                ):
                     self.cases[known["id"]] = merged
 
     def document(self) -> dict[str, Any]:
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "head_sha": self.ctx.job.head_sha,
             "dataset": self.ctx.job.dataset,
             "setup": dict(self.setup),
@@ -541,6 +609,7 @@ def _steps(
     upgrade(ctx, results)
     if results.setup["upgrade"] != "ok":
         return  # every planned case stays blocked
+    setup_contexts(ctx, results)
     with contextlib.suppress(Exception):
         results.update(tours_run(ctx), "tour")
     server = start_server(ctx, results)
@@ -610,6 +679,170 @@ def upgrade(ctx: PhaseB, results: Results) -> None:
         results.setup["upgrade"] = step.outcome = _odoo_step(
             ctx, args, ctx.evidence / "upgrade.log"
         )
+
+
+# --- company contexts (story 5.5) ----------------------------------------------
+
+CONTEXTS_TIMEOUT_SECONDS = SERVER_TIMEOUT_SECONDS  # an `odoo-bin shell`'s registry
+CONTEXTS_MARK = "COLUMBA_CONTEXTS "
+PASSWORD_ENVS = {
+    "columba_ch": "COLUMBA_CH_PASSWORD",
+    "columba_pl": "COLUMBA_PL_PASSWORD",
+}
+# Run by `odoo-bin shell` from its stdin (D3, D4): the active companies by
+# country, exactly one each (filtered in Python: `res.company.country_id` is
+# a computed field a domain cannot search); a user allowed only each
+# company found, with the admin's groups and the password from its
+# environment; the admin allowed both.
+# One line on stdout (the evidence log) says what was found.
+CONTEXTS_SCRIPT = """\
+import json, os
+found = {}
+# country_id is computed from the partner and not searchable: filter here.
+active = env["res.company"].sudo().search([])
+for code in ("CH", "PL"):
+    companies = active.filtered(lambda c: c.country_id.code == code)
+    found[code] = companies.id if len(companies) == 1 else None
+admin = env.ref("base.user_admin")
+users = env["res.users"].sudo().with_context(no_reset_password=True, active_test=False)
+for code, login, variable in (
+    ("CH", "columba_ch", "COLUMBA_CH_PASSWORD"),
+    ("PL", "columba_pl", "COLUMBA_PL_PASSWORD"),
+):
+    if found[code] is None:
+        continue
+    values = {
+        "active": True,
+        "company_ids": [(6, 0, [found[code]])],
+        "company_id": found[code],
+        "groups_id": [(6, 0, admin.groups_id.ids)],
+        "password": os.environ[variable],
+    }
+    user = users.search([("login", "=", login)])
+    if user:
+        user.write(values)
+    else:
+        users.create({"name": "Columba " + code, "login": login, **values})
+if found["CH"] and found["PL"]:
+    admin.write({"company_ids": [(4, found["CH"]), (4, found["PL"])]})
+env.cr.commit()
+print("COLUMBA_CONTEXTS " + json.dumps(
+    {"companies": found, "admin": admin.id, "admin_company": admin.company_id.id}
+))
+"""
+
+
+def setup_contexts(ctx: PhaseB, results: Results) -> None:
+    """D3, D4: the users and companies of the contexts the runs use, set up
+    once through Odoo on the clone. Each context's status goes to
+    `setup.contexts`; the runs of a context not `ok` stay blocked."""
+    needed = used_contexts(ctx)
+    if not needed:
+        return
+    with ctx.phase("contexts") as step:
+        passwords = {login: secrets.token_urlsafe(18) for login in PASSWORD_ENVS}
+        env = {**odoo_env()}
+        env.update({PASSWORD_ENVS[login]: pw for login, pw in passwords.items()})
+        args = [
+            ctx.python,
+            ctx.odoo_bin,
+            "shell",
+            "-c",
+            str(ctx.odoo_conf),
+            "-d",
+            ctx.db_name,
+            "--no-http",
+        ]
+        log = ctx.evidence / "contexts.log"
+        timeout = min(CONTEXTS_TIMEOUT_SECONDS, ctx.remaining())
+        try:
+            code = ctx.run(args, log, timeout, env, CONTEXTS_SCRIPT.encode())
+        except (OSError, RuntimeError):
+            code = None
+        found = _contexts_found(log) if code == 0 else None
+        statuses = {}
+        for context in needed:
+            if found is None:
+                statuses[context] = "failed"
+            elif all(found["companies"].get(c) for c in company.ALLOWED[context]):
+                statuses[context] = "ok"
+            else:
+                statuses[context] = "company_not_found"
+        ctx.contexts = Contexts(
+            statuses=statuses,
+            companies={
+                k: v for k, v in (found or {}).get("companies", {}).items() if v
+            },
+            passwords=passwords if found is not None else {},
+            admin=(found or {}).get("admin"),
+            admin_company=(found or {}).get("admin_company"),
+        )
+        results.setup["contexts"] = dict(statuses)
+        if any(status != "ok" for status in statuses.values()):
+            step.outcome = "failed"
+
+
+def _contexts_found(log: Path) -> dict[str, Any] | None:
+    """The script's line from its log: the company ids by country (int or
+    None), the admin's id and company; None when absent or malformed."""
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    marked = [line for line in lines if line.startswith(CONTEXTS_MARK)]
+    if not marked:
+        return None
+    try:
+        data = json.loads(marked[-1][len(CONTEXTS_MARK) :])
+    except ValueError:
+        return None
+
+    def ident(value: Any) -> bool:
+        return type(value) is int and value > 0
+
+    found = data.get("companies") if isinstance(data, dict) else None
+    if (
+        not isinstance(found, dict)
+        or set(found) != set(company.COUNTRIES)
+        or not all(v is None or ident(v) for v in found.values())
+        or not ident(data.get("admin"))
+        or not ident(data.get("admin_company"))
+    ):
+        return None
+    return data
+
+
+def set_admin_company(ctx: PhaseB, company_id: int | None) -> bool:
+    """D4: the admin's active company, before a tour run in a `both_*`
+    context and back after the last one, written by the review's role
+    (Odoo reads it when the tour logs in). The password goes in the
+    environment, never in argv."""
+    admin = ctx.contexts.admin
+    if type(admin) is not int or type(company_id) is not int:
+        return False
+    db = ctx.db
+    args = [
+        "psql",
+        "-X",
+        "-q",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-h",
+        str(db["host"]),
+        "-p",
+        str(db["port"]),
+        "-U",
+        str(db["user"]),
+        "-d",
+        ctx.db_name,
+        "-c",
+        f"UPDATE res_users SET company_id = {company_id} WHERE id = {admin};",
+    ]
+    env = {**odoo_env(), "PGPASSWORD": str(db["password"]), "PGCONNECT_TIMEOUT": "10"}
+    timeout = min(CRON_TIMEOUT_SECONDS, ctx.remaining())
+    with contextlib.suppress(OSError, RuntimeError):
+        return ctx.run(args, ctx.evidence / "admin-company.log", timeout, env) == 0
+    return False
 
 
 # Story 5.1 (D1, D2) on top of FR27: what keeps the clone away from live

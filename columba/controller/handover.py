@@ -39,7 +39,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from columba import phases
+from columba import contexts, phases
 from columba.config import Config
 from columba.controller import inventory
 from columba.controller.staging import (
@@ -283,6 +283,8 @@ class Handover:
         repr=False, default=lambda cfg, repo: ()
     )
     git_env: Mapping[str, str] = field(repr=False, default_factory=dict)
+    # Story 5.5 D7: the job's triage from job.json (`companies`, `mc_hints`)
+    triage: Callable[[], Any] = field(repr=False, default=lambda: None)
     db: sqlite3.Connection | None = field(repr=False, default=None)
     # Story 5.2: the staging proxy when it runs, and the review's metering
     # token its URLs carry.
@@ -331,6 +333,7 @@ class Handover:
         if self.frozen.plan_problems:
             return self._abort("plan_invalid")
         plan = json.loads(self.frozen.files["e2e-plan.json"].read_bytes())
+        effective = self._contexts(plan)
         # 2. The trusted inventory, from the code only.
         changed = inventory.changed_paths(
             self.pr_dir, self.base_sha, self.head_sha, self.git_env
@@ -341,7 +344,7 @@ class Handover:
         )
         nothing_planned = not plan["tours"] and not plan["browser"]
         if not found.has_modules and nothing_planned:
-            _write(self.frozen_dir / "expected.json", _json(found), 0o600)
+            _write(self.frozen_dir / "expected.json", _json(found, effective), 0o600)
             self.not_applicable = NOT_APPLICABLE
             self._signal("abort")
             return "skipped"
@@ -374,7 +377,7 @@ class Handover:
                 len(found.missing_in_stack),
                 ", ".join(found.missing_in_stack),
             )
-        expected = _json(found)
+        expected = _json(found, effective)
         _write(self.frozen_dir / "expected.json", expected, 0o600)
         if found.not_installed and not found.has_modules and nothing_planned:
             self.not_applicable = NOT_INSTALLED
@@ -434,6 +437,26 @@ class Handover:
         self.go = True
         return "ok"
 
+    def _contexts(self, plan: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Story 5.5 D7: the company contexts each plan item runs in, from the
+        job's triage and the frozen findings' impact rows; a dropped context
+        is a note in this log, nothing on GitHub."""
+        triage = self.triage()
+        findings = json.loads(self.frozen.files["findings.json"].read_bytes())
+        decided = contexts.decide(
+            plan, triage if isinstance(triage, dict) else None, findings.get("impact")
+        )
+        for plan_id, entry in decided.items():
+            for context, reason in entry["dropped"].items():
+                log.info(
+                    "review %s: %s runs without context %s (%s)",
+                    self.review_id,
+                    plan_id,
+                    context,
+                    reason,
+                )
+        return decided
+
     def _wiring(self) -> dict[str, Any]:
         """Contract C3: controller enums only. `payments` is story 5.3's."""
         return {
@@ -481,8 +504,15 @@ class Handover:
         return None if self.drop() else "clone_not_dropped"
 
 
-def _json(found: inventory.Inventory) -> str:
-    return json.dumps(found.to_json(), indent=2) + "\n"
+def _json(
+    found: inventory.Inventory, effective: dict[str, dict[str, Any]] | None = None
+) -> str:
+    """`expected.json`: the inventory, and the contexts map when a plan item
+    asked for contexts (story 5.5, contract C4)."""
+    data = found.to_json()
+    if effective:
+        data["contexts"] = effective
+    return json.dumps(data, indent=2) + "\n"
 
 
 def _write(path: Path, text: str, mode: int) -> None:

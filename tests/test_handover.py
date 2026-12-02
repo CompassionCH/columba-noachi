@@ -412,6 +412,16 @@ def test_the_hand_over_in_order_and_phase_b_collected(world, remote, config, sta
                 "source": "base",
             }
         },
+        # Story 5.5 D7: no job triage here, so B1's contexts are dropped.
+        "contexts": {
+            "B1": {
+                "runs": [],
+                "dropped": {
+                    "ch_only": "not_multi_company",
+                    "pl_only": "not_multi_company",
+                },
+            }
+        },
     }
     # handover/plan.json is the frozen plan.
     handed = json.loads((root / "handover" / "plan.json").read_text())
@@ -1207,6 +1217,127 @@ def test_renewal_stops_at_the_hand_over_and_every_token_is_revoked_once(
     assert len(app.revoked) == 2  # each once: at the renewal, at the hand-over
     gh = [s for s in result.secrets if s.startswith("ghs_")]
     assert len(gh) == 2
+
+
+# Story 5.5 D7: the effective company contexts in expected.json
+
+HINT = [{"path": "website_crm_request/models/request.py", "line": 1, "kind": "x"}]
+
+
+def _contexts_run(world, remote, monkeypatch, triage, *, impact=None, tours=None):
+    monkeypatch.setattr(launcher, "job_triage", lambda dirs: triage)
+    data = findings(remote)
+    if impact is None:
+        data.pop("impact", None)
+    else:
+        data["impact"] = impact
+    tour_items = tours or [
+        {"id": "T1", "test": "/website_crm_request:TestCrm", "why": "x"}
+    ]
+    world.docker.phase_a = {
+        "findings.json": data,
+        "e2e-plan.json": plan(remote, tours=tour_items),
+    }
+    result = world.launch()
+    expected = frozen(result, "expected.json")
+    root = result.frozen.dir.parent
+    assert json.loads((root / "handover" / "expected.json").read_text()) == expected
+    return expected.get("contexts")
+
+
+def test_contexts_kept_with_two_companies_and_a_hint(world, remote, monkeypatch):
+    tours = [
+        {
+            "id": "T1",
+            "test": "/website_crm_request:TestCrm",
+            "why": "x",
+            "contexts": ["both_pl", "both_ch"],
+        }
+    ]
+    found = _contexts_run(
+        world, remote, monkeypatch, {"companies": 2, "mc_hints": HINT}, tours=tours
+    )
+    assert found == {
+        "T1": {"runs": ["both_pl", "both_ch"], "dropped": {}},
+        "B1": {"runs": ["ch_only", "pl_only"], "dropped": {}},
+    }
+
+
+def test_a_frozen_affected_ch_pl_row_keeps_contexts_without_hints(
+    world, remote, monkeypatch
+):
+    impact = [{"instance": "ch_pl", "expected": "affected", "why": "x"}]
+    found = _contexts_run(
+        world, remote, monkeypatch, {"companies": 2, "mc_hints": []}, impact=impact
+    )
+    assert found == {"B1": {"runs": ["ch_only", "pl_only"], "dropped": {}}}
+
+
+@pytest.mark.parametrize(
+    "triage, impact, reason",
+    [
+        ({"companies": 1, "mc_hints": HINT}, None, "not_multi_company"),
+        ({"companies": None, "mc_hints": HINT}, None, "not_multi_company"),
+        (None, None, "not_multi_company"),
+        ({"companies": 2, "mc_hints": []}, None, "no_company_hint"),
+        (
+            {"companies": 2, "mc_hints": []},
+            [{"instance": "ch_pl", "expected": "not_affected", "why": "x"}],
+            "no_company_hint",
+        ),
+        (
+            {"companies": 2, "mc_hints": []},
+            [{"instance": "nordic", "expected": "affected", "why": "x"}],
+            "no_company_hint",
+        ),
+    ],
+)
+def test_contexts_dropped_below_two_companies_or_without_a_hint(
+    world, remote, monkeypatch, caplog, triage, impact, reason
+):
+    caplog.set_level("INFO", logger="columba.controller.handover")
+    found = _contexts_run(world, remote, monkeypatch, triage, impact=impact)
+    assert found == {
+        "B1": {"runs": [], "dropped": {"ch_only": reason, "pl_only": reason}}
+    }
+    assert f"B1 runs without context pl_only ({reason})" in caplog.text
+
+
+def test_a_plan_without_contexts_writes_no_contexts_map(world, remote, monkeypatch):
+    monkeypatch.setattr(
+        launcher, "job_triage", lambda dirs: {"companies": 2, "mc_hints": HINT}
+    )
+    browser = [{k: v for k, v in PLAN["browser"][0].items() if k != "contexts"}]
+    world.docker.phase_a = {
+        "findings.json": findings(remote),
+        "e2e-plan.json": plan(remote, browser=browser, schema_version=1),
+    }
+    result = world.launch()
+    assert "contexts" not in frozen(result, "expected.json")
+
+
+def test_more_than_eight_browser_runs_is_an_invalid_plan(world, remote, tmp_path):
+    """D2: checks times contexts, at most 8, as a seventh check is refused."""
+    check = PLAN["browser"][0]
+    four = [
+        {**check, "id": f"B{n}", "contexts": ["ch_only", "pl_only"]}
+        for n in (1, 2, 3, 4)
+    ]
+    path = tmp_path / "plan-check.json"
+    path.write_text(json.dumps(plan(remote, browser=four)))
+    assert launcher.check_plan_file(path, remote.head_sha) == ()
+    five = [*four, {**check, "id": "B5", "contexts": []}]
+    path.write_text(json.dumps(plan(remote, browser=five)))
+    assert launcher.check_plan_file(path, remote.head_sha) == (
+        "e2e-plan.json asks for more than 8 browser runs",
+    )
+    world.docker.phase_a = {
+        "findings.json": findings(remote),
+        "e2e-plan.json": plan(remote, browser=five),
+    }
+    result = world.launch()
+    assert frozen(result, "e2e.json")["blocked"] == "plan_invalid"
+    assert world.events == []
 
 
 # Story 5.2: staging Connect through the host proxy

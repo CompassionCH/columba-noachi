@@ -188,3 +188,78 @@ def test_impact_is_optional_in_version_5_and_older_archives_still_read():
     with pytest.raises(SchemaError):
         validate_findings({**data, "impact": [impact[0], impact[0]]})
     validate_findings(_delta({**data, "coverage": []}, ["fixed"] * 3))
+
+
+def test_plan_version_2_takes_company_contexts_and_version_1_still_reads():
+    """Story 5.5 D2 (contract C1): contexts only in version 2, from the enum,
+    unique; tours take only both_ch and both_pl."""
+    from columba.schemas import validate_e2e_plan
+
+    data = _load("e2e-plan-sample.json")
+    assert data["schema_version"] == 2
+    validate_e2e_plan(data)
+    validate_e2e_plan({**data, "browser": [], "schema_version": 1})
+    plain = {**data["browser"][0]}
+    plain.pop("contexts")
+    validate_e2e_plan({**data, "browser": [plain], "schema_version": 1})
+    with pytest.raises(SchemaError, match="schema_version"):
+        validate_e2e_plan({**data, "schema_version": 1})
+    tour = {**data["tours"][0], "contexts": ["both_ch", "both_pl"]}
+    validate_e2e_plan({**data, "tours": [tour]})
+    for bad_tour in (["ch_only"], ["both_ch", "both_ch"]):
+        with pytest.raises(SchemaError, match="tours/0/contexts"):
+            validate_e2e_plan(
+                {**data, "tours": [{**data["tours"][0], "contexts": bad_tour}]}
+            )
+    with pytest.raises(SchemaError, match="schema_version"):
+        validate_e2e_plan(
+            {**data, "browser": [plain], "tours": [tour], "schema_version": 1}
+        )
+    for bad in (["nordic"], ["ch_only", "ch_only"], ["Zürich"]):
+        browser = [{**data["browser"][0], "contexts": bad}]
+        with pytest.raises(SchemaError, match="browser/0/contexts"):
+            validate_e2e_plan({**data, "browser": browser})
+
+
+def _cases_in_contexts():
+    data = _load("cases-sample.json")
+    tour, check = data["cases"]
+    data["setup"]["contexts"] = {"ch_only": "ok", "pl_only": "company_not_found"}
+    data["cases"] = [
+        tour,
+        {**check, "id": "B1@ch_only", "context": "ch_only"},
+        {**check, "id": "B1@pl_only", "context": "pl_only", "outcome": "blocked"},
+    ]
+    return data
+
+
+def test_cases_version_2_names_each_run_context_and_version_1_still_reads():
+    """Story 5.5 D3, D5 (contract C1): a case's context and id suffix, and
+    setup.contexts, only in version 2."""
+    from columba.schemas import validate_cases
+
+    sample = _load("cases-sample.json")
+    assert sample["schema_version"] == 2
+    assert [c["context"] for c in sample["cases"]] == [None, None]
+    data = _cases_in_contexts()
+    validate_cases(data)
+    setup = {k: v for k, v in data["setup"].items() if k != "contexts"}
+    old = [{k: v for k, v in c.items() if k != "context"} for c in data["cases"][:1]]
+    validate_cases({**data, "schema_version": 1, "setup": setup, "cases": old})
+    for change in (
+        {"setup": data["setup"]},
+        {"setup": setup, "cases": data["cases"][:2]},
+        {"setup": setup, "cases": [{**old[0], "id": "T1.test_contact_us@both_ch"}]},
+    ):
+        with pytest.raises(SchemaError, match="schema_version"):
+            validate_cases({**data, "schema_version": 1, **change})
+    for bad in (
+        lambda d: d["cases"][1].update(id="B1@nordic"),
+        lambda d: d["cases"][1].update(context="nordic"),
+        lambda d: d["setup"]["contexts"].update(nordic="ok"),
+        lambda d: d["setup"]["contexts"].update(ch_only="Zürich"),
+    ):
+        changed = _cases_in_contexts()
+        bad(changed)
+        with pytest.raises(SchemaError):
+            validate_cases(changed)

@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "head_sha": "0123456789abcdef0123456789abcdef01234567",
   "tours": [
     {
@@ -19,7 +19,11 @@
         "submit it with an extra assign_to field naming an internal user",
         "check the new request's responsible user in the back office"
       ],
-      "why": "The change reads assign_to from the public form."
+      "why": "The change reads assign_to from the public form.",
+      "contexts": [
+        "ch_only",
+        "pl_only"
+      ]
     }
   ],
   "not_tested": [
