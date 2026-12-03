@@ -338,6 +338,14 @@ from the code).
 
 ## Decisions Log
 
+- 2026-12-03 — (Build) **A fresh full review of an unfinished head, on
+  request.** A review stopped before the end is published as unfinished and
+  Columba does not retry that head by itself; the next push gets a review
+  that takes over what was left. A person can also ask for a fresh full
+  review of the same head with `/columba go <sha>`, which spends a new
+  budget. The GitHub App is now installed on the tools repository, so
+  companion pull requests there can be read.
+
 - 2026-12-02 — (Build) **The live session's limits and what is never lost.**
   The reviewer works up to 60 minutes (target) with a hard stop at 120;
   Opus 5.5 high reviews, Sonnet reviews areas, Opus medium drives the
