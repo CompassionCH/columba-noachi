@@ -338,6 +338,15 @@ from the code).
 
 ## Decisions Log
 
+- 2026-12-03 — (Build) **No full demo database; the anonymized copy stays the
+  main database.** A review clones the anonymized copy, brings it to the
+  PR's base and upgrades it with the PR: the only path that shows
+  production's real state. A scratch database, with only the changed modules
+  and their dependencies installed, covers what the copy cannot: replays of
+  old PRs, fresh installs of new modules, a copy that cannot catch up. A
+  review says which database state it proved. The full demo database built
+  from every production module is dropped (simpler, closer to a release).
+
 - 2026-12-03 — (Build) **A fresh full review of an unfinished head, on
   request.** A review stopped before the end is published as unfinished and
   Columba does not retry that head by itself; the next push gets a review
