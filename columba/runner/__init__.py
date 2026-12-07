@@ -436,15 +436,15 @@ def _read_valid(path: Path, validate: Callable[[Any], None]) -> dict[str, Any] |
 def _environment(job: Job, env: dict[str, Any] | None) -> dict[str, Any]:
     if env is None:
         return {"environment": "env.json is missing or invalid: run `odoo-env status`"}
-    limits = env["limits"]
+    limits = env.get("limits") or {}
 
-    def minutes(name: str) -> int:
+    def minutes(name: str) -> int | None:
         # job.json carries the session's own limits once the live runner
         # writes them (story 7.5); env.json's are the same values.
         value = getattr(job, name, None)
-        return value if isinstance(value, int) else limits[name]
+        return value if isinstance(value, int) else limits.get(name)
 
-    return {
+    block: dict[str, Any] = {
         "attempt": env["attempt"],
         "replay": env["replay"],
         "target_minutes": minutes("target_minutes"),
@@ -452,20 +452,33 @@ def _environment(job: Job, env: dict[str, Any] | None) -> dict[str, Any]:
         "companions": [
             {key: c.get(key) for key in _COMPANION_KEYS} for c in env["companions"]
         ],
+    }
+    e2e = env.get("e2e", "runs")
+    if e2e != "runs":
+        # A minimal env.json (story 7.2 D2): no database, odoo-env exits 5.
+        block["e2e"] = e2e
+        block["environment"] = (
+            "no database in this review: odoo-env has nothing to run; review"
+            " the code without it and write e2e.json with no cases"
+        )
+        return block
+    wiring = env.get("wiring") or {}
+    return {
+        **block,
         "databases": {
             name: {key: db.get(key) for key in _DATABASE_KEYS}
-            for name, db in env["databases"].items()
+            for name, db in (env.get("databases") or {}).items()
         },
         "copy_state": {
-            module: {"state": s["state"], "basis": s["basis"]}
-            for module, s in env["copy_state"].items()
+            module: {"state": s.get("state"), "basis": s.get("basis")}
+            for module, s in (env.get("copy_state") or {}).items()
         },
-        "rehearsal_needed": env["rehearsal_needed"],
-        "rehearsal_reasons": env["rehearsal_reasons"],
-        "probe_columns": env["probe_columns"],
+        "rehearsal_needed": env.get("rehearsal_needed"),
+        "rehearsal_reasons": env.get("rehearsal_reasons") or [],
+        "probe_columns": env.get("probe_columns") or [],
         "wiring": {
-            "staging": env["wiring"].get("staging"),
-            "payments": env["wiring"].get("payments"),
+            "staging": wiring.get("staging"),
+            "payments": wiring.get("payments"),
         },
     }
 

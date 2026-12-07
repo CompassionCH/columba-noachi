@@ -48,6 +48,10 @@ for a human.
    scenario `blocked` and why.
 2. Hold the database for all your scenarios: `odoo-env hold <db> --holder
    <your id>`. Pass the same `--holder <your id>` to `serve` and `release`.
+   Never hold a database whose bring-up step is still running
+   (`odoo-env status`): the bring-up waits for your hold without limit.
+   Report your scenarios `blocked` instead, and never run `odoo-env wait`
+   while you hold the database.
 3. Configure through `odoo-env shell <db> --code <profile> <script>`, a
    script you write under `/review/evidence/e2e/` that ends with
    `env.cr.commit()` (a website setting, a product to publish, a provider

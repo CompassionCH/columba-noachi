@@ -117,3 +117,13 @@ def test_gate_7_7_fixes(orchestrator):
     assert "each companion with eligibility `run` (`env.json` `changed_modules`)" in (
         orchestrator
     )
+
+
+def test_holds_never_stall_the_bring_up(orchestrator):
+    assert "Never hold a database whose bring-up step is still running" in (
+        orchestrator
+    )
+    assert "Never hold a database whose bring-up step is still running" in (
+        text("e2e-tester")
+    )
+    assert "no database in this review" in orchestrator
