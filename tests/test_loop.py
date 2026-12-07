@@ -2751,3 +2751,35 @@ def test_a_go_command_on_a_complete_head_does_nothing(h):
     h.world.comments[1].append(_go(900, AFTER))
     assert h.controller().run(once=True) == 0
     assert h.job(1).reruns == 0 and len(h.world.reviews[1]) == 1
+
+
+def test_a_rerun_is_a_full_review_never_a_delta(h):
+    """Decisions Log 2026-12-03: `/columba go <sha>` on an unfinished head
+    is a fresh full review: no delta, no previous review, a full
+    estimate."""
+    from columba.controller.loop import UNFINISHED
+
+    h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("approver",)))
+    _graphql(h)
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    full = h.job(1).triage
+    delta = {
+        **full,
+        "estimate_usd": 0.01,
+        "previous": {"head_sha": NEW, "findings_path": "/review/previous"},
+        "delta": {
+            "files": [],
+            "changed_lines": 0,
+            "areas": [],
+            "previously_incomplete": [],
+        },
+    }
+    set_job(h, 1, reason=UNFINISHED, triage_json=json.dumps(delta), estimate_usd=0.01)
+    h.world.comments[1].append(_go(900, AFTER))
+    assert h.controller().run(once=True) == 0
+    job = h.job(1)
+    assert job.reruns == 1 and len(h.world.reviews[1]) == 2
+    sent = h.launches.calls[-1]["triage"]
+    assert "previous" not in sent and "delta" not in sent
+    assert job.estimate_usd == full["estimate_usd"] == sent["estimate_usd"]

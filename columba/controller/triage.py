@@ -215,6 +215,31 @@ def _estimate(lines: int, children: list[Child], cfg: Config) -> Decimal:
     )
 
 
+def full_review(data: dict[str, Any], cfg: Config) -> dict[str, Any]:
+    """Story 7.6 D11: a recorded triage as a full review of the same files
+    (a rerun of a head published unfinished, Decisions Log 2026-12-03): no
+    delta and no previous review, the review plan and the estimate of every
+    area again."""
+    full = {
+        key: value
+        for key, value in data.items()
+        if key not in ("previous", "delta", "full_review")
+    }
+    areas = [
+        Area(a["name"], list(a["files"]), a["changed_lines"]) for a in data["areas"]
+    ]
+    lines = data["changed_lines"]
+    large, fan_out, children = _review_plan(areas, lines, cfg)
+    estimate = _estimate(lines, children, cfg)
+    full.update(
+        large=large,
+        fan_out=fan_out,
+        children=[asdict(child) for child in children],
+        estimate_usd=float(estimate.quantize(Decimal("0.01"), rounding=ROUND_CEILING)),
+    )
+    return full
+
+
 def triage(
     files: Iterable[dict[str, Any]],
     cfg: Config,
