@@ -166,6 +166,8 @@ class ReviewDirs:
     cfg: Config = field(repr=False)
     e2e: E2EStart = DISABLED
     previous_head: str | None = None
+    # Story 7.3: the companion PRs checked out under `companions/`.
+    companion_set: Any = field(default=None, repr=False, compare=False)
 
     @property
     def base(self) -> Path:
@@ -212,6 +214,12 @@ class ReviewDirs:
     @property
     def handover(self) -> Path:
         return self.root / "handover"
+
+    @property
+    def companions(self) -> Path:
+        """Story 7.3: `<repo>/{head,base,merged}` of each companion PR,
+        read-only to the container (C2)."""
+        return self.root / "companions"
 
     @property
     def evidence(self) -> Path:
@@ -301,6 +309,7 @@ def prepare(
     previous_findings: dict[str, Any] | None = None,
     state: State | None = None,
     replay: bool = False,
+    companion_search: Any = None,
 ) -> ReviewDirs:
     """Lay out a private directory for one launch attempt. With E2E, also
     the read-only tree for phase B, the PR merged into `base_sha` (story
@@ -308,7 +317,10 @@ def prepare(
     cleanly gets no E2E (`merge_conflict`); its code review still runs.
     `previous_findings`: a delta review's previous findings (story 3.3),
     written to `previous/findings.json`. `replay` (story 6.1): the head is
-    a commit of the PR's history, not necessarily its latest."""
+    a commit of the PR's history, not necessarily its latest.
+    `companion_search` (story 7.3, a `companions.Search`): find the PR's
+    companions, check them out under `companions/` and pin them in
+    `job.json`."""
     _check_launchable(head, cfg, e2e)
     state_dir = cfg.state_dir.resolve()
     reviews = state_dir / "reviews"
@@ -346,6 +358,23 @@ def prepare(
                 )
                 e2e = handovers.merge_conflict(e2e)
                 dirs = dataclasses.replace(dirs, e2e=e2e)
+        replay_date = _commit_date(mirror, head.head_sha, env) if replay else None
+    if companion_search is not None:
+        from columba.controller import companions
+
+        found = companions.find(
+            companion_search.gh,
+            cfg,
+            head,
+            companion_search.body,
+            replay_date=replay_date,
+            roster=companion_search.roster,
+            token=reader_token,
+        )
+        found.checkout(dirs.companions, git_env=env)
+        dirs = dataclasses.replace(dirs, companion_set=found)
+        if found.depends_on and triage is not None:
+            triage = {**triage, "depends_on": list(found.depends_on)}
     dirs.out.mkdir()
     dirs.session.mkdir()
     dirs.github.mkdir(mode=0o700)
@@ -422,6 +451,14 @@ def _write_job(
     if e2e.runs:
         job["e2e"] = True
         job["dataset"] = e2e.dataset
+    # pinned once (story 7.3 D2): a rewrite of job.json keeps them
+    pinned = (
+        dirs.companion_set.to_json(pinned=True)
+        if dirs.companion_set is not None
+        else job_companions(dirs)
+    )
+    if pinned is not None:
+        job["companions"] = pinned
     if resume_session is not None:
         job["resume_session"] = resume_session
     path = dirs.job
@@ -440,6 +477,19 @@ def job_triage(dirs: ReviewDirs) -> dict[str, Any] | None:
         return None
     triage = data.get("triage") if isinstance(data, dict) else None
     return triage if isinstance(triage, dict) else None
+
+
+def job_companions(dirs: ReviewDirs) -> list[dict[str, Any]] | None:
+    """The companions pinned in `job.json` (story 7.3 D2), for a resume's
+    `companions.find(..., pinned=...)`; None when none were pinned."""
+    try:
+        data = json.loads(dirs.job.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    pinned = data.get("companions") if isinstance(data, dict) else None
+    if not isinstance(pinned, list) or not all(isinstance(c, dict) for c in pinned):
+        return None
+    return pinned
 
 
 # --- resume (story 3.2) -----------------------------------------------------
@@ -792,6 +842,15 @@ def _fetch(
     )
 
 
+def _commit_date(mirror: Path, sha: str, env: Mapping[str, str]) -> datetime:
+    """The committer date of `sha` in `mirror` (a replay's bound for its
+    companions' matching commits, story 7.3 D2)."""
+    stamp = _git(["-C", str(mirror), "log", "-1", "--format=%ct", sha], env=env)
+    if not stamp.isdigit():
+        raise LaunchError("git log failed")
+    return datetime.fromtimestamp(int(stamp), UTC)
+
+
 def _verify(
     mirror: Path, head: PullHead, env: Mapping[str, str], *, replay: bool = False
 ) -> None:
@@ -920,6 +979,8 @@ def _grant_reviewer(dirs: ReviewDirs) -> None:
     readable = [dirs.base, dirs.github]
     if dirs.previous.is_dir():
         readable.append(dirs.previous)
+    if dirs.companions.is_dir():
+        readable.append(dirs.companions)
     if dirs.e2e.runs:
         writable += [dirs.evidence, dirs.odoo_data]
         readable += [dirs.pr, dirs.handover]
