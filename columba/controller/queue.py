@@ -226,6 +226,7 @@ class Queue:
         *,
         reason: str,
         triage: dict[str, Any] | None = None,
+        base_sha: str | None = None,
     ) -> bool:
         """Story 7.6 D11: reopen a head published unfinished (`reason`, the
         job's reason then) for one fresh review bought by `comment_id`.
@@ -234,7 +235,8 @@ class Queue:
         nothing changed, when the job is not done with `reason` or the
         command is not newer than the one that bought its current rerun.
         `triage`: the full review's triage (`triage.full_review`), stored
-        with its estimate in the same statement."""
+        with its estimate in the same statement; `base_sha` the current base
+        (gate O1: a moved base does not make it a delta)."""
         if type(comment_id) is not int or comment_id < 1:
             raise ValueError("a comment id is a positive integer")
         with _write(self.state):
@@ -249,7 +251,8 @@ class Queue:
                 " resume_from = NULL, stop_reason = NULL, superseded_by = NULL,"
                 " enqueued_at = :stamp,"
                 " triage_json = COALESCE(:triage, triage_json),"
-                " estimate_usd = COALESCE(:estimate, estimate_usd)"
+                " estimate_usd = COALESCE(:estimate, estimate_usd),"
+                " base_sha = COALESCE(:base, base_sha)"
                 " WHERE id = :job AND state = 'done' AND reason = :reason"
                 " AND (rerun_comment_id IS NULL OR rerun_comment_id < :comment)",
                 {
@@ -259,6 +262,7 @@ class Queue:
                     "reason": reason,
                     "triage": None if triage is None else json.dumps(triage),
                     "estimate": None if triage is None else triage["estimate_usd"],
+                    "base": base_sha,
                 },
             ).rowcount
         if changed:

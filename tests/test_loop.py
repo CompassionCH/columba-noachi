@@ -2537,6 +2537,9 @@ def live_launch(h, *, stop=None, wrap_up=None, notes=True):
                 {"schema_version": 1, "stop": stop, "wrap_up": wrap_up, "minutes": 120}
             )
         )
+        (collected.parent / "generated-secrets.json").write_text(
+            json.dumps({"attempts": {"1": ["fixture-role-pw-1"]}})
+        )
         if not notes:
             (collected / "notes.json").unlink()
         return ran
@@ -2783,3 +2786,27 @@ def test_a_rerun_is_a_full_review_never_a_delta(h):
     sent = h.launches.calls[-1]["triage"]
     assert "previous" not in sent and "delta" not in sent
     assert job.estimate_usd == full["estimate_usd"] == sent["estimate_usd"]
+
+
+def test_a_rerun_stays_a_full_review_when_the_base_moved(h, monkeypatch):
+    """Gate O1: a queued rerun re-triaged for a moved base reads no
+    previous review, so it never turns into a delta."""
+    from columba.controller import delta as deltas
+
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    set_job(h, 1, state="queued", reruns=1, reason=None)
+
+    def forbidden(*args):
+        raise AssertionError("a rerun read a previous review")
+
+    monkeypatch.setattr(deltas, "previous_review", forbidden)
+    h.world.prs[1]["base"] = {"sha": "d" * 40, "ref": "18.0"}
+    c = h.started()
+    try:
+        c.poll()
+        job = h.job(1)
+        assert job.base_sha == "d" * 40
+        assert "previous" not in job.triage and "delta" not in job.triage
+    finally:
+        c.close()

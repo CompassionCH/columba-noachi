@@ -1483,3 +1483,11 @@ def test_a_complete_head_is_not_rerun(state, cfg):
     assert not queue.rerun(job.id + 1, 20, reason=UNFINISHED)
     with pytest.raises(ValueError):
         queue.rerun(job.id, 0, reason=UNFINISHED)
+
+
+def test_a_rerun_stores_the_current_base(state, cfg):
+    """Gate O1: the requeue keeps the base the command was read on, so a
+    moved base does not re-triage it as a delta."""
+    queue, job = _done(state, cfg)
+    assert queue.rerun(job.id, 20, reason=UNFINISHED, base_sha="d" * 40)
+    assert load_job(state, job.id).base_sha == "d" * 40
