@@ -448,12 +448,13 @@ class Controller:
         ):
             # nothing an enqueue would change: spare the triage reads
             queue.supersede_pr(head.repo, head.number, head.head_sha)
-            self._rerun(queue, job)
+            self._rerun(queue, job, head)
             return
-        # story 3.3 D1: the PR's last published review, for a delta review
+        # story 3.3 D1: the PR's last published review, for a delta review;
+        # never for a rerun, a fresh full review (story 7.6, gate O1)
         previous = (
             deltas.previous_review(self.state, self._publisher, head)
-            if self._publisher is not None
+            if self._publisher is not None and not (job is not None and job.reruns)
             else None
         )
         try:
@@ -462,7 +463,7 @@ class Controller:
             found = incomplete
         queue.enqueue(head, found)
 
-    def _rerun(self, queue: Queue, job: Job) -> None:
+    def _rerun(self, queue: Queue, job: Job, head: PullHead) -> None:
         """Story 7.6 D11: a head published unfinished, still the PR's
         eligible head, is reviewed afresh once per approver's
         `/columba go <sha>` posted after that publication. A head whose
@@ -482,7 +483,13 @@ class Controller:
             return
         # Decisions Log 2026-12-03: a fresh full review, never a delta
         full = full_review(job.triage, self.cfg) if "areas" in job.triage else None
-        if queue.rerun(job.id, command.comment_id, reason=UNFINISHED, triage=full):
+        if queue.rerun(
+            job.id,
+            command.comment_id,
+            reason=UNFINISHED,
+            triage=full,
+            base_sha=head.base_sha,
+        ):
             log.info(
                 "job %d: fresh review of an unfinished head (rerun %d)",
                 job.id,
@@ -1459,8 +1466,9 @@ def _replay_live(
     findings = worker.checked(head, result)
     if findings is None:
         return None
-    secrets = (*result.secrets, *loaded.secrets)
-    if guard_hits(cfg, findings, diff, secrets, loaded.prose()):
+    held = loaded.secrets is None  # gate A1: fail closed
+    secrets = (*result.secrets, *(loaded.secrets or ()))
+    if held or guard_hits(cfg, findings, diff, secrets, loaded.prose()):
         return Replayed(None, findings, worker.decision)
     payload = render_live_review(
         loaded,
