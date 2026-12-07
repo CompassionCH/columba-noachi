@@ -42,7 +42,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,6 +50,19 @@ from typing import Any
 
 from columba import contexts as company
 from columba import phases
+from columba.runner.odoo_env import databases
+from columba.runner.odoo_env.databases import (  # noqa: F401 - moved (story 7.4a)
+    CONTEXTS_MARK,
+    CONTEXTS_SCRIPT,
+    CRONS_OFF,
+    JOBS_CANCELLED,
+    OPTIONAL_ISOLATION,
+    PROVIDERS_IN_TEST_MODE,
+    SECRET_ENV,
+    SERVER_ERRORS_IN_A_ROW,
+    isolate_sql,
+    odoo_env,
+)
 from columba.schemas import SchemaError, validate_cases
 
 ODOO_PYTHON = "/opt/odoo/bin/python"
@@ -68,13 +81,6 @@ SERVER_TIMEOUT_SECONDS = 5 * 60
 CASES_MARGIN_SECONDS = 3 * 60
 STOP_GRACE_SECONDS = 30
 CRON_TIMEOUT_SECONDS = 120
-# Odoo runs the PR's code: it gets none of the review's credentials.
-SECRET_ENV = (
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-    "GH_TOKEN",
-    "CONTEXT7_API_KEY",
-)
 CASE_KEYS = (
     "id",
     "plan_id",
@@ -312,10 +318,6 @@ class PhaseB:
             _signal_group(proc, signal.SIGKILL)
         for name, started, case_id in still_open:
             self._event(name, started, "timeout", case_id)
-
-
-def odoo_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k not in SECRET_ENV}
 
 
 def _signal_group(proc: subprocess.Popen, sig: int) -> None:
@@ -684,52 +686,10 @@ def upgrade(ctx: PhaseB, results: Results) -> None:
 # --- company contexts (story 5.5) ----------------------------------------------
 
 CONTEXTS_TIMEOUT_SECONDS = SERVER_TIMEOUT_SECONDS  # an `odoo-bin shell`'s registry
-CONTEXTS_MARK = "COLUMBA_CONTEXTS "
 PASSWORD_ENVS = {
     "columba_ch": "COLUMBA_CH_PASSWORD",
     "columba_pl": "COLUMBA_PL_PASSWORD",
 }
-# Run by `odoo-bin shell` from its stdin (D3, D4): the active companies by
-# country, exactly one each (filtered in Python: `res.company.country_id` is
-# a computed field a domain cannot search); a user allowed only each
-# company found, with the admin's groups and the password from its
-# environment; the admin allowed both.
-# One line on stdout (the evidence log) says what was found.
-CONTEXTS_SCRIPT = """\
-import json, os
-found = {}
-# country_id is computed from the partner and not searchable: filter here.
-active = env["res.company"].sudo().search([])
-for code in ("CH", "PL"):
-    companies = active.filtered(lambda c: c.country_id.code == code)
-    found[code] = companies.id if len(companies) == 1 else None
-admin = env.ref("base.user_admin")
-users = env["res.users"].sudo().with_context(no_reset_password=True, active_test=False)
-for code, login, variable in (
-    ("CH", "columba_ch", "COLUMBA_CH_PASSWORD"),
-    ("PL", "columba_pl", "COLUMBA_PL_PASSWORD"),
-):
-    if found[code] is None:
-        continue
-    values = {
-        "active": True,
-        "company_ids": [(6, 0, [found[code]])],
-        "company_id": found[code],
-        "groups_id": [(6, 0, admin.groups_id.ids)],
-        "password": os.environ[variable],
-    }
-    user = users.search([("login", "=", login)])
-    if user:
-        user.write(values)
-    else:
-        users.create({"name": "Columba " + code, "login": login, **values})
-if found["CH"] and found["PL"]:
-    admin.write({"company_ids": [(4, found["CH"]), (4, found["PL"])]})
-env.cr.commit()
-print("COLUMBA_CONTEXTS " + json.dumps(
-    {"companies": found, "admin": admin.id, "admin_company": admin.company_id.id}
-))
-"""
 
 
 def setup_contexts(ctx: PhaseB, results: Results) -> None:
@@ -845,48 +805,6 @@ def set_admin_company(ctx: PhaseB, company_id: int | None) -> bool:
     return False
 
 
-# Story 5.1 (D1, D2) on top of FR27: what keeps the clone away from live
-# systems after each step. `ir_cron` is core; the other two tables exist only
-# when their module is installed in the copy.
-CRONS_OFF = "UPDATE ir_cron SET active = false WHERE active"
-JOBS_CANCELLED = (
-    "UPDATE queue_job SET state = 'cancelled' WHERE state IN"
-    " ('wait_dependencies', 'pending', 'enqueued', 'started')"
-)
-PROVIDERS_IN_TEST_MODE = (
-    "UPDATE payment_provider SET state = 'test' WHERE state = 'enabled'"
-)
-OPTIONAL_ISOLATION: tuple[tuple[str, str], ...] = (
-    ("queue_job", JOBS_CANCELLED),
-    ("payment_provider", PROVIDERS_IN_TEST_MODE),
-)
-
-
-def isolate_sql(tables: Iterable[str] | None = None) -> str:
-    """The script `isolate` sends: the crons inactive, the jobs the catch-up
-    or the upgrade queued cancelled (tours run jobs inline, so a job queued
-    by the upgrade would otherwise run during a tour) and every provider live
-    in the copy put in test mode.
-
-    `tables`, when given, is what the caller knows the database holds: only
-    those optional statements are built, plain. With nothing known — the
-    review's case, where the copy's modules are none of its business — every
-    optional statement is built under a guard on its table, so one call
-    answers for every clone.
-    """
-    known = None if tables is None else set(tables)
-    parts = [CRONS_OFF]
-    for table, statement in OPTIONAL_ISOLATION:
-        if known is None:
-            parts.append(
-                f"DO $iso$BEGIN IF to_regclass('public.{table}') IS NOT NULL THEN"
-                f" EXECUTE $sql${statement}$sql$; END IF; END$iso$"
-            )
-        elif table in known:
-            parts.append(statement)
-    return ";\n".join(parts) + ";"
-
-
 def isolate(ctx: PhaseB) -> bool:
     """FR27 and story 5.1 D1/D2: an upgrade can turn crons on again, queue
     jobs and switch a payment provider back to live; the review's role undoes
@@ -935,9 +853,6 @@ def start_server(ctx: PhaseB, results: Results) -> subprocess.Popen | None:
         return None
 
 
-# Story 2.8 D6: this many server errors in a row from /web/login, and the
-# server is up but broken: waiting longer changes nothing.
-SERVER_ERRORS_IN_A_ROW = 10
 LOGIN_POLL_SECONDS = 1.0
 
 
@@ -951,25 +866,13 @@ def wait_login(
     sleep: Callable[[float], None] = time.sleep,
     urlopen: Callable[..., Any] = urllib.request.urlopen,
 ) -> str:
-    """`ok` when /web/login answers 200; `error` after
-    SERVER_ERRORS_IN_A_ROW answers 5xx in a row; `failed` when the server
-    exits or the timeout passes (a refused connection is "not up yet")."""
-    url = f"http://127.0.0.1:{ctx.http_port}/web/login"
-    end = monotonic() + timeout
-    errors = 0
-    while monotonic() < end:
-        if proc.poll() is not None:
-            return "failed"
-        try:
-            with urlopen(url, timeout=5) as response:
-                if response.status == 200:
-                    return "ok"
-            errors = 0
-        except urllib.error.HTTPError as error:
-            errors = errors + 1 if 500 <= error.code < 600 else 0
-            if errors >= SERVER_ERRORS_IN_A_ROW:
-                return "error"
-        except (urllib.error.URLError, OSError, ValueError):
-            errors = 0
-        sleep(poll)
-    return "failed"
+    """Phase B's server on the hand-over's port: `databases.wait_login`."""
+    return databases.wait_login(
+        f"http://127.0.0.1:{ctx.http_port}/web/login",
+        proc,
+        timeout,
+        poll=poll,
+        monotonic=monotonic,
+        sleep=sleep,
+        urlopen=urlopen,
+    )
