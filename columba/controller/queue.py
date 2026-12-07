@@ -219,6 +219,41 @@ class Queue:
         elif ended or fields:
             self._reactivate(job, **fields)
 
+    def rerun(self, job_id: int, comment_id: int, *, reason: str) -> bool:
+        """Story 7.6 D11: reopen a head published unfinished (`reason`, the
+        job's reason then) for one fresh review bought by `comment_id`.
+        One statement consumes the command with the requeue: a new claim
+        gets a new review id and budget, no resume is carried. False, and
+        nothing changed, when the job is not done with `reason` or the
+        command is not newer than the one that bought its current rerun."""
+        if type(comment_id) is not int or comment_id < 1:
+            raise ValueError("a comment id is a positive integer")
+        with _write(self.state):
+            job = load_job(self.state, job_id)
+            if job is None:
+                return False
+            changed = self.state.db.execute(
+                "UPDATE jobs SET reruns = reruns + 1, rerun_comment_id = :comment,"
+                " state = 'queued', reason = NULL, review_id = NULL,"
+                " budget_usd = NULL, started_at = NULL, finished_at = NULL,"
+                " review_dir = NULL, session_id = NULL, resumes = 0,"
+                " resume_from = NULL, stop_reason = NULL, superseded_by = NULL,"
+                " enqueued_at = :stamp"
+                " WHERE id = :job AND state = 'done' AND reason = :reason"
+                " AND (rerun_comment_id IS NULL OR rerun_comment_id < :comment)",
+                {
+                    "comment": comment_id,
+                    "stamp": _next_enqueue_stamp(job),
+                    "job": job_id,
+                    "reason": reason,
+                },
+            ).rowcount
+        if changed:
+            _log_transition(
+                job.id, job.repo, job.pr, job.head_sha, JobState.QUEUED, "rerun"
+            )
+        return changed == 1
+
     def positions(self) -> dict[int, int]:
         return {
             job.id: position

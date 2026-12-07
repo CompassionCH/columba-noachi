@@ -2670,3 +2670,84 @@ def test_publish_only_recovery_publishes_the_collected_result(h):
         assert stop_text("interrupted", 120) in review["body"]
     finally:
         c.close()
+
+
+# --- story 7.6 D11: a fresh review of an unfinished head ----------------------
+
+
+def _go(n: int, created_at: str, sha: str = SHA) -> dict:
+    return {
+        "id": n,
+        "node_id": f"IC_{n}",
+        "body": f"/columba go {sha}",
+        "user": {"login": "Approver", "type": "User"},
+        "created_at": created_at,
+    }
+
+
+def _graphql(h):
+    def answer(request):
+        wanted = json.loads(request.content)["variables"]["id"]
+        for comment in h.world.comments[1]:
+            if comment.get("node_id") == wanted:
+                return {
+                    "data": {
+                        "node": {
+                            "body": comment["body"],
+                            "lastEditedAt": None,
+                            "author": {"login": comment["user"]["login"]},
+                        }
+                    }
+                }
+        return {"data": {"node": None}}
+
+    h.world.fake.on("POST", "/graphql", answer)
+
+
+AFTER = "2027-02-01T00:00:00Z"  # the fake clock publishes in January 2027
+
+
+def test_a_go_command_reviews_an_unfinished_head_afresh_once(h):
+    from columba.controller.loop import UNFINISHED
+
+    h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("approver",)))
+    _graphql(h)
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    assert len(h.world.reviews[1]) == 1
+    set_job(h, 1, reason=UNFINISHED)  # its review was published unfinished
+    # a command older than the publication does nothing
+    h.world.comments[1].append(_go(5, "2026-01-01T00:00:00Z"))
+    assert h.controller().run(once=True) == 0
+    assert (h.job(1).state, h.job(1).reruns) == (JobState.DONE, 0)
+
+    h.world.comments[1].append(_go(900, AFTER))
+    assert h.controller().run(once=True) == 0
+    job = h.job(1)
+    assert (job.state, job.reruns, job.rerun_comment_id) == (JobState.DONE, 1, 900)
+    first, second = h.world.reviews[1]
+    assert first["body"].endswith(f"<!-- columba:head={SHA} -->")
+    assert second["body"].endswith(f"<!-- columba:head={SHA} rerun=1 -->")
+    assert [c["external_id"] for c in h.world.checks] == [
+        f"site#1@{SHA}",
+        f"site#1@{SHA}~r1",
+    ]
+    # the same comment polled again, and a restart: no further review
+    set_job(h, 1, reason=UNFINISHED)
+    for _ in range(2):
+        assert h.controller().run(once=True) == 0
+    assert len(h.world.reviews[1]) == 2
+    # a second command after the rerun's publication: one more review
+    h.world.comments[1].append(_go(901, "2027-03-01T00:00:00Z"))
+    assert h.controller().run(once=True) == 0
+    assert len(h.world.reviews[1]) == 3 and h.job(1).reruns == 2
+
+
+def test_a_go_command_on_a_complete_head_does_nothing(h):
+    h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("approver",)))
+    _graphql(h)
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    h.world.comments[1].append(_go(900, AFTER))
+    assert h.controller().run(once=True) == 0
+    assert h.job(1).reruns == 0 and len(h.world.reviews[1]) == 1
