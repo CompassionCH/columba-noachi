@@ -272,10 +272,9 @@ print("COLUMBA_CONTEXTS " + json.dumps(
 """
 
 # `odoo-env login` (E7): story 5.5's contexts extended with the cross-site
-# donors. The companies are found through their partner's country (the main
-# company stands for Switzerland when no company is in CH, as on a fresh
-# scratch); the user is set up for one context; the password comes from the
-# environment, never from argv; the line it prints holds no secret.
+# donors. The companies are found through their partner's country; the
+# user is set up for one context; the password comes from the environment,
+# never from argv; the line it prints holds no secret.
 LOGIN_SCRIPT = """\
 import json, os
 spec = json.loads(os.environ["COLUMBA_LOGIN_SPEC"])
@@ -288,11 +287,14 @@ def country(company):
     return company.partner_id.country_id.code
 
 
+# Switzerland: the main company when it is Swiss or has no other country
+# (a fresh scratch), else the first Swiss company. Poland: the first Polish
+# company other than the main one, as the fixture step picks it.
 ch = companies.filtered(lambda c: country(c) == "CH")
-pl = companies.filtered(lambda c: country(c) == "PL" and c != main)
-if not ch and country(main) != "PL":
+if main in ch or (not ch and country(main) != "PL"):
     ch = main
-found = {"CH": ch if len(ch) == 1 else None, "PL": pl if len(pl) == 1 else None}
+pl = companies.filtered(lambda c: country(c) == "PL" and c != main)
+found = {"CH": ch[:1] or None, "PL": pl[:1] or None}
 missing = sorted({spec["home"], spec["site"]} - {k for k, v in found.items() if v})
 if missing:
     error = {"error": "company_not_found", "missing": missing}
