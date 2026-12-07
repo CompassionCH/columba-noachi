@@ -5,3 +5,5 @@ A review's end-to-end tests run on its own clone of the cleaned anonymized copy 
 **Considered options:** a fresh fixture database installed per review (the design of 2026-11-18), rejected because installing the PR's dependency chain every time is slow and tests a path production never takes; production is always upgraded in place.
 
 **Consequences:** supersedes the per-review fresh install in [0004](0004-shared-postgres-template-clones.md) and the fresh database step of [0005](0005-tours-run-locally.md). E2E depends on the anonymized copy being cleaned and checked first (design §4), so nothing E2E runs until that check passes. Tour tests written for a clean database may clash with existing data; those fall back to the fixture template.
+
+**Superseded in part (2026-12-07):** the phase split is gone and the fixture template is dropped; a review gets a clone of the anonymized copy and an empty database for installs from nothing (replays, new modules, a copy that cannot catch up, deployment orders, migration rehearsals from the base); see [0011](0011-one-live-review-session.md).

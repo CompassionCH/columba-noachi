@@ -53,6 +53,7 @@ from claude_agent_sdk import (
 from claude_agent_sdk import __version__ as _sdk_version
 from jsonschema import Draft202012Validator
 
+from columba import session
 from columba.config import DEFAULT_REVIEW_EFFORT, REVIEW_EFFORTS, ReviewEffort
 from columba.schemas import (
     _validator,
@@ -361,6 +362,7 @@ def build_options(
         env={
             "CLAUDE_CONFIG_DIR": str(paths.session / "claude"),
             **QUIET_ENV,
+            **session.BASH_TIMEOUT_ENV,
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": job.background_model,
         },
         settings=json.dumps(
