@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "e2e": "runs",
+  "merge": "ok",
+  "template_age_days": 26.0,
+  "databases": {
+    "anon": {
+      "state": "ready",
+      "reason": null
+    },
+    "scratch": {
+      "state": "ready",
+      "reason": null
+    }
+  },
+  "copy_state": {
+    "website_compassion": {
+      "state": "behind",
+      "basis": [
+        "versions",
+        "probe"
+      ]
+    },
+    "account_compassion": {
+      "state": "unknown",
+      "basis": [
+        "versions"
+      ]
+    }
+  },
+  "companions": [
+    {
+      "repo": "compassion-accounting",
+      "number": 298,
+      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "eligibility": "run",
+      "reason": null
+    }
+  ]
+}

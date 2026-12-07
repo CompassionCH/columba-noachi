@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "head_sha": "0123456789abcdef0123456789abcdef01234567",
+  "investigated": [
+    {
+      "topic": "website_compassion",
+      "did": "Read the checkout controller and its callers; traced the amount from the form to the invoice line.",
+      "progress": "done"
+    },
+    {
+      "topic": "payment flow",
+      "did": "Ran the module's tests on scratch and a browser donation on anon in the Switzerland context.",
+      "progress": "partial"
+    }
+  ],
+  "now": "Checking the Poland website's donation form.",
+  "left": [
+    {
+      "what": "The BLIK payment method",
+      "why": "The PayU sandbox did not answer within the session."
+    }
+  ]
+}
