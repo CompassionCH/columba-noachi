@@ -1,0 +1,644 @@
+"""Story 7.6: a live review's collected files loaded and checked, outcomes
+derived from Odoo's records, required checks and C9's verdict rule. Fixtures
+built from the schema samples (tests/fixtures/e7/). No network."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+
+from columba.controller import report as reports
+from columba.controller.render import (
+    Reason,
+    Verdict,
+    decide_live,
+    notes_only_findings,
+)
+
+FIXTURES = Path(__file__).parent / "fixtures" / "e7"
+HEAD = "0123456789abcdef0123456789abcdef01234567"
+
+
+class Collected:
+    """A copy of a fixture review directory, editable file by file."""
+
+    def __init__(self, tmp_path: Path, name: str = "complete"):
+        self.root = tmp_path / name
+        shutil.copytree(FIXTURES / name, self.root)
+        self.dir = self.root / "collected"
+
+    def read(self, name: str):
+        return json.loads((self.dir / name).read_text())
+
+    def write(self, name: str, data) -> None:
+        path = self.dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+
+    def edit(self, name: str, change) -> None:
+        data = self.read(name)
+        change(data)
+        self.write(name, data)
+
+    def lines(self, name: str) -> list[dict]:
+        path = self.dir / name
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+    def write_lines(self, name: str, records: list[dict]) -> None:
+        path = self.dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+
+    def remove(self, name: str) -> None:
+        (self.dir / name).unlink()
+
+    def stop(self, stop: str | None, wrap_up: str | None = None) -> None:
+        self.write(
+            "stop.json",
+            {"schema_version": 1, "stop": stop, "wrap_up": wrap_up, "minutes": 120},
+        )
+
+    def env(self, change) -> None:
+        path = self.root / "env" / "env.json"
+        data = json.loads(path.read_text())
+        change(data)
+        path.write_text(json.dumps(data))
+
+    def only_module(self, module: str = "website_compassion") -> None:
+        """The PR changes one module (the controller's own check, D4)."""
+
+        def change(env):
+            env["changed_modules"] = {module: env["changed_modules"][module]}
+
+        self.env(change)
+
+    def case(self, case_id: str, **fields) -> None:
+        def change(e2e):
+            for case in e2e["cases"]:
+                if case["id"] == case_id:
+                    case.update(fields)
+
+        self.edit("e2e.json", change)
+
+    def drop_case(self, case_id: str) -> None:
+        def change(e2e):
+            e2e["cases"] = [c for c in e2e["cases"] if c["id"] != case_id]
+
+        self.edit("e2e.json", change)
+
+        def unverify(findings):
+            for item in findings["findings"]:
+                item["verified"]["cases"] = [
+                    c for c in item["verified"]["cases"] if c != case_id
+                ]
+                if (
+                    item["verified"]["state"] == "reproduced"
+                    and not item["verified"]["cases"]
+                ):
+                    item["verified"] = {"state": "read", "how": None, "cases": []}
+
+        self.edit("findings.json", unverify)
+
+    def no_must_fix(self) -> None:
+        """No blocking finding: the verdict then rests on the E2E rule."""
+
+        def change(findings):
+            findings["findings"] = [
+                f for f in findings["findings"] if f["level"] != "must_fix"
+            ]
+            findings["questions"] = []
+
+        self.edit("findings.json", change)
+        self.case("E2", finding=None)
+
+    def tests(self, records: list[dict], attempt: int = 1) -> None:
+        self.write_lines(f"a{attempt}/tests.jsonl", records)
+
+    def retarget(self, sha: str) -> None:
+        """The same result for another head."""
+        for name in ("notes.json", "findings.json", "e2e.json"):
+            if (self.dir / name).exists():
+                self.edit(name, lambda data: data.update(head_sha=sha))
+
+    def load(self):
+        return reports.load(self.dir, reports.read_env(self.dir))
+
+
+def invocation(
+    id="T1",
+    *,
+    database="scratch",
+    profile="pr",
+    completion="completed",
+    counts=None,
+):
+    return {
+        "record": "invocation",
+        "id": id,
+        "database": database,
+        "profile": profile,
+        "shas": {"compassion-website": "a" * 40},
+        "tags": "/website_compassion",
+        "update": [],
+        "install": ["website_compassion"],
+        "phases": ["at_install", "post_install"],
+        "exit_status": 0 if completion == "completed" else None,
+        "completion": completion,
+        "counts": counts or {"pass": 1, "fail": 0, "error": 0, "skipped": 0},
+        "started_at": "2026-12-07T10:00:00.000+00:00",
+        "finished_at": "2026-12-07T10:04:10.000+00:00",
+        "log": "/review/evidence/odoo/3-test.log",
+    }
+
+
+def method(
+    inv="T1",
+    name="test_amount",
+    outcome="pass",
+    *,
+    module="website_compassion",
+    cls="TestCheckout",
+    failure=None,
+):
+    record = {
+        "record": "method",
+        "invocation": inv,
+        "module": module,
+        "class": cls,
+        "method": name,
+        "phase": "post_install",
+        "outcome": outcome,
+        "duration_s": 0.5,
+    }
+    if outcome in ("fail", "error"):
+        record["failure"] = failure or "AssertionError: <n> != <n>"
+    return record
+
+
+@pytest.fixture
+def c(tmp_path):
+    return Collected(tmp_path)
+
+
+def decide(report):
+    findings = report.findings or notes_only_findings(report, None)
+    return decide_live(report, findings)
+
+
+def reasons(decision) -> tuple:
+    reason = decision.reason
+    return reason if isinstance(reason, tuple) else (reason,)
+
+
+# --- loading and coherence (D1, D2) ---------------------------------------------
+
+
+def test_a_directory_with_notes_is_live_and_one_without_is_not(c, tmp_path):
+    assert reports.is_live(c.dir)
+    assert not reports.is_live(tmp_path)
+    assert reports.collected_dir(None, c.root / "session") == c.dir
+    assert reports.collected_dir(tmp_path, None) is None
+
+
+def test_the_complete_fixture_loads_with_its_records(c):
+    report = c.load()
+    assert isinstance(report, reports.Report)
+    assert not report.unfinished
+    assert set(report.invocations) == {"T1"}
+    assert [case.id for case in report.cases] == ["E1", "E2"]
+    assert report.modules == ("account_compassion", "website_compassion")
+    assert set(report.declared) == {"R1", "R2"}
+    assert report.deploy_orders() == ["pr", "companions"]
+    assert report.secrets == ("fixture-role-pw-1", "fixture-admin-pw-1")
+
+
+def test_an_invalid_file_without_a_stop_is_refused(c):
+    c.edit("e2e.json", lambda e2e: e2e["cases"][0].update(kind="nonsense"))
+    refused = c.load()
+    assert isinstance(refused, reports.Refused)
+    assert refused.outcome == "invalid_findings"
+
+
+def test_test_refs_are_bound_to_invocations_without_a_stop(c):
+    c.case("E1", test_refs=["T9"])
+    refused = c.load()
+    assert isinstance(refused, reports.Refused)
+    assert any("test_refs" in p for p in refused.problems)
+
+
+def test_at_a_stop_dangling_references_are_dropped_and_counted(c):
+    c.stop("time_limit", "time")
+    c.case("E1", test_refs=["T9", "T1/TestCheckout"])
+    c.edit(
+        "findings.json",
+        lambda f: f["findings"][1]["verified"].update(cases=["E7"]),
+    )
+    report = c.load()
+    assert isinstance(report, reports.Report)
+    assert report.dropped == 2
+    (e1,) = [case for case in report.cases if case.id == "E1"]
+    assert e1.case["test_refs"] == ["T1/TestCheckout"]
+    assert e1.outcome == "pass"
+
+
+def test_a_test_case_left_without_reference_is_blocked(c):
+    c.stop("budget", "final_due")
+    c.case("E1", test_refs=["T9"])
+    report = c.load()
+    (e1,) = [case for case in report.cases if case.id == "E1"]
+    assert (e1.outcome, e1.case["test_refs"], report.dropped) == ("blocked", [], 1)
+
+
+def test_carried_references_name_the_earlier_attempt(c):
+    """A resumed attempt that stops before its own first experiment still
+    publishes the earlier findings, its references qualified."""
+    shutil.copytree(c.dir / "a1", c.dir / "a2")
+    c.tests([], attempt=2)
+    c.edit("checkpoint.json", lambda m: m.update(attempt=2, carried_from=1))
+    c.case("E1", test_refs=["a1:T1"])
+    c.stop("session_failed")
+    report = c.load()
+    assert isinstance(report, reports.Report)
+    assert set(report.invocations) == {"a1:T1"}
+    assert report.dropped == 0
+    assert report.cases[0].outcome == "pass"
+    assert report.findings["findings"]
+
+
+def test_an_unqualified_reference_to_an_earlier_attempt_is_refused(c):
+    shutil.copytree(c.dir / "a1", c.dir / "a2")
+    c.tests([], attempt=2)
+    c.edit("checkpoint.json", lambda m: m.update(attempt=2, carried_from=1))
+    assert isinstance(c.load(), reports.Refused)  # T1 is attempt 2's name
+
+
+@pytest.mark.parametrize("name", ["stop.json", "env-status.json"])
+def test_an_unreadable_controller_file_publishes_as_session_failed(c, name, caplog):
+    c.write(name, {"schema_version": 1})
+    report = c.load()
+    assert isinstance(report, reports.Report)
+    assert report.stop == "session_failed" and report.unfinished
+    assert str(c.dir / name) in caplog.text
+
+
+# --- outcomes from the records (D3) -------------------------------------------------
+
+
+def test_completed_and_all_passed_is_a_pass(c):
+    c.tests([invocation(), method(), method(name="test_skip", outcome="skipped")])
+    (e1, _) = c.load().cases
+    assert (e1.outcome, e1.derived) == ("pass", False)
+
+
+def test_a_failed_method_fails_the_case_whatever_the_agent_said(c):
+    c.tests([invocation(), method(), method(name="test_minimum", outcome="error")])
+    (e1, _) = c.load().cases
+    assert (e1.outcome, e1.agent_outcome, e1.derived) == ("fail", "pass", True)
+
+
+@pytest.mark.parametrize("completion", ["interrupted", "timeout"])
+def test_an_interrupted_invocation_blocks_the_case(c, completion):
+    c.tests([invocation(completion=completion), method()])
+    (e1, _) = c.load().cases
+    assert (e1.outcome, e1.derived) == ("blocked", True)
+
+
+def test_a_method_selector_reads_only_that_method(c):
+    c.tests([invocation(), method(), method(name="test_minimum", outcome="fail")])
+    c.case("E1", test_refs=["T1/TestCheckout.test_amount"])
+    assert c.load().cases[0].outcome == "pass"
+    c.case("E1", test_refs=["T1/TestCheckout"])
+    assert c.load().cases[0].outcome == "fail"
+    c.case("E1", test_refs=["T1/TestOther"])
+    assert c.load().cases[0].outcome == "blocked"  # nothing it names ran
+
+
+def test_a_browser_case_that_reached_another_database_is_blocked(c):
+    c.case("E2", reached={"database": "scratch", "website": "CH"})
+    (_, e2) = c.load().cases
+    assert (e2.outcome, e2.derived, e2.case["issue"]) == ("blocked", True, None)
+
+
+# --- the verdict rule (D4, D5; C9's fixtures) ----------------------------------------
+
+
+def test_a_must_fix_or_a_failure_caused_by_the_pr_requests_changes(c):
+    assert decide(c.load()).verdict == Verdict.CHANGES_REQUESTED
+    c.no_must_fix()
+    c.only_module()
+    assert decide(c.load()).verdict == Verdict.CHANGES_REQUESTED  # E2, yes
+
+
+def complete_verdict(c):
+    """No blocking finding, E2 a passing browser case, one changed module:
+    "No blocking issues" until a test changes one thing."""
+    c.no_must_fix()
+    c.only_module()
+    c.case("E2", outcome="pass", issue=None, caused_by_pr="unknown")
+    c.edit("findings.json", lambda f: f["coverage"][0].update(status="reviewed"))
+
+
+def test_the_complete_case_has_no_blocking_issues(c):
+    complete_verdict(c)
+    assert decide(c.load()).verdict == Verdict.NO_BLOCKING_ISSUES
+
+
+def test_a_declared_check_whose_case_is_blocked_withholds_the_verdict(c):
+    """A passing module test, the declared payment-flow check blocked."""
+    complete_verdict(c)
+    c.case("E2", outcome="blocked")
+    decision = decide(c.load())
+    assert decision.verdict is None
+    assert reasons(decision) == (Reason.E2E_REQUIRED_CHECK_UNRESOLVED,)
+
+
+def test_the_same_check_with_its_case_omitted_is_missing(c):
+    complete_verdict(c)
+    c.drop_case("E2")
+    decision = decide(c.load())
+    assert decision.verdict is None
+    assert reasons(decision) == (Reason.E2E_REQUIRED_CHECK_MISSING,)
+
+
+def test_a_check_dropped_from_the_notes_stays_required(c):
+    complete_verdict(c)
+    c.drop_case("E2")
+    c.edit("notes.json", lambda n: n.update(required_checks=n["required_checks"][1:]))
+    decision = decide(c.load())
+    assert Reason.E2E_REQUIRED_CHECK_MISSING in reasons(decision)
+
+
+def test_a_check_declared_only_in_the_last_notes_is_required(c):
+    complete_verdict(c)
+    c.write_lines("required.jsonl", c.lines("required.jsonl")[1:])  # R1 not kept
+    c.drop_case("E2")
+    report = c.load()
+    assert "R1" in report.declared
+    assert Reason.E2E_REQUIRED_CHECK_MISSING in reasons(decide(report))
+
+
+def failing_tests(c, caused="no"):
+    """E1 fails on T1's test_minimum, the agent says `caused`."""
+    complete_verdict(c)
+    failure = "AssertionError: amount <n> refused"
+    c.tests(
+        [
+            invocation(),
+            method(),
+            method(name="test_minimum", outcome="fail", failure=failure),
+        ]
+    )
+    c.case("E1", outcome="fail", issue="wrong_result", caused_by_pr=caused)
+    return failure
+
+
+def test_a_failure_the_base_shows_keeps_the_verdict(c):
+    failure = failing_tests(c)
+    records = c.lines("a1/tests.jsonl")
+    records += [
+        invocation("T2", profile="base"),
+        method("T2", "test_minimum", "fail", failure=failure),
+    ]
+    c.tests(records)
+    report = c.load()
+    assert report.cases[0].cause == "no"
+    assert decide(report).verdict == Verdict.NO_BLOCKING_ISSUES
+
+
+def test_not_caused_by_the_pr_without_a_base_comparison_counts_as_unknown(c):
+    failing_tests(c)
+    report = c.load()
+    assert report.cases[0].cause == "unknown"
+    decision = decide(report)
+    assert decision.verdict is None
+    assert Reason.E2E_REQUIRED_CHECK_UNRESOLVED in reasons(decision)
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        {"name": "test_amount"},  # another method
+        {"failure": "AssertionError: another assertion"},
+        {"database": "anon"},  # another database
+        {"completion": "interrupted"},
+    ],
+)
+def test_a_base_failure_of_another_method_clears_nothing(c, base):
+    failure = failing_tests(c)
+    records = c.lines("a1/tests.jsonl")
+    records += [
+        invocation(
+            "T2",
+            profile="base",
+            database=base.get("database", "scratch"),
+            completion=base.get("completion", "completed"),
+        ),
+        method(
+            "T2",
+            base.get("name", "test_minimum"),
+            "fail",
+            failure=base.get("failure", failure),
+        ),
+    ]
+    c.tests(records)
+    assert c.load().cases[0].cause == "unknown"
+
+
+def browser_failure(c, base):
+    complete_verdict(c)
+    c.case(
+        "E2",
+        outcome="fail",
+        issue="wrong_result",
+        caused_by_pr="no",
+        failed_step=3,
+        **({"base": base} if base else {}),
+    )
+
+
+def test_a_browser_failure_the_base_run_shows_keeps_the_verdict(c):
+    browser_failure(
+        c,
+        {"outcome": "fail", "issue": "wrong_result", "failed_step": 3, "test_refs": []},
+    )
+    report = c.load()
+    assert report.cases[1].cause == "no"
+    assert decide(report).verdict == Verdict.NO_BLOCKING_ISSUES
+
+
+@pytest.mark.parametrize(
+    "base",
+    [
+        None,
+        {"outcome": "fail", "issue": "crash", "failed_step": 3, "test_refs": []},
+        {"outcome": "fail", "issue": "wrong_result", "failed_step": 2, "test_refs": []},
+        {"outcome": "pass", "issue": None, "failed_step": None, "test_refs": []},
+    ],
+)
+def test_a_base_run_of_another_step_or_issue_clears_nothing(c, base):
+    browser_failure(c, base)
+    report = c.load()
+    assert report.cases[1].cause == "unknown"
+    assert Reason.E2E_REQUIRED_CHECK_UNRESOLVED in reasons(decide(report))
+
+
+def module_states(report) -> dict[str, str]:
+    return {check.name: check.state for check in report.checks() if not check.declared}
+
+
+def test_a_changed_module_with_neither_tests_nor_a_browser_case_is_missing(c):
+    complete_verdict(c)
+    shutil.copy(FIXTURES / "complete" / "env" / "env.json", c.root / "env")
+    report = c.load()
+    assert module_states(report) == {
+        "account_compassion": "missing",
+        "website_compassion": "met",
+    }
+    assert Reason.E2E_REQUIRED_CHECK_MISSING in reasons(decide(report))
+
+
+def test_a_browser_case_meets_a_modules_check(c):
+    c.case("E2", modules=["website_compassion", "account_compassion"])
+    assert module_states(c.load())["account_compassion"] == "met"
+
+
+def test_a_companion_read_only_has_no_controller_check(c):
+    c.env(lambda env: env["companions"][0].update(eligibility="read_only"))
+    assert module_states(c.load()) == {"website_compassion": "met"}
+
+
+def test_an_upgrade_only_invocation_does_not_count(c):
+    c.only_module()
+    c.tests([invocation()])  # no method record at all
+    c.case("E1", outcome="blocked")
+    c.drop_case("E2")
+    assert module_states(c.load()) == {"website_compassion": "missing"}
+
+
+def test_tags_that_ran_another_module_do_not_count(c):
+    c.only_module()
+    c.tests([invocation(), method(module="partner_compassion")])
+    c.drop_case("E2")
+    assert module_states(c.load()) == {"website_compassion": "missing"}
+
+
+def test_a_base_profile_invocation_does_not_count(c):
+    c.only_module()
+    c.tests([invocation(profile="base"), method()])
+    c.drop_case("E2")
+    assert module_states(c.load()) == {"website_compassion": "missing"}
+
+
+def test_failed_module_methods_with_no_case_citing_them_are_unresolved(c):
+    c.only_module()
+    c.tests([invocation(), method(outcome="fail")])
+    c.drop_case("E1")
+    states = module_states(c.load())
+    assert states == {"website_compassion": "unresolved"}
+
+
+def test_failed_module_methods_cited_with_a_known_cause_are_met(c):
+    c.only_module()
+    c.tests([invocation(), method(outcome="fail")])
+    c.case("E1", outcome="fail", issue="crash", caused_by_pr="yes")
+    report = c.load()
+    assert module_states(report) == {"website_compassion": "met"}
+    assert decide(report).verdict == Verdict.CHANGES_REQUESTED
+
+
+def test_no_database_ready_withholds_the_verdict(c):
+    complete_verdict(c)
+
+    def failed(status):
+        status["databases"]["anon"] = {"state": "failed", "reason": "pr_step_failed"}
+        status["databases"]["scratch"] = {"state": "failed", "reason": "stack_failed"}
+
+    c.edit("env-status.json", failed)
+    assert Reason.E2E_STACK_FAILED in reasons(decide(c.load()))
+    c.edit(
+        "env-status.json",
+        lambda s: s["databases"]["scratch"].update(reason="pr_step_failed"),
+    )
+    assert Reason.E2E_ENV_FAILED in reasons(decide(c.load()))
+
+
+def test_a_scratch_database_ready_is_enough(c):
+    complete_verdict(c)
+    c.edit(
+        "env-status.json",
+        lambda s: s["databases"]["anon"].update(state="unavailable"),
+    )
+    assert decide(c.load()).verdict == Verdict.NO_BLOCKING_ISSUES
+
+
+# --- unfinished (D7) ------------------------------------------------------------------
+
+
+def test_a_stop_withholds_the_verdict_unless_a_must_fix(c):
+    complete_verdict(c)
+    c.stop("time_limit", "time")
+    decision = decide(c.load())
+    assert (decision.verdict, reasons(decision)) == (None, (Reason.UNFINISHED,))
+
+
+def test_a_signalled_wrap_up_is_unfinished_even_with_complete_files(c):
+    complete_verdict(c)
+    c.stop("budget", "final_due")
+    report = c.load()
+    assert report.kind == "full" and report.unfinished
+    assert decide(report).verdict is None
+
+
+def test_a_notes_only_checkpoint_has_no_finding_and_no_area_reviewed(tmp_path):
+    report = Collected(tmp_path, "notes-only").load()
+    assert isinstance(report, reports.Report)
+    assert report.kind == "notes" and report.findings is None
+    findings = notes_only_findings(report, {"areas": [{"name": "website_compassion"}]})
+    assert findings["findings"] == []
+    assert findings["coverage"] == [
+        {"area": "website_compassion", "status": "not_reviewed"}
+    ]
+    decision = decide_live(report, findings)
+    assert decision.verdict is None
+    assert Reason.UNFINISHED in reasons(decision)
+
+
+def test_a_static_checkpoint_loads_without_e2e(c):
+    c.remove("e2e.json")
+    c.edit(
+        "findings.json",
+        lambda f: [
+            i["verified"].update(state="read", how=None, cases=[])
+            for i in f["findings"]
+        ],
+    )
+    c.edit("checkpoint.json", lambda m: m.update(kind="static"))
+    c.stop("session_failed")
+    report = c.load()
+    assert isinstance(report, reports.Report)
+    assert report.kind == "static" and report.cases == []
+
+
+def test_the_prose_and_stop_record(c):
+    c.stop("runaway")
+    report = c.load()
+    prose = report.prose()
+    assert prose["e2e.json/cases/0/checked"].startswith("Ran the module's tests")
+    assert prose["notes.json/left/0/what"] == "The BLIK payment method"
+    assert "e2e.json/head_sha" not in prose  # checked against the head
+    assert report.stop_record() == {
+        "schema_version": 1,
+        "stop": "runaway",
+        "wrap_up": None,
+        "minutes": 120,
+    }
+    assert report.with_stop("funds").stop == "funds"
+
+
+def test_head_sha_is_the_notes(c):
+    assert c.load().head_sha == HEAD
