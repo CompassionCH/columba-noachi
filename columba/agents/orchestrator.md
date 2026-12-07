@@ -148,6 +148,13 @@ Do not skip this step, and do not start it on a database. Read:
   earlier versions and other paths gave one, and `ALTER COLUMN ... TYPE
   jsonb` fails on a default it cannot cast. A migration that fails on a
   state production may hold is a finding from reading.
+  When the module's `copy_state` is `ahead` (always so in a replay),
+  `anon` already holds the pull request or a later version: its schema
+  shows the column after the migration (already converted, its default
+  gone), not production's column at the base. Take production's column
+  from the module's history and the base's code instead, and report
+  `anon`'s column as the copy's later state, never as proof that the
+  migration works.
 - **Security.** Public routes (`auth="public"`, `website=True`), `sudo()`,
   what a visitor controls, partner matching (a match can return a partner
   other than the visitor), record rules, and what a page shows to whoever
@@ -327,8 +334,9 @@ show. Add more later; never withdraw one. Each case that answers a check
 names it in `required_check`. A check that cannot run is still reported, as
 a case with outcome `blocked`; never leave it out.
 
-Columba adds its own check: each changed module needs its own tests run at
-`--code pr` (a completed invocation with at least one of its methods and no
+Columba adds its own check: each changed module of the pull request and of
+each companion with eligibility `run` (`env.json` `changed_modules`) needs
+its own tests run at `--code pr` (a completed invocation with at least one of its methods and no
 failure among them) or a browser case whose `modules` include it. A failure
 you attribute to something other than the pull request needs the base
 comparison: the same tests with `--code base` on the same database, or the
@@ -343,8 +351,15 @@ adds it, a view anchored on markup the other side changes, a migration
 that assumes the other side ran, an upgrade of one module that creates a
 column without upgrading the module that owns it. Reproduce the risky
 order with `odoo-env order scratch --first pr` or `--first companions`
-(progress step "trying a deployment order"), and record it as a case of
-kind `deploy_order`; a failure is a finding with `verified.how:
+(progress step "trying a deployment order"). `order` stops after the first
+side's upgrade and leaves `scratch` half-deployed; it checks only that
+upgrade. A clean upgrade proves little: the hazard is usually at run time
+(a hook on a completed transaction, a page, a cron). Exercise the risky
+flow on that half-deployed state with a shell script or a test at `--code
+pr-only` after `--first pr`, or `--code companions-only` after `--first
+companions`, so the other side's code is not put back (the default `--code
+pr` would put it back). Record the result as a case of kind
+`deploy_order`; a failure is a finding with `verified.how:
 deploy_order`. A companion outside the stack (such as `tools`) with
 eligibility `run` may run as a script: `odoo-env shell scratch
 /review/companions/<repo>/head/<path>`.
@@ -436,8 +451,9 @@ companions merged), `base` (both at their base).
   `scratch` and install from nothing, with the fixtures.
 - `odoo-env fixtures scratch`: the fixture step alone.
 - `odoo-env rehearse [--from base]`: the migration rehearsal on `scratch`.
-- `odoo-env order scratch --first pr|companions`: one deploy order on a
-  clean `scratch`.
+- `odoo-env order scratch --first pr|companions`: reset `scratch`,
+  install the base, upgrade only the first side, and stop there,
+  half-deployed.
 - `odoo-env hold <db> [--holder id]` and `odoo-env release <db> [--holder
   id]`: hold and release a database.
 
