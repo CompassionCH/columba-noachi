@@ -673,7 +673,9 @@ Shared rules for E7:
   `tests.jsonl` (`test-record.schema.json`: one `invocation` record per
   `odoo-env test`, id `T<n>`, then one `method` record per test method,
   and one with `method: null`, outcome `error`, per class whose setup
-  failed), `db-history.jsonl` (`db-history.schema.json`: one record per
+  failed; `phases` is both `at_install` and `post_install` with or without
+  `-u`/`-i`, as Odoo 18 runs them, and each method record carries its own
+  phase), `db-history.jsonl` (`db-history.schema.json`: one record per
   command that changes a database, with the trees' SHAs and the modules
   installed and upgraded; `order` records carry `first`) and
   `env-setup.json` (`env-setup.schema.json`: the static gate, each

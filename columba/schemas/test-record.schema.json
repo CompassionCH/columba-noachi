@@ -114,7 +114,7 @@
               "post_install"
             ]
           },
-          "description": "Without -u or -i only post_install tests run, and this says so."
+          "description": "Both phases run with or without -u or -i (Odoo 18 runs at-install tests while loading the modules it installs or updates, and every module it loads when none is); each method record gives its own phase."
         },
         "exit_status": {
           "type": [

@@ -1324,3 +1324,63 @@ def test_float_noise_in_an_estimate_does_not_cost_a_cent(cfg):
     decision = decide(job_of(noisy), position_at(cfg, "0"), cfg, approved=False)
     assert decision.budget_usd == D("1.53")
     assert pause_reason(job_of(noisy, budget_usd=1.53), cfg) == PauseReason.RUNAWAY
+
+
+# --- story 7.6 D11: a fresh review of an unfinished head ----------------------
+
+PUBLISHED_AT = "2026-11-19T09:30:00+00:00"  # the unfinished review's post
+
+
+def later_comment(number: int, created_at: str = "2026-11-19T10:00:00Z") -> dict:
+    return {**gh_comment(number), "created_at": created_at}
+
+
+def test_a_rerun_command_counts_only_after_the_unfinished_publication(cfg, fake, state):
+    cfg = approver_cfg(cfg, "NoeBerdoz")
+    job = add_job(state, job_state="done")
+    original = gh_comment(3)  # 09:00, before the publication
+    record_approval(
+        state, money.Approval("site", 7, SHA, "NoeBerdoz", 3, original["created_at"])
+    )
+    serve(fake, original)
+    assert (
+        money.rerun_command(reader(fake), cfg, state, job, published_at=PUBLISHED_AT)
+        is None
+    )
+    # the original approval never counts, even dated after the publication
+    serve(fake, later_comment(3))
+    assert (
+        money.rerun_command(reader(fake), cfg, state, job, published_at=PUBLISHED_AT)
+        is None
+    )
+    serve(fake, original, later_comment(9), later_comment(8))
+    command = money.rerun_command(
+        reader(fake), cfg, state, job, published_at=PUBLISHED_AT
+    )
+    assert command is not None and command.comment_id == 8  # the oldest new one
+
+
+def test_a_consumed_or_foreign_rerun_command_does_not_count(cfg, fake, state):
+    cfg = approver_cfg(cfg, "NoeBerdoz")
+    add_job(state, job_state="done")
+    with state.db:
+        state.db.execute("UPDATE jobs SET reruns = 1, rerun_comment_id = 8")
+    job = load_job(state, 1)
+    assert job is not None and (job.reruns, job.rerun_comment_id) == (1, 8)
+    serve(
+        fake,
+        later_comment(8),  # already consumed
+        {**later_comment(10), "user": {"login": "mallory", "type": "User"}},
+        {**later_comment(11), "body": f"/columba go {OLD_SHA}"},
+    )
+    assert (
+        money.rerun_command(reader(fake), cfg, state, job, published_at=PUBLISHED_AT)
+        is None
+    )
+    serve(fake, later_comment(12))
+    edited = GraphQL(later_comment(12), lastEditedAt="2026-11-19T10:05:00Z")
+    fake.on("POST", "/graphql", edited)
+    assert (
+        money.rerun_command(reader(fake), cfg, state, job, published_at=PUBLISHED_AT)
+        is None
+    )
