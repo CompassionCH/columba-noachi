@@ -117,6 +117,15 @@ def _check_postgres(cfg: Config) -> list[tuple[bool, str]]:
     return lines
 
 
+def _check_read_repos(cfg: Config, installed: set[str]) -> tuple[bool, str]:
+    """Story 7.3 D5: every repo in review.read_repos is one the App is
+    installed on, so companion PRs there can be found and fetched."""
+    missing = [r for r in cfg.review.read_repos if r not in installed]
+    if missing:
+        return False, "read_repos the App is not installed on: " + ", ".join(missing)
+    return True, f"all {len(cfg.review.read_repos)} read_repos are covered"
+
+
 def cmd_check_setup(cfg: Config) -> int:
     """Check the one-time setup without printing any secret."""
     problems = 0
@@ -165,6 +174,7 @@ def cmd_check_setup(cfg: Config) -> int:
         report(repo.name in names, f"watched repo {repo.name} is covered")
     alerts = cfg.github.alerts_repo
     report(alerts in names, f"alerts repo {alerts} is covered")
+    report(*_check_read_repos(cfg, names))
 
     print("Scoped tokens:")
     for role in Role:

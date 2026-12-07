@@ -16,7 +16,9 @@ import dataclasses
 import json
 import re
 import shutil
+from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -143,6 +145,49 @@ def _describe(error: BaseException) -> str:
     if isinstance(error, GitHubError):
         return str(error.status)
     return type(error).__name__
+
+
+def committer_date(commit: Any) -> datetime | None:
+    """The committer date of one entry of GET .../pulls/<n>/commits, aware;
+    None when it is missing or not a date."""
+    try:
+        text = commit["commit"]["committer"]["date"]
+        when = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except (KeyError, TypeError, AttributeError, ValueError):
+        return None
+    return when if when.tzinfo is not None else None
+
+
+def matching_commit(commits: Iterable[Any], bound: datetime) -> str | None:
+    """Story 7.3 D2: a companion PR's matching commit for a replay, its last
+    commit (by committer date, then by its order in the PR) dated at or
+    before `bound`, the reviewed commit's committer date. None when the PR
+    had no commit yet."""
+    best: tuple[datetime, str] | None = None
+    for commit in commits:
+        when = committer_date(commit)
+        sha = commit.get("sha") if isinstance(commit, dict) else None
+        if when is None or not isinstance(sha, str) or not FULL_SHA.fullmatch(sha):
+            continue
+        if when <= bound and (best is None or when >= best[0]):
+            best = (when, sha)
+    return best[1] if best else None
+
+
+def companion_refusal(
+    pull: PullHead,
+    sha: str,
+    commits: Iterable[Any],
+    roster: frozenset[str],
+    bot_allowlist: tuple[str, ...],
+) -> str | None:
+    """Story 7.3 D3: replay's D2 bound to one companion PR and one commit:
+    its author on the roster (`outside_roster`) and `sha` one of that PR's
+    own commits (`not_own_commit`); None when it may run. No push proof."""
+    if author_refusal(pull, roster, bot_allowlist):
+        return "outside_roster"
+    own = {c.get("sha") for c in commits if isinstance(c, dict)}
+    return None if sha in own else "not_own_commit"
 
 
 def directory(cfg: Config, head: PullHead) -> Path:
