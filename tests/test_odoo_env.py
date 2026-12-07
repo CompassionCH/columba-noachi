@@ -290,6 +290,18 @@ def test_isolation_sets_the_admin_password_and_the_wiring(fake):
     assert "UPDATE ir_cron SET active = false" in script
 
 
+def test_payu_sandbox_values_wire_scratch_whatever_anons_wiring(fake):
+    """Gate fix Opus 5: anon unavailable leaves `payments.payu` null; the
+    fixture's PayU provider on scratch still gets the public sandbox
+    values."""
+    fake.env["wiring"]["payments"]["payu"] = None
+    fake.env["wiring"]["public"] = {"payu_gpo_pos_id": "300746"}
+    fake.write()
+    rt = fake.runtime()
+    assert "('payu_gpo_pos_id', '300746')" in rt.isolate_script(SCRATCH)
+    assert "('payu_gpo_pos_id', '300746')" not in rt.isolate_script(ANON)
+
+
 def test_isolate_command_runs_through_psql_on_stdin(fake):
     installed(fake)
     assert odoo(fake, "isolate", SCRATCH) == 0
@@ -355,6 +367,18 @@ def test_login_uses_the_controllers_passwords(fake, capsys, context, login, vari
         assert spec["kind"] == "portal" and spec["home"] != spec["site"]
     log = Path(fake.evidence / "odoo").glob("*-login.log")
     assert all(password not in p.read_text() for p in log)
+
+
+def test_logins_on_a_database_run_one_at_a_time(fake):
+    """Gate fix Astra A6: `both_ch` and `both_pl` both set the admin's
+    company, so a second login waits for the first, then is busy."""
+    installed(fake)
+    rt = fake.runtime(verbose=False)
+    with rt.login_lock(SCRATCH, time.monotonic() + 1):
+        assert odoo(fake, "login", SCRATCH, "both_pl") == odoo_env.EXIT_BUSY
+    assert fake.calls() == []
+    with rt.login_lock(ANON, time.monotonic() + 1):  # another database's
+        assert odoo(fake, "login", SCRATCH, "both_pl") == 0
 
 
 def test_the_contexts_script_and_the_login_script_compile():
@@ -437,6 +461,21 @@ def test_a_failure_in_a_changed_module_is_a_plain_failure(fake):
     code = odoo(fake, "fresh", SCRATCH, "-i", "my_compassion", "--code", "base")
     assert code == odoo_env.EXIT_FAILED
     assert fake.history()[-1]["result"] == "failed"
+
+
+def test_an_unchanged_dependent_failing_in_a_pr_upgrade_is_the_prs(fake):
+    """Gate fix Opus 4: `-u` at a PR profile upgrades the changed modules'
+    dependents too; one failing there was broken by the change, not the
+    stack. At `--code base` it stays a stack failure."""
+    fake.installed(SCRATCH, ["website_compassion", "my_compassion"])
+    installed(fake)
+    fake.rule("-u website_compassion", fail_module="my_compassion")
+    argv = ["upgrade", SCRATCH, "-u", "website_compassion"]
+    assert odoo(fake, *argv, "--code", "pr") == odoo_env.EXIT_FAILED
+    assert fake.history()[-1]["result"] == "failed"
+    assert fake.runtime().state(SCRATCH)["state"] != "failed"
+    assert odoo(fake, *argv, "--code", "base") == odoo_env.EXIT_STACK_FAILED
+    assert fake.history()[-1]["result"] == "stack_failed"
 
 
 def test_fixture_lines_are_parsed_into_made_and_skipped():
@@ -570,6 +609,51 @@ def test_a_hold_outlives_its_process_and_blocks_other_holders(fake):
     assert fake.runtime().hold_of(ANON) is None
 
 
+def test_concurrent_hold_claims_never_both_succeed(fake):
+    """Gate fix Astra A4: the ownership check and the write are one step
+    under the state lock."""
+    rt = fake.runtime(verbose=False)
+    results: dict[str, str | None] = {}
+    start = threading.Barrier(8)
+
+    def claim(name):
+        start.wait()
+        results[name] = rt.claim_hold(SCRATCH, name)
+
+    threads = [threading.Thread(target=claim, args=(f"h{i}",)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    winners = [name for name, other in results.items() if other is None]
+    assert len(winners) == 1
+    assert rt.hold_of(SCRATCH) == winners[0]
+    assert all(other == winners[0] for other in results.values() if other)
+    assert rt.release_hold(SCRATCH, "someone-else") == winners[0]
+    assert rt.hold_of(SCRATCH) == winners[0]
+    assert rt.release_hold(SCRATCH, winners[0]) is None
+    assert rt.hold_of(SCRATCH) is None
+
+
+def test_using_shares_the_lock_and_keeps_changes_out(fake):
+    """Gate fix Opus 6: `test` without -u/-i takes the database's lock
+    shared; a change waits for it, then is busy."""
+    rt = fake.runtime(verbose=False)
+    with (
+        rt.using(SCRATCH),
+        rt.using(SCRATCH),  # shared with each other
+        pytest.raises(odoo_env.Busy),
+        rt.changing(SCRATCH, "base", None),
+    ):
+        pass
+    with (
+        rt.changing(SCRATCH, "base", None),
+        pytest.raises(odoo_env.Busy),
+        rt.using(SCRATCH),
+    ):
+        pass
+
+
 def test_hold_without_a_holder_exits_usage(fake):
     assert odoo(fake, "hold", SCRATCH) == odoo_env.EXIT_USAGE
 
@@ -660,6 +744,38 @@ def test_a_change_stops_the_server_and_restarts_it_with_its_profile(fake):
     )
     again = fake.runtime().server(ANON)
     assert again["pid"] != first and again["profile"] == "base"
+
+
+def test_a_failed_change_is_isolated_before_its_server_restarts(fake):
+    """Gate fix Astra A2: modules loaded before the failure may have
+    committed; the isolation runs before the restart."""
+    fake.installed(ANON, ["website_compassion"])
+    assert odoo(fake, "serve", ANON, "--code", "base") == 0
+    fake.rule("-u website_compassion", code=1)
+    before = len(fake.calls("psql"))
+    argv = ["upgrade", ANON, "--code", "base", "-u", "website_compassion"]
+    assert odoo(fake, *argv) == odoo_env.EXIT_FAILED
+    assert any("ir_cron" in c["script"] for c in fake.calls("psql")[before:])
+    assert fake.runtime().server(ANON) is not None  # isolated, then restarted
+
+
+def test_a_change_left_unisolated_does_not_restart_its_server(fake):
+    fake.installed(ANON, ["website_compassion"])
+    assert odoo(fake, "serve", ANON, "--code", "base") == 0
+    fake.rule("-u website_compassion", code=1)
+    fake.plan["psql_code"] = 1  # the isolation fails too
+    fake.save_plan()
+    argv = ["run", ANON, "--code", "base", "--", "-u", "website_compassion"]
+    assert odoo(fake, *argv) == odoo_env.EXIT_FAILED
+    assert fake.runtime().server(ANON) is None
+
+
+def test_a_cancelled_install_is_isolated(fake):
+    rt = fake.runtime(verbose=False)
+    rt.cancel()
+    outcome = rt.install_scratch("base", ["my_compassion"], demo=False, command="t")
+    assert outcome.result == "cancelled"
+    assert "ir_cron" in fake.calls("psql")[-1]["script"]
 
 
 # --- ports -------------------------------------------------------------------
@@ -784,6 +900,26 @@ def test_a_query_waits_for_a_running_bringup_step(fake):
     assert time.monotonic() - started >= 0.4
 
 
+def test_serve_waits_for_scratchs_first_install_then_rereads_it(fake):
+    """Gate fix Astra A8: an empty scratch whose bring-up install runs is
+    waited for, not refused."""
+    running_bringup(fake, db=SCRATCH, step="install")
+    rt = fake.runtime(verbose=False)
+
+    def finish():
+        time.sleep(0.5)
+        rt.set_state(SCRATCH, state="ready", installed=True, profile="base")
+        data = json.loads((fake.out / session.ENV_SETUP).read_text())
+        data["databases"][SCRATCH]["steps"][0].update(
+            result="ok", finished_at=databases.now()
+        )
+        (fake.out / session.ENV_SETUP).write_text(json.dumps(data))
+
+    threading.Thread(target=finish).start()
+    rt.require(SCRATCH, "serve")
+    assert rt.state(SCRATCH)["installed"]
+
+
 def test_a_step_waiting_for_the_gate_blocks_nothing(fake):
     running_bringup(fake)
     data = json.loads((fake.out / session.ENV_SETUP).read_text())
@@ -814,6 +950,29 @@ def test_wait_says_when_the_bringup_waits_for_the_checkpoint(fake, capsys):
     data["ended"] = True
     (fake.out / session.ENV_SETUP).write_text(json.dumps(data))
     assert odoo(fake, "wait", SCRATCH) == 0
+
+
+def test_wait_keeps_waiting_once_the_gate_is_open(fake, capsys, monkeypatch):
+    """Gate fix Opus 2: after the checkpoint, a step still recorded
+    `waiting_static` is queued behind anon's PR step, not gated."""
+    running_bringup(fake)
+    data = json.loads((fake.out / session.ENV_SETUP).read_text())
+    data["databases"][ANON]["steps"][0].update(result="waiting_static", started_at=None)
+    data["databases"][SCRATCH]["state"] = "ready"
+    (fake.out / session.ENV_SETUP).write_text(json.dumps(data))
+    fake.gate()
+
+    def end():
+        time.sleep(0.5)
+        data["databases"][ANON]["steps"][0].update(result="ok")
+        data["databases"][ANON]["state"] = "ready"
+        (fake.out / session.ENV_SETUP).write_text(json.dumps(data))
+
+    threading.Thread(target=end).start()
+    assert odoo(fake, "wait") == 0
+    captured = capsys.readouterr()
+    assert "static checkpoint" not in captured.err
+    assert "anon: ready" in captured.out
 
 
 # --- signals -----------------------------------------------------------------
@@ -894,3 +1053,77 @@ def test_importing_the_fixture_script_runs_nothing():
     text = Path(fixture_script.__file__).read_text()
     assert 'if __name__ == "__main__" and "env" in globals():' in text
     assert not re.search(r"^\s*(import|from) columba", text, re.M)
+
+
+# --- without E2E (story 7.2's minimal env.json) ------------------------------
+
+
+@pytest.fixture
+def minimal(fake):
+    """`minimal(e2e)` writes 7.2's env.json without E2E; the full one is
+    put back for the teardown's checks."""
+    yield lambda e2e: minimal_env(fake, e2e)
+    fake.write()
+
+
+def minimal_env(fake, e2e):
+    """env.json as 7.2 writes it without E2E: no database, no secret."""
+    sample = fake.env
+    env = {
+        "schema_version": 1,
+        "review_id": sample["review_id"],
+        "attempt": 1,
+        "replay": False,
+        "e2e": e2e,
+        "changed_modules": sample["changed_modules"],
+        "companions": [],
+    }
+    (fake.env_dir / session.ENV_JSON).write_text(json.dumps(env))
+    (fake.env_dir / session.DB_ENV).unlink()
+
+
+@pytest.mark.parametrize("e2e", ["merge_conflict", "no_stack", "disabled"])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["status"],
+        ["wait"],
+        ["serve", SCRATCH, "--code", "pr"],
+        ["psql", ANON, "--", "-c", "select 1"],
+        ["upgrade", ANON],
+        ["fresh", SCRATCH, "-i", "my_compassion"],
+        ["hold", SCRATCH, "--holder", "me"],
+        ["test", SCRATCH, "--tags", "/my_compassion"],
+    ],
+)
+def test_without_e2e_every_command_refuses_as_unavailable(
+    fake, minimal, monkeypatch, capsys, e2e, argv
+):
+    """Coordinator item from 7.2: a minimal env.json (`e2e` other than
+    `runs`) is refused with the not-ready exit code, never a crash."""
+    minimal(e2e)
+    monkeypatch.setattr(odoo_env, "static_gate_open", lambda out=None: True)
+    load = databases.load_runtime
+    monkeypatch.setattr(
+        databases,
+        "load_runtime",
+        lambda **kw: load(**{"env_dir": fake.env_dir, "out": fake.out, **kw}),
+    )
+    assert odoo_env.main(argv) == odoo_env.EXIT_NOT_READY
+    err = capsys.readouterr().err
+    assert "no database in this review" in err
+    assert databases.NO_E2E[e2e] in err
+    assert fake.calls() == [] and fake.calls("psql") == []
+
+
+def test_without_e2e_the_bringup_does_nothing(fake, minimal):
+    from columba.runner import bringup
+
+    minimal("merge_conflict")
+    up = bringup.BringUp(fake.env_dir / session.ENV_JSON, fake.out)
+    assert up.no_e2e and "merge conflict" in up.no_e2e
+    up.start()
+    up.join(1)
+    up.stop(1)
+    assert not (fake.out / session.ENV_SETUP).exists()
+    assert fake.calls() == []

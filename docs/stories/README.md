@@ -606,8 +606,13 @@ Shared rules for E7:
   table, column, why), `profiles` (per profile, the tree and SHA of the PR repo and
   each companion repo), `companions` (repo, number, SHAs, merged,
   eligibility `run`/`read_only`/`not_readable`, reason, in the stack,
-  found by), `wiring` (no secret: staging, payments, public values),
-  `limits` and `contexts`. No password: `db.env` holds the secrets as
+  found by), `wiring` (no secret: staging, payments, and in `public`
+  the values `odoo-env isolate` writes: PayU's public sandbox values
+  `payu_gpo_pos_id`, `payu_gpo_client_id`, `payu_gpo_client_secret`,
+  `payu_gpo_second_key`, put on the PL company's `payu_gpo` provider of
+  `anon` when `payments.payu` is `sandbox` and of `scratch` always, and
+  Connect's `connect_api_key`, `connect_client`, `connect_secret`, the
+  dummy where absent), `limits` and `contexts`. No password: `db.env` holds the secrets as
   `KEY=value` lines, 0600 for uid 1000: `PGHOST`, `PGPORT`, `PGUSER`,
   `PGPASSWORD` (the role), `ODOO_ADMIN_PASSWORD`, and one
   `CONTEXT_PASSWORD_<CONTEXT>` per context (upper case, e.g.

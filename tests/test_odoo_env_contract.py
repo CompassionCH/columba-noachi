@@ -75,19 +75,6 @@ def test_exit_codes_are_distinct():
     assert odoo_env.EXIT_USAGE == 2  # argparse's own
 
 
-@pytest.mark.parametrize("command, story", [("test", "7.4b")])
-def test_unbuilt_commands_say_which_story_builds_them(
-    command, story, capsys, monkeypatch
-):
-    from columba.runner.odoo_env import databases
-
-    # 7.4a's runtime is built: a stand-in, so only the command is missing.
-    monkeypatch.setattr(databases, "load_runtime", lambda: object())
-    argv = [command, "anon", "--tags", "/x", "--code", "base"]
-    assert odoo_env.main(argv) == odoo_env.EXIT_NOT_BUILT
-    assert story in capsys.readouterr().err
-
-
 def test_without_env_json_a_command_is_not_ready(capsys):
     assert odoo_env.main(["status"]) == odoo_env.EXIT_NOT_READY
     assert "env.json" in capsys.readouterr().err

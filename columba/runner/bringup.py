@@ -23,7 +23,12 @@ Order:
    own tests can run; an agent's `fresh`, `rehearse` or `order` cancels it.
 
 The steps that do not need the PR's code (both databases' base steps) run
-before the gate; the PR's steps after it.
+before the gate; the PR's steps after it. An agent's `fresh`, `rehearse` or
+`order` takes scratch over at any point: the bring-up's scratch steps not
+done are `cancelled` and its path `none`, so it never resets or upgrades
+the agent's install nor reports a rehearsal that did not run. Every change
+goes through the runtime's change lifecycle: it waits for the agent's holds
+and restarts a server it stopped.
 """
 
 from __future__ import annotations
@@ -76,15 +81,25 @@ class BringUp:
         gate_poll: float = GATE_POLL_SECONDS,
     ) -> None:
         self.out = out
-        self.runtime = runtime or databases.load_runtime(
-            env_dir=env_path.parent, out=out, verbose=False
-        )
         self.gate_poll = gate_poll
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        # Without E2E (7.2's minimal env.json) there is nothing to bring
+        # up: start() and stop() do nothing and no env-setup.json is written.
+        self.no_e2e: str | None = None
+        if runtime is None:
+            try:
+                runtime = databases.load_runtime(
+                    env_dir=env_path.parent, out=out, verbose=False
+                )
+            except databases.NoEndToEnd as error:
+                self.no_e2e = str(error)
+                self.record: dict[str, Any] = {}
+                return
+        self.runtime = runtime
         env = self.runtime.env
-        self.record: dict[str, Any] = {
+        self.record = {
             "schema_version": 1,
             "static_gate": "open" if self.runtime.gate_open() else "waiting",
             "ended": False,
@@ -98,6 +113,8 @@ class BringUp:
 
     def start(self) -> None:
         """The thread; returns at once."""
+        if self.no_e2e is not None:
+            return
         self.write()
         self._thread = threading.Thread(target=self._main, name="bring-up", daemon=True)
         self._thread.start()
@@ -106,6 +123,8 @@ class BringUp:
         """The final turn or the end: kill the running step, record it
         cancelled."""
         self._stop.set()
+        if self.no_e2e is not None:
+            return
         self.runtime.cancel()
         if self._thread is not None:
             self._thread.join(timeout)
@@ -268,25 +287,66 @@ class BringUp:
         self.set_db(SCRATCH, path=scratch_path)
         scratch_ok = False
         if scratch_path in (PR_UPGRADE, REHEARSAL):
-            scratch_ok = self.scratch_base()
+            scratch_ok = self.on_scratch(self.scratch_base)
         # The PR's steps, after the static gate.
         anon_wait = self.waiting(ANON, "upgrade", PR) if anon_ok else None
         scratch_wait = None
         if scratch_ok:
             scratch_wait = self.waiting(SCRATCH, "upgrade", PR)
-        elif (
-            scratch_path == PR_INSTALL and not self.runtime.bringup_install_cancelled()
-        ):
+        elif scratch_path == PR_INSTALL and not self.scratch_taken():
             scratch_wait = self.waiting(SCRATCH, "install", PR)
         if anon_wait is None and scratch_wait is None:
             return
         self.wait_gate()
         if anon_wait is not None:
             self.anon_pr(anon_wait)
-        if scratch_wait is not None and scratch_path == PR_INSTALL:
-            self.pr_install(scratch_wait)
-        elif scratch_wait is not None:
-            self.scratch_pr(scratch_wait)
+        if scratch_wait is not None:
+            entry = scratch_wait
+            if scratch_path == PR_INSTALL:
+                self.on_scratch(lambda: self.pr_install(entry))
+            else:
+                self.on_scratch(lambda: self.scratch_pr(entry))
+
+    # --- the agent takes scratch over ---------------------------------------------
+
+    def scratch_taken(self) -> bool:
+        """The agent's `fresh`, `rehearse` or `order` has claimed scratch
+        (the runtime's cancel flag): the bring-up runs nothing more on it."""
+        return self.runtime.bringup_install_cancelled()
+
+    def scratch_stop(self) -> bool:
+        return self.stopped() or self.scratch_taken()
+
+    def on_scratch(self, work: Any) -> bool:
+        """Run a scratch phase unless the agent has taken scratch over;
+        when it does, before or during the phase, yield scratch. False when
+        the phase did not pass or was given up."""
+        if self.scratch_taken():
+            self.yield_scratch()
+            return False
+        try:
+            return bool(work())
+        except Cancelled:
+            if self.stopped():
+                raise
+            self.yield_scratch()
+            return False
+
+    def yield_scratch(self) -> None:
+        """Gate fix Opus 3: scratch is the agent's now. The steps not done
+        are `cancelled`, the path is `none` (no rehearsal or PR step is
+        reported that did not run), the probe of the bring-up's install is
+        dropped, and the state is whatever the agent's command left."""
+        state = self.runtime.state(SCRATCH)["state"]
+        with self._lock:
+            entry = self.entry(SCRATCH)
+            for step in entry["steps"]:
+                if step["result"] in ("running", "waiting_static"):
+                    step.update(result="cancelled", finished_at=now())
+            entry.update(path=NONE, state=state)
+            entry.pop("probe", None)
+            entry.pop("failed_step", None)
+        self.write()
 
     def wait_gate(self) -> None:
         while not self.runtime.gate_open():
@@ -297,8 +357,13 @@ class BringUp:
         self.write()
 
     @contextlib.contextmanager
-    def locked(self, db: str) -> Iterator[None]:
-        with self.runtime.lock(db, exclusive=True, deadline=None, stop=self.stopped):
+    def locked(self, db: str, profile: str, stop: Any = None) -> Iterator[None]:
+        """The change lifecycle the agent's commands use (gate fix Astra
+        A5): wait for any hold and the database's lock without a limit,
+        stop a server running on it, restart it after."""
+        with self.runtime.changing(
+            db, profile, None, patient=True, stop=stop or self.stopped
+        ):
             yield
 
     def anon_base(self) -> bool:
@@ -311,7 +376,7 @@ class BringUp:
         ]
         modules = list(dict.fromkeys(modules))
         try:
-            with self.locked(ANON):
+            with self.locked(ANON, BASE):
                 with self.step(ANON, "catch_up", BASE) as entry:
                     if modules:
                         outcome = rt.module_step(
@@ -346,9 +411,11 @@ class BringUp:
             if BASE in c["present_in"]
         ]
         try:
-            with self.locked(SCRATCH):
-                self.install(modules, BASE, demo=False, entry=None)
-                self.fixtures(BASE)
+            with self.locked(SCRATCH, BASE, self.scratch_stop):
+                self.install(
+                    modules, BASE, demo=False, entry=None, stop=self.scratch_stop
+                )
+                self.fixtures(BASE, stop=self.scratch_stop)
                 self.probe(SCRATCH, BASE)
         except StepFailed as failed:
             self.set_db(SCRATCH, state="failed", failed_step=failed.args[0])
@@ -366,6 +433,9 @@ class BringUp:
         stop: Any = None,
     ) -> None:
         rt = self.runtime
+        stop = stop or self.stopped
+        if stop():  # never reset an install the agent has just made
+            raise Cancelled("scratch taken over")
         with self.step(SCRATCH, "install", profile, entry) as current:
             rt.reset_scratch()
             outcome = rt.install_scratch(
@@ -373,7 +443,7 @@ class BringUp:
                 modules,
                 demo=demo,
                 command="bring_up",
-                stop=stop or self.stopped,
+                stop=stop,
             )
             try:
                 self.outcome(current, outcome, SCRATCH, "install")
@@ -394,7 +464,7 @@ class BringUp:
     def anon_pr(self, entry: dict[str, Any]) -> None:
         rt = self.runtime
         try:
-            with self.locked(ANON):
+            with self.locked(ANON, PR):
                 with self.step(ANON, "upgrade", PR, entry) as current:
                     install, upgrade = rt.partition(ANON, PR, [], [])
                     outcome = rt.module_step(
@@ -415,13 +485,15 @@ class BringUp:
             return
         self.set_db(ANON, state="ready", failed_step=None, installed=True, profile=PR)
 
-    def scratch_pr(self, entry: dict[str, Any]) -> None:
+    def scratch_pr(self, entry: dict[str, Any]) -> bool:
         """The upgrade to the PR (installs what the PR or a companion adds,
         upgrades the rest); a failure leaves scratch `failed` at `upgrade`
         with its log kept."""
         rt = self.runtime
         try:
-            with self.locked(SCRATCH):
+            with self.locked(SCRATCH, PR, self.scratch_stop):
+                if self.scratch_taken():  # never upgrade the agent's install
+                    raise Cancelled("scratch taken over")
                 with self.step(SCRATCH, "upgrade", PR, entry) as current:
                     install, upgrade = rt.partition(SCRATCH, PR, [], [])
                     outcome = rt.module_step(
@@ -431,7 +503,7 @@ class BringUp:
                         upgrade,
                         command="bring_up",
                         timeout=rt.limit("upgrade_timeout_minutes"),
-                        stop=self.stopped,
+                        stop=self.scratch_stop,
                         isolate=False,
                     )
                     self.outcome(current, outcome, SCRATCH, "upgrade")
@@ -439,45 +511,33 @@ class BringUp:
                     rt.isolate(SCRATCH, PR)
         except StepFailed as failed:
             self.set_db(SCRATCH, state="failed", failed_step=failed.args[0], profile=PR)
-            return
+            return False
         self.set_db(
             SCRATCH, state="ready", failed_step=None, installed=True, profile=PR
         )
+        return True
 
-    def pr_install(self, entry: dict[str, Any]) -> None:
+    def pr_install(self, entry: dict[str, Any]) -> bool:
         """The lowest-priority install at the PR with demo data, then the
-        fixtures; an agent's `fresh`, `rehearse` or `order` cancels it."""
+        fixtures; an agent's `fresh`, `rehearse` or `order` cancels it
+        (`on_scratch` yields scratch)."""
         rt, env = self.runtime, self.runtime.env
-
-        def cancelled() -> bool:
-            return self.stopped() or rt.bringup_install_cancelled()
-
-        if cancelled() or rt.state(SCRATCH).get("installed"):
-            with self._lock:
-                entry.update(result="cancelled", finished_at=now())
-            self.write()
-            return
+        if rt.state(SCRATCH).get("installed"):
+            raise Cancelled("scratch holds the agent's install")
         modules = [
             m
             for m, c in sorted(env["changed_modules"].items())
             if PR in c["present_in"]
         ]
         try:
-            with rt.lock(SCRATCH, exclusive=True, deadline=None, stop=cancelled):
-                self.install(modules, PR, demo=True, entry=entry, stop=cancelled)
-                self.fixtures(PR, stop=cancelled)
+            with self.locked(SCRATCH, PR, self.scratch_stop):
+                self.install(
+                    modules, PR, demo=True, entry=entry, stop=self.scratch_stop
+                )
+                self.fixtures(PR, stop=self.scratch_stop)
         except StepFailed:
-            return
-        except Cancelled:
-            if self.stopped():
-                raise
-            # The agent's own install takes scratch over.
-            with self._lock:
-                for step in self.entry(SCRATCH)["steps"]:
-                    if step["result"] in ("running", "waiting_static"):
-                        step.update(result="cancelled", finished_at=now())
-            self.write()
-            return
+            return False
         self.set_db(
             SCRATCH, state="ready", failed_step=None, installed=True, profile=PR
         )
+        return True
