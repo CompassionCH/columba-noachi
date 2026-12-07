@@ -267,7 +267,7 @@ def test_without_modules_no_lock_no_partition_no_isolation(env):
     assert env.runtime.names() == ["require", "lease", "odoo_argv", "unlease"]
     assert ("require", "anon", "serve") in env.runtime.calls
     head = env.records()[-1]
-    assert head["phases"] == ["post_install"]
+    assert head["phases"] == ["at_install", "post_install"]
     assert (head["profile"], head["completion"]) == ("base", "completed")
     assert head["counts"] == {"pass": 1, "fail": 0, "error": 0, "skipped": 0}
     assert "-u" not in env.odoo_argv()[0] and "-i" not in env.odoo_argv()[0]
