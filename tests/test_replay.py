@@ -7,6 +7,7 @@ frozen files. The launcher's own check of the commit runs real git.
 
 import dataclasses
 import json
+import shutil
 from importlib.resources import files
 
 import pytest
@@ -434,4 +435,74 @@ def test_a_replay_the_guard_holds_gets_no_review_body(
     assert "Held by the publication guard" in capsys.readouterr().out
     assert not (out / "review.md").exists()
     assert json.loads((out / "verdict.json").read_text())["held"] is True
+    no_github_write(github)
+
+
+class LiveLaunches(Launches):
+    """Story 7.6 D10: a live collected result, stopped as `stop` says."""
+
+    def __init__(self, stop=None, outcome="ok"):
+        super().__init__(outcome)
+        self.stop = stop
+
+    def __call__(self, head, cfg, **kwargs):
+        from tests.test_report import FIXTURES
+
+        self.calls.append((head, kwargs))
+        root = cfg.state_dir / "reviews/x"
+        shutil.copytree(FIXTURES / "complete", root, dirs_exist_ok=True)
+        collected = root / "collected"
+        for name in ("notes.json", "findings.json", "e2e.json"):
+            path = collected / name
+            path.write_text(
+                json.dumps(dict(json.loads(path.read_text()), head_sha=head.head_sha))
+            )
+        (collected / "stop.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "stop": self.stop,
+                    "wrap_up": None,
+                    "minutes": 120,
+                }
+            )
+        )
+        return launcher.RunResult(
+            review_id="x",
+            outcome=self.outcome,
+            error=None if self.outcome == "ok" else self.outcome,
+            exit_code=0,
+            frozen=None,
+            session_dir=root / "session",
+            secrets=("sekret-proxy-token",),
+        )
+
+
+@pytest.mark.parametrize(
+    ("stop", "outcome", "heading"),
+    [
+        (None, "ok", "Changes requested"),
+        ("time_limit", "error", "Unfinished review · Changes requested"),
+    ],
+)
+def test_a_live_replay_writes_the_live_format(
+    history,
+    config,
+    app,  # noqa: F811
+    github,
+    capsys,
+    stop,
+    outcome,
+    heading,
+):
+    launches = LiveLaunches(stop, outcome)
+    assert replay(config, app, launches, history.first_sha) == 0
+    out = config.state_dir / "replay/site/7" / history.first_sha
+    body = (out / "review.md").read_text()
+    assert body.startswith(
+        f"**Columba review of `{history.first_sha[:7]}`: {heading}**"
+    )
+    assert "### End-to-end tests" in body
+    assert "Deploy orders tried:" in body
+    assert (out / "notes.json").is_file() and (out / "stop.json").is_file()
     no_github_write(github)
