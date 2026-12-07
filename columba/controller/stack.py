@@ -15,11 +15,13 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
+from columba import session
 from columba.config import Config
 from columba.controller.launcher import (
     _add_bits,
@@ -106,24 +108,84 @@ def _repo_of(url: str, org: str) -> str | None:
     return repo if owner.lower() == org.lower() and "/" not in repo else None
 
 
-def addons_path(cfg: Config, pr_repo: str) -> str:
+CONTAINER_BASE = "/review/base"  # the read-only base checkout of the PR
+CONTAINER_COMPANIONS = "/review/companions"  # <repo>/{head,base,merged} (E7)
+
+
+def companion_tree(repo: str, tree: str) -> str:
+    """Where a companion PR's tree is in the container (E7 contract C6):
+    `head` (its head), `base` (its own base commit) or `merged` (its head
+    merged into that base). A repo outside the stack has no `merged`."""
+    if (
+        tree not in session.COMPANION_TREES
+        or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", repo)
+        or repo in (".", "..")
+    ):
+        raise ValueError("unknown companion tree")
+    return f"{CONTAINER_COMPANIONS}/{repo}/{tree}"
+
+
+@dataclass(frozen=True)
+class Profile:
+    """The trees Odoo sees for one code profile (E7 contract C6): repo name
+    to container path, for the PR repo and each companion that may run.
+    Every other repo stays at the stack's pin."""
+
+    name: str
+    trees: Mapping[str, str]
+
+
+def profile(name: str, pr_repo: str, companions: Iterable[str] = ()) -> Profile:
+    """The profile `name` (`session.PROFILES`) for a PR of `pr_repo` and
+    the companions that may run (eligibility `run`, merged, in the stack;
+    read-only, unmerged and outside-stack companions are never passed):
+
+    | profile         | PR repo      | companion repos  |
+    | pr              | /review/pr   | their `merged`   |
+    | pr-only         | /review/pr   | their own `base` |
+    | companions-only | /review/base | their `merged`   |
+    | base            | /review/base | their own `base` |
+    """
+    if name not in session.PROFILES:
+        raise ValueError("unknown profile")
+    pr_side = name in (session.PR, session.PR_ONLY)
+    companion_side = name in (session.PR, session.COMPANIONS_ONLY)
+    trees = {pr_repo: CONTAINER_PR if pr_side else CONTAINER_BASE}
+    for repo in companions:
+        if repo == pr_repo or repo in trees:
+            raise ValueError("a companion repo must differ from the PR's")
+        trees[repo] = companion_tree(repo, "merged" if companion_side else "base")
+    return Profile(name, trees)
+
+
+def addons_path(cfg: Config, profile: Profile | str) -> str:
     """Odoo's addons_path as the container sees it: /stack/... entries, with
-    the PR repo's submodule replaced by /review/pr (the read-only head)."""
+    the submodule of each repo the profile names replaced by its tree.
+
+    Given a repo name instead of a Profile (phase B and `odoo-run` until
+    story 7.8), that repo's submodule becomes /review/pr (the PR merged
+    into its base), as before E7."""
+    if isinstance(profile, str):
+        trees = {profile: CONTAINER_PR} if profile else {}
+    else:
+        trees = dict(profile.trees)
     entries = [f"{CONTAINER_STACK}/{ODOO}/addons"]
-    replaced = False
+    replaced: set[str] = set()
     root = Path(cfg.e2e.stack_dir)
     for parent in PARENTS:
         gitmodules = root / parent / ".gitmodules"
         if not gitmodules.is_file():
             raise StackError(f"{parent}/.gitmodules missing: run columba stack sync")
         for path, url in _submodules(gitmodules):
-            if pr_repo and _repo_of(url, cfg.github.org) == pr_repo:
-                entries.append(CONTAINER_PR)
-                replaced = True
+            repo = _repo_of(url, cfg.github.org)
+            if repo is not None and repo in trees:
+                entries.append(trees[repo])
+                replaced.add(repo)
             else:
                 entries.append(f"{CONTAINER_STACK}/{parent}/{path}")
-    if pr_repo and not replaced:
-        raise StackError(f"{pr_repo} is not a submodule of the stack")
+    missing = sorted(set(trees) - replaced)
+    if missing:
+        raise StackError(f"{missing[0]} is not a submodule of the stack")
     return ",".join(entries)
 
 
