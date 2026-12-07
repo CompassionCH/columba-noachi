@@ -2810,3 +2810,26 @@ def test_a_rerun_stays_a_full_review_when_the_base_moved(h, monkeypatch):
         assert "previous" not in job.triage and "delta" not in job.triage
     finally:
         c.close()
+
+
+# --- story 7.5 D6: the final reserve reached in a grant cut by the month ----------
+
+
+@pytest.mark.parametrize(("cut", "text"), [(False, "used its budget"), (True, "month")])
+def test_a_budget_stop_says_funds_when_the_month_cut_the_grant(
+    h, monkeypatch, cut, text
+):
+    from columba.controller import loop as loops
+    from columba.controller.render import PauseReason
+
+    reason = PauseReason.FUNDS if cut else PauseReason.RUNAWAY
+    monkeypatch.setattr(loops.money, "pause_reason", lambda job, cfg: reason)
+    h.world.add(1)
+    c = h.started(launch=live_launch(h, stop="budget", wrap_up="final_due"))
+    try:
+        cycle(c)
+        (review,) = h.world.reviews[1]
+        assert "Unfinished review" in review["body"]
+        assert text in review["body"]
+    finally:
+        c.close()

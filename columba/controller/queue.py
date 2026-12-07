@@ -884,7 +884,32 @@ class Scheduler:
         # as a first admission: up to the room's last cent
         room = remainder <= position.room - usd("0.01")
         allowed = job.resumes < self.cfg.review.max_resumes
-        if point.kind == resumes.FROZEN:
+        if point.kind == resumes.LIVE:
+            # story 7.5 D7: a collected run publishes; a session resumes when
+            # the remainder holds one call and the final reserve; otherwise
+            # its last checkpoint publishes as unfinished (`interrupted`)
+            needed = resumes.live_resume_usd(state.db, self.cfg, job)
+            can = point.session and allowed and remainder >= max(needed, usd("0.01"))
+            if point.collected:
+                mode = resumes.PUBLISH
+            elif can and room:
+                mode = resumes.SESSION
+            elif can:
+                return None, position  # the month has no room for it
+            elif point.checkpoint:
+                mode = resumes.PUBLISH
+            elif not allowed:
+                queue._set_state(job, JobState.FAILED, resumes.RESUME_LIMIT)
+                return None, position
+            elif not enough:
+                if job.reason != resumes.BUDGET_USED:
+                    queue._set_state(job, JobState.PAUSED, resumes.BUDGET_USED)
+                return None, position
+            elif not room:
+                return None, position
+            else:
+                mode = resumes.START
+        elif point.kind == resumes.FROZEN:
             # D5.1, before the money and attempt checks: publishing phase A
             # needs no model call; phase B again only within the remainder
             run_b = point.phase_b and self.cfg.e2e.enabled

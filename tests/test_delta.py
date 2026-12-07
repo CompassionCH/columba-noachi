@@ -420,3 +420,22 @@ def test_a_rerun_s_archive_is_read_for_previous_and_unfinished(tmp_path):
     assert delta.previous_files(cfg, "site", 12, PREVIOUS, state) == {
         "notes.json": {"from": "rerun 1"}
     }
+
+
+# --- story 7.5 (C11): the delta session's deadline and target -------------------
+
+
+def test_a_delta_session_gets_the_delta_deadline_and_target(cfg):
+    from columba.controller.launcher import session_limits
+
+    review = cfg.review
+    full = (review.timeout_minutes, review.target_minutes)
+    assert full == (120, 60)
+    assert session_limits(cfg, None) == full
+    assert session_limits(cfg, {"areas": []}) == full
+    delta = {"previous": {"head_sha": "e" * 40}}
+    assert session_limits(cfg, delta) == (60, 30)
+    assert review.delta_target_minutes == 30
+    # after an unfinished review, the full limits
+    unfinished = {"previous": {"head_sha": "e" * 40, "unfinished": True}}
+    assert session_limits(cfg, unfinished) == full

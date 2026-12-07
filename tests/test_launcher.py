@@ -3573,9 +3573,7 @@ def final_turn_line():
     return phases.event_line(phases.Event("final_turn", phases.now(), phases.now()))
 
 
-def test_a_live_job_json_carries_the_attempt_env_and_limits(
-    remote, config, tmp_path
-):
+def test_a_live_job_json_carries_the_attempt_env_and_limits(remote, config, tmp_path):
     from columba.controller import environment
 
     config = _live_world(config, tmp_path)[0]
