@@ -3265,3 +3265,210 @@ def test_the_github_token_is_renewed_every_40_minutes_and_all_are_revoked(
     assert minter.revoked == minter.minted
     root = result.frozen.dir.parent
     assert (root / "github" / "token").read_text() == ""
+
+
+# -- story 7.2: the E7 path (live=True), until 7.5 makes it the default -------
+
+
+def test_a_live_prepare_lays_out_the_attempt_and_the_previous_review(remote, config):
+    from columba.controller import delta, environment
+
+    previous = {"schema_version": 3, "head_sha": "e" * 40, "findings": []}
+    archive = delta.archive_dir(config, "site", 7, "e" * 40)
+    archive.mkdir(parents=True)
+    (archive / "notes.json").write_text(json.dumps({"schema_version": 1}))
+    triage = {"previous": {"head_sha": "e" * 40}, "areas": []}
+    dirs = prepare(
+        remote,
+        config,
+        triage=triage,
+        previous_findings=previous,
+        live=True,
+        e2e=environment.E2EStart(environment.NO_STACK),
+    )
+    assert dirs.live and dirs.attempt == 1
+    assert dirs.out == dirs.root / "attempts" / "1" / "out" and dirs.out.is_dir()
+    for path in (dirs.env, dirs.evidence, dirs.odoo_data, dirs.companions):
+        assert path.is_dir()
+    assert sorted(p.name for p in dirs.previous.iterdir()) == [
+        "findings.json",
+        "notes.json",
+    ]
+    assert json.loads((dirs.previous / "notes.json").read_text()) == {
+        "schema_version": 1
+    }
+    args = launcher.container_args(dirs)
+    assert mounts(args)["/review/out"] == (str(dirs.out), False)
+    assert mounts(args)["/review/env"] == (str(dirs.env), True)
+    assert "/review/handover" not in mounts(args)
+
+
+class LiveDocker(LaunchDocker):
+    """Records the network join; checks env/ is written before create."""
+
+    def __init__(self, remote, window, **kwargs):
+        super().__init__(remote, **kwargs)
+        self.window = window
+        self.env_at_create = None
+
+    def create(self, args, env):
+        out = Path(mounts(args)["/review/env"][0])
+        self.env_at_create = sorted(p.name for p in out.iterdir())
+        return super().create(args, env)
+
+    def connect(self, network, cid):
+        self.calls.append(("connect", network, cid))
+
+    def start(self, cid, log=None):
+        # D7: the staging window opens right before `docker start`
+        self.window_open_at_start = bool(self.window._open)
+        return super().start(cid, log)
+
+
+def _live_world(config, tmp_path):
+    from columba.controller import stack
+    from columba.controller.staging import Window
+    from columba.controller.state import State
+    from tests.test_environment import FakePg
+
+    root = tmp_path / "stack"
+    for parent in stack.PARENTS:
+        (root / parent).mkdir(parents=True)
+        (root / parent / ".gitmodules").write_text(
+            '[submodule "site"]\n\tpath = site\n\turl = ../site\n'
+        )
+    (root / "revisions.json").write_text("{}")
+    config = dataclasses.replace(
+        config, e2e=dataclasses.replace(config.e2e, enabled=True, stack_dir=root)
+    )
+    state = State(tmp_path / "state.sqlite3")
+    pg = FakePg()
+
+    class Status:
+        usable, reason, dataset, age_days, oid = True, None, "anonymized", 2.0, 42
+
+    deps = launcher.E2EDeps(pg, lambda s, c: Status(), stack.addons_path)
+
+    class FakeStaging:
+        window = Window()
+
+        def urls(self, token):
+            return (f"http://s/t/{token}/connect/", f"http://s/t/{token}/token")
+
+    staging = FakeStaging()
+    opened = []
+    real_open = staging.window.open
+    staging.window.open = lambda rid: (opened.append(rid), real_open(rid))
+    return config, state, pg, deps, staging, opened
+
+
+def test_a_live_launch_prepares_the_environment_and_cleans_it_up(
+    remote, config, app, tmp_path
+):
+    from columba.controller import environment
+
+    config, state, pg, deps, staging, opened = _live_world(config, tmp_path)
+    tokens = FakeTokens()
+    docker = LiveDocker(remote, staging.window)
+    result = do_launch(
+        remote,
+        config,
+        app,
+        tokens,
+        docker,
+        live=True,
+        state=state,
+        e2e_deps=deps,
+        staging=staging,
+    )
+    assert result.outcome == "ok", result
+    assert "env.json" in docker.env_at_create and "db.env" in docker.env_at_create
+    assert len([n for n in docker.env_at_create if n.endswith(".conf")]) == 8
+    names = [c[0] for c in docker.calls]
+    assert names.index("create") < names.index("connect") < names.index("start")
+    assert docker.calls[names.index("connect")][1] == config.e2e.network
+    assert opened == [result.review_id] and docker.window_open_at_start
+    assert not staging.window.is_open(result.review_id)
+    assert tokens.issued[0][2] == (config.review.timeout_minutes + 15) * 60
+    assert pg.calls[0][0] == "create_review_dbs"
+    assert pg.calls[-1] == ("drop_review_dbs", result.review_id)
+    review_dir = Path(mounts(docker.args)["/review/out"][0]).parents[2]
+    generated = environment.generated_secrets(review_dir)
+    assert generated and set(generated) <= set(result.secrets)
+    status = json.loads((review_dir / "collected" / "env-status.json").read_text())
+    assert status["e2e"] == "runs"
+    assert not (review_dir / "pr").exists() and not (review_dir / "base").exists()
+    # the GitHub token is never revoked mid-run on the E7 path
+    assert app.revoked and len(app.bodies) == 1
+    # gate A1: the proxy token and every GitHub token in the guard record
+    assert tokens_recorded(review_dir, result)
+
+
+def tokens_recorded(review_dir, result):
+    from columba.controller import environment
+
+    generated = set(environment.generated_secrets(review_dir))
+    issued = [s for s in result.secrets if s.startswith(("pt-", "ghs_"))]
+    return issued and set(issued) <= generated
+
+
+def test_a_failure_after_the_environment_still_drops_it(
+    remote, config, app, tmp_path, monkeypatch
+):
+    """Gate A7: granting permissions fails after the databases exist."""
+    config, state, pg, deps, staging, _ = _live_world(config, tmp_path)
+    real = launcher._grant_reviewer
+    calls = []
+
+    def grant(dirs):
+        calls.append(dirs)
+        if len(calls) > 1:  # the one after Environment.prepare()
+            raise OSError("chmod failed")
+        real(dirs)
+
+    monkeypatch.setattr(launcher, "_grant_reviewer", grant)
+    tokens = FakeTokens()
+    with pytest.raises(OSError):
+        do_launch(
+            remote,
+            config,
+            app,
+            tokens,
+            LiveDocker(remote, staging.window),
+            live=True,
+            state=state,
+            e2e_deps=deps,
+            staging=staging,
+        )
+    names = [c[0] for c in pg.calls]
+    assert names[0] == "create_review_dbs" and names[-1] == "drop_review_dbs"
+    assert tokens.revoked  # and every credential ended
+
+
+def test_a_renewed_github_token_is_recorded_before_the_file_holds_it(tmp_path):
+    """Gate A1: renewals too; one that cannot be recorded is never used."""
+    seen = []
+    tokens = iter(["ghs_1", "ghs_2", "ghs_3"])
+    revoked = []
+
+    def record(token):
+        assert not (tmp_path / "token").exists() or (
+            (tmp_path / "token").read_text() != token
+        )
+        if token == "ghs_3":
+            raise OSError("disk full")
+        seen.append(token)
+
+    access = launcher.GitHubAccess(
+        tmp_path,
+        lambda: next(tokens),
+        lambda t: revoked.append(t) or True,
+        on_token=record,
+    )
+    access.start()
+    access.renew(0.0)
+    access.renew(launcher.GITHUB_RENEW_SECONDS + 1)
+    assert seen == ["ghs_1", "ghs_2"]
+    access.renew(2 * launcher.GITHUB_RENEW_SECONDS + 2)
+    assert (tmp_path / "token").read_text() == "ghs_2"
+    assert "ghs_3" in revoked and "ghs_3" not in access.unrevoked()

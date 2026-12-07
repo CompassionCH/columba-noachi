@@ -22,7 +22,8 @@
       "enum": [
         "runs",
         "merge_conflict",
-        "no_stack"
+        "no_stack",
+        "disabled"
       ]
     },
     "merge": {

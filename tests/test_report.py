@@ -772,3 +772,65 @@ def test_a_malformed_required_check_in_the_notes_is_refused(c):
     refused = c.load()
     assert isinstance(refused, reports.Refused)
     assert refused.outcome == "invalid_findings"
+
+
+def without_e2e(c, reason):
+    """Story 7.2 gate A2: the minimal env.json and env-status.json of a
+    review whose E2E could not run."""
+    env = json.loads((c.root / "env" / "env.json").read_text())
+    minimal = {
+        "schema_version": 1,
+        "review_id": env["review_id"],
+        "attempt": 1,
+        "replay": False,
+        "e2e": reason,
+        "changed_modules": {
+            name: {**entry, "present_in": [], "installed_on_anon": False}
+            for name, entry in env["changed_modules"].items()
+        }
+        | {
+            "other_module": {
+                "repo": "compassion-website",
+                "present_in": [],
+                "installed_on_anon": False,
+            }
+        },
+        "companions": [],
+    }
+    (c.root / "env" / "env.json").write_text(json.dumps(minimal))
+
+    def status(data):
+        data["e2e"] = reason
+        data["merge"] = "conflict" if reason == "merge_conflict" else "ok"
+        data["databases"] = {
+            name: {"state": "unavailable", "reason": None}
+            for name in ("anon", "scratch")
+        }
+
+    c.edit("env-status.json", status)
+
+
+@pytest.mark.parametrize("reason", ["no_stack", "disabled"])
+def test_without_a_stack_the_verdict_comes_from_the_findings(c, reason):
+    complete_verdict(c)
+    without_e2e(c, reason)
+    report = c.load()
+    assert report.modules_known and report.modules == ()
+    assert not [check for check in report.checks() if not check.declared]
+    assert decide(report).verdict == Verdict.NO_BLOCKING_ISSUES
+    from columba.controller.render import live_e2e_section
+
+    text = "\n".join(live_e2e_section(report))
+    if reason == "disabled":
+        assert "turned off in Columba's configuration" in text
+
+
+def test_a_merge_conflict_withholds_no_blocking_issues_but_not_a_must_fix(c, tmp_path):
+    complete_verdict(c)
+    without_e2e(c, "merge_conflict")
+    decision = decide(c.load())
+    assert decision.verdict is None
+    assert reasons(decision) == (Reason.E2E_MERGE_CONFLICT,)
+    blocking = Collected(tmp_path / "b")
+    without_e2e(blocking, "merge_conflict")
+    assert decide(blocking.load()).verdict == Verdict.CHANGES_REQUESTED
