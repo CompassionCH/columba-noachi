@@ -230,21 +230,34 @@ def _candidates(
     the PR's own repo), at most `review.max_companions`."""
     cap = cfg.review.max_companions
     readable = _readable(cfg)
-    own = head.repo.lower()
+    org = cfg.github.org
     found: list[_Candidate] = []
-    seen: set[str] = {own}
+    # A repo is taken only once a link or the search gave a usable PR there.
+    seen: set[str] = {head.repo.lower()}
+
+    def free(repo: str) -> bool:
+        return len(found) < cap and repo.lower() not in seen and _valid_repo(repo)
 
     def add(candidate: _Candidate) -> None:
-        key = candidate.repo.lower()
-        if len(found) < cap and key not in seen and _valid_repo(candidate.repo):
-            seen.add(key)
-            found.append(candidate)
+        seen.add(candidate.repo.lower())
+        found.append(candidate)
 
-    for repo, number in body_links(body, cfg.github.org):
-        if 0 < number < _MAX_NUMBER:
-            add(_Candidate(readable.get(repo.lower(), repo), number, BODY_LINK))
+    for repo, number in body_links(body, org):
+        repo = readable.get(repo.lower(), repo)
+        if not 0 < number < _MAX_NUMBER or not free(repo):
+            continue
+        if repo.lower() not in readable:  # not readable: nothing is asked
+            add(_Candidate(repo, number, BODY_LINK))
+            continue
+        try:
+            pull = gh.get(f"/repos/{org}/{repo}/pulls/{number}")
+        except GitHubError as error:
+            if error.status in (404, 410):
+                continue  # an issue, or a PR that is gone: the repo stays free
+            raise
+        if _usable(gh, org, repo, pull, replay_date):
+            add(_Candidate(repo, number, BODY_LINK, pull))
 
-    org = cfg.github.org
     branch = head.head_ref
     # A fork's branch name says nothing about the org's branches.
     own_branch = (head.head_repo or "").lower() == f"{org}/{head.repo}".lower()
@@ -253,7 +266,7 @@ def _candidates(
     for repo in cfg.review.read_repos:
         if len(found) >= cap:
             break
-        if repo.lower() in seen or not _valid_repo(repo):
+        if not free(repo):
             continue
         query = {"head": f"{org}:{branch}", "state": "all"}
         try:
@@ -263,19 +276,36 @@ def _candidates(
                 continue  # a repo that is gone or renamed
             raise
         for pull in pulls:
-            if (
-                not isinstance(pull, dict)
-                or (pull.get("head") or {}).get("ref") != branch
-            ):
+            if (pull.get("head") or {}).get("ref") != branch:
                 continue
-            if replay_date is None:
-                if pull.get("state") != "open":
-                    continue
-            elif _matching(gh, org, repo, int(pull["number"]), replay_date) is None:
-                continue
-            add(_Candidate(repo, int(pull["number"]), SAME_BRANCH, pull))
-            break
+            if _usable(gh, org, repo, pull, replay_date):
+                add(_Candidate(repo, int(pull["number"]), SAME_BRANCH, pull))
+                break
     return found
+
+
+def _usable(
+    gh: GitHub, org: str, repo: str, pull: Any, replay_date: datetime | None
+) -> bool:
+    """A PR that can be a companion (gate 7.3): live, an open one; in a
+    replay, one not yet merged at the reviewed commit's date that had a
+    commit by then."""
+    if not isinstance(pull, dict) or not isinstance(pull.get("number"), int):
+        return False
+    if replay_date is None:
+        return pull.get("state") == "open"
+    merged_at = _date(pull.get("merged_at"))
+    if merged_at is not None and merged_at <= replay_date:
+        return False
+    return _matching(gh, org, repo, pull["number"], replay_date) is not None
+
+
+def _date(text: Any) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo is not None else None
 
 
 def _commits(gh: GitHub, org: str, repo: str, number: int) -> list[Any]:
@@ -398,6 +428,8 @@ def _resolve(
             mirror, org, pull, sha, None, env, token, replay=replay_date is not None
         )
         merged_sha = _trial_merge(mirror, base, sha, env, mirrors) if stacked else None
+    if reason is None and stacked and pull.base != cfg.e2e.stack_branch:
+        reason = "other_branch"  # the stack holds another branch of it
     eligibility = READ_ONLY if reason else RUN
     if stacked and merged_sha is None and reason is None:
         eligibility, reason = READ_ONLY, "merge_conflict"
