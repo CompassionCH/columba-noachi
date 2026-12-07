@@ -23,6 +23,7 @@ from columba.controller.diff import Diff
 from columba.controller.e2e import CASES_INCOMPLETE, E2E, Case
 from columba.controller.sanitize import code_span, sanitize
 from columba.controller.triage import ROOT_AREA
+from columba.session import E2E_REASON_TEXTS, UNFINISHED_HEADING, stop_text
 
 REVIEW_EVENT = "COMMENT"
 REQUEST_LIMIT = 60_000
@@ -103,6 +104,12 @@ class Reason(StrEnum):
         "the end-to-end results were refused (they did not match the test plan)"
     )
     E2E_CASES_INCOMPLETE = "some end-to-end tests did not run"
+    # E7 (story 7.6): the live session's reasons, session.E2E_REASON_TEXTS.
+    UNFINISHED = "the review is unfinished"
+    E2E_ENV_FAILED = E2E_REASON_TEXTS["env_failed"]
+    E2E_STACK_FAILED = E2E_REASON_TEXTS["stack_failed"]
+    E2E_REQUIRED_CHECK_MISSING = E2E_REASON_TEXTS["required_check_missing"]
+    E2E_REQUIRED_CHECK_UNRESOLVED = E2E_REASON_TEXTS["required_check_unresolved"]
 
 
 # Why E2E kept a review from a verdict (E2E.incomplete()), in plain words.
@@ -121,6 +128,11 @@ E2E_REASONS = {
     "phase_b_interrupted": Reason.E2E_PHASE_B_INTERRUPTED,
     "results_invalid": Reason.E2E_RESULTS_INVALID,
     CASES_INCOMPLETE: Reason.E2E_CASES_INCOMPLETE,
+    # E7 (story 7.6); the keys above go with the two-phase path (7.8).
+    "env_failed": Reason.E2E_ENV_FAILED,
+    "stack_failed": Reason.E2E_STACK_FAILED,
+    "required_check_missing": Reason.E2E_REQUIRED_CHECK_MISSING,
+    "required_check_unresolved": Reason.E2E_REQUIRED_CHECK_UNRESOLVED,
 }
 
 
@@ -1077,4 +1089,317 @@ def render_review(
     if _wire_size(payload) < REQUEST_LIMIT:
         return payload
     # At most 100 rows, each with two 120-character fields, plus fixed sections.
+    raise ValueError("review exceeds the publication size limit")
+
+
+# --- E7: a live review (story 7.6) ----------------------------------------------
+#
+# Controller text around the agent's: every sentence below is the
+# controller's; the agent's titles, `checked`, notes and not_tested go
+# through `_fit` (sanitized) and reach GitHub only past the publication
+# guard. A method record's `failure` is never rendered (ADR 0006).
+
+DATABASE_NAMES = {"anon": "the anonymized copy", "scratch": "the scratch database"}
+DATABASE_STATE_WORDS = {
+    "ready": "ready",
+    "data_only": "queried only, never served",
+    "empty": "not installed",
+    "failed": "could not be brought up",
+    "unavailable": "unavailable",
+}
+DATABASE_REASON_WORDS = {
+    "template_missing": "the anonymized template is missing",
+    "template_too_old": "the anonymized template is too old",
+    "ahead": "it already holds a later version of a changed module",
+    "replay": "a replay only queries it",
+    "base_step_failed": "it could not be brought up to the base branch",
+    "pr_step_failed": "this pull request's upgrade or install failed",
+    "stack_failed": (
+        "the scratch database could not be installed at the stack's pins"
+        " (a stack problem, not this pull request's)"
+    ),
+}
+COPY_STATE_TEXT = {
+    "ahead": (
+        "The test copy already holds {module} at a later version than this PR:"
+        " its upgrade path was tested on a fresh database only."
+    ),
+    "unknown": "Whether the test copy already holds {module}'s change is unknown.",
+}
+COMPANION_REASON_WORDS = {
+    "outside_roster": "its author is not on the roster",
+    "no_push_proof": "no push by a roster member was found on its head",
+    "not_own_commit": "the commit is not one of that pull request's own",
+    "merge_conflict": "it does not merge cleanly into its base",
+    "app_not_installed": "Columba cannot read its repository",
+    "outside_stack": "its repository is not part of the Odoo stack",
+}
+DEPLOY_ORDER_WORDS = {"pr": "this pull request first", "companions": "companions first"}
+CASE_KIND_WORDS = {
+    "test": "module tests",
+    "browser": "browser check",
+    "shell": "Odoo shell",
+    "script": "script",
+    "upgrade": "upgrade",
+    "deploy_order": "deployment order",
+}
+CAUSE_WORDS = {
+    "yes": "caused by this pull request",
+    "no": "not caused by this pull request (shown on the base)",
+    "unknown": "cause unknown",
+}
+DERIVED_TEXT = "outcome from the test records"
+DROPPED_TEXT = "{n} references to test runs or cases that did not finish were dropped."
+NO_CASE_YET = "No end-to-end case ran yet."
+CHECK_STATE_WORDS = {"missing": "no result", "unresolved": "no clear result"}
+PROGRESS_WORDS = {"done": "done", "partial": "partial", "started": "started"}
+NOTES_ONLY_SUMMARY = (
+    "The review stopped before it wrote its findings: what it investigated"
+    " and what is left follow."
+)
+
+
+def decide_live(report: Any, findings: dict[str, Any]) -> Decision:
+    """D5, C9's rule for a live review. `report` is a `report.Report`,
+    `findings` the findings as they publish (coverage completed)."""
+    if any(item["level"] == "must_fix" for item in findings["findings"]) or any(
+        case.outcome == "fail" and case.case["caused_by_pr"] == "yes"
+        for case in report.cases
+    ):
+        return Decision(Verdict.CHANGES_REQUESTED)
+    reasons: list[Reason] = []
+    if any(area["status"] != "reviewed" for area in findings["coverage"]):
+        reasons.append(Reason.COVERAGE_INCOMPLETE)
+    if report.unfinished:
+        reasons.append(Reason.UNFINISHED)
+    if (problem := report.env_problem()) is not None:
+        reasons.append(E2E_REASONS[problem])
+    states = {check.state for check in report.checks()}
+    if "missing" in states:
+        reasons.append(Reason.E2E_REQUIRED_CHECK_MISSING)
+    if "unresolved" in states:
+        reasons.append(Reason.E2E_REQUIRED_CHECK_UNRESOLVED)
+    if not reasons:
+        return Decision(Verdict.NO_BLOCKING_ISSUES)
+    return Decision(None, reasons[0] if len(reasons) == 1 else tuple(reasons))
+
+
+def _environment_lines(report: Any) -> list[str]:
+    status = report.env_status
+    if status is None:
+        return []
+    parts = []
+    for name, (state, reason) in report.database_states().items():
+        text = f"{DATABASE_NAMES[name]}: {DATABASE_STATE_WORDS[state]}"
+        if name == "anon" and status["template_age_days"] is not None:
+            text += f"{_age(status['template_age_days'])}"
+        if reason in DATABASE_REASON_WORDS:
+            text += f", {DATABASE_REASON_WORDS[reason]}"
+        parts.append(text)
+    lines = [f"Databases: {'; '.join(parts)}."] if parts else []
+    for module, entry in sorted(status["copy_state"].items()):
+        if entry["state"] in COPY_STATE_TEXT:
+            text = COPY_STATE_TEXT[entry["state"]]
+            lines.append(text.format(module=code_span(module)))
+    return lines
+
+
+def _companion_lines(report: Any, org: str) -> list[str]:
+    status = report.env_status
+    lines = []
+    for companion in (status or {}).get("companions", ()):
+        name = f"{org}/{companion['repo']}#{companion['number']}"
+        match companion["eligibility"]:
+            case "run":
+                line = f"Reviewed with {name}"
+                if companion["head_sha"]:
+                    line += f" at `{companion['head_sha'][:7]}`"
+            case "read_only":
+                why = COMPANION_REASON_WORDS.get(companion["reason"])
+                line = f"{name} was read only" + (f": {why}" if why else "")
+            case _:
+                line = f"{name} was not readable"
+        lines.append(line + ".")
+    if orders := report.deploy_orders():
+        words = "; ".join(DEPLOY_ORDER_WORDS[first] for first in orders)
+        lines.append(f"Deploy orders tried: {words}.")
+    return lines
+
+
+def _live_case_line(result: Any) -> str:
+    case = result.case
+    mark = OUTCOME_MARKS.get(case["outcome"], "–")
+    where = f"{CASE_KIND_WORDS[case['kind']]} on {DATABASE_NAMES[case['database']]}"
+    where += f", code `{case['code']}`"
+    if case["context"] in CONTEXT_LABELS:
+        where += f", {CONTEXT_LABELS[case['context']]}"
+    detail = OUTCOME_WORDS[case["outcome"]]
+    if case["outcome"] == "fail":
+        if case.get("failed_step") is not None:
+            detail += f" at step {case['failed_step']}"
+        if case["issue"] in ISSUE_WORDS:
+            detail += f" ({ISSUE_WORDS[case['issue']]})"
+        detail += f", {CAUSE_WORDS[result.cause]}"
+    if result.derived:
+        detail += f" ({DERIVED_TEXT})"
+    title = _fit(case["title"], 200)
+    return (
+        f"- {mark} {case['id']} · {where} · {title}: {detail}. "
+        f"{_fit(case['checked'], 500)}"
+    )
+
+
+def _checks_line(report: Any) -> list[str]:
+    open_checks = [
+        f"{check.name if check.declared else code_span(check.name)}"
+        f" ({CHECK_STATE_WORDS[check.state]})"
+        for check in report.checks()
+        if check.state != "met"
+    ]
+    if not open_checks:
+        return []
+    return [f"Required checks without a clear result: {', '.join(open_checks)}."]
+
+
+def live_e2e_section(report: Any, *, org: str = "CompassionCH") -> list[str]:
+    """D6: the E2E section of a live review, controller text around the
+    agent's cases."""
+    lines = ["", "### End-to-end tests", ""]
+    status = report.env_status
+    if status is not None and status["e2e"] == "merge_conflict":
+        lines.append(MERGE_CONFLICT_TEXT.format(base="its base branch"))
+    elif status is not None and status["e2e"] == "no_stack":
+        lines.append(NOT_APPLICABLE_TEXT)
+    lines.append(f"With this PR's code (`{report.head_sha[:7]}`).")
+    lines += _environment_lines(report)
+    if problem := report.env_problem():
+        lines.append(_sentence(E2E_REASON_TEXTS[problem]))
+    lines += _companion_lines(report, org)
+    if report.dropped:
+        lines.append(DROPPED_TEXT.format(n=report.dropped))
+    lines += _checks_line(report)
+    lines.append("")
+    if report.e2e is None or not report.cases:
+        lines.append(NO_CASE_YET)
+    remaining = E2E_CASES_LIMIT
+    for index, result in enumerate(report.cases):
+        line = _live_case_line(result)
+        remaining -= _wire_size(line)
+        if remaining < 0:
+            lines.append(f"- {len(report.cases) - index} more cases omitted.")
+            break
+        lines.append(line)
+    not_tested = (report.e2e or {}).get("not_tested", ())
+    if not_tested:
+        lines.extend(("", "Still for a human tester:"))
+        lines.extend(
+            f"- {_fit(item['what'], 200)} — {_fit(item['why'], 300)}"
+            for item in not_tested
+        )
+    return lines
+
+
+def unfinished(report: Any) -> tuple[list[str], list[str]]:
+    """D7: the unfinished review's head (its heading and stop text) and its
+    notes ("What was investigated", "What is left"). Empty for a complete
+    review."""
+    if not report.unfinished:
+        return [], []
+    head = [
+        f"**{UNFINISHED_HEADING}.** "
+        + stop_text(report.stop or "session_failed", report.minutes),
+        "",
+    ]
+    notes = report.notes
+    investigated = _optional(
+        "What was investigated",
+        notes["investigated"],
+        lambda item: (
+            f"- {_fit(item['topic'], 200)} ({PROGRESS_WORDS[item['progress']]}):"
+            f" {_fit(item['did'], 500)}"
+        ),
+    )
+    left = _optional(
+        "What is left",
+        notes["left"],
+        lambda item: f"- {_fit(item['what'], 300)} — {_fit(item['why'], 300)}",
+    )
+    return head, [*investigated, *left]
+
+
+def notes_only_findings(report: Any, triage: dict[str, Any] | None) -> dict[str, Any]:
+    """D7: a notes-only checkpoint publishes no finding and every area not
+    reviewed."""
+    areas = [area["name"] for area in (triage or {}).get("areas", ())]
+    return {
+        "schema_version": 6,
+        "head_sha": report.head_sha,
+        "summary": NOTES_ONLY_SUMMARY,
+        "findings": [],
+        "coverage": [
+            {"area": name[:200], "status": "not_reviewed"}
+            for name in areas or [ROOT_AREA]
+        ],
+    }
+
+
+def render_live_review(
+    report: Any,
+    findings: dict[str, Any],
+    diff: Diff,
+    *,
+    inline: bool = True,
+    done_by: str | None = None,
+    decision: Decision | None = None,
+    fan_out: bool = False,
+    since: Since | None = None,
+    org: str = "CompassionCH",
+) -> dict[str, Any]:
+    """A live review (complete or unfinished, D6 and D7), sized like
+    `render_review`."""
+    sha = findings["head_sha"]
+    if decision is None:
+        decision = decide_live(report, findings)
+    reason = decision.reason
+    head, notes = unfinished(report)
+    if report.unfinished:
+        label = UNFINISHED_HEADING
+        if decision.verdict is not None:
+            label += f" · {verdict_title(decision.verdict)}"
+    else:
+        label = verdict_title(decision.verdict, reason)
+    summary = _fit(findings["summary"], 3000, lambda value: sanitize(value, block=True))
+    headline = [
+        f"**Columba review of `{sha[:7]}`: {label}**",
+        "",
+        *head,
+        *_since(findings, since),
+    ]
+    common = [*headline, *_human_review(findings, reason), summary]
+    optional = [
+        *notes,
+        *_impact(findings),
+        *_coverage(findings, fan_out),
+        *live_e2e_section(report, org=org),
+        "",
+        *([done_by] if done_by else []),
+        review_marker(sha),
+    ]
+    inline_limit = INLINE_LIMIT if inline else 0
+    compact = _Limits(120, 0, 0, suggestions=False, should_details=False)
+    for limits in (
+        _Limits(None, None, inline_limit),
+        _Limits(120, 600, inline_limit),
+        _Limits(120, 160, inline_limit),
+        _Limits(120, 80, inline_limit, suggestions=False),
+        _Limits(120, 50, inline_limit // 2, suggestions=False, should_details=False),
+        compact,
+    ):
+        payload = _assemble(findings, diff, common, optional, limits)
+        if _wire_size(payload) < REQUEST_LIMIT:
+            return payload
+    common = [*headline, *_human_review(findings, reason, limit=2400), summary]
+    payload = _assemble(findings, diff, common, optional, compact)
+    if _wire_size(payload) < REQUEST_LIMIT:
+        return payload
     raise ValueError("review exceeds the publication size limit")
