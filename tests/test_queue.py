@@ -1424,3 +1424,70 @@ def test_a_shutdown_between_claim_and_dispatch_releases_the_claim(
         )
     finally:
         scheduler.close()
+
+
+# --- story 7.6 D11: a fresh review of an unfinished head ----------------------
+
+UNFINISHED = "published unfinished"
+
+
+def _done(state, cfg, reason=UNFINISHED):
+    queue = Queue(state)
+    job = queue.enqueue(HEAD, triage([], cfg))
+    with state.db:
+        state.db.execute(
+            "UPDATE jobs SET state = 'done', reason = ?, review_id = 'r1',"
+            " budget_usd = 2.5, started_at = '2026-12-07T09:00:00+00:00',"
+            " finished_at = '2026-12-07T10:00:00+00:00', review_dir = '/x',"
+            " session_id = 's', resumes = 1, resume_from = 'session'"
+            " WHERE id = ?",
+            (reason, job.id),
+        )
+    return queue, job
+
+
+def test_a_rerun_reopens_an_unfinished_head_once_per_command(state, cfg):
+    queue, job = _done(state, cfg)
+    assert queue.rerun(job.id, 20, reason=UNFINISHED)
+    again = load_job(state, job.id)
+    assert again is not None
+    assert (again.state, again.reason, again.reruns, again.rerun_comment_id) == (
+        JobState.QUEUED,
+        None,
+        1,
+        20,
+    )
+    # a new claim: new review id and budget, no resume carried
+    assert (again.review_id, again.budget_usd, again.review_dir) == (None, None, None)
+    assert (again.session_id, again.resumes, again.resume_from) == (None, 0, None)
+    assert again.finished_at is None and again.enqueued_at > job.enqueued_at
+    # the same command polled again, or before the rerun is done: nothing
+    assert not queue.rerun(job.id, 20, reason=UNFINISHED)
+    assert not queue.rerun(job.id, 21, reason=UNFINISHED)
+    # the rerun published unfinished too: an older command still does nothing
+    with state.db:
+        state.db.execute(
+            "UPDATE jobs SET state = 'done', reason = ? WHERE id = ?",
+            (UNFINISHED, job.id),
+        )
+    assert not queue.rerun(job.id, 19, reason=UNFINISHED)
+    assert not queue.rerun(job.id, 20, reason=UNFINISHED)
+    assert queue.rerun(job.id, 21, reason=UNFINISHED)
+    assert load_job(state, job.id).reruns == 2
+
+
+def test_a_complete_head_is_not_rerun(state, cfg):
+    queue, job = _done(state, cfg, reason="published")
+    assert not queue.rerun(job.id, 20, reason=UNFINISHED)
+    assert load_job(state, job.id).state == JobState.DONE
+    assert not queue.rerun(job.id + 1, 20, reason=UNFINISHED)
+    with pytest.raises(ValueError):
+        queue.rerun(job.id, 0, reason=UNFINISHED)
+
+
+def test_a_rerun_stores_the_current_base(state, cfg):
+    """Gate O1: the requeue keeps the base the command was read on, so a
+    moved base does not re-triage it as a delta."""
+    queue, job = _done(state, cfg)
+    assert queue.rerun(job.id, 20, reason=UNFINISHED, base_sha="d" * 40)
+    assert load_job(state, job.id).base_sha == "d" * 40

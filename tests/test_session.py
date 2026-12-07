@@ -34,7 +34,9 @@ def test_new_e2e_reasons_do_not_clash_with_todays():
         "required_check_missing",
         "required_check_unresolved",
     }
-    assert not set(session.E2E_REASONS) & set(E2E_REASONS)
+    # story 7.6 adds them to render's, with the session's texts
+    for key, text in session.E2E_REASON_TEXTS.items():
+        assert str(E2E_REASONS[key]) == text
 
 
 def test_conf_names_per_database_and_profile():

@@ -68,3 +68,54 @@ def test_odoo_decorators_in_code_spans_are_not_emails(value):
     # run 5 on compassion-website#456 (2026-11-26): a finding quoting
     # `@api.depends` was held as an e-mail address.
     assert scan({"findings/0/title": value}, diff_text="", secrets=()) == []
+
+
+# --- story 7.6 D8: a live result's prose and generated secrets ------------------
+
+
+def _live(tmp_path, secret_attempts):
+    import json as _json
+
+    from tests.test_report import Collected
+
+    c = Collected(tmp_path)
+    (c.root / "generated-secrets.json").write_text(
+        _json.dumps({"attempts": secret_attempts})
+    )
+    return c
+
+
+@pytest.mark.parametrize("attempt", ["1", "2"])
+def test_a_generated_password_in_an_e2e_sentence_holds_the_result(
+    cfg, tmp_path, attempt
+):
+    from columba.controller.diff import Diff
+    from columba.controller.publisher import guard_hits
+
+    password = "Zq8-vT3r-Kp2w-Lm9x"
+    attempts = {"1": [password if attempt == "1" else "other-1"]}
+    if attempt == "2":
+        attempts["2"] = [password]
+    c = _live(tmp_path, attempts)
+    report = c.load()
+    clean = guard_hits(
+        cfg, report.findings, Diff.from_files([]), report.secrets, report.prose()
+    )
+    assert not clean
+    c.case("E1", checked=f"Logged in as admin with {password} and ran the tests.")
+    report = c.load()
+    assert guard_hits(
+        cfg, report.findings, Diff.from_files([]), report.secrets, report.prose()
+    )
+
+
+def test_a_secret_in_the_notes_holds_the_result(cfg, tmp_path):
+    from columba.controller.diff import Diff
+    from columba.controller.publisher import guard_hits
+
+    c = _live(tmp_path, {"1": ["s3cret-role-pw"]})
+    c.edit("notes.json", lambda n: n["left"][0].update(why="PGPASSWORD=s3cret-role-pw"))
+    report = c.load()
+    assert guard_hits(
+        cfg, report.findings, Diff.from_files([]), report.secrets, report.prose()
+    )

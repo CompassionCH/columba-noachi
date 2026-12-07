@@ -400,3 +400,24 @@ def test_tests_changed_stops_at_fifty_and_counts_the_rest(cfg):
     assert len(data["tests_changed"]) == 50
     assert data["tests_changed"][-1]["path"] == "m/tests/test_049.py"
     assert data["tests_changed_more"] == 3
+
+
+def test_a_full_review_drops_the_delta_and_prices_every_area(cfg):
+    """Story 7.6 D11: a rerun's triage is the full review's."""
+    from columba.controller.triage import full_review
+
+    full = triage([pr_file("a/x.py"), pr_file("b/y.py")], cfg).to_json()
+    delta = {
+        **full,
+        "estimate_usd": 0.01,
+        "fan_out": False,
+        "previous": {"head_sha": "c" * 40, "findings_path": "x"},
+        "delta": {
+            "files": [],
+            "changed_lines": 0,
+            "areas": [],
+            "previously_incomplete": [],
+        },
+        "full_review": {"since": "c" * 40, "reason": None},
+    }
+    assert full_review(delta, cfg) == full
