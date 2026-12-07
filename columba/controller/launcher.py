@@ -42,7 +42,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -52,7 +52,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from columba import contexts, phases
+from columba import contexts, phases, session
 from columba.config import Config
 from columba.controller import handover as handovers
 from columba.controller import rules
@@ -126,16 +126,15 @@ _MAX_REVIEW_ID = 100
 _REVIEW_ID = re.compile(rf"[A-Za-z0-9._-]{{1,{_MAX_REVIEW_ID}}}")
 
 # What the controller may show of an agent's progress step: a fixed label,
-# never the agent's own words (they may quote the PR or a secret).
-PROGRESS_LABELS = (
-    "reading the rules",
-    "reading the diff",
-    "running linters",
-    "reviewing",
-    "checking how the areas interact",  # the cross-area pass (story 3.1)
-    "asking a second opinion",
-    "writing findings",
-)
+# never the agent's own words (they may quote the PR or a secret). The step
+# `reviewing <area>` shows the area only when it is one of the job's triage
+# areas (story 7.7 D5).
+PROGRESS_LABELS = session.PROGRESS_LABELS
+REVIEWING = "reviewing "
+ANY_AREA = "reviewing an area"
+# A triage area shown in a label: a module name or `(root)`, nothing that
+# could read as a mention, a link or markup.
+_SHOWN_AREA = re.compile(r"^[A-Za-z0-9_.()-]{1,100}$")
 CROSS_AREA_STEP = "cross_area"  # the cross-area pass's step id, shown as above
 
 
@@ -980,15 +979,22 @@ def check_agents() -> None:
             raise LaunchError(f"the agent prompts are missing: {path}")
 
 
-def progress_label(step: str) -> str | None:
-    """The fixed label for an agent's progress step, or None if unknown."""
-    text = " ".join(step.lower().split())
+def progress_label(step: str, areas: Collection[str] = ()) -> str | None:
+    """The fixed label for an agent's progress step, or None if unknown.
+
+    `reviewing <area>` keeps the area's name when it is exactly one of
+    `areas` (the job's triage areas), else reads "reviewing an area"."""
+    words = " ".join(step.split())
+    text = words.lower()
     if text in PROGRESS_LABELS:
         return text
     if text == CROSS_AREA_STEP:
         return "checking how the areas interact"
-    if text.startswith("reviewing "):
-        return "reviewing an area"
+    if text.startswith(REVIEWING):
+        area = words[len(REVIEWING) :]
+        if area in areas and _SHOWN_AREA.fullmatch(area):
+            return REVIEWING + area
+        return ANY_AREA
     return None
 
 
