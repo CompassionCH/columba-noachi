@@ -54,6 +54,7 @@ log = logging.getLogger(__name__)
 PHASE = "environment"
 GENERATED_SECRETS = "generated-secrets.json"
 RUNS, MERGE_CONFLICT, NO_STACK = "runs", "merge_conflict", "no_stack"
+DISABLED = "disabled"  # e2e.enabled is false (gate A6)
 TEMPLATE_REASONS = ("template_missing", "template_too_old")
 
 # Story 5.3 D1: PayU's public sandbox POS (PLN), the values PayU publishes
@@ -87,11 +88,11 @@ class EnvError(RuntimeError):
 @dataclass(frozen=True)
 class E2EStart:
     """What the controller decided before the run (D2): E2E runs unless the
-    PR does not merge (`merge_conflict`) or the stack is missing
-    (`no_stack`); the anonymized template's status decides only whether
-    `anon` exists."""
+    PR does not merge (`merge_conflict`), the stack is missing (`no_stack`)
+    or E2E is off in the config (`disabled`); the anonymized template's
+    status decides only whether `anon` exists."""
 
-    e2e: str = NO_STACK  # RUNS | MERGE_CONFLICT | NO_STACK
+    e2e: str = NO_STACK  # RUNS | MERGE_CONFLICT | NO_STACK | DISABLED
     template_usable: bool = False
     template_reason: str | None = "template_missing"
     dataset: str | None = None
@@ -115,10 +116,12 @@ def decide(
     *,
     revisions: Callable[[], dict[str, str] | None] = lambda: None,
 ) -> E2EStart:
-    """D2: `no_stack` when the stack is missing or half synced (or E2E is
-    off in the config), else `runs`; the template's status, age, identity
-    and production's pins (when recorded) come with it."""
-    if not cfg.e2e.enabled or not cfg.e2e.stack_dir.resolve().is_dir():
+    """D2: `disabled` when E2E is off in the config, `no_stack` when the
+    stack is missing or half synced, else `runs`; the template's status,
+    age, identity and production's pins (when recorded) come with it."""
+    if not cfg.e2e.enabled:
+        return E2EStart(DISABLED)
+    if not cfg.e2e.stack_dir.resolve().is_dir():
         return E2EStart(NO_STACK)
     try:
         stack.revisions(cfg)
@@ -298,6 +301,9 @@ class _Repo:
     head_sha: str  # the tree Odoo sees at `pr` (merged)
     changed: list[str] = field(default_factory=list)
     pr_side: bool = True  # the PR's repo (else a companion's)
+    # The PR's (or companion's) own head commit: what production's pin is
+    # compared with, never the local merge commit (gate A4).
+    original_head: str = ""
 
 
 class Environment:
@@ -360,7 +366,18 @@ class Environment:
             elif target.exists():
                 shutil.rmtree(target)
         if not self.start.runs:
-            return {}
+            # gate A2: the attempt's guard record and a minimal env.json
+            # (the E2E reason, the changed modules as known) all the same
+            record_secrets(self.dirs.root, self.attempt, [])
+            data = self._minimal_env_json()
+            schemas.validate_env(data)
+            _write(
+                env / session.ENV_JSON,
+                json.dumps(data, indent=2) + "\n",
+                self.file_mode,
+            )
+            self.data = data
+            return data
         row = _start(self.db, self.dirs.review_id, PHASE)
         try:
             data = self._prepare()
@@ -384,15 +401,23 @@ class Environment:
         context_passwords = {
             c: secrets.token_urlsafe(24) for c in contexts.LIVE_CONTEXTS
         }
-        # The guard knows them before anything uses them.
-        record_secrets(dirs.root, self.attempt, [admin, *context_passwords.values()])
+        role_password = secrets.token_hex(24)
+        # The guard knows them before anything uses them (gate A1: the
+        # role's password before CREATE ROLE).
+        record_secrets(
+            dirs.root,
+            self.attempt,
+            [role_password, admin, *context_passwords.values()],
+        )
         self.created = True
         self.dbs = self.pg.create_review_dbs(
             dirs.review_id,
             self.attempt,
             template_oid=start.template_oid if start.template_usable else None,
+            password=role_password,
         )
-        record_secrets(dirs.root, self.attempt, [self.dbs.password])
+        if self.dbs.password != role_password:
+            raise EnvError("the role's password is not the recorded one")
         anon_port, scratch_port = cfg.e2e.http_ports[0], cfg.e2e.http_ports[1]
         installed: dict[str, str | None] = {}
         payments = {"payu": None, "postfinance": None}
@@ -407,6 +432,39 @@ class Environment:
         schemas.validate_env(data)
         self._write_env(data, admin, context_passwords)
         return data
+
+    def _minimal_env_json(self) -> dict[str, Any]:
+        """env.json without E2E (C3's minimal form): the reason, the PR's
+        changed modules read from its head against its base, and the
+        companions. No database, no secret."""
+        dirs = self.dirs
+        changed: dict[str, dict[str, Any]] = {}
+        try:
+            paths = inventory.changed_paths(
+                dirs.head, dirs.pull.base_sha, dirs.pull.head_sha, self.git_env
+            )
+        except inventory.InventoryError:
+            paths = []
+        found = set(inventory.changed_modules(paths, dirs.head)) | set(
+            inventory.changed_modules(paths, dirs.base)
+        )
+        for module in sorted(found):
+            changed[module] = {
+                "repo": dirs.pull.repo,
+                "present_in": [],
+                "installed_on_anon": False,
+            }
+        return {
+            "schema_version": 1,
+            "review_id": dirs.review_id,
+            "attempt": self.attempt,
+            "replay": bool(dirs.replay),
+            "e2e": self.start.e2e,
+            "changed_modules": changed,
+            "companions": self.companions.to_json()
+            if self.companions is not None
+            else [],
+        }
 
     def _wire_anon(self, admin: str, port: int) -> dict[str, str | None]:
         """D3: the URLs for anon's port, Connect dummies, PayU's sandbox on
@@ -452,6 +510,7 @@ class Environment:
                 inventory.changed_paths(
                     dirs.pr, dirs.pull.base_sha, pr_sha, self.git_env
                 ),
+                original_head=dirs.pull.head_sha,
             )
         ]
         for c in self.companions.companions:
@@ -471,6 +530,7 @@ class Environment:
                         merged, c.base_sha, merged_sha, self.git_env
                     ),
                     pr_side=False,
+                    original_head=c.head_sha,
                 )
             )
         return repos
@@ -567,7 +627,9 @@ class Environment:
         for repo in repos:
             pin = _pin_for(pins, repo.name) if pins else None
             relation[repo.name] = (
-                pin_relation(repo.head, pin, repo.head_sha, repo.base_sha, self.git_env)
+                pin_relation(
+                    repo.head, pin, repo.original_head, repo.base_sha, self.git_env
+                )
                 if pin
                 else None
             )
@@ -631,24 +693,20 @@ class Environment:
         cfg, dirs, start = self.cfg, self.dirs, self.start
         changed, copy = found["changed"], found["copy"]
         state, reason = self._anon_state(copy)
+        # gate A5: per profile, every changed module its trees hold, by
+        # installation state on anon (-u installed, -i not installed)
         partition = {}
         for profile in session.PROFILES:
-            install, upgrade = [], []
-            for repo in repos:
-                if not self._switched(profile, repo):
-                    continue
-                for module in found["by_repo"][repo.name]:
-                    if changed[module]["repo"] != repo.name:
-                        continue
-                    if profile not in changed[module]["present_in"]:
-                        continue
-                    if changed[module]["installed_on_anon"]:
-                        upgrade.append(module)
-                    else:
-                        install.append(module)
+            present = [
+                m for m, info in changed.items() if profile in info["present_in"]
+            ]
             partition[profile] = {
-                "install": sorted(install),
-                "upgrade": sorted(upgrade),
+                "install": sorted(
+                    m for m in present if not changed[m]["installed_on_anon"]
+                ),
+                "upgrade": sorted(
+                    m for m in present if changed[m]["installed_on_anon"]
+                ),
             }
         runnable = self.companions.runnable()
         trees = self.companions.trees(
@@ -680,6 +738,7 @@ class Environment:
             "review_id": dirs.review_id,
             "attempt": self.attempt,
             "replay": bool(dirs.replay),
+            "e2e": RUNS,
             "role": self.dbs.role,
             "postgres": {"host": self.dbs.host, "port": self.dbs.port},
             "databases": {

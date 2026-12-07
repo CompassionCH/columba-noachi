@@ -3,6 +3,7 @@
   "review_id": "compassion-website-456-0123456-20261207T095000Z-0ce68657",
   "attempt": 1,
   "replay": false,
+  "e2e": "runs",
   "role": "cr_0123456789abcdef",
   "postgres": {
     "host": "columba-pg",

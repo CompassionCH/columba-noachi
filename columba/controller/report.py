@@ -489,6 +489,11 @@ def load(
     raw = json.loads(json.dumps(files))
     declared = schemas.declared_checks(required, files.get(session.NOTES))
     modules = required_modules(env_triage)
+    if env_status is not None and env_status["e2e"] != "runs":
+        # Story 7.2 gate A2: without E2E (merge_conflict, no_stack,
+        # disabled) no module can be tested: the controller's own module
+        # checks do not apply (merge_conflict keeps the verdict back).
+        modules = ()
     coherence = dict(
         invocations=invocations.keys(),
         declared=declared.keys(),
