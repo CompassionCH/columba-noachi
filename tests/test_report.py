@@ -642,3 +642,133 @@ def test_the_prose_and_stop_record(c):
 
 def test_head_sha_is_the_notes(c):
     assert c.load().head_sha == HEAD
+
+
+# --- gate 7.6 fixes -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content", [None, "not json", {"attempts": {"1": [""]}}, {"other": 1}]
+)
+def test_unusable_generated_secrets_are_none_never_empty(c, content):
+    """A1: the guard then holds the result (fail closed)."""
+    path = c.root / "generated-secrets.json"
+    if content is None:
+        path.unlink()
+    else:
+        path.write_text(content if isinstance(content, str) else json.dumps(content))
+    assert c.load().secrets is None
+
+
+def test_the_prose_is_the_files_as_collected(c):
+    """A2: a string later dropped or filtered is still scanned."""
+    c.stop("time_limit", "time")
+    c.case("E1", test_refs=["T9"])
+    report = c.load()
+    assert report.cases[0].case["test_refs"] == []
+    assert report.prose()["e2e.json/cases/0/test_refs/0"] == "T9"
+    question = report.prose()["findings.json/questions/0/question"]
+    assert question.startswith("Line 42 reads")
+
+
+def test_a_module_failure_not_attributed_keeps_the_check_unresolved(c):
+    """A3: two failed methods, the case selects only one."""
+    c.only_module()
+    failure = "AssertionError: amount <n> refused"
+    c.tests(
+        [
+            invocation(),
+            method(name="test_amount", outcome="fail", failure=failure),
+            method(name="test_minimum", outcome="fail", failure=failure),
+            invocation("T2", profile="base"),
+            method("T2", "test_amount", "fail", failure=failure),
+        ]
+    )
+    c.case(
+        "E1",
+        outcome="fail",
+        issue="wrong_result",
+        caused_by_pr="no",
+        test_refs=["T1/TestCheckout.test_amount"],
+    )
+    c.drop_case("E2")
+    report = c.load()
+    assert report.cases[0].cause == "no"
+    assert module_states(report) == {"website_compassion": "unresolved"}
+    c.case("E1", test_refs=["T1/TestCheckout"])
+    c.tests(
+        c.lines("a1/tests.jsonl")
+        + [method("T2", "test_minimum", "fail", failure=failure)]
+    )
+    assert module_states(c.load()) == {"website_compassion": "met"}
+
+
+def test_a_failure_of_unknown_cause_beside_a_pass_keeps_the_check_unresolved(c):
+    """O2: R1 answered by a pass and by a failure of unknown cause."""
+    complete_verdict(c)
+
+    def second(e2e):
+        e2e["cases"].append(
+            dict(
+                e2e["cases"][1],
+                id="E3",
+                database="scratch",
+                outcome="fail",
+                issue="wrong_result",
+                caused_by_pr="unknown",
+                reached={"database": "scratch", "website": "CH"},
+            )
+        )
+
+    c.edit("e2e.json", second)
+    decision = decide(c.load())
+    assert decision.verdict is None
+    assert Reason.E2E_REQUIRED_CHECK_UNRESOLVED in reasons(decision)
+
+
+def test_an_unfinished_review_without_a_must_fix_has_no_verdict(c):
+    """A4, O3 (ADR 0011, D7): a case failing because of the PR does not
+    request changes in an unfinished review."""
+    c.no_must_fix()
+    c.only_module()
+    c.stop("time_limit", "time")
+    report = c.load()
+    assert report.cases[1].outcome == "fail"
+    assert report.cases[1].case["caused_by_pr"] == "yes"
+    decision = decide(report)
+    assert decision.verdict is None
+    assert Reason.UNFINISHED in reasons(decision)
+
+
+def test_two_unknown_steps_never_match_the_base(c):
+    """A5."""
+    browser_failure(
+        c,
+        {
+            "outcome": "fail",
+            "issue": "wrong_result",
+            "failed_step": None,
+            "test_refs": [],
+        },
+    )
+    c.case("E2", failed_step=None)
+    assert c.load().cases[1].cause == "unknown"
+
+
+def test_an_unreadable_env_json_withholds_the_verdict(c):
+    """A6: no clean verdict without the module inventory."""
+    complete_verdict(c)
+    (c.root / "env" / "env.json").write_text("{")
+    report = c.load()
+    assert not report.modules_known and report.modules == ()
+    decision = decide(report)
+    assert decision.verdict is None
+    assert Reason.MODULES_UNKNOWN in reasons(decision)
+
+
+def test_a_malformed_required_check_in_the_notes_is_refused(c):
+    """A7: no KeyError, an invalid result."""
+    c.edit("notes.json", lambda n: n["required_checks"][0].pop("id"))
+    refused = c.load()
+    assert isinstance(refused, reports.Refused)
+    assert refused.outcome == "invalid_findings"
