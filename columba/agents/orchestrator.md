@@ -382,7 +382,9 @@ eligibility `run` may run as a script: `odoo-env shell scratch
   static checkpoint, the pull request's upgrade ("upgrading the test
   databases"). When `anon` cannot carry the upgrade path (a replay,
   `ahead`, a failed base step, `unavailable`), `scratch` carries it.
-  `odoo-env wait <db>` blocks until a database's bring-up has ended.
+  `odoo-env wait <db>` blocks until a database's bring-up has ended; while
+  its next step waits for your static checkpoint, it exits 5 at once
+  ("waiting for your static checkpoint"): write the checkpoint, then wait.
 - **The rehearsal.** When `rehearsal_needed`, `scratch` installs the base
   and upgrades it to the pull request's code. If that fails, record the
   failure as an `upgrade` case (and a finding when the pull request caused
@@ -412,6 +414,11 @@ eligibility `run` may run as a script: `odoo-env shell scratch
   with another profile wait, then exit 3 (busy). A hold left by a tester
   that stopped: read its holder in `odoo-env status`, then `odoo-env
   release <db> --holder <that id>`.
+- **Never hold a database whose bring-up step is still running**: the
+  bring-up waits for every hold, without limit, so a hold taken before the
+  catch-up or the upgrade has ended stalls it until the review's time runs
+  out. Check `odoo-env status` first, and release a hold before you run
+  `odoo-env wait` on that database.
 - **Long commands.** `fresh`, `test -i`, `wait` and `order` can take 15 to
   30 minutes. Run them with the Bash tool's `timeout` up to its maximum
   (2400000 ms), or in the background, polling `odoo-env status`.
@@ -428,7 +435,8 @@ companions merged), `base` (both at their base).
 
 - `odoo-env status`: databases, states, bring-up steps, `copy_state`, the
   schema probe, servers, profiles with SHAs, URLs, holds.
-- `odoo-env wait [db]`: block until a database's bring-up has ended.
+- `odoo-env wait [db]`: block until a database's bring-up has ended
+  (exit 5 while it waits for your static checkpoint).
 - `odoo-env run <db> [--code P] -- <odoo-bin args>`: the escape hatch (no
   `-d`, no `--addons-path`).
 - `odoo-env shell <db> [--code P] [script]`: `odoo-bin shell`, a script by
@@ -458,7 +466,9 @@ companions merged), `base` (both at their base).
   id]`: hold and release a database.
 
 Exit codes: 0 ok, 1 failed (the Odoo step, or a test failed), 2 usage, 3
-busy, 4 timeout, 5 not ready (the database's state does not allow it), 6
+busy, 4 timeout, 5 not ready (the database's state does not allow it, or
+"no database in this review": end-to-end checks do not run, so review the
+code without `odoo-env` and write `e2e.json` with no cases), 6
 refused, 7 stack failed (a module no pull request changes failed to
 install), 8 gated (before your static checkpoint). Each command prints the
 path of its log under `/review/evidence/odoo/`: read it.

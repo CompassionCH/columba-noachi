@@ -1236,3 +1236,16 @@ def test_previous_notes_cannot_close_the_job_block(job, env_file, tmp_path):
     )
     assert message.count("</job>") == 1
     assert job_block(message)["previous_review"]["left"] == notes["left"]
+
+
+def test_a_review_without_databases_says_so(job, tmp_path):
+    minimal = {
+        key: ENV_SAMPLE[key]
+        for key in ("schema_version", "review_id", "attempt", "replay")
+    }
+    minimal |= {"e2e": "no_stack", "changed_modules": {}, "companions": []}
+    path = tmp_path / "env.json"
+    path.write_text(json.dumps(minimal))
+    block = job_block(runner.first_message(job, env_path=path))
+    assert block["e2e"] == "no_stack" and "databases" not in block
+    assert "no database in this review" in block["environment"]
