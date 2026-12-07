@@ -1853,3 +1853,63 @@ def test_delta_guard_exempts_verbatim_published_titles_only(setup, fake, field):
     else:
         assert outcome == Outcome.HELD
         assert len(posts) == 1
+
+
+# --- story 7.6: a live result (D8, C11) -------------------------------------------
+
+
+def _live_report(tmp_path, **stop):
+    from tests.test_report import Collected
+
+    c = Collected(tmp_path)
+    c.retarget(SHA)
+    if stop:
+        c.stop(**stop)
+    return c
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "live"])
+def test_a_live_review_archives_notes_e2e_and_stop_beside_its_findings(
+    setup, fake, tmp_path, mode
+):
+    _, _, remote = setup
+    remote.add_pr(1)
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup, mode)
+    pub.start(head, 1)
+    c = _live_report(tmp_path, stop="budget", wrap_up="final_due")
+    report = c.load()
+    findings = report.findings
+    assert pub.publish_review(head, findings, secrets=(), report=report) == (
+        Outcome.PUBLISHED
+    )
+    archive = setup[0].state_dir / ("findings" if mode == "live" else "dry-run")
+    archive = archive / "site" / "1" / SHA
+    assert json.loads((archive / "notes.json").read_text()) == report.notes
+    assert json.loads((archive / "e2e.json").read_text()) == report.e2e
+    assert json.loads((archive / "stop.json").read_text())["stop"] == "budget"
+    body = (
+        remote.reviews[1][0]["body"]
+        if mode == "live"
+        else (archive / "review.md").read_text()
+    )
+    assert body.startswith(
+        "**Columba review of `aaaaaaa`: Unfinished review · Changes requested**"
+    )
+    assert "### What is left" in body
+
+
+def test_a_generated_secret_in_a_live_result_holds_it(setup, fake, tmp_path):
+    _, _, remote = setup
+    remote.add_pr(1)
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    c = _live_report(tmp_path)
+    c.case("E2", checked="Logged in with fixture-admin-pw-1 on the copy.")
+    report = c.load()
+    assert pub.publish_review(head, report.findings, secrets=(), report=report) == (
+        Outcome.HELD
+    )
+    assert remote.reviews[1] == []
+    assert pub.held_record(head)

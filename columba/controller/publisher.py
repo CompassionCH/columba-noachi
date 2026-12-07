@@ -38,6 +38,7 @@ from columba.controller.render import (
     Verdict,
     finding_paragraph,
     pause_text,
+    render_live_review,
     render_review,
     review_marker,
     started_body,
@@ -45,6 +46,7 @@ from columba.controller.render import (
     started_marker,
     verdict_title,
 )
+from columba.controller.report import STOP, Report
 from columba.controller.sanitize import plain_text, sanitize
 from columba.controller.state import State
 from columba.schemas import SchemaError, read_findings_archive, validate_findings
@@ -1113,6 +1115,7 @@ class Publisher:
         live: bool,
         held: bool = False,
         decision: Decision | None = None,
+        report: Report | None = None,
     ) -> None:
         if live:
             repo, pr, sha = _key(head)
@@ -1127,6 +1130,14 @@ class Publisher:
                 json.dumps(decision.to_json(), indent=2) + "\n",
             )
         _write_file(directory / "findings.json", json.dumps(findings, indent=2) + "\n")
+        if report is not None:  # C11: a live review's files beside it
+            for name, data in (
+                ("notes.json", report.notes),
+                ("e2e.json", report.e2e),
+                (STOP, report.stop_record()),
+            ):
+                if data is not None:
+                    _write_file(directory / name, json.dumps(data, indent=2) + "\n")
 
     def _review_status(self, head: PullHead) -> Outcome | None:
         if not self.may_write(head.repo, head.number):
@@ -1180,6 +1191,7 @@ class Publisher:
         decision: Decision | None = None,
         fan_out: bool = False,
         since: Since | None = None,
+        report: Report | None = None,
     ) -> Payload:
         archived = False
 
@@ -1187,7 +1199,9 @@ class Publisher:
             nonlocal archived
             self._assert_target(head)
             if not archived:
-                self._store_findings(head, findings, live=True, decision=decision)
+                self._store_findings(
+                    head, findings, live=True, decision=decision, report=report
+                )
                 archived = True
             mark_attempt()
 
@@ -1203,7 +1217,7 @@ class Publisher:
             if error.status != 422:
                 raise
         return post(
-            render_review(
+            self._render(
                 findings,
                 diff,
                 blockers=blockers,
@@ -1213,8 +1227,26 @@ class Publisher:
                 decision=decision,
                 fan_out=fan_out,
                 since=since,
+                report=report,
             )
         )
+
+    def _render(
+        self,
+        findings: Payload,
+        diff: Diff,
+        *,
+        report: Report | None,
+        blockers: Collection[object],
+        e2e: E2E | None,
+        **kw: Any,
+    ) -> Payload:
+        """A live review (story 7.6) or today's two-phase one."""
+        if report is not None:
+            return render_live_review(
+                report, findings, diff, org=self.cfg.github.org, **kw
+            )
+        return render_review(findings, diff, blockers=blockers, e2e=e2e, **kw)
 
     def publish_review(
         self,
@@ -1228,11 +1260,13 @@ class Publisher:
         decision: Decision | None = None,
         fan_out: bool = False,
         since: Since | None = None,
+        report: Report | None = None,
     ) -> Outcome:
         """Publish the review of `findings` (and of `e2e`, story 2.6) with
         `decision`, the stored verdict, when given; `fan_out` when the PR
         was reviewed area by area (story 3.1); `since` the previous review
-        (story 3.3)."""
+        (story 3.3); `report` a live result (story 7.6), rendered in place
+        of `e2e`, its prose and generated secrets guarded too (D8)."""
         key = _key(head)
         if not valid_findings(head, findings):
             return Outcome.INVALID
@@ -1263,11 +1297,15 @@ class Publisher:
             titles = (
                 {item["title"] for item in archive["findings"]} if archive else set()
             )
-            held = self._guard_hits(
-                findings, diff, secrets, e2e.prose if e2e is not None else None, titles
-            )
+            prose = e2e.prose if e2e is not None else None
+            if report is not None:
+                prose = report.prose()
+                secrets = (*secrets, *report.secrets)
+            held = self._guard_hits(findings, diff, secrets, prose, titles)
             if held:
-                self._store_findings(head, findings, live=live, held=True)
+                self._store_findings(
+                    head, findings, live=live, held=True, report=report
+                )
             if previous == Outcome.PENDING:
                 return self._target_outcome(head) or previous
             if previous is not None:
@@ -1283,7 +1321,7 @@ class Publisher:
                     or Outcome.HELD
                 )
 
-            payload = render_review(
+            payload = self._render(
                 findings,
                 diff,
                 blockers=blockers,
@@ -1293,11 +1331,14 @@ class Publisher:
                 decision=decision,
                 fan_out=fan_out,
                 since=since,
+                report=report,
             )
             if not live:
                 if outcome := self._target_outcome(head):
                     return outcome
-                self._store_findings(head, findings, live=False, decision=decision)
+                self._store_findings(
+                    head, findings, live=False, decision=decision, report=report
+                )
                 _write_file(directory / "review.md", payload["body"])
                 _write_file(
                     directory / "review.json", json.dumps(payload, indent=2) + "\n"
@@ -1317,6 +1358,7 @@ class Publisher:
                     decision=decision,
                     fan_out=fan_out,
                     since=since,
+                    report=report,
                 )
 
             try:
