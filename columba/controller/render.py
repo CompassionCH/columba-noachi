@@ -111,6 +111,11 @@ class Reason(StrEnum):
     E2E_STACK_FAILED = E2E_REASON_TEXTS["stack_failed"]
     E2E_REQUIRED_CHECK_MISSING = E2E_REASON_TEXTS["required_check_missing"]
     E2E_REQUIRED_CHECK_UNRESOLVED = E2E_REASON_TEXTS["required_check_unresolved"]
+    # Story 7.2 gate A2: a live review whose PR does not merge into its base.
+    E2E_MERGE_CONFLICT = (
+        "the end-to-end tests did not run (this PR does not merge cleanly into"
+        " its base)"
+    )
 
 
 # Why E2E kept a review from a verdict (E2E.incomplete()), in plain words.
@@ -811,6 +816,8 @@ NOT_INSTALLED_TEXT = (
     "Not applicable: the modules this PR changes are not installed on this copy"
     " of production, so not tested here"
 )
+# Story 7.2 gate A6: E2E is off in Columba's configuration.
+E2E_DISABLED_TEXT = "The end-to-end tests are turned off in Columba's configuration."
 # Story 2.8 D3: the PR's state, not the environment's.
 MERGE_CONFLICT_TEXT = (
     "The end-to-end tests did not run (this PR does not merge cleanly into {base};"
@@ -1188,6 +1195,9 @@ def decide_live(report: Any, findings: dict[str, Any]) -> Decision:
         reasons.append(Reason.UNFINISHED)
     if not report.modules_known:  # gate A6: no clean verdict without them
         reasons.append(Reason.MODULES_UNKNOWN)
+    status = report.env_status
+    if status is not None and status["e2e"] == "merge_conflict":
+        reasons.append(Reason.E2E_MERGE_CONFLICT)  # story 7.2 gate A2
     if (problem := report.env_problem()) is not None:
         reasons.append(E2E_REASONS[problem])
     states = {check.state for check in report.checks()}
@@ -1286,6 +1296,8 @@ def live_e2e_section(report: Any, *, org: str = "CompassionCH") -> list[str]:
         lines.append(MERGE_CONFLICT_TEXT.format(base="its base branch"))
     elif status is not None and status["e2e"] == "no_stack":
         lines.append(NOT_APPLICABLE_TEXT)
+    elif status is not None and status["e2e"] == "disabled":
+        lines.append(E2E_DISABLED_TEXT)
     lines.append(f"With this PR's code (`{report.head_sha[:7]}`).")
     lines += _environment_lines(report)
     if problem := report.env_problem():

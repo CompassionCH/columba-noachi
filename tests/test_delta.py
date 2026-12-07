@@ -362,15 +362,19 @@ def _published_state(tmp_path):
     return state
 
 
-@pytest.mark.parametrize(("stop", "unfinished"), [("budget", True), (None, False)])
+@pytest.mark.parametrize(
+    ("stop", "wrap_up", "unfinished"),
+    [("budget", None, True), (None, "time", True), (None, None, False)],
+)
 def test_the_previous_review_is_unfinished_when_its_archive_names_a_stop(
-    tmp_path, stop, unfinished
+    tmp_path, stop, wrap_up, unfinished
 ):
+    """A stop or a signalled wrap-up (as Publisher.archived_unfinished)."""
     cfg = config.parse({**BASE_CONFIG, "state_dir": str(tmp_path / "var")})
     archive = delta.archive_dir(cfg, "site", 12, PREVIOUS)
     assert archive == tmp_path / "var" / "dry-run" / "site" / "12" / PREVIOUS
     archive.mkdir(parents=True)
-    (archive / "stop.json").write_text(json.dumps({"stop": stop}))
+    (archive / "stop.json").write_text(json.dumps({"stop": stop, "wrap_up": wrap_up}))
     found = delta.previous_review(
         _published_state(tmp_path), FakePublisher({PREVIOUS: {"n": 1}}, cfg), HEAD
     )
@@ -385,4 +389,34 @@ def test_previous_files_are_the_archived_notes_and_e2e_report_when_present(tmp_p
     (archive / "e2e.json").write_text("not json")
     assert delta.previous_files(cfg, "site", 12, PREVIOUS) == {
         "notes.json": {"schema_version": 1}
+    }
+
+
+def test_a_rerun_s_archive_is_read_for_previous_and_unfinished(tmp_path):
+    """Gate O3: rerun n of a head is archived under `<sha>~r<n>` (7.6 D11):
+    previous/'s files and the unfinished flag come from there, as the
+    publisher's own directory."""
+    from columba.controller.publisher import Publisher
+
+    cfg = config.parse({**BASE_CONFIG, "state_dir": str(tmp_path / "var")})
+    state = _published_state(tmp_path)
+    with state.db:
+        state.db.execute("UPDATE jobs SET reruns = 1 WHERE head_sha = ?", (PREVIOUS,))
+    archive = delta.archive_dir(cfg, "site", 12, PREVIOUS, state)
+    assert archive.name == f"{PREVIOUS}~r1"
+    publisher = Publisher.__new__(Publisher)
+    publisher.cfg, publisher._state = cfg, state
+    publisher._query = lambda sql, args: state.db.execute(sql, args).fetchone()
+    assert publisher._findings_directory_of(("site", 12, PREVIOUS)) == archive
+    rerun0 = delta.archive_dir(cfg, "site", 12, PREVIOUS)
+    rerun0.mkdir(parents=True)
+    (rerun0 / "stop.json").write_text(json.dumps({"stop": "budget", "wrap_up": None}))
+    (rerun0 / "notes.json").write_text(json.dumps({"from": "rerun 0"}))
+    archive.mkdir(parents=True)
+    (archive / "stop.json").write_text(json.dumps({"stop": None, "wrap_up": None}))
+    (archive / "notes.json").write_text(json.dumps({"from": "rerun 1"}))
+    found = delta.previous_review(state, FakePublisher({PREVIOUS: {"n": 1}}, cfg), HEAD)
+    assert found == delta.Previous(PREVIOUS, {"n": 1}, unfinished=False)
+    assert delta.previous_files(cfg, "site", 12, PREVIOUS, state) == {
+        "notes.json": {"from": "rerun 1"}
     }

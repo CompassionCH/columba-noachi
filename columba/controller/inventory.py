@@ -939,23 +939,32 @@ def copy_state(
     )
     v_ahead = bumped and pv(installed or "") >= pv(head_version or "")
     v_behind = head_version is not None and pv(installed or "") < pv(head_version)
-    extra_pin = lambda side: ["pin"] if pin == side else []  # noqa: E731
-    if probe == "pr":
-        basis = ["probe", *(["versions"] if v_ahead else []), *extra_pin("ahead")]
+    probed = ["probe"] if probe is not None else []
+    # Mixed evidence is unknown (gate A3): mixed shapes, a probe that
+    # contradicts the versions in either direction, or a pin that
+    # contradicts both.
+    if (
+        probe == "mixed"
+        or (probe == "pr" and v_behind)
+        or (probe == "base" and v_ahead)
+    ):
+        return {"state": "unknown", "basis": ["versions", "probe"], **versions}
+    if probe == "pr" or v_ahead or (pin == "ahead" and not v_behind):
+        if pin == "behind":
+            return {
+                "state": "unknown",
+                "basis": ["versions", *probed, "pin"],
+                **versions,
+            }
+        basis = [
+            *probed,
+            *(["versions"] if v_ahead else []),
+            *(["pin"] if pin == "ahead" else []),
+        ]
         return {"state": "ahead", "basis": basis, **versions}
-    if v_ahead and probe != "base":
-        return {
-            "state": "ahead",
-            "basis": ["versions", *extra_pin("ahead")],
-            **versions,
-        }
-    if pin == "ahead" and probe != "base" and not v_behind:
-        return {"state": "ahead", "basis": ["pin"], **versions}
-    if v_behind and (probe == "base" or (probe is None and bumped)):
-        basis = ["versions", *(["probe"] if probe else []), *extra_pin("behind")]
+    # behind needs D4's base-shape evidence, never a version bump alone
+    if probe == "base" and v_behind:
+        basis = ["versions", "probe", *(["pin"] if pin == "behind" else [])]
         return {"state": "behind", "basis": basis, **versions}
-    if pin == "behind" and probe in ("base", None) and not v_ahead:
-        basis = [*(["probe"] if probe else []), "pin"]
-        return {"state": "behind", "basis": basis, **versions}
-    basis = ["versions", *(["probe"] if probe is not None else [])]
+    basis = ["versions", *probed, *(["pin"] if pin else [])]
     return {"state": "unknown", "basis": basis, **versions}

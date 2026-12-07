@@ -439,20 +439,23 @@ UNION SELECT rolname FROM pg_roles WHERE {patterns.format(column="rolname")};
         *,
         template_oid: int | None = None,
         clone_timeout_minutes: int | None = None,
+        password: str | None = None,
     ) -> ReviewDbs:
         """D1: the review's role (LOGIN NOCREATEDB NOCREATEROLE), `anon`
         cloned from the template when `template_oid` names the approved
         one (checked again right after the clone), and `scratch` from
         template0 with the superuser's extensions; both owned by the role,
         CONNECT revoked from PUBLIC. What an earlier attempt left is dropped
-        first (same names); a failure drops what this call made."""
+        first (same names); a failure drops what this call made. `password`:
+        the role's, generated (and recorded for the guard) by the caller
+        before this call; one is generated here without it."""
         if attempt < 1:
             raise PgError("invalid attempt")
         self.ensure_server()
         role = clone_name(review_id, self.clone_prefix)
         scratch = clone_name(review_id, self.scratch_prefix)
         r, sc = ident(role), ident(scratch)
-        password = secrets.token_hex(24)
+        password = password or secrets.token_hex(24)
         minutes = clone_timeout_minutes or self.cfg.e2e.clone_timeout_minutes
         self.drop_clone(role)
         try:

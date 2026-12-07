@@ -3325,10 +3325,8 @@ class LiveDocker(LaunchDocker):
         return super().start(cid, log)
 
 
-def test_a_live_launch_prepares_the_environment_and_cleans_it_up(
-    remote, config, app, tmp_path
-):
-    from columba.controller import environment, stack
+def _live_world(config, tmp_path):
+    from columba.controller import stack
     from columba.controller.staging import Window
     from columba.controller.state import State
     from tests.test_environment import FakePg
@@ -3361,6 +3359,15 @@ def test_a_live_launch_prepares_the_environment_and_cleans_it_up(
     opened = []
     real_open = staging.window.open
     staging.window.open = lambda rid: (opened.append(rid), real_open(rid))
+    return config, state, pg, deps, staging, opened
+
+
+def test_a_live_launch_prepares_the_environment_and_cleans_it_up(
+    remote, config, app, tmp_path
+):
+    from columba.controller import environment
+
+    config, state, pg, deps, staging, opened = _live_world(config, tmp_path)
     tokens = FakeTokens()
     docker = LiveDocker(remote, staging.window)
     result = do_launch(
@@ -3393,3 +3400,75 @@ def test_a_live_launch_prepares_the_environment_and_cleans_it_up(
     assert not (review_dir / "pr").exists() and not (review_dir / "base").exists()
     # the GitHub token is never revoked mid-run on the E7 path
     assert app.revoked and len(app.bodies) == 1
+    # gate A1: the proxy token and every GitHub token in the guard record
+    assert tokens_recorded(review_dir, result)
+
+
+def tokens_recorded(review_dir, result):
+    from columba.controller import environment
+
+    generated = set(environment.generated_secrets(review_dir))
+    issued = [s for s in result.secrets if s.startswith(("pt-", "ghs_"))]
+    return issued and set(issued) <= generated
+
+
+def test_a_failure_after_the_environment_still_drops_it(
+    remote, config, app, tmp_path, monkeypatch
+):
+    """Gate A7: granting permissions fails after the databases exist."""
+    config, state, pg, deps, staging, _ = _live_world(config, tmp_path)
+    real = launcher._grant_reviewer
+    calls = []
+
+    def grant(dirs):
+        calls.append(dirs)
+        if len(calls) > 1:  # the one after Environment.prepare()
+            raise OSError("chmod failed")
+        real(dirs)
+
+    monkeypatch.setattr(launcher, "_grant_reviewer", grant)
+    tokens = FakeTokens()
+    with pytest.raises(OSError):
+        do_launch(
+            remote,
+            config,
+            app,
+            tokens,
+            LiveDocker(remote, staging.window),
+            live=True,
+            state=state,
+            e2e_deps=deps,
+            staging=staging,
+        )
+    names = [c[0] for c in pg.calls]
+    assert names[0] == "create_review_dbs" and names[-1] == "drop_review_dbs"
+    assert tokens.revoked  # and every credential ended
+
+
+def test_a_renewed_github_token_is_recorded_before_the_file_holds_it(tmp_path):
+    """Gate A1: renewals too; one that cannot be recorded is never used."""
+    seen = []
+    tokens = iter(["ghs_1", "ghs_2", "ghs_3"])
+    revoked = []
+
+    def record(token):
+        assert not (tmp_path / "token").exists() or (
+            (tmp_path / "token").read_text() != token
+        )
+        if token == "ghs_3":
+            raise OSError("disk full")
+        seen.append(token)
+
+    access = launcher.GitHubAccess(
+        tmp_path,
+        lambda: next(tokens),
+        lambda t: revoked.append(t) or True,
+        on_token=record,
+    )
+    access.start()
+    access.renew(0.0)
+    access.renew(launcher.GITHUB_RENEW_SECONDS + 1)
+    assert seen == ["ghs_1", "ghs_2"]
+    access.renew(2 * launcher.GITHUB_RENEW_SECONDS + 2)
+    assert (tmp_path / "token").read_text() == "ghs_2"
+    assert "ghs_3" in revoked and "ghs_3" not in access.unrevoked()

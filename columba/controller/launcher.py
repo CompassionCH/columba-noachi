@@ -425,7 +425,11 @@ def prepare(
             from columba.controller import delta
 
             files |= delta.previous_files(
-                cfg, head.repo, head.number, previous_findings.get("head_sha", "")
+                cfg,
+                head.repo,
+                head.number,
+                previous_findings.get("head_sha", ""),
+                state,
             )
         for name, data in files.items():
             text = json.dumps(data, indent=2) + "\n"
@@ -1437,8 +1441,12 @@ class GitHubAccess:
         directory: Path,
         mint: Callable[[], str] | None = None,
         revoke: Callable[[str], bool] | None = None,
+        *,
+        on_token: Callable[[str], None] | None = None,
     ):
         self.path = directory / GITHUB_TOKEN_FILE
+        # Story 7.2 gate A1: told every token before the file holds it.
+        self._on_token = on_token
         self._mint = mint
         # one try at revoking a replaced token; one that stays valid is
         # revoked again at the hand-over or the end
@@ -1460,6 +1468,8 @@ class GitHubAccess:
 
     def add(self, token: str) -> None:
         self.tokens.append(token)
+        if self._on_token is not None:
+            self._on_token(token)
         self._write(token)
 
     def renew(self, now: float) -> None:
@@ -1481,7 +1491,17 @@ class GitHubAccess:
             self._next = now + GITHUB_RETRY_SECONDS
             return
         replaced = self.unrevoked()
-        self.add(token)
+        try:
+            self.add(token)
+        except Exception as error:  # noqa: BLE001 - the current token stays
+            # not recorded for the guard: never used, revoked at once
+            log.warning("GitHub token not recorded (%s)", type(error).__name__)
+            if token not in self.tokens:
+                self.tokens.append(token)
+            if self._revoke is not None:
+                self.revoke_all(self._revoke, [token])
+            self._next = now + GITHUB_RETRY_SECONDS
+            return
         self._next = now + GITHUB_RENEW_SECONDS
         if self._revoke is not None:
             # the token it replaces is revoked at once: only the file's
@@ -2289,9 +2309,22 @@ def _launch_prepared(
 ) -> RunResult:
     cfg = dirs.cfg
     sleep = run_kwargs.get("sleep", time.sleep)
+    record = None
+    if dirs.live:
+        from columba.controller import environment
+
+        def record(token: str) -> None:
+            """Gate A1: every credential of the attempt in its guard record
+            before its first use (renewals included)."""
+            environment.record_secrets(dirs.root, dirs.attempt, [token])
+
     github = GitHubAccess(
-        dirs.github, lambda: app.mint(review_scope(cfg)), github_revoker(app)
+        dirs.github,
+        lambda: app.mint(review_scope(cfg)),
+        github_revoker(app),
+        on_token=record,
     )
+    live = None
     proxy_attempted = False
     # D6: a phase-B-only resume gets no GitHub token
     phase_b_only = resume is not None and resume.mode == PHASE_B_ONLY
@@ -2333,8 +2366,9 @@ def _launch_prepared(
             proxy_token = tokens.issue(
                 dirs.review_id, budget_usd=float(grant), ttl_seconds=ttl
             )
+            if record is not None:
+                record(proxy_token)
             handover = None
-            live = None
             if dirs.live:
                 from columba.controller import environment
 
@@ -2353,7 +2387,8 @@ def _launch_prepared(
                     db=db,
                 )
                 live = _Live(dirs, env, stop.docker, staging)
-                # D7: before `docker create`; a failure drops what it made
+                # D7: before `docker create`; from here to the run's own
+                # cleanup, a failure cleans the environment up (gate A7)
                 env.prepare()
                 _grant_reviewer(dirs)
             elif dirs.e2e.runs:
@@ -2404,6 +2439,10 @@ def _launch_prepared(
                 **run_kwargs,
             )
     except BaseException as e:
+        if live is not None:
+            # gate A7: preparation through launch (idempotent after the
+            # run's own cleanup)
+            live.cleanup()
         if isinstance(e, LaunchError):
             # Only an error raised before the first credential was asked for
             # (a GitHub mint that failed may still have minted one).

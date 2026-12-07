@@ -355,14 +355,32 @@ def test_probe_verdict(column, found, verdict):
     [
         # behind: installed below the head, the base's shape
         (dict(installed="18.0.1.0.0", probe="base"), "behind", ["versions", "probe"]),
-        # behind by versions alone: the PR bumps, no stored column changes
-        (dict(installed="18.0.1.0.0"), "behind", ["versions"]),
+        # never behind from a version bump alone (gate A3, D4)
+        (dict(installed="18.0.1.0.0"), "unknown", ["versions"]),
         # ahead by versions: bumped, installed at least the head's
         (dict(installed="18.0.1.0.1"), "ahead", ["versions"]),
-        # ahead by the probe: the PR's columns already there
-        (dict(installed="18.0.1.0.0", probe="pr"), "ahead", ["probe"]),
-        # a probe that contradicts the versions
+        # ahead by the probe, the versions not contradicting it
+        (
+            dict(installed="18.0.1.0.1", probe="pr"),
+            "ahead",
+            ["probe", "versions"],
+        ),
+        (
+            dict(
+                installed="18.0.1.0.0",
+                base_version="18.0.1.0.0",
+                head_version="18.0.1.0.0",
+                probe="pr",
+            ),
+            "ahead",
+            ["probe"],
+        ),
+        # a probe that contradicts the versions, in either direction (A3)
         (dict(installed="18.0.1.0.1", probe="base"), "unknown", ["versions", "probe"]),
+        (dict(installed="18.0.1.0.0", probe="pr"), "unknown", ["versions", "probe"]),
+        # mixed shapes
+        (dict(installed="18.0.1.0.1", probe="mixed"), "unknown", ["versions", "probe"]),
+        (dict(installed="18.0.1.0.0", probe="mixed"), "unknown", ["versions", "probe"]),
         # no version change and no stored column change
         (
             dict(
@@ -385,6 +403,7 @@ def test_probe_verdict(column, found, verdict):
             "ahead",
             ["pin"],
         ),
+        # a pin at or before the base is not D4's base-shape evidence
         (
             dict(
                 installed="18.0.1.0.0",
@@ -392,9 +411,15 @@ def test_probe_verdict(column, found, verdict):
                 head_version="18.0.1.0.0",
                 pin="behind",
             ),
-            "behind",
-            ["pin"],
+            "unknown",
+            ["versions", "pin"],
         ),
+        (
+            dict(installed="18.0.1.0.0", probe="base", pin="behind"),
+            "behind",
+            ["versions", "probe", "pin"],
+        ),
+        (dict(installed="18.0.1.0.1", pin="behind"), "unknown", ["versions", "pin"]),
     ],
 )
 def test_copy_state(kwargs, state, basis):
@@ -420,6 +445,8 @@ class FakePg:
     """`pg.Postgres` as the environment uses it; records every call."""
 
     def __init__(self, installed=None, shapes=None, fail=None):
+        self.review_dir = Path("/nonexistent")
+        self.recorded_at_create: list[str] = []
         self.installed = installed if installed is not None else {}
         self.shapes = shapes or {}
         self.fail = fail
@@ -430,12 +457,16 @@ class FakePg:
         if self.fail == name:
             raise PgError(f"{name} failed")
 
-    def create_review_dbs(self, review_id, attempt, *, template_oid=None):
+    def create_review_dbs(
+        self, review_id, attempt, *, template_oid=None, password=None
+    ):
+        # gate A1: the role's password is recorded before it is used
+        self.recorded_at_create = environment.generated_secrets(self.review_dir)
         self._call("create_review_dbs", review_id, attempt, template_oid)
         role = clone_name(review_id)
         return ReviewDbs(
             role=role,
-            password=f"role-pw-{attempt}",
+            password=password or f"role-pw-{attempt}",
             anon=role if template_oid is not None else None,
             scratch=clone_name(review_id, "cs_"),
             host="columba-pg",
@@ -618,6 +649,7 @@ INSTALLED = {"site_mod": "18.0.1.0.0", "acc_mod": "18.0.2.0.0", "partner_x": "18
 
 def env_for(world, pg=None, **kwargs):
     pg = pg or FakePg(installed=INSTALLED)
+    pg.review_dir = world.dirs.root
     dirs = world.dirs
     if "dirs" in kwargs:
         dirs = kwargs.pop("dirs")
@@ -673,13 +705,17 @@ def test_prepare_writes_a_valid_env_json_without_secrets(world):
         },
     }
     # a not_installed changed module goes in install; anon is still brought up
+    # gate A5: per profile, every changed module its trees hold, by
+    # installation state on anon
     assert data["partition"] == {
         "pr": {"install": ["new_mod"], "upgrade": ["acc_mod", "site_mod"]},
-        "pr-only": {"install": ["new_mod"], "upgrade": ["site_mod"]},
-        "companions-only": {"install": [], "upgrade": ["acc_mod"]},
-        "base": {"install": [], "upgrade": []},
+        "pr-only": {"install": ["new_mod"], "upgrade": ["acc_mod", "site_mod"]},
+        "companions-only": {"install": [], "upgrade": ["acc_mod", "site_mod"]},
+        "base": {"install": [], "upgrade": ["acc_mod", "site_mod"]},
     }
+    # behind with D4's base-shape evidence: y absent on anon
     assert data["copy_state"]["site_mod"]["state"] == "behind"
+    assert data["copy_state"]["site_mod"]["basis"] == ["versions", "probe"]
     assert data["copy_state"]["new_mod"]["state"] == "not_installed"
     assert data["probe_columns"] == [
         {
@@ -759,7 +795,8 @@ def test_db_env_keys_and_mode(world):
         "CONTEXT_PASSWORD_CH_DONOR_ON_PL_SITE",
         "CONTEXT_PASSWORD_PL_DONOR_ON_CH_SITE",
     }
-    assert (values["PGUSER"], values["PGPASSWORD"]) == (ROLE, "role-pw-1")
+    assert values["PGUSER"] == ROLE
+    assert values["PGPASSWORD"] in environment.generated_secrets(world.dirs.root)
     assert set(values.values()) - {"columba-pg", "5432", ROLE} == set(
         environment.generated_secrets(world.dirs.root)
     )
@@ -821,17 +858,31 @@ def test_ahead_makes_anon_data_only(world):
     assert (anon["state"], anon["reason"]) == ("data_only", "ahead")
 
 
-def test_ahead_by_probe(world):
-    shapes = {("res_partner", "y"): ColumnShape("character varying", None, False)}
-    pg = FakePg(installed=INSTALLED, shapes=shapes)
+def test_a_probe_contradicting_the_versions_is_unknown(world):
+    """Gate A3: the PR's column is there but the installed version is below
+    the head's: mixed evidence, anon is not made data_only."""
+    pg = FakePg(installed=INSTALLED, shapes=Y_THERE)
     data = env_for(world, pg)[0].prepare()
-    assert data["copy_state"]["site_mod"]["state"] == "ahead"
-    assert data["copy_state"]["site_mod"]["basis"] == ["probe"]
+    assert data["copy_state"]["site_mod"]["state"] == "unknown"
+    assert data["copy_state"]["site_mod"]["basis"] == ["versions", "probe"]
+    assert data["databases"]["anon"]["state"] == "empty"
     assert ("column_shapes", ROLE, [("res_partner", "y")]) in pg.calls
 
 
+def test_a_version_bump_alone_is_not_behind(world):
+    """Gate A3: acc_mod's version is bumped and no stored column changes:
+    without base-shape evidence it is unknown."""
+    data = env_for(world)[0].prepare()
+    assert data["copy_state"]["acc_mod"]["state"] == "unknown"
+    assert data["copy_state"]["acc_mod"]["basis"] == ["versions"]
+
+
 def test_the_production_pin_is_used_only_when_recorded(world):
-    pr_sha = git("rev-parse", "HEAD", cwd=world.dirs.pr)
+    # pr/ is the PR merged into its base: a local commit production never
+    # has; the pin is compared with the PR's own head (gate A4)
+    git("commit", "-q", "--allow-empty", "-m", "local merge", cwd=world.dirs.pr)
+    pr_sha = world.dirs.pull.head_sha
+    assert git("rev-parse", "HEAD", cwd=world.dirs.pr) != pr_sha
     installed = INSTALLED | {"site_mod": "18.0.1.0.1"}  # versions: ahead
     data = env_for(world, FakePg(installed=installed, shapes=Y_THERE))[0].prepare()
     assert "pin" not in data["copy_state"]["site_mod"]["basis"]
@@ -893,13 +944,49 @@ def test_cleanup_drops_the_databases_and_removes_the_filestore_and_clones(world)
     assert env2.cleanup() == ["databases_not_dropped"]
 
 
-def test_without_e2e_nothing_is_made(world):
-    start = environment.merge_conflict(world.dirs.e2e)
+@pytest.mark.parametrize("reason", ["merge_conflict", "no_stack", "disabled"])
+def test_without_e2e_no_database_but_a_guard_record_and_a_minimal_env_json(
+    world, reason
+):
+    """Gate A2: the attempt's generated-secrets.json (empty) and a minimal
+    env.json (the reason, the changed modules as known); no database."""
+    start = environment.E2EStart(reason)
     dirs = dataclasses.replace(world.dirs, e2e=start)
     env, pg = env_for(world, dirs=dirs)
-    assert env.prepare() == {} and pg.calls == []
+    data = env.prepare()
+    assert pg.calls == []
+    schemas.validate_env(data)
+    assert json.loads((world.dirs.env / "env.json").read_text()) == data
+    assert data["e2e"] == reason and "databases" not in data
+    assert sorted(data["changed_modules"]) == ["new_mod", "site_mod"]
+    assert data["companions"] == world.companions.to_json()
+    # the minimal form only without E2E: `runs` (or no `e2e`) needs it all
+    for e2e in ("runs", None):
+        broken = {k: v for k, v in data.items() if k != "e2e"}
+        if e2e:
+            broken["e2e"] = e2e
+        with pytest.raises(schemas.SchemaError):
+            schemas.validate_env(broken)
+    path = world.dirs.root / environment.GENERATED_SECRETS
+    assert json.loads(path.read_text()) == {"attempts": {"1": []}}
+    from columba.controller import report
+
+    assert report.generated_secrets(world.dirs.root) == ()
+    assert report.read_env(world.dirs.root / "collected") == data
     status = env.status(None)
-    assert (status["e2e"], status["merge"]) == ("merge_conflict", "conflict")
+    assert status["e2e"] == reason
+    assert status["merge"] == ("conflict" if reason == "merge_conflict" else "ok")
+    assert env.cleanup() == []
+    assert ("drop_review_dbs", RID) not in pg.calls
+
+
+def test_the_role_password_is_recorded_before_create_role(world):
+    """Gate A1."""
+    env, pg = env_for(world)
+    env.prepare()
+    recorded = environment.generated_secrets(world.dirs.root)
+    assert env.dbs.password in pg.recorded_at_create
+    assert set(pg.recorded_at_create) == set(recorded)
 
 
 def test_status_is_valid_and_takes_the_bring_up_s_last_state(world):
@@ -934,7 +1021,21 @@ def test_decide_runs_unless_the_stack_is_missing(world, cfg):
             None,
         )
 
-    assert environment.decide(cfg, None, lambda s, c: Status()).e2e == "no_stack"
+    # gate A6: e2e.enabled false is `disabled`, a missing stack `no_stack`
+    assert environment.decide(cfg, None, lambda s, c: Status()).e2e == "disabled"
+    enabled = dataclasses.replace(
+        cfg,
+        e2e=dataclasses.replace(
+            cfg.e2e, enabled=True, stack_dir=world.cfg.state_dir / "no-stack"
+        ),
+    )
+    assert environment.decide(enabled, None, lambda s, c: Status()).e2e == "no_stack"
+    synced_off = dataclasses.replace(
+        world.cfg, e2e=dataclasses.replace(world.cfg.e2e, enabled=False)
+    )
+    assert environment.decide(synced_off, None, lambda s, c: Status()).e2e == (
+        "disabled"
+    )
     start = environment.decide(world.cfg, None, lambda s, c: Status())
     assert start.runs and not start.template_usable
     assert start.template_reason == "template_missing"
