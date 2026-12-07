@@ -32,13 +32,20 @@ from typing import Any
 from columba.config import Config
 from columba.controller import launcher
 from columba.controller.jobs import Job
-from columba.controller.ledger import MICRO, held_usd, usd, worst_case_usd
+from columba.controller.ledger import (
+    MICRO,
+    final_reserve_usd,
+    held_usd,
+    usd,
+    worst_case_usd,
+)
 from columba.schemas import previous_review_head
 
 # How a claim resumes (`jobs.resume_from`).
 PUBLISH, PHASE_B, SESSION, START = "publish", "phase_b", "session", "start"
 # Where the checkpoint is.
 FROZEN = "frozen"
+LIVE = "live"  # story 7.5: a live session's review directory
 # Controller reasons (never model text).
 BUDGET_USED = "budget_used"
 RESUME_LIMIT = "resume_limit"
@@ -59,6 +66,13 @@ class Checkpoint:
     # With `frozen`: phase B can run again (the run asked for E2E, its plan
     # is valid, and the run had not finished: no `frozen/e2e.json`).
     phase_b: bool = False
+    # With `live` (story 7.5 D7): the run was collected (`collected/` holds
+    # its result: publish it), the session's transcript is on disk (it can
+    # resume), the newest attempt has a checkpoint (it can publish as
+    # unfinished, stop `interrupted`).
+    collected: bool = False
+    session: bool = False
+    checkpoint: bool = False
 
 
 START_OVER = Checkpoint(START)
@@ -110,6 +124,8 @@ def _checkpoint(job: Job, cfg: Config) -> Checkpoint:
         or recorded.get("head_sha") != job.head_sha
     ):
         return START_OVER  # no checkpoint, or one for another base or head
+    if "attempt" in recorded:
+        return _live(job, root, recorded)
     frozen = root / "frozen"
     if _regular(frozen / "findings.json") and not launcher.check_findings_file(
         frozen / "findings.json", job.head_sha, previous_review_head(job.triage)
@@ -125,6 +141,23 @@ def _checkpoint(job: Job, cfg: Config) -> Checkpoint:
     if session is not None and transcript(root, session) is not None:
         return Checkpoint(SESSION)
     return START_OVER
+
+
+def _live(job: Job, root: Path, recorded: dict[str, Any]) -> Checkpoint:
+    """Story 7.5 D7: where a live session's review stands."""
+    from columba import session as names
+    from columba.checkpoint import current
+
+    attempt = recorded.get("attempt")
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+        return START_OVER
+    session = valid_session_id(job.session_id)
+    return Checkpoint(
+        LIVE,
+        collected=_regular(root / "collected" / names.NOTES),
+        session=session is not None and transcript(root, session) is not None,
+        checkpoint=current(root / "attempts" / str(attempt) / "out") is not None,
+    )
 
 
 def transcript(root: Path, session_id: str) -> Path | None:
@@ -153,6 +186,16 @@ def one_call_usd(cfg: Config) -> Decimal:
         web_search_uses=0,
         prices=cfg.prices,
     ).quantize(MICRO, rounding=ROUND_CEILING)
+
+
+def live_resume_usd(db: sqlite3.Connection, cfg: Config, job: Job) -> Decimal:
+    """D7: what a live session needs left to resume: one worst-case call
+    plus its final reserve."""
+    if job.review_id is None or not cfg.prices.models:
+        return one_call_usd(cfg)
+    return one_call_usd(cfg) + final_reserve_usd(
+        db, job.review_id, cfg.review, cfg.prices
+    )
 
 
 def remainder_usd(db: sqlite3.Connection, job: Job) -> Decimal:

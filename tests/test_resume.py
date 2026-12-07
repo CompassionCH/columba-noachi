@@ -561,3 +561,94 @@ def test_recovery_revokes_the_token_left_in_the_file_then_empties_it(
     assert revoked == ["ghs_left"]
     assert (root / "github" / "token").read_text() == ""
     assert load_job(state, job.id).state == JobState.PAUSED
+
+
+# --- story 7.5 D7: a live session's attempts --------------------------------
+
+
+def live_dir(cfg, job, *, attempt=1, transcript=True, checkpoint=True, collected=False):
+    """A live review directory as an interrupted attempt leaves it."""
+    from columba import checkpoint as cp
+
+    root = cfg.state_dir.resolve() / "reviews" / f"{job.review_id}-live"
+    out = root / "attempts" / str(attempt) / "out"
+    out.mkdir(parents=True)
+    projects = root / "session" / "claude" / "projects" / "-review"
+    projects.mkdir(parents=True)
+    if transcript:
+        (projects / f"{SESSION}.jsonl").write_text("{}\n")
+    recorded = {
+        "review_id": job.review_id,
+        "base_sha": job.base_sha,
+        "head_sha": job.head_sha,
+        "attempt": attempt,
+    }
+    (root / "job.json").write_text(json.dumps(recorded))
+    if checkpoint:
+        notes = json.loads(
+            files("columba.schemas").joinpath("notes-sample.json").read_text()
+        )
+        notes["head_sha"] = job.head_sha
+        cp.write_generation(out, {"notes.json": notes}, attempt=attempt, required=[])
+    if collected:
+        (root / "collected").mkdir()
+        (root / "collected" / "notes.json").write_text("{}")
+    return root
+
+
+def test_a_live_directory_is_a_live_checkpoint(state, cfg):
+    job = paused(state, cfg)
+    job = with_dir(state, job, live_dir(cfg, job), session_id=SESSION)
+    assert resumes.checkpoint(job, cfg) == Checkpoint(
+        resumes.LIVE, session=True, checkpoint=True
+    )
+
+
+def live_point(**kw):
+    return Checkpoint(resumes.LIVE, **{"session": True, "checkpoint": True, **kw})
+
+
+def test_a_live_session_resumes_when_one_call_and_the_reserve_are_left(
+    state, cfg, schedulers
+):
+    cfg = priced(cfg)
+    # one Opus call (4.16) and the final reserve (3 calls at the final bound)
+    needed = resumes.one_call_usd(cfg) + Decimal("0.96")
+    job = paused(state, cfg, budget=1.0 + float(needed), spent=1.0)
+    assert resumes.live_resume_usd(state.db, cfg, job) == needed
+    (claim,) = schedulers(cfg=cfg, point=live_point()).tick().claimed
+    assert claim.resume_from == resumes.SESSION
+
+
+@pytest.mark.parametrize(
+    ("point", "spent", "resumes_done", "mode"),
+    [
+        (live_point(), 2.0, 0, resumes.PUBLISH),  # one call but not the reserve
+        (live_point(), 1.0, 2, resumes.PUBLISH),  # no attempt left
+        (live_point(session=False), 1.0, 0, resumes.PUBLISH),  # no transcript
+        (live_point(collected=True), 1.0, 0, resumes.PUBLISH),  # the run ended
+        (live_point(session=False, checkpoint=False), 1.0, 0, resumes.START),
+    ],
+)
+def test_a_live_session_that_cannot_resume_publishes_its_checkpoint(
+    state, cfg, schedulers, point, spent, resumes_done, mode
+):
+    cfg = priced(cfg)
+    cfg = replace(cfg, review=replace(cfg.review, max_resumes=2))
+    # 4.16 + 0.96 = 5.12 needed: 5.12 is left with spent 1.0 of 6.12
+    paused(state, cfg, budget=6.12, spent=spent, resumes=resumes_done)
+    (claim,) = schedulers(cfg=cfg, point=point).tick().claimed
+    assert claim.resume_from == mode
+
+
+def test_publish_only_recovery_of_a_live_review_says_interrupted(state, cfg):
+    job = paused(state, cfg)
+    root = live_dir(cfg, job)
+    dirs = launcher.live_dirs(launcher.ReviewDirs(job.review_id, root, HEAD, cfg))
+    assert dirs.live and dirs.attempt == 1
+    frozen = launcher.collect_interrupted(dirs)
+    stop = json.loads((frozen.dir / "stop.json").read_text())
+    assert stop["stop"] == "interrupted" and stop["wrap_up"] is None
+    assert json.loads((root / "collected" / "notes.json").read_text())["head_sha"] == (
+        job.head_sha
+    )
