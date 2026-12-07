@@ -65,11 +65,12 @@ STOP_GRACE_SECONDS = 5.0
 OUTCOMES = ("pass", "fail", "error", "skipped")
 
 
-def phases(changes: bool) -> list[str]:
-    """D4: at-install tests run at install or update only."""
-    if changes:
-        return [tours.AT_INSTALL, tours.POST_INSTALL]
-    return [tours.POST_INSTALL]
+def phases() -> list[str]:
+    """D4: both, with or without -u/-i. Odoo 18 runs at-install tests while
+    loading the modules it installs or updates, and every module it loads
+    when none is (odoo/modules/loading.py, `needs_update or not
+    updating`); each method record gives its own phase."""
+    return [tours.AT_INSTALL, tours.POST_INSTALL]
 
 
 @dataclass
@@ -374,7 +375,7 @@ def test_records(
             "tags": tags,
             "update": list(update),
             "install": list(install),
-            "phases": phases(bool(update or install)),
+            "phases": phases(),
             "exit_status": outcome.exit_status,
             "completion": outcome.completion,
             "counts": counts,
