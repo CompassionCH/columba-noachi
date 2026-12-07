@@ -22,7 +22,7 @@ import time
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
@@ -33,7 +33,7 @@ from columba import phases
 from columba.config import REVIEW_EFFORTS, Config
 from columba.controller import delta as deltas
 from columba.controller import e2e as e2e_results
-from columba.controller import handover, image, launcher, money, rules
+from columba.controller import handover, image, launcher, money, retention, rules
 from columba.controller import resume as resumes
 from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead, recheck
@@ -217,6 +217,8 @@ class Controller:
             revoke_github=launcher.github_revoker(app),
         )
         self._image_retry_at = float("-inf")
+        # Story 7.9 D3: the last UTC day swept; a restart may sweep again.
+        self._retention_day: date | None = None
         # Caches only: what they hold is found again from durable records
         # after a restart. Settled: nothing left to reconcile or show.
         # No review: reconciliation found definitely nothing published or
@@ -316,6 +318,23 @@ class Controller:
         }
         return handover.drop_orphans(postgres, running)
 
+    def sweep_retention(self) -> list[Path]:
+        """Story 7.9 (FR39, D3): at most once per UTC day, delete the review
+        directories older than `retention_days` that no unfinished job
+        needs. The first sweep after a restart is harmless."""
+        today = self.now().date()
+        if self._retention_day == today:
+            return []
+        self._retention_day = today
+        deleted = retention.sweep(
+            self.cfg.state_dir.resolve() / "reviews",
+            retention.keep_dirs(self.state.db),
+            self.cfg.retention_days,
+            now=self.now().timestamp(),
+        )
+        log.info("retention: %d review directories deleted", len(deleted))  # D4
+        return deleted
+
     def close(self) -> None:
         """Wait for the workers, release the lease, stop the proxy."""
         self.scheduler.close()
@@ -357,6 +376,7 @@ class Controller:
         self._step("image", self.refresh_image)
         if not self.stopping.is_set():
             self._step("scheduler tick", self.scheduler.tick)
+        self._step("retention", self.sweep_retention)
         self._step("reconciliation", self.reconcile)
         self._step("status display", self.display, poll)
         self._step("spend alert", self.alert)
