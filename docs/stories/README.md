@@ -527,7 +527,7 @@ fresh install's. A fresh Odoo 18 Boolean column has no `DEFAULT`
 | [7.4b `odoo-env test`: execution and records](7.4b-odoo-env-test.md) | Opus 5.5 medium | Draft | contracts (C4's `Runtime`, faked) |
 | [7.5 One live session: runner, launcher, proxy](7.5-live-session.md) | Opus 5.5 medium, Opus high review at the gate | Draft | 7.2, 7.4a, 7.4b |
 | [7.6 Results, verdict, unfinished review, guard](7.6-results-verdict.md) | Opus 5.5 medium | Draft | contracts |
-| [7.7 Prompts](7.7-prompts.md) | Opus 5.5 medium; the maintainer reviews | Draft | contracts |
+| [7.7 Prompts](7.7-prompts.md) | Opus 5.5 medium; the maintainer reviews | Draft | contracts; merged right after 7.5 |
 | [7.8 Dead code removal](7.8-dead-code.md) | pi (small local model) | Draft | 7.5, 7.6, 7.7 merged |
 | [7.9 Retention and disk](7.9-retention.md) | pi (small local model) | Draft | contracts |
 
@@ -579,14 +579,17 @@ Shared rules for E7:
   merged into `base_sha`), `/review/companions/<repo>/{head,base,merged}`
   (ro), `/stack` (ro), `/review/env` (ro, controller-written: `env.json`,
   `db.env`, `odoo-<db>-<profile>.conf` per database and profile, `wrap-up`
-  when the final turn is due), `/review/evidence` (rw), `/review/odoo-data`
+  when the final turn is due, `final-open` once the ledger has opened the
+  final reserve), `/review/evidence` (rw), `/review/odoo-data`
   (rw), `/review/out` (rw, this attempt's), `/review/session` (rw),
   `/review/previous` (ro, delta reviews), `/review/github/token` (ro). On
   the host, per review directory: `attempts/<n>/out/` per attempt
   (mounted as `/review/out`), `env/`, `evidence/`, `odoo-data/`,
   `companions/`, `collected/` (replaces `frozen/`) and
   `generated-secrets.json` (0600, C3). The files of `out/` are
-  `session.OUT_FILES`; the checkpoint lives in `out/checkpoint/`.
+  `session.OUT_FILES`; the checkpoint lives in `out/checkpoint/` (C8).
+  `agents/e2e-tester.md` exists and is in `launcher.AGENT_FILES` from the
+  contracts on (a placeholder 7.7 fills).
 - **C3 `env.json` version 1, `db.env` and the generated secrets.**
   `columba/schemas/env.schema.json` and `env-sample.json`: the review id
   and attempt, `replay`, the role, PostgreSQL's host and port, each
@@ -597,7 +600,10 @@ Shared rules for E7:
   changed module with its basis (`versions`, `probe`, `pin`) and versions,
   `partition` (on `anon`, per profile, `install` and `upgrade`),
   `catch_up`, `not_installed`, `missing_in_stack`, `rehearsal_needed` and
-  its reasons, `profiles` (per profile, the tree and SHA of the PR repo and
+  its reasons, `ports` (the pool of `e2e.http_ports`), `probe_columns`
+  (the stored columns of the fields the PR's diff adds, retypes or makes
+  company-dependent, and those its migrations touch: module, model, field,
+  table, column, why), `profiles` (per profile, the tree and SHA of the PR repo and
   each companion repo), `companions` (repo, number, SHAs, merged,
   eligibility `run`/`read_only`/`not_readable`, reason, in the stack,
   found by), `wiring` (no secret: staging, payments, public values),
@@ -605,46 +611,60 @@ Shared rules for E7:
   `KEY=value` lines, 0600 for uid 1000: `PGHOST`, `PGPORT`, `PGUSER`,
   `PGPASSWORD` (the role), `ODOO_ADMIN_PASSWORD`, and one
   `CONTEXT_PASSWORD_<CONTEXT>` per context (upper case, e.g.
-  `CONTEXT_PASSWORD_CH_DONOR_ON_PL_SITE`). Logins: `admin`, the users of
+  `CONTEXT_PASSWORD_CH_DONOR_ON_PL_SITE`). The admin password is in the
+  databases too: 7.2 sets `base.user_admin`'s password on `anon` during
+  preparation, and 7.4a's isolation sets it on `scratch` after every
+  install or reset (and on `anon` after its upgrade). Logins: `admin`, the users of
   `contexts.USERS`, and `columba_ch_donor`, `columba_pl_donor` for the
   cross-site contexts. The controller generates every secret before launch
   and appends them to `<review dir>/generated-secrets.json`
   (`{"attempts": {"1": ["<secret>", ...]}}`, 0600, never logged); the guard
   matches every secret of every attempt. After the run the controller
-  writes `collected/env-status.json`:
-
-  ```json
-  {"schema_version": 1, "e2e": "runs", "merge": "ok",
-   "template_age_days": 26.0,
-   "databases": {"anon": {"state": "ready", "reason": null},
-                 "scratch": {"state": "failed", "reason": "stack_failed"}},
-   "copy_state": {"website_compassion": "behind"},
-   "companions": [{"repo": "compassion-accounting", "number": 298,
-                   "head_sha": "<40 hex>", "eligibility": "run", "reason": null}]}
-  ```
-
-  `e2e` is `runs`, `merge_conflict` or `no_stack`; each database's state
-  is the last one of `env-setup.json` (C5) or, if the bring-up never wrote
-  it, the launch state; `reason` is one of `template_missing`,
-  `template_too_old`, `ahead`, `replay`, `base_step_failed`,
-  `pr_step_failed`, `stack_failed` or null.
+  writes `collected/env-status.json` (`env-status.schema.json` and
+  `env-status-sample.json`; `copy_state` has `env.json`'s object form,
+  `{"state", "basis"}` per module). `e2e` is `runs`, `merge_conflict` or
+  `no_stack`; each database's state is the last one of `env-setup.json`
+  (C5) or, if the bring-up never wrote it, the launch state; `reason` is
+  one of `template_missing`, `template_too_old`, `ahead`, `replay`,
+  `base_step_failed`, `pr_step_failed`, `stack_failed` or null. 7.2 writes
+  it and 7.6 reads it, both validating it.
 - **C4 `odoo-env`** (`columba/runner/odoo_env/__init__.py`): the commands
-  and arguments (`build_parser()`), the exit codes (0 ok, 1 failed, 2
-  usage, 3 busy, 4 timeout, 5 not ready, 6 refused, 7 stack failed, 69 not
-  built yet, 70 internal), the errors that carry them, the `Runtime`
+  and arguments (`parse()`, which hands everything after the first `--` to
+  `run` and `psql` untouched, then `build_parser()`), the exit codes (0 ok,
+  1 failed, 2 usage, 3 busy, 4 timeout, 5 not ready, 6 refused, 7 stack
+  failed, 8 gated, 69 not built yet, 70 internal: `main()` turns any
+  unexpected exception into 70), the errors that carry them, the `Runtime`
   protocol that 7.4a implements (`databases.load_runtime()`) and 7.4b's
   `test` uses, and the module split: `databases.py` is 7.4a's (every
   command but `test`), `testing.py` is 7.4b's, `__init__.py` and
   `__main__.py` are the contract's. Locks, holds and servers: at most
-  `e2e.max_servers` servers; a `serve` past the limit stops a running
-  server only if its database is not held, otherwise waits up to
-  `BUSY_WAIT_SECONDS`, then exits busy; `hold <db>` makes `upgrade`,
-  `test` with `-u`/`-i`, `fresh`, `order`, `rehearse`, a `serve` with
-  another profile and the eviction of its server wait, then exit busy;
-  `fresh`, `fixtures`, `order` and `rehearse` run on `scratch` only. The
-  static gate is `static_gate_open(out)`: true once
-  `out/checkpoint/checkpoint.json` says `static` or `full`; no step with
-  `--code pr` runs before. The fixture step's modules, languages and
+  `e2e.max_servers` servers, each database on its own port; `serve`
+  detaches its server (its own session, `setsid`), so it outlives the Bash
+  call; a `serve` past the limit stops a running server only if its
+  database is not held, otherwise waits up to `BUSY_WAIT_SECONDS`, then
+  exits busy. A hold is recorded with a holder id (`--holder`, else
+  `$ODOO_ENV_HOLDER`, which the runner sets to the session id), not a
+  process: it lasts until `release` with the same id or the session's end
+  (the runner clears the holds then); while it lasts, `upgrade`, `test`,
+  `fresh`, `order`, `rehearse`, a `serve` with another profile and the
+  eviction of its server wait for another holder, then exit busy; the
+  holder's own commands pass. `fresh`, `fixtures`, `order` and `rehearse`
+  run on `scratch` only. `test` gives Odoo's HTTP server a port of the pool
+  no running server uses (`Runtime.free_port()`), and without `-u`/`-i`
+  needs a database it could serve (a `data_only` `anon` exits 5). `psql`
+  on `anon` is read-only (`PSQL_OPTIONS`) and never waits for the bring-up
+  or the gate. The static gate (ADR 0011) is `static_gate_open(out)`: true
+  once the current checkpoint generation's `checkpoint.json` says
+  `static` or `full`. Before it, the bring-up runs no step with the PR's
+  code, and `main()` refuses (exit 8) the agent's commands that would run
+  the PR's or a companion's code (`gated()`: `order` and `rehearse`
+  always; `run`, `shell`, `upgrade`, `test`, `serve` and `fresh` unless
+  `--code base`); reading and `--code base` work stay open. Long commands:
+  the runner sets `session.BASH_TIMEOUT_ENV` (Bash tool default 30
+  minutes, the longest foreground command being an install from nothing
+  with its fixtures after a busy wait, 28 minutes; maximum 40); on SIGTERM
+  a command stops Odoo and records its step `cancelled` or its test run
+  `interrupted`. The fixture step's modules, languages and
   records are constants of the module (`FIXTURE_MODULES`, `LANGUAGES`,
   `FIXTURES`).
 - **C5 Runtime records**, written only by `odoo-env` and the bring-up:
@@ -655,7 +675,9 @@ Shared rules for E7:
   command that changes a database, with the trees' SHAs and the modules
   installed and upgraded; `order` records carry `first`) and
   `env-setup.json` (`env-setup.schema.json`: the static gate, each
-  database's state, path and steps). Samples in `columba/schemas/`;
+  database's state, path and steps, and `probe`, the shape of each
+  `probe_columns` column on that database at the code it was read: type,
+  default, NOT NULL). Samples in `columba/schemas/`;
   `schemas.read_jsonl()` checks a JSON Lines file line by line.
 - **C6 Profiles and companions** (`columba/controller/stack.py`):
   `stack.profile(name, pr_repo, companions)` and
@@ -688,16 +710,22 @@ Shared rules for E7:
   `e2e.json`, a case's `finding` naming a finding's title, its `test_refs`
   naming known invocations, its `required_check` a declared check (in
   `notes.json` or `required.jsonl`), unique ids, and at least one declared
-  check at the static checkpoint when the PR or a companion changes Odoo
-  modules. The watcher polls `out/` every 10 s and copies a coherent set
-  to `out/checkpoint/` (temporary name, then rename), writes
-  `checkpoint.json` last (`checkpoint.schema.json`: `seq`, `attempt`,
-  `taken_at`, `kind` `notes`/`static`/`full`, `files`, `carried_from`) and
-  appends each newly declared check to `required.jsonl`
-  (`required.schema.json`), which only grows. A resumed attempt's `out/`
-  and `out/checkpoint/` are seeded with the earlier attempt's last
-  checkpoint, its `test_refs` qualified (`a1:T3`). At collection the
-  controller copies to `collected/`: the chosen checkpoint's
+  check (in `notes.json` or retained in `required.jsonl`) at the static
+  checkpoint when the PR or a companion changes Odoo modules. The watcher
+  polls `out/` every 10 s. Each coherent set becomes a generation:
+  `out/checkpoint/gen-<seq>/` (`session.generation_name`) gets
+  `notes.json`, `findings.json`, `e2e.json`, `required.jsonl` (the previous
+  generation's lines plus each newly declared check,
+  `required.schema.json`; it only grows) and `checkpoint.json` last
+  (`checkpoint.schema.json`: `seq`, `attempt`, `taken_at`, `kind`
+  `notes`/`static`/`full`, `files`, `carried_from`); the generation is
+  validated again, then `out/checkpoint/current`, a symbolic link to it, is
+  switched in one rename (`current.tmp`, then `os.replace`). A generation
+  is never modified; every reader goes through
+  `session.current_checkpoint(out)`. A resumed attempt's `out/` and a
+  first generation of its `out/checkpoint/` are seeded with the earlier
+  attempt's current checkpoint, its `test_refs` qualified (`a1:T3`). At
+  collection the controller copies to `collected/`: the chosen checkpoint's
   `notes.json`, `findings.json`, `e2e.json`, `checkpoint.json` and
   `required.jsonl`, plus `collected/a<n>/tests.jsonl`, `db-history.jsonl`
   and `env-setup.json` for the newest attempt and each attempt its
@@ -708,22 +736,32 @@ Shared rules for E7:
   minutes)`), the heading "Unfinished review", the new E2E reasons
   `env_failed`, `stack_failed`, `required_check_missing`,
   `required_check_unresolved` with their texts. The launcher writes
-  `collected/stop.json`: `{"stop": <reason or null>, "wrap_up": "time" |
-  "final_due" | null, "minutes": <the deadline>}`; a run whose wrap-up was
-  signalled is unfinished even when its files are complete. The verdict
+  `collected/stop.json` (`stop.schema.json`, `stop-sample.json`: `stop`,
+  `wrap_up` `time`/`final_due`/null, `minutes`, the deadline); a run whose
+  wrap-up was signalled is unfinished even when its files are complete. The verdict
   rule (7.6): "Changes requested" for a `must_fix` finding or a case that
   fails with `caused_by_pr: yes`; otherwise no verdict when coverage is
   incomplete, the review is unfinished, no database reached `ready`
   (`env_failed`), a required check is missing (`required_check_missing`)
   or blocked, interrupted or failed with `caused_by_pr: unknown`
   (`required_check_unresolved`); a failure with `caused_by_pr: no` counts
-  only when the base comparison shows it (the same method fails in a
-  `base` invocation on the same database, or a sibling case with profile
-  `base` fails the same way), else it counts as `unknown`; otherwise "No
-  blocking issues". The controller's own required checks: for each changed
-  Odoo module (the PR's, and with profile `pr` the companions'), a
-  completed invocation of its own tests with profile `pr`, or a browser
-  case whose `modules` include it.
+  only when the base comparison shows the same scenario failing the same
+  way: for a test, the same method (module, class, method) fails with the
+  same outcome (`fail` or `error`) in a completed invocation with profile
+  `base` on the same database; for another kind, the case names the base
+  case that repeats it (same kind, database, context and steps, `code`
+  `base`) and that case fails with the same `issue`; else it counts as
+  `unknown`; otherwise "No blocking issues". The declared checks are
+  `schemas.declared_checks(required.jsonl, collected notes.json)`, so a
+  check declared in the last write is not lost. The controller's own
+  required checks: for each changed Odoo module (the PR's, and with profile
+  `pr` the companions'), a completed invocation with profile `pr` that ran
+  at least one method of that module with no `fail` or `error` among them
+  (an upgrade alone, or tags that select another module's tests, do not
+  count), or a browser case whose `modules` include it; when that
+  module's methods failed, the check is met only by a case that cites the
+  invocation with `caused_by_pr` set, and is `required_check_unresolved`
+  without one.
 - **C10 Labels, phases, contexts, final turn.** `session.PROGRESS_LABELS`
   (the step `reviewing <area>` shows the area when it is a triage area,
   else "reviewing an area"); `phases.LIVE_CONTAINER_PHASES` (`bring_up`,
@@ -757,9 +795,17 @@ Shared rules for E7:
   `final_open`, a call is admitted only if its worst case (by bytes, as
   today) fits the budget minus the reserve; one that does not is refused
   without latching and sets `final_due_at`, and so is every later ordinary
-  call and every expired WAIT. After `final_open_at`, the proxy measures
-  each call's input by forwarding the same body to
-  `/v1/messages/count_tokens` (free) and admits it, against the full
+  call and every expired WAIT. The runner records the `final_turn` phase;
+  the supervisor then sets `final_open_at` and writes `env/final-open`
+  (`session.FINAL_OPEN`); the runner sends no final-turn call before that
+  file exists, and skips the final turn if it does not appear within
+  `session.FINAL_OPEN_WAIT_SECONDS` (120; the last checkpoint stands).
+  After `final_open_at`, the proxy measures each call's input with a
+  `/v1/messages/count_tokens` request (free) built only from the call's
+  `session.COUNT_TOKENS_FIELDS` (`model`, `system`, `messages`, `tools`,
+  `tool_choice`, `thinking`, `output_config`: the input fields of the
+  installed anthropic SDK's `MessageCountTokensParams`, 2.10.0; never
+  `max_tokens` or `stream`) and admits it, against the full
   budget, only within the bound (input at most the bound, `max_tokens` at
   most the cap, no web search), reserved at its counted input plus its
   `max_tokens` (refused without latching outside the bound; a call within
@@ -767,8 +813,17 @@ Shared rules for E7:
 - **C13 Bring-up timeouts and servers** (`e2e` config): clone of the
   anonymized template 10 minutes (controller), catch-up 15, upgrade 10,
   install from nothing 15 (the fixtures' modules included), fixture script
-  3, server start 3; `http_ports` 8069 and 8070 (`anon`, `scratch`),
-  `max_servers` 2, `memory` 9g; `review.max_companions` 4.
+  3, server start 3; `http_ports` 8069, 8070, 8071 (`anon`, `scratch`,
+  then a spare for `odoo-env test`), `max_servers` 2, `memory` 9g;
+  `review.max_companions` 4.
+- **C14 A fresh review of an unfinished head** (Decisions Log
+  2026-12-03, built by 7.6 D11). Migration 14: `jobs.reruns` and
+  `jobs.rerun_comment_id`; `posts` keyed by `(repo, pr, head_sha, kind,
+  rerun)`, existing posts carried with `rerun` 0; `State.get_post`,
+  `save_post` and `discard_pending_post` take `rerun=` (default 0, today's
+  behaviour). `/columba go <sha>` by an approver on a head published
+  unfinished reopens its job once per command; its review posts with the
+  new `rerun`.
 
 Acceptance (in this order, on `anon` and `scratch` only; replays write
 `review.md` locally, the live run is the only GitHub write): replay #442
