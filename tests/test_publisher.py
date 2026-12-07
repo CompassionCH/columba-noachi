@@ -1970,3 +1970,39 @@ def test_a_rerun_posts_anew_and_never_adopts_the_unfinished_review(setup, fake):
     # the first review keeps its own records
     assert (cfg.state_dir / "findings" / "site" / "1" / SHA).is_dir()
     assert (cfg.state_dir / "findings" / "site" / "1" / f"{SHA}~r1").is_dir()
+
+
+def test_unreadable_generated_secrets_hold_a_live_result(setup, fake, tmp_path):
+    """Gate A1: fail closed."""
+    _, _, remote = setup
+    remote.add_pr(1)
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    c = _live_report(tmp_path)
+    (c.root / "generated-secrets.json").unlink()
+    report = c.load()
+    assert pub.publish_review(head, report.findings, secrets=(), report=report) == (
+        Outcome.HELD
+    )
+    assert remote.reviews[1] == []
+
+
+def test_a_secret_in_a_filtered_question_still_holds(setup, fake, tmp_path):
+    """Gate A2: the guard scans the findings as collected, before the
+    rules dropped a question."""
+    _, _, remote = setup
+    remote.add_pr(1)
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    c = _live_report(tmp_path)
+    c.edit(
+        "findings.json",
+        lambda f: f["questions"][0].update(question="Is fixture-role-pw-1 right?"),
+    )
+    report = c.load()
+    filtered = dict(report.findings, questions=[])
+    assert pub.publish_review(head, filtered, secrets=(), report=report) == (
+        Outcome.HELD
+    )

@@ -137,7 +137,15 @@ class Report:
     cases: list[CaseResult]
     modules: tuple[str, ...]  # the controller's required modules (D4)
     dropped: int = 0
-    secrets: tuple[str, ...] = field(default=(), repr=False)
+    # None: generated-secrets.json missing or invalid; the guard then holds
+    # the result (fail closed, gate A1).
+    secrets: tuple[str, ...] | None = field(default=(), repr=False)
+    # False: env.json unreadable, so the module inventory is unknown and no
+    # verdict is given (gate A6).
+    modules_known: bool = True
+    # The agent's files as collected, before any reference was dropped or
+    # any question filtered: what the guard scans (gate A2).
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
     @property
     def head_sha(self) -> str:
@@ -176,11 +184,13 @@ class Report:
         return files
 
     def prose(self) -> dict[str, str]:
-        """Every string the agent wrote in notes.json and e2e.json, by path,
-        for the publication guard (D8); findings.json's are the guard's
-        own."""
+        """Every string the agent wrote in notes.json, findings.json and
+        e2e.json as collected, by path, for the publication guard (D8):
+        before any line validation or filtering (gate A2)."""
         found: dict[str, str] = {}
-        for name, data in ((session.NOTES, self.notes), (session.E2E, self.e2e)):
+        files = self.raw or self._files()
+        for name in session.CHECKPOINT_FILES:
+            data = files.get(name)
             if data is not None:
                 found.update(
                     (f"{name}/{path}", value)
@@ -199,10 +209,31 @@ class Report:
         return found
 
     def _declared_state(self, check_id: str) -> str:
+        """Met by a settled case, unless one of its cases failed with an
+        unknown cause: that keeps it unresolved whatever passed (gate O2)."""
         cases = [c for c in self.cases if c.case["required_check"] == check_id]
         if not cases:
             return MISSING
+        if any(c.outcome == "fail" and c.cause == "unknown" for c in cases):
+            return UNRESOLVED
         return MET if any(c.settled for c in cases) else UNRESOLVED
+
+    def _attributed(self, invocation: Invocation, record: dict[str, Any]) -> bool:
+        """A failed method is attributed when a failing case with a known
+        cause selects it (`no` only by a matched base failure, D5)."""
+        for case in self.cases:
+            if case.outcome != "fail" or case.cause not in ("yes", "no"):
+                continue
+            for ref in case.case["test_refs"]:
+                match = session.TEST_REF.fullmatch(ref)
+                if match is None or _ref_invocation(ref) != invocation.ref:
+                    continue
+                if any(
+                    m is record
+                    for m in invocation.selected(match["cls"], match["method"])
+                ):
+                    return True
+        return False
 
     def _module_state(self, module: str) -> str:
         """Met by a completed `pr` invocation that ran this module's methods
@@ -222,20 +253,27 @@ class Report:
                 failing.append(invocation)
             else:
                 clean = True
+        failing_refs = {inv.ref for inv in failing}
+        unknown = any(
+            c.outcome == "fail"
+            and c.cause == "unknown"
+            and (
+                module in c.case["modules"]
+                or any(_ref_invocation(r) in failing_refs for r in c.case["test_refs"])
+            )
+            for c in self.cases
+        )
+        if unknown:  # a failure of unknown cause, whatever passed (gate A3)
+            return UNRESOLVED
         if failing:
             for invocation in failing:
-                citing = [
-                    c
-                    for c in self.cases
-                    if c.outcome == "fail"
-                    and c.cause in ("yes", "no")
-                    and any(
-                        _ref_invocation(ref) == invocation.ref
-                        for ref in c.case["test_refs"]
-                    )
-                ]
-                if not citing:
-                    return UNRESOLVED
+                for record in invocation.methods:
+                    if (
+                        record["module"] == module
+                        and record["outcome"] in ("fail", "error")
+                        and not self._attributed(invocation, record)
+                    ):
+                        return UNRESOLVED
             return MET
         browser = [
             c
@@ -331,23 +369,29 @@ def read_env(collected: Path) -> dict[str, Any] | None:
     return data
 
 
-def generated_secrets(review_dir: Path) -> tuple[str, ...]:
+def generated_secrets(review_dir: Path) -> tuple[str, ...] | None:
     """Every secret the controller generated for the review, all attempts
-    (C3). Never logged."""
+    (C3), or None when the file is missing, unreadable or not
+    `{"attempts": {"<n>": ["<secret>", ...]}}`: the guard then holds the
+    result (fail closed, gate A1). Never logged."""
+    path = review_dir / GENERATED_SECRETS
     try:
-        data = _read_json(review_dir / GENERATED_SECRETS)
-        attempts = data["attempts"]
-        return tuple(
-            secret
+        data = _read_json(path)
+    except (OSError, ValueError, RecursionError):
+        log.error("%s: missing or unreadable", path)
+        return None
+    attempts = data.get("attempts") if isinstance(data, dict) else None
+    if (
+        not isinstance(attempts, dict)
+        or not attempts
+        or not all(
+            isinstance(values, list) and all(isinstance(v, str) and v for v in values)
             for values in attempts.values()
-            for secret in values
-            if isinstance(secret, str) and secret
         )
-    except FileNotFoundError:
-        return ()
-    except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
-        log.error("%s: unreadable", review_dir / GENERATED_SECRETS)
-        return ()
+    ):
+        log.error("%s: invalid", path)
+        return None
+    return tuple(secret for values in attempts.values() for secret in values)
 
 
 def required_modules(env: dict[str, Any] | None) -> tuple[str, ...]:
@@ -439,6 +483,10 @@ def load(
     if session.NOTES not in files:
         return Refused((f"{session.NOTES}: missing",))
 
+    # gate A7: the notes' shape before anything is read from them
+    if bad := schemas.error_paths("notes", files[session.NOTES]):
+        return Refused(tuple(f"{session.NOTES}: {p}" for p in bad))
+    raw = json.loads(json.dumps(files))
     declared = schemas.declared_checks(required, files.get(session.NOTES))
     modules = required_modules(env_triage)
     coherence = dict(
@@ -474,6 +522,8 @@ def load(
         modules=modules,
         dropped=dropped,
         secrets=generated_secrets(collected.parent),
+        modules_known=env_triage is not None,
+        raw=raw,
     )
     report.cases = [
         _case_result(case, invocations) for case in (e2e or {}).get("cases", ())
@@ -654,10 +704,12 @@ def _base_shows_case(case: dict[str, Any]) -> bool:
     """D5 for another kind: the same case re-run at `base` failed at the
     same step with the same issue."""
     base = case.get("base")
+    step = case.get("failed_step")
     return (
         base is not None
         and base["outcome"] == "fail"
-        and base["failed_step"] == case.get("failed_step")
+        and step is not None  # two unknown steps never match (gate A5)
+        and base["failed_step"] == step
         and base["issue"] is not None
         and base["issue"] == case["issue"]
     )

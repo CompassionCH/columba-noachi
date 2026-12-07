@@ -106,6 +106,7 @@ class Reason(StrEnum):
     E2E_CASES_INCOMPLETE = "some end-to-end tests did not run"
     # E7 (story 7.6): the live session's reasons, session.E2E_REASON_TEXTS.
     UNFINISHED = "the review is unfinished"
+    MODULES_UNKNOWN = "the modules this PR changes could not be read"
     E2E_ENV_FAILED = E2E_REASON_TEXTS["env_failed"]
     E2E_STACK_FAILED = E2E_REASON_TEXTS["stack_failed"]
     E2E_REQUIRED_CHECK_MISSING = E2E_REASON_TEXTS["required_check_missing"]
@@ -1170,7 +1171,12 @@ NOTES_ONLY_SUMMARY = (
 def decide_live(report: Any, findings: dict[str, Any]) -> Decision:
     """D5, C9's rule for a live review. `report` is a `report.Report`,
     `findings` the findings as they publish (coverage completed)."""
-    if any(item["level"] == "must_fix" for item in findings["findings"]) or any(
+    if any(item["level"] == "must_fix" for item in findings["findings"]):
+        return Decision(Verdict.CHANGES_REQUESTED)
+    # ADR 0011, D7: an unfinished review has no verdict unless a Must fix,
+    # so a case failing because of the PR requests changes only when the
+    # review finished.
+    if not report.unfinished and any(
         case.outcome == "fail" and case.case["caused_by_pr"] == "yes"
         for case in report.cases
     ):
@@ -1180,6 +1186,8 @@ def decide_live(report: Any, findings: dict[str, Any]) -> Decision:
         reasons.append(Reason.COVERAGE_INCOMPLETE)
     if report.unfinished:
         reasons.append(Reason.UNFINISHED)
+    if not report.modules_known:  # gate A6: no clean verdict without them
+        reasons.append(Reason.MODULES_UNKNOWN)
     if (problem := report.env_problem()) is not None:
         reasons.append(E2E_REASONS[problem])
     states = {check.state for check in report.checks()}

@@ -1393,10 +1393,15 @@ class Publisher:
                 {item["title"] for item in archive["findings"]} if archive else set()
             )
             prose = e2e.prose if e2e is not None else None
+            held = False
             if report is not None:
                 prose = report.prose()
-                secrets = (*secrets, *report.secrets)
-            held = self._guard_hits(findings, diff, secrets, prose, titles)
+                if report.secrets is None:  # gate A1: fail closed
+                    log.error("generated secrets unreadable: result held")
+                    held = True
+                else:
+                    secrets = (*secrets, *report.secrets)
+            held = held or self._guard_hits(findings, diff, secrets, prose, titles)
             if held:
                 self._store_findings(
                     head, findings, live=live, held=True, report=report
