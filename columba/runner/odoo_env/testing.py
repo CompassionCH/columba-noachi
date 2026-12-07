@@ -103,10 +103,12 @@ def run(args: argparse.Namespace, runtime: Runtime) -> int:
     timeout = timeout_seconds(runtime.env, update=update, install=install)
     started = _now()
     log = tours.LogState()
+    # Without -u/-i the lock is shared: no change resets or upgrades the
+    # database under the test run.
     lock = (
         runtime.changing(database, profile, odoo_env.holder_of(args))
         if changes
-        else contextlib.nullcontext()
+        else runtime.using(database)
     )
     with runtime.lease_port() as port, lock:
         extra = ["--test-enable", "--stop-after-init", "--http-port", str(port)]
