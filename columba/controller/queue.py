@@ -219,13 +219,22 @@ class Queue:
         elif ended or fields:
             self._reactivate(job, **fields)
 
-    def rerun(self, job_id: int, comment_id: int, *, reason: str) -> bool:
+    def rerun(
+        self,
+        job_id: int,
+        comment_id: int,
+        *,
+        reason: str,
+        triage: dict[str, Any] | None = None,
+    ) -> bool:
         """Story 7.6 D11: reopen a head published unfinished (`reason`, the
         job's reason then) for one fresh review bought by `comment_id`.
         One statement consumes the command with the requeue: a new claim
         gets a new review id and budget, no resume is carried. False, and
         nothing changed, when the job is not done with `reason` or the
-        command is not newer than the one that bought its current rerun."""
+        command is not newer than the one that bought its current rerun.
+        `triage`: the full review's triage (`triage.full_review`), stored
+        with its estimate in the same statement."""
         if type(comment_id) is not int or comment_id < 1:
             raise ValueError("a comment id is a positive integer")
         with _write(self.state):
@@ -238,7 +247,9 @@ class Queue:
                 " budget_usd = NULL, started_at = NULL, finished_at = NULL,"
                 " review_dir = NULL, session_id = NULL, resumes = 0,"
                 " resume_from = NULL, stop_reason = NULL, superseded_by = NULL,"
-                " enqueued_at = :stamp"
+                " enqueued_at = :stamp,"
+                " triage_json = COALESCE(:triage, triage_json),"
+                " estimate_usd = COALESCE(:estimate, estimate_usd)"
                 " WHERE id = :job AND state = 'done' AND reason = :reason"
                 " AND (rerun_comment_id IS NULL OR rerun_comment_id < :comment)",
                 {
@@ -246,6 +257,8 @@ class Queue:
                     "stamp": _next_enqueue_stamp(job),
                     "job": job_id,
                     "reason": reason,
+                    "triage": None if triage is None else json.dumps(triage),
+                    "estimate": None if triage is None else triage["estimate_usd"],
                 },
             ).rowcount
         if changed:

@@ -78,6 +78,7 @@ from columba.controller.triage import (
     TriageIncomplete,
     complete_coverage,
     fetch_triage,
+    full_review,
 )
 from columba.schemas import previous_findings_problems, previous_review_head
 
@@ -479,7 +480,9 @@ class Controller:
         )
         if command is None:
             return
-        if queue.rerun(job.id, command.comment_id, reason=UNFINISHED):
+        # Decisions Log 2026-12-03: a fresh full review, never a delta
+        full = full_review(job.triage, self.cfg) if "areas" in job.triage else None
+        if queue.rerun(job.id, command.comment_id, reason=UNFINISHED, triage=full):
             log.info(
                 "job %d: fresh review of an unfinished head (rerun %d)",
                 job.id,
