@@ -804,7 +804,17 @@ def cmd_template(cfg: Config, args: argparse.Namespace) -> int:
     try:
         if args.action == "import":
             name = args.name or cfg.e2e.template
-            outcome = import_dump(cfg, state, Path(args.dump), name=name)
+            pins = {}
+            if args.revisions:
+                try:
+                    pins["revisions"] = json.loads(
+                        Path(args.revisions).read_text("utf-8")
+                    )
+                except (OSError, ValueError):
+                    raise TemplateError(
+                        "--revisions is not a readable JSON file"
+                    ) from None
+            outcome = import_dump(cfg, state, Path(args.dump), name=name, **pins)
         else:
             name = args.as_name
             outcome = promote_fixture(cfg, state, args.db, name=name)
@@ -897,6 +907,12 @@ def main(argv: list[str] | None = None) -> int:
     imp.add_argument("dump", help="a pg_dump -Fc file inside <state_dir>/pg-import")
     imp.add_argument("--name", help="template name (default: e2e.template)")
     imp.add_argument("--dataset", choices=["anonymized"], default="anonymized")
+    imp.add_argument(
+        "--revisions",
+        metavar="FILE",
+        help="production's pins, a JSON map of repo path to SHA (as the"
+        " stack's revisions.json); recorded with the approval",
+    )
     prom = actions.add_parser(
         "promote", help="check, wire and promote a fixture database on the server"
     )

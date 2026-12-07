@@ -47,6 +47,7 @@ COMMIT = "env.cr.commit()\n"
 
 class T55Postgres(Postgres):
     clone_prefix = "t55_cr_"
+    scratch_prefix = "t55_cs_"
     import_role = "t55_import"
     build_role = "t55_build"
 

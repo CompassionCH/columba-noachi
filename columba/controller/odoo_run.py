@@ -129,8 +129,8 @@ def check(cfg: Config, req: Request) -> None:
     template = cfg.e2e.template
     if _NAME.fullmatch(name) is None:
         raise OdooRunError("database names are lowercase letters, digits and _")
-    if name.startswith("cr_"):
-        raise OdooRunError("refused: cr_* databases are review clones")
+    if name.startswith(("cr_", "cs_")):
+        raise OdooRunError("refused: cr_* and cs_* databases are review databases")
     if name in {template, f"{template}_prev"} or name in _SYSTEM_DBS:
         raise OdooRunError(f"refused: {name} is not a dev or fixture database")
     if name == "columba":

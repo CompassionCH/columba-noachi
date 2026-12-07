@@ -163,13 +163,11 @@ class ReviewConfig:
     fan_out_min_lines: int = 30
     # Added to the estimate per planned child, so the reservation covers it.
     estimate_per_child_usd: float = 0.30
-    # Story 3.3 D7: a delta review's estimate adds this for re-reading the
-    # previous review's findings (its per-line term counts the delta only).
-    # E7 (story 7.2): the delta session's base, in place of
-    # spend.estimate_base_usd; set so its budget holds the final reserve and
-    # one ordinary call, recalibrated on the acceptance's delta review.
-    # config/columba.yaml sets E7's 3.5; story 7.2 makes it the default.
-    delta_base_usd: float = 0.20
+    # E7 (story 7.2 D9): the delta session's base, in place of
+    # spend.estimate_base_usd (its per-line term counts the delta only); set
+    # so its budget holds the final reserve and one ordinary call,
+    # recalibrated on the acceptance's delta review.
+    delta_base_usd: float = 3.5
     # E7, the live session (ADR 0011, docs/stories/README.md "E7"). The
     # agent is told target_minutes; timeout_minutes is the hard stop; the
     # final turn starts final_turn_minutes before it at the latest.
@@ -230,8 +228,7 @@ class E2EConfig:
     # A review container with E2E gets this memory (E7: two Odoo servers and
     # a live session, spike 7.0) and, until story 7.8 removes the key, phase
     # B gets timeout_minutes on top of review.timeout_minutes.
-    # config/columba.yaml sets E7's 9g; story 7.2 makes it the default.
-    memory: str = "12g"
+    memory: str = "9g"
     timeout_minutes: int = 45
     # Until story 7.8: the single port of phase B and of `columba odoo-run`.
     http_port: int = 8069

@@ -8,8 +8,10 @@ After the run, areas the delta leaves alone keep the previous review's
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -41,6 +43,69 @@ class Previous:
 
     head_sha: str
     findings: dict[str, Any]
+    # Story 7.2 D9 (C11): its archive's `stop.json` names a stop (7.6
+    # writes it there): the delta then gets the full estimate and limits.
+    unfinished: bool = False
+
+
+def rerun_of(state: State | None, repo: str, pr: int, sha: str) -> int:
+    """The head's current rerun (`Publisher.rerun`): its job's `reruns`, 0
+    without a job or a state."""
+    if state is None:
+        return 0
+    row = state.db.execute(
+        "SELECT reruns FROM jobs WHERE repo = ? AND pr = ? AND head_sha = ?",
+        (repo, pr, sha),
+    ).fetchone()
+    return int(row[0]) if row is not None and row[0] is not None else 0
+
+
+def archive_dir(
+    cfg: Config, repo: str, pr: int, sha: str, state: State | None = None
+) -> Path:
+    """Where the publisher archives a head's published files
+    (`Publisher._findings_directory_of`): live PRs under `findings/`, the
+    others under `dry-run/`, in `<sha>~r<n>` for the head's rerun n (story
+    7.6 D11; gate O3)."""
+    live = cfg.mode == "live" and any(
+        watched.name == repo and pr in watched.live_prs for watched in cfg.repos
+    )
+    root = cfg.state_dir / ("findings" if live else "dry-run")
+    rerun = rerun_of(state, repo, pr, sha)
+    return root / repo / str(pr) / (f"{sha}~r{rerun}" if rerun else sha)
+
+
+def archived_stop(directory: Path) -> bool:
+    """True when the archive's `stop.json` names a stop or a signalled
+    wrap-up (unfinished, as `Publisher.archived_unfinished`)."""
+    try:
+        data = json.loads((directory / "stop.json").read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and (
+        data.get("stop") is not None or data.get("wrap_up") is not None
+    )
+
+
+def previous_files(
+    cfg: Config, repo: str, pr: int, sha: str, state: State | None = None
+) -> dict[str, dict[str, Any]]:
+    """The previous published review's `notes.json` and `e2e.json` beside
+    its archived findings (7.6 archives them), each a JSON object; a file
+    the previous review did not have is left out."""
+    directory = archive_dir(cfg, repo, pr, sha, state)
+    found = {}
+    for name in ("notes.json", "e2e.json"):
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_bytes())
+        except (OSError, ValueError, RecursionError):
+            continue
+        if isinstance(data, dict):
+            found[name] = data
+    return found
 
 
 def previous_review(
@@ -56,7 +121,10 @@ def previous_review(
     for row in rows:
         findings = publisher.published_findings(head.repo, head.number, row[0])
         if findings is not None:
-            return Previous(row[0], findings)
+            directory = archive_dir(
+                publisher.cfg, head.repo, head.number, row[0], state
+            )
+            return Previous(row[0], findings, archived_stop(directory))
     return None
 
 

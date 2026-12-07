@@ -1,14 +1,17 @@
 """Story 3.3: a new head reviewed from what changed since the last review."""
 
+import json
 from dataclasses import replace
 from decimal import Decimal
 
 import pytest
 
+from columba import config
 from columba.controller import delta
 from columba.controller.github import GitHub
 from columba.controller.state import State
 from columba.controller.triage import complete_coverage, fetch_triage, triage
+from tests.conftest import BASE_CONFIG
 from tests.test_triage import HEAD, PR
 
 PREVIOUS = "e" * 40
@@ -89,7 +92,9 @@ def test_a_delta_triage_prices_the_delta_and_fans_out_over_what_it_reviews(cfg):
         "sale/a.py": file("sale/a.py", 4, 1),
         "base_only/x.py": file("base_only/x.py", 500),  # "Update branch"
     }
-    cfg = replace(cfg, review=replace(cfg.review, fan_out_min_areas=2))
+    cfg = replace(
+        cfg, review=replace(cfg.review, fan_out_min_areas=2, delta_base_usd=0.25)
+    )
     result = triage(PR_FILES, cfg, previous, compared)
     assert result.changed_lines == 100  # the PR's base...head, unchanged
     assert [f.path for f in result.delta_files] == ["sale/a.py"]
@@ -97,8 +102,9 @@ def test_a_delta_triage_prices_the_delta_and_fans_out_over_what_it_reviews(cfg):
     assert result.previously_incomplete == ["stock"]
     # sale (5 delta lines) and stock (30, afresh) fan out into one child
     assert [child.areas for child in result.children] == [["sale", "stock"]]
-    # 0.50 + 0.002 * 5 + 0.30 per child + 0.20 delta base
-    assert result.estimate_usd == Decimal("1.01")
+    # story 7.2 D9: 0.25 delta base (in place of 0.50) + 0.002 * 5 + 0.30
+    # per child
+    assert result.estimate_usd == Decimal("0.56")
     data = result.to_json()
     assert data["previous"] == {
         "head_sha": PREVIOUS,
@@ -120,10 +126,11 @@ def test_a_small_delta_does_not_fan_out_and_costs_less_than_a_full_review(cfg):
     previous = delta.Previous(
         PREVIOUS, previous_findings(sale="reviewed", stock="reviewed", crm="reviewed")
     )
+    cfg = replace(cfg, review=replace(cfg.review, delta_base_usd=0.25))
     full = triage(PR_FILES, cfg)
     small = triage(PR_FILES, cfg, previous, {"crm/d.py": file("crm/d.py", 2)})
     assert full.fan_out and not small.fan_out and small.children == []
-    assert small.estimate_usd == Decimal("0.71")  # 0.50 + 0.004 + 0.20
+    assert small.estimate_usd == Decimal("0.26")  # 0.25 + 0.004, rounded up
     assert small.estimate_usd < full.estimate_usd
 
 
@@ -186,8 +193,9 @@ def test_fetch_triage_compares_with_the_previous_head(fake, cfg):
 
 
 class FakePublisher:
-    def __init__(self, published):
+    def __init__(self, published, cfg=None):
         self.published = published
+        self.cfg = cfg or config.parse(BASE_CONFIG)
 
     def published_findings(self, repo, pr, sha):
         return self.published.get(sha)
@@ -304,3 +312,111 @@ def test_the_orchestrator_names_the_delta_keys_and_the_title_rule():
         assert f"`{key}`" in prompt, key
     assert delta.PREVIOUS_FINDINGS in prompt
     assert "character for character" in prompt
+
+
+# -- story 7.2 D9: the delta session's estimate and previous/ ------------------
+
+
+def test_a_delta_costs_its_base_in_place_of_the_full_base_capped_at_full(cfg):
+    previous = delta.Previous(
+        PREVIOUS, previous_findings(sale="reviewed", stock="reviewed", crm="reviewed")
+    )
+    assert cfg.review.delta_base_usd == 3.5  # the default
+    full = triage(PR_FILES, cfg)
+    small = triage(PR_FILES, cfg, previous, {"crm/d.py": file("crm/d.py", 2)})
+    # 3.5 + 0.004 is above the full review (0.50 + 0.2 + children): capped
+    assert small.estimate_usd == full.estimate_usd
+    big = replace(cfg, spend=replace(cfg.spend, estimate_base_usd=5.0))
+    found = triage(PR_FILES, big, previous, {"crm/d.py": file("crm/d.py", 2)})
+    assert found.estimate_usd == Decimal("3.51")  # 3.5 + 0.004, rounded up
+    assert "unfinished" not in found.to_json()["previous"]
+
+
+def test_after_an_unfinished_review_the_delta_gets_the_full_estimate(cfg):
+    previous = delta.Previous(
+        PREVIOUS,
+        previous_findings(sale="reviewed", stock="reviewed", crm="reviewed"),
+        unfinished=True,
+    )
+    big = replace(cfg, spend=replace(cfg.spend, estimate_base_usd=5.0))
+    full = triage(PR_FILES, big)
+    found = triage(PR_FILES, big, previous, {"crm/d.py": file("crm/d.py", 2)})
+    assert found.estimate_usd == full.estimate_usd
+    assert found.to_json()["previous"] == {
+        "head_sha": PREVIOUS,
+        "findings_path": "/review/previous/findings.json",
+        "unfinished": True,
+    }
+
+
+def _published_state(tmp_path):
+    state = State(tmp_path / "state.sqlite3")
+    with state.db:
+        state.db.execute(
+            "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
+            " estimate_usd, changed_lines, triage_json, enqueued_at,"
+            " finished_at) VALUES ('site', 12, ?, ?, 'dev', 'done', 1, 1, '{}',"
+            " '2026-11-20', '2026-11-21T10:00:00')",
+            (PREVIOUS, "b" * 40),
+        )
+    return state
+
+
+@pytest.mark.parametrize(
+    ("stop", "wrap_up", "unfinished"),
+    [("budget", None, True), (None, "time", True), (None, None, False)],
+)
+def test_the_previous_review_is_unfinished_when_its_archive_names_a_stop(
+    tmp_path, stop, wrap_up, unfinished
+):
+    """A stop or a signalled wrap-up (as Publisher.archived_unfinished)."""
+    cfg = config.parse({**BASE_CONFIG, "state_dir": str(tmp_path / "var")})
+    archive = delta.archive_dir(cfg, "site", 12, PREVIOUS)
+    assert archive == tmp_path / "var" / "dry-run" / "site" / "12" / PREVIOUS
+    archive.mkdir(parents=True)
+    (archive / "stop.json").write_text(json.dumps({"stop": stop, "wrap_up": wrap_up}))
+    found = delta.previous_review(
+        _published_state(tmp_path), FakePublisher({PREVIOUS: {"n": 1}}, cfg), HEAD
+    )
+    assert found == delta.Previous(PREVIOUS, {"n": 1}, unfinished=unfinished)
+
+
+def test_previous_files_are_the_archived_notes_and_e2e_report_when_present(tmp_path):
+    cfg = config.parse({**BASE_CONFIG, "state_dir": str(tmp_path / "var")})
+    archive = delta.archive_dir(cfg, "site", 12, PREVIOUS)
+    archive.mkdir(parents=True)
+    (archive / "notes.json").write_text(json.dumps({"schema_version": 1}))
+    (archive / "e2e.json").write_text("not json")
+    assert delta.previous_files(cfg, "site", 12, PREVIOUS) == {
+        "notes.json": {"schema_version": 1}
+    }
+
+
+def test_a_rerun_s_archive_is_read_for_previous_and_unfinished(tmp_path):
+    """Gate O3: rerun n of a head is archived under `<sha>~r<n>` (7.6 D11):
+    previous/'s files and the unfinished flag come from there, as the
+    publisher's own directory."""
+    from columba.controller.publisher import Publisher
+
+    cfg = config.parse({**BASE_CONFIG, "state_dir": str(tmp_path / "var")})
+    state = _published_state(tmp_path)
+    with state.db:
+        state.db.execute("UPDATE jobs SET reruns = 1 WHERE head_sha = ?", (PREVIOUS,))
+    archive = delta.archive_dir(cfg, "site", 12, PREVIOUS, state)
+    assert archive.name == f"{PREVIOUS}~r1"
+    publisher = Publisher.__new__(Publisher)
+    publisher.cfg, publisher._state = cfg, state
+    publisher._query = lambda sql, args: state.db.execute(sql, args).fetchone()
+    assert publisher._findings_directory_of(("site", 12, PREVIOUS)) == archive
+    rerun0 = delta.archive_dir(cfg, "site", 12, PREVIOUS)
+    rerun0.mkdir(parents=True)
+    (rerun0 / "stop.json").write_text(json.dumps({"stop": "budget", "wrap_up": None}))
+    (rerun0 / "notes.json").write_text(json.dumps({"from": "rerun 0"}))
+    archive.mkdir(parents=True)
+    (archive / "stop.json").write_text(json.dumps({"stop": None, "wrap_up": None}))
+    (archive / "notes.json").write_text(json.dumps({"from": "rerun 1"}))
+    found = delta.previous_review(state, FakePublisher({PREVIOUS: {"n": 1}}, cfg), HEAD)
+    assert found == delta.Previous(PREVIOUS, {"n": 1}, unfinished=False)
+    assert delta.previous_files(cfg, "site", 12, PREVIOUS, state) == {
+        "notes.json": {"from": "rerun 1"}
+    }
