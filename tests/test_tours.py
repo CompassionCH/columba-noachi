@@ -500,3 +500,102 @@ def test_a_recorded_odoo_18_run_of_a_core_tour():
     assert settled(recorded, expected=expected, plan_=plan_) == {
         "T1.test_04_website_navbar_menu": ("pass", 41.5)
     }
+
+
+# --- story 7.4b: errors, class setup, phases, end of run ------------------------
+
+FIXTURE = Path(__file__).parent / "fixtures" / "odoo18-test-run.log"
+
+
+def fixture_log(text: str | None = None) -> tours.LogState:
+    log = tours.LogState()
+    log.feed(FIXTURE.read_text() if text is None else text)
+    log.close()
+    return log
+
+
+def test_an_odoo_18_run_tells_at_install_from_post_install():
+    log = fixture_log()
+    phase = {key[2]: m.phase for key, m in log.methods.items()}
+    assert phase == {
+        "test_defaults": "at_install",
+        "test_amount": "at_install",
+        "test_partner": "at_install",
+        "test_checkout": "post_install",
+        "test_lookup": "post_install",
+        "test_split": "post_install",
+        "test_browser": "post_install",
+        "test_ok": "post_install",
+    }
+    # The last at-install method ends where the post tests start.
+    partner = log.methods[("demo_alpha", "TestInstall", "test_partner")]
+    assert (partner.end - partner.start).total_seconds() == pytest.approx(2.3)
+    assert log.post_started and log.post_ended
+
+
+def test_an_error_is_told_apart_from_a_failure():
+    log = fixture_log()
+    amount = log.methods[("demo_alpha", "TestInstall", "test_amount")]
+    lookup = log.methods[("demo_alpha", "TestFlow", "test_lookup")]
+    split = log.methods[("demo_alpha", "TestFlow", "test_split")]
+    assert (amount.outcome, amount.problem.flavour) == ("fail", "FAIL")
+    assert (amount.problem.exception, amount.problem.message) == (
+        "AssertionError",
+        "40 != 50",
+    )
+    # Phase B still sees a fail; the chained exception is the one kept.
+    assert (lookup.outcome, lookup.problem.flavour) == ("fail", "ERROR")
+    assert lookup.problem.exception == "odoo.exceptions.UserError"
+    assert lookup.problem.message.startswith("Fund demo_alpha.fund_1234 is missing")
+    assert split.problem.flavour == "FAIL"  # a subtest
+    browser = log.methods[("demo_alpha", "TestFlow", "test_browser")]
+    assert (browser.outcome, browser.problem) == ("skipped", None)
+
+
+def test_a_class_setup_error_is_recorded_with_its_exception():
+    log = fixture_log()
+    error = log.class_errors[("demo_beta", "TestBroken")]
+    assert (error.phase, error.problem.flavour) == ("post_install", "ERROR")
+    assert error.problem.exception == "ValueError"
+    assert log.class_outcome[("demo_beta", "TestBroken")] == "fail"  # phase B
+
+
+def test_a_class_skipped_in_setup_is_no_class_error():
+    skipped = line(
+        "10:00:01,000",
+        "odoo.tests.suite",
+        "skipped setUpClass (odoo.addons.my_compassion.tests.test_x.TestContactUs)"
+        " : no browser",
+    )
+    log = fixture_log("\n".join([POST, skipped, *END]) + "\n")
+    assert log.class_errors == {}
+
+
+def test_a_tear_down_class_error_makes_the_last_method_an_error():
+    teardown = line(
+        "10:00:42,000",
+        "odoo.tests.suite",
+        "ERROR: tearDownClass (odoo.addons.my_compassion.tests.test_x.TestContactUs)",
+        "ERROR",
+    )
+    log = fixture_log("\n".join([POST, *PASS, teardown, "KeyError: 'x'", *END]) + "\n")
+    method = log.methods[("my_compassion", "TestContactUs", "test_contact_us")]
+    assert (method.outcome, method.problem.flavour) == ("fail", "ERROR")
+
+
+def test_a_run_cut_before_its_end_line_has_not_ended():
+    text = FIXTURE.read_text()
+    log = fixture_log(text[: text.index("Starting TestFlow.test_split")])
+    assert log.post_started and not log.post_ended
+
+
+def test_the_traceback_text_is_cut_anywhere_and_read_whole():
+    text = FIXTURE.read_text()
+    log = tours.LogState()
+    for i in range(0, len(text), 5):
+        log.feed(text[i : i + 5])
+    log.close()
+    whole = fixture_log()
+    assert {k: (m.outcome, m.problem) for k, m in log.methods.items()} == {
+        k: (m.outcome, m.problem) for k, m in whole.methods.items()
+    }

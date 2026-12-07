@@ -1,0 +1,66 @@
+2026-12-07 10:00:00,000 50 INFO ? odoo: Odoo version 18.0
+2026-12-07 10:00:00,010 50 INFO ? odoo: Using configuration file at /review/env/odoo-scratch-pr.conf
+2026-12-07 10:00:00,100 50 INFO t74b_cs odoo.modules.loading: loading 1 modules...
+2026-12-07 10:00:00,200 50 INFO t74b_cs odoo.modules.loading: 1 modules loaded in 0.10s, 0 queries (+0 extra)
+2026-12-07 10:00:00,300 50 INFO t74b_cs odoo.modules.loading: updating modules list
+2026-12-07 10:00:01,000 50 INFO t74b_cs odoo.modules.loading: loading 60 modules...
+2026-12-07 10:00:02,000 50 INFO t74b_cs odoo.modules.registry: module demo_alpha: creating or updating database tables
+2026-12-07 10:00:03,000 50 INFO t74b_cs odoo.modules.loading: loading demo_alpha/data/demo_alpha_data.xml
+2026-12-07 10:00:04,000 50 INFO t74b_cs odoo.addons.demo_alpha.tests.test_install: Starting TestInstall.test_defaults ...
+2026-12-07 10:00:05,000 50 INFO t74b_cs odoo.addons.demo_alpha.tests.test_install: Starting TestInstall.test_amount ...
+2026-12-07 10:00:05,500 50 INFO t74b_cs odoo.addons.demo_alpha.tests.test_install: ======================================================================
+2026-12-07 10:00:05,501 50 ERROR t74b_cs odoo.addons.demo_alpha.tests.test_install: FAIL: TestInstall.test_amount
+Traceback (most recent call last):
+  File "/review/pr/demo_alpha/tests/test_install.py", line 21, in test_amount
+    self.assertEqual(record.amount, 50)
+AssertionError: 40 != 50
+ 
+2026-12-07 10:00:06,000 50 INFO t74b_cs odoo.addons.demo_alpha.tests.test_install: Starting TestInstall.test_partner ...
+2026-12-07 10:00:06,200 50 WARNING t74b_cs odoo.addons.demo_alpha.models.thing: partner jane.doe@example.org has no fund
+2026-12-07 10:00:07,000 50 INFO t74b_cs odoo.modules.loading: Module demo_alpha: 3 tests 3.00s 120 queries
+2026-12-07 10:00:08,000 50 INFO t74b_cs odoo.modules.loading: 60 modules loaded in 7.00s, 9000 queries (+500 extra)
+2026-12-07 10:00:08,100 50 ERROR t74b_cs odoo.modules.loading: At least one test failed when loading the modules.
+2026-12-07 10:00:08,200 50 INFO t74b_cs odoo.modules.loading: Modules loaded.
+2026-12-07 10:00:08,300 50 INFO t74b_cs odoo.service.server: Starting post tests
+2026-12-07 10:00:09,000 50 INFO t74b_cs odoo.addons.demo_alpha.tests.test_flow: Starting TestFlow.test_checkout ...
+2026-12-07 10:00:11,000 50 INFO t74b_cs odoo.addons.demo_alpha.tests.test_flow: Starting TestFlow.test_lookup ...
+2026-12-07 10:00:11,400 50 INFO t74b_cs odoo.addons.demo_alpha.tests.test_flow: ======================================================================
+2026-12-07 10:00:11,401 50 ERROR t74b_cs odoo.addons.demo_alpha.tests.test_flow: ERROR: TestFlow.test_lookup
+Traceback (most recent call last):
+  File "/review/pr/demo_alpha/models/thing.py", line 88, in _lookup
+    return self.env.ref(code)
+ValueError: External ID not found in the system: demo_alpha.fund_1234
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/review/pr/demo_alpha/tests/test_flow.py", line 40, in test_lookup
+    thing._lookup("demo_alpha.fund_1234")
+  File "/review/pr/demo_alpha/models/thing.py", line 90, in _lookup
+    raise UserError(f"Fund {code} is missing for partner 42")
+odoo.exceptions.UserError: Fund demo_alpha.fund_1234 is missing for partner 42
+second line of the message for jane.doe@example.org
+ 
+2026-12-07 10:00:12,000 50 INFO t74b_cs odoo.addons.demo_alpha.tests.test_flow: Starting TestFlow.test_split ...
+2026-12-07 10:00:12,500 50 INFO t74b_cs odoo.addons.demo_alpha.tests.test_flow: ======================================================================
+2026-12-07 10:00:12,501 50 ERROR t74b_cs odoo.addons.demo_alpha.tests.test_flow: FAIL: Subtest TestFlow.test_split (amount=777, email='jane.doe@example.org')
+Traceback (most recent call last):
+  File "/review/pr/demo_alpha/tests/test_flow.py", line 55, in test_split
+    self.assertTrue(ok)
+AssertionError: False is not true
+ 
+2026-12-07 10:00:13,000 50 INFO t74b_cs odoo.addons.demo_alpha.tests.test_flow: Starting TestFlow.test_browser ...
+2026-12-07 10:00:13,001 50 INFO t74b_cs odoo.addons.demo_alpha.tests.test_flow: skipped TestFlow.test_browser : Chrome for jane.doe@example.org not found
+2026-12-07 10:00:14,000 50 INFO t74b_cs odoo.tests.suite: ======================================================================
+2026-12-07 10:00:14,001 50 ERROR t74b_cs odoo.tests.suite: ERROR: setUpClass (odoo.addons.demo_beta.tests.test_setup.TestBroken)
+Traceback (most recent call last):
+  File "/review/pr/demo_beta/tests/test_setup.py", line 12, in setUpClass
+    cls.partner = cls.env.ref("demo_beta.partner_99")
+ValueError: External ID not found in the system: demo_beta.partner_99
+ 
+2026-12-07 10:00:15,000 50 INFO t74b_cs odoo.addons.demo_beta.tests.test_setup: Starting TestFine.test_ok ...
+2026-12-07 10:00:17,000 50 INFO t74b_cs odoo.service.server: 5 post-tests in 8.70s, 3000 queries
+2026-12-07 10:00:17,001 50 INFO t74b_cs odoo.tests.stats: demo_alpha: 7 tests 9.00s 2000 queries
+2026-12-07 10:00:17,002 50 INFO t74b_cs odoo.tests.stats: demo_beta: 1 tests 2.00s 100 queries
+2026-12-07 10:00:17,500 50 INFO t74b_cs odoo.service.server: Initiating shutdown
+2026-12-07 10:00:17,501 50 INFO t74b_cs odoo.service.server: Hit CTRL-C again or send a second signal to force the shutdown.
