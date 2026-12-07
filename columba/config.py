@@ -141,7 +141,9 @@ class ReviewConfig:
     image: str = "columba-review:dev"
     memory: str = "8g"
     cpus: float = 2
-    # Phase A's deadline; the agents' GitHub token is renewed meanwhile (3.2).
+    # The review's hard deadline (E7: the live session's; until story 7.5,
+    # phase A's). The agents' GitHub token is renewed meanwhile (3.2).
+    # config/columba.yaml sets E7's 120; story 7.5 makes it the default.
     timeout_minutes: int = 90
     model: str = "sonnet"
     effort: ReviewEffort = DEFAULT_REVIEW_EFFORT
@@ -163,7 +165,27 @@ class ReviewConfig:
     estimate_per_child_usd: float = 0.30
     # Story 3.3 D7: a delta review's estimate adds this for re-reading the
     # previous review's findings (its per-line term counts the delta only).
+    # E7 (story 7.2): the delta session's base, in place of
+    # spend.estimate_base_usd; set so its budget holds the final reserve and
+    # one ordinary call, recalibrated on the acceptance's delta review.
+    # config/columba.yaml sets E7's 3.5; story 7.2 makes it the default.
     delta_base_usd: float = 0.20
+    # E7, the live session (ADR 0011, docs/stories/README.md "E7"). The
+    # agent is told target_minutes; timeout_minutes is the hard stop; the
+    # final turn starts final_turn_minutes before it at the latest.
+    target_minutes: int = 60
+    final_turn_minutes: int = 15
+    # The final reserve: final_turn_calls calls at the final bound, each
+    # with at most the largest recorded request (in tokens) plus the margin
+    # as input and final_turn_max_output_tokens as output (spike 7.0).
+    final_turn_calls: int = 3
+    final_turn_max_output_tokens: int = 8000
+    final_turn_input_margin_tokens: int = 20000
+    # A delta review's hard stop (FR18); its target scales in proportion
+    # (delta_target_minutes).
+    delta_timeout_minutes: int = 60
+    # Companion PRs checked out with a review, at most (story 7.3).
+    max_companions: int = 4
     # Repos the agents' read-only GitHub token may read, besides the watched
     # ones (the Odoo stack). Empty: the watched repos only.
     read_repos: tuple[str, ...] = ()
@@ -173,6 +195,12 @@ class ReviewConfig:
     max_resumes: int = 2
     # Critical paths that always ask for a human (story 3.4 D4).
     human_needed: tuple[HumanNeededRule, ...] = DEFAULT_HUMAN_NEEDED
+
+    @property
+    def delta_target_minutes(self) -> int:
+        """The target told to a delta session: the full review's target in
+        the proportion of the two deadlines (60 of 120 gives 30 of 60)."""
+        return self.target_minutes * self.delta_timeout_minutes // self.timeout_minutes
 
 
 @dataclass(frozen=True)
@@ -199,11 +227,29 @@ class E2EConfig:
     # odoo/ and the two parent addon repos with their submodules (story 2.2).
     stack_dir: Path = Path("var/stack")
     stack_branch: str = "18.0"
-    # A review container with E2E gets this memory and, for phase B, this
-    # much time on top of review.timeout_minutes.
+    # A review container with E2E gets this memory (E7: two Odoo servers and
+    # a live session, spike 7.0) and, until story 7.8 removes the key, phase
+    # B gets timeout_minutes on top of review.timeout_minutes.
+    # config/columba.yaml sets E7's 9g; story 7.2 makes it the default.
     memory: str = "12g"
     timeout_minutes: int = 45
+    # Until story 7.8: the single port of phase B and of `columba odoo-run`.
     http_port: int = 8069
+    # E7: one port per review database, in the order of
+    # columba.session.DATABASES (anon, scratch), fixed for the review.
+    http_ports: tuple[int, ...] = (8069, 8070)
+    # At most this many Odoo servers at once in a review container.
+    max_servers: int = 2
+    # Bring-up step timeouts, in minutes (spike 7.0): the clone of the
+    # anonymized template (controller), the catch-up at the base, the PR's
+    # upgrade, an install from nothing (with the fixtures' modules), the
+    # fixture script alone, and a server start until /web/login answers.
+    clone_timeout_minutes: int = 10
+    catch_up_timeout_minutes: int = 15
+    upgrade_timeout_minutes: int = 10
+    install_timeout_minutes: int = 15
+    fixtures_timeout_minutes: int = 3
+    server_start_timeout_minutes: int = 3
     # Story 5.2 (ADR 0010): the staging proxy the controller serves beside
     # the metering proxy, on proxy.listen_host; off without staging.yaml.
     staging_proxy_port: int = 8789
@@ -449,6 +495,7 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
             "delta_base_usd",
             "max_resumes",
             "human_needed",
+            *_REVIEW_SESSION_INT,
         },
     )
     kwargs: dict[str, Any] = {}
@@ -493,7 +540,55 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
             _human_needed_rule(i, rule)
             for i, rule in enumerate(data["human_needed"] or ())
         )
-    return ReviewConfig(**kwargs)
+    for key in _REVIEW_SESSION_INT:
+        if key in data:
+            kwargs[key] = _int_at_least(data[key], f"review.{key}", 0)
+    review = ReviewConfig(**kwargs)
+    _check_session(review)
+    return review
+
+
+# E7's live-session keys (story 7.5 applies them).
+_REVIEW_SESSION_INT = (
+    "target_minutes",
+    "final_turn_minutes",
+    "final_turn_calls",
+    "final_turn_max_output_tokens",
+    "final_turn_input_margin_tokens",
+    "delta_timeout_minutes",
+    "max_companions",
+)
+
+
+def _int_at_least(value: Any, where: str, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ConfigError(f"{where} must be an int >= {minimum}")
+    return value
+
+
+def _check_session(review: ReviewConfig) -> None:
+    """The live session's limits must fit inside each other."""
+    for key in (
+        "timeout_minutes",
+        "target_minutes",
+        "final_turn_minutes",
+        "final_turn_calls",
+        "final_turn_max_output_tokens",
+        "delta_timeout_minutes",
+    ):
+        if getattr(review, key) < 1:
+            raise ConfigError(f"review.{key} must be at least 1")
+    if review.target_minutes > review.timeout_minutes:
+        raise ConfigError("review.target_minutes must not exceed timeout_minutes")
+    if review.delta_timeout_minutes > review.timeout_minutes:
+        raise ConfigError(
+            "review.delta_timeout_minutes must not exceed timeout_minutes"
+        )
+    if review.final_turn_minutes >= review.delta_timeout_minutes:
+        raise ConfigError(
+            "review.final_turn_minutes must be below delta_timeout_minutes"
+            " (and so below timeout_minutes)"
+        )
 
 
 def _human_needed_rule(index: int, rule: Any) -> HumanNeededRule:
@@ -527,10 +622,24 @@ _E2E_INT = (
     "staging_proxy_port",
     "staging_max_calls",
 )
+# E7: at least 1 (story 7.2, 7.4a and 7.4b read them).
+_E2E_POSITIVE = (
+    "max_servers",
+    "clone_timeout_minutes",
+    "catch_up_timeout_minutes",
+    "upgrade_timeout_minutes",
+    "install_timeout_minutes",
+    "fixtures_timeout_minutes",
+    "server_start_timeout_minutes",
+)
 
 
 def _e2e(data: dict[str, Any]) -> E2EConfig:
-    data = _take(data, "e2e", {"enabled", "stack_dir", *_E2E_STR, *_E2E_INT})
+    data = _take(
+        data,
+        "e2e",
+        {"enabled", "stack_dir", "http_ports", *_E2E_STR, *_E2E_INT, *_E2E_POSITIVE},
+    )
     kwargs: dict[str, Any] = {}
     if "enabled" in data:
         if not isinstance(data["enabled"], bool):
@@ -544,7 +653,24 @@ def _e2e(data: dict[str, Any]) -> E2EConfig:
             kwargs[key] = int(data[key])
     if "stack_dir" in data:
         kwargs["stack_dir"] = Path(data["stack_dir"])
-    return E2EConfig(**kwargs)
+    for key in _E2E_POSITIVE:
+        if key in data:
+            kwargs[key] = _int_at_least(data[key], f"e2e.{key}", 1)
+    if "http_ports" in data:
+        ports = data["http_ports"]
+        if not isinstance(ports, list):
+            raise ConfigError("e2e.http_ports must be a list of ports")
+        kwargs["http_ports"] = tuple(
+            _int_at_least(port, "e2e.http_ports[]", 1024) for port in ports
+        )
+    e2e = E2EConfig(**kwargs)
+    ports = e2e.http_ports
+    # One port per review database (columba.session.DATABASES: two).
+    if len(ports) != 2 or len(set(ports)) != 2 or max(ports) > 65535:
+        raise ConfigError("e2e.http_ports must be two different ports, 1024-65535")
+    if e2e.max_servers > len(ports):
+        raise ConfigError("e2e.max_servers must not exceed the number of http_ports")
+    return e2e
 
 
 def load(path: str | Path = "config/columba.yaml") -> Config:
