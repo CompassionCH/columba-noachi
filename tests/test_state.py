@@ -62,3 +62,33 @@ def test_migration_13_adds_the_final_turn_marks_to_proxy_tokens():
     for name in ("final_due_at", "final_open_at"):
         assert columns[name]["type"] == "TEXT"
         assert columns[name]["dflt_value"] is None
+
+
+def test_migration_14_keys_posts_by_rerun():
+    """E7 contracts, story 7.6 D11: one authorized command, one new review."""
+    from datetime import UTC, datetime
+
+    state = State(":memory:")
+    now = datetime.now(UTC)
+    state.save_post("r", 1, "a", "review", 7, now)
+    state.save_post("r", 1, "a", "review", None, now, rerun=1)
+    assert state.get_post("r", 1, "a", "review")["github_id"] == 7
+    assert state.get_post("r", 1, "a", "review", rerun=1)["state"] == "pending"
+    state.discard_pending_post("r", 1, "a", "review", rerun=1)
+    assert state.get_post("r", 1, "a", "review", rerun=1) is None
+    columns = {row["name"] for row in state.db.execute("PRAGMA table_info(jobs)")}
+    assert {"reruns", "rerun_comment_id"} <= columns
+
+
+def test_migration_14_carries_existing_posts(tmp_path):
+    path = tmp_path / "s.sqlite3"
+    db = sqlite3.connect(path)
+    for number, script in enumerate(MIGRATIONS[:13], start=1):
+        db.executescript(script)
+        db.execute(f"PRAGMA user_version = {number}")
+    db.execute("INSERT INTO posts VALUES ('r', 1, 'a', 'review', 'done', 7, 't', 't')")
+    db.commit()
+    db.close()
+    state = State(path)
+    row = state.get_post("r", 1, "a", "review")
+    assert (row["state"], row["github_id"]) == ("done", 7)

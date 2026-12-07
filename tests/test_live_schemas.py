@@ -342,3 +342,44 @@ def test_the_static_checkpoint_declares_a_check_when_modules_change():
     assert (
         checkpoint_problems(notes_only, invocations=set(), changes_modules=True) == []
     )
+
+
+# --- milestone 1 fixes ------------------------------------------------------------
+
+
+def test_env_status_and_stop_samples_are_valid():
+    from columba.schemas import validate_env_status, validate_stop
+
+    validate_env_status(load("env-status-sample.json"))
+    validate_stop(load("stop-sample.json"))
+    with pytest.raises(SchemaError, match="stop"):
+        validate_stop(
+            {"schema_version": 1, "stop": None, "wrap_up": "time", "minutes": 60}
+        )
+    status = load("env-status-sample.json")
+    status["copy_state"]["website_compassion"] = "behind"  # env.json's object form only
+    with pytest.raises(SchemaError, match="copy_state"):
+        validate_env_status(status)
+
+
+def test_a_later_checkpoint_may_omit_a_check_required_jsonl_keeps():
+    static = static_set()
+    static["notes.json"].pop("required_checks")
+    assert (
+        checkpoint_problems(
+            static, invocations=set(), declared={"R1"}, changes_modules=True
+        )
+        == []
+    )
+
+
+def test_declared_checks_join_required_jsonl_and_the_last_notes():
+    from columba.schemas import declared_checks
+
+    records, _ = read_jsonl("required.jsonl", raw("required-sample.jsonl"))
+    notes = load("notes-sample.json")
+    notes["required_checks"].append(
+        {"id": "R3", "modules": ["website_compassion"], "kind": "shell", "what": "x"}
+    )
+    assert set(declared_checks(records, notes)) == {"R1", "R2", "R3"}
+    assert set(declared_checks(records, {"required_checks": []})) == {"R1", "R2"}

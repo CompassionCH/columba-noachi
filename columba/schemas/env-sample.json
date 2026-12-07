@@ -205,5 +205,20 @@
     "both_pl",
     "ch_donor_on_pl_site",
     "pl_donor_on_ch_site"
+  ],
+  "ports": [
+    8069,
+    8070,
+    8071
+  ],
+  "probe_columns": [
+    {
+      "module": "website_compassion",
+      "model": "res.partner",
+      "field": "donation_minimum",
+      "table": "res_partner",
+      "column": "donation_minimum",
+      "why": "retyped"
+    }
   ]
 }

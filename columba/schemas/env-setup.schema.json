@@ -104,6 +104,62 @@
           "items": {
             "$ref": "#/$defs/step"
           }
+        },
+        "probe": {
+          "type": "array",
+          "maxItems": 200,
+          "description": "The schema probe's result: the shape of each column of env.json `probe_columns` on this database, at the code it was read (base before the PR's step). `null` type: the column does not exist.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "table",
+              "column",
+              "profile",
+              "type",
+              "default",
+              "not_null"
+            ],
+            "properties": {
+              "table": {
+                "type": "string",
+                "pattern": "^[a-z0-9_]{1,100}$"
+              },
+              "column": {
+                "type": "string",
+                "pattern": "^[a-z0-9_]{1,100}$"
+              },
+              "profile": {
+                "enum": [
+                  "pr",
+                  "pr-only",
+                  "companions-only",
+                  "base"
+                ]
+              },
+              "type": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 100
+              },
+              "default": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 200,
+                "description": "information_schema's column_default, an expression from the DDL, never row data."
+              },
+              "not_null": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            }
+          }
         }
       }
     },

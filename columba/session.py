@@ -12,7 +12,9 @@ Everything here is controller text or an enum: it may reach GitHub.
 
 from __future__ import annotations
 
+import os
 import re
+from pathlib import Path
 
 # --- databases (C3) ------------------------------------------------------------
 
@@ -77,6 +79,12 @@ PREVIOUS_DIR = "/review/previous"  # a delta review: the previous review's files
 ENV_JSON = "env.json"  # C3
 DB_ENV = "db.env"  # the generated secrets, 0600 for uid 1000
 WRAP_UP = "wrap-up"  # appears in env/ when the final turn is due
+# Written by the supervisor in env/ once the ledger has opened the final
+# reserve (`final_open_at` set). The runner sends no final-turn call before
+# it; without it after FINAL_OPEN_WAIT_SECONDS the runner skips the final
+# turn and the last checkpoint stands (C12).
+FINAL_OPEN = "final-open"
+FINAL_OPEN_WAIT_SECONDS = 120  # four supervisor rounds and margin
 
 
 def conf_name(database: str, profile: str) -> str:
@@ -94,11 +102,40 @@ CHECKPOINT_FILES = (NOTES, FINDINGS, E2E)
 TESTS = "tests.jsonl"
 DB_HISTORY = "db-history.jsonl"
 ENV_SETUP = "env-setup.json"
-# The runner's checkpoint copies (C8).
+# The runner's checkpoints (C8). Each coherent set is a generation, a
+# directory `checkpoint/gen-<seq>/` written whole (notes, findings, e2e,
+# required.jsonl, then checkpoint.json last) and validated; then the
+# pointer `checkpoint/current`, a symbolic link to `gen-<seq>`, is switched
+# in one rename (a new link `current.tmp`, then os.replace). Readers (the
+# bring-up's gate, the controller's collection, a resume) go through the
+# pointer only (`current_checkpoint`); a generation is never modified.
 CHECKPOINT_DIR = "checkpoint"
+CHECKPOINT_CURRENT = "current"
 CHECKPOINT_META = "checkpoint.json"
-REQUIRED = "required.jsonl"
+REQUIRED = "required.jsonl"  # in each generation; grows, never shrinks
 CHECKPOINT_POLL_SECONDS = 10
+GENERATION = re.compile(r"^gen-[0-9]{6}$")
+
+
+def generation_name(seq: int) -> str:
+    return f"gen-{seq:06d}"
+
+
+def current_checkpoint(out: Path) -> Path | None:
+    """The generation `out/checkpoint/current` points to, or None when
+    there is none or the pointer is not a link to a generation directory
+    of the same `checkpoint/` (never followed anywhere else)."""
+    root = out / CHECKPOINT_DIR
+    try:
+        target = os.readlink(root / CHECKPOINT_CURRENT)
+    except OSError:
+        return None
+    if not GENERATION.fullmatch(target):
+        return None
+    path = root / target
+    return path if path.is_dir() and not path.is_symlink() else None
+
+
 # Every file the controller collects from an attempt's out/ (story 7.5).
 OUT_FILES = (
     FINDINGS,
@@ -224,3 +261,28 @@ FINAL_TURN_MESSAGE = (
     " `notes.json`'s `left` and in `not_tested`."
 )
 MAX_CORRECTIONS = 2  # schema corrections inside the final turn's window
+
+# The body fields the proxy copies from a final-turn /v1/messages call into
+# its /v1/messages/count_tokens request (C12): the input fields of the
+# installed anthropic SDK's MessageCountTokensParams (2.10.0) that change
+# the count. Everything else (max_tokens, stream, metadata, temperature,
+# ...) is left out, since the endpoint refuses it.
+COUNT_TOKENS_FIELDS = (
+    "model",
+    "system",
+    "messages",
+    "tools",
+    "tool_choice",
+    "thinking",
+    "output_config",
+)
+
+# Claude Code's Bash tool timeouts for the session (C4): the default covers
+# the longest odoo-env command run in the foreground, an install from
+# nothing (15 min) with the fixture step (3 min) after a busy wait (10 min),
+# 28 minutes, rounded up to 30; the maximum leaves 10 more for a test run
+# with -i. Set by the runner in the session's environment.
+BASH_TIMEOUT_ENV = {
+    "BASH_DEFAULT_TIMEOUT_MS": "1800000",
+    "BASH_MAX_TIMEOUT_MS": "2400000",
+}

@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "columba:stop/1",
+  "title": "How a run stopped (collected/stop.json)",
+  "description": "Written by the launcher at collection (7.5), read by the render and the loop (7.6). `stop` null with `wrap_up` null is a complete review; any wrap-up signal makes it unfinished.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "stop",
+    "wrap_up",
+    "minutes"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "stop": {
+      "enum": [
+        "time_limit",
+        "budget",
+        "funds",
+        "runaway",
+        "interrupted",
+        "session_failed",
+        "stopped",
+        null
+      ]
+    },
+    "wrap_up": {
+      "enum": [
+        "time",
+        "final_due",
+        null
+      ]
+    },
+    "minutes": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The run's hard deadline (timeout or delta timeout), for stop_text."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "wrap_up": {
+            "type": "string"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "stop": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  ]
+}

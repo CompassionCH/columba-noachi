@@ -108,3 +108,25 @@ def test_progress_labels_are_fixed_controller_text():
     assert len(set(session.PROGRESS_LABELS)) == len(session.PROGRESS_LABELS) == 12
     assert "preparing the databases" in session.PROGRESS_LABELS
     assert all(label == label.lower() for label in session.PROGRESS_LABELS)
+
+
+def test_count_tokens_fields_are_input_fields_of_the_installed_sdk():
+    from anthropic.types import MessageCountTokensParams
+
+    accepted = set(MessageCountTokensParams.__annotations__)
+    assert set(session.COUNT_TOKENS_FIELDS) <= accepted
+    assert {"max_tokens", "stream"}.isdisjoint(session.COUNT_TOKENS_FIELDS)
+
+
+def test_the_final_open_ack_and_generations_are_named():
+    assert session.FINAL_OPEN == "final-open"
+    assert session.FINAL_OPEN_WAIT_SECONDS > 0
+    assert session.GENERATION.fullmatch(session.generation_name(12))
+    assert session.generation_name(12) == "gen-000012"
+
+
+def test_the_e2e_tester_is_registered():
+    from columba.controller import launcher
+
+    assert "e2e-tester.md" in launcher.AGENT_FILES
+    assert (launcher.AGENTS_DIR / "e2e-tester.md").is_file()

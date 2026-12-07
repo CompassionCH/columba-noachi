@@ -146,9 +146,10 @@ e2e:
   memory: 9g # two Odoo servers and a live session (spike 7.0)
   timeout_minutes: 45 # phase B, on top of review.timeout_minutes; removed by story 7.8
   http_port: 8069 # phase B and odoo-run; removed by story 7.8
-  # E7: one port per review database (anon, scratch), and at most this many
-  # Odoo servers at once (spike 7.0: two fit; the CPUs are the limit).
-  http_ports: [8069, 8070]
+  # E7: the port pool: anon's, scratch's, then a spare for `odoo-env test`
+  # while both are served; at most max_servers Odoo servers at once (spike
+  # 7.0: two fit; the CPUs are the limit).
+  http_ports: [8069, 8070, 8071]
   max_servers: 2
   # Bring-up step timeouts in minutes (spike 7.0).
   clone_timeout_minutes: 10 # the anonymized template's clone (controller)

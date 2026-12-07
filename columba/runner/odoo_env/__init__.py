@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
+import re
 import sys
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
@@ -66,6 +68,7 @@ EXIT_TIMEOUT = 4  # the step ran past its timeout and was stopped
 EXIT_NOT_READY = 5  # the database's state does not allow it (data_only, ...)
 EXIT_REFUSED = 6  # a rule forbids it (anon reset, read-only companion script)
 EXIT_STACK_FAILED = 7  # an install failed in a module no PR changes
+EXIT_GATED = 8  # the PR's or a companion's code before the static checkpoint
 EXIT_NOT_BUILT = 69  # the command's story is not merged yet
 EXIT_INTERNAL = 70
 
@@ -78,6 +81,9 @@ EXIT_CODES = {
     "not_ready": EXIT_NOT_READY,
     "refused": EXIT_REFUSED,
     "stack_failed": EXIT_STACK_FAILED,
+    "gated": EXIT_GATED,
+    "not_built": EXIT_NOT_BUILT,
+    "internal": EXIT_INTERNAL,
 }
 
 
@@ -112,6 +118,10 @@ class StackFailed(OdooEnvError):
     code = EXIT_STACK_FAILED
 
 
+class GateClosed(OdooEnvError):
+    code = EXIT_GATED
+
+
 # --- commands -----------------------------------------------------------------
 
 # command -> the module (in this package) whose `run(args, runtime)` runs it.
@@ -138,11 +148,30 @@ COMMANDS = tuple(OWNER)
 # Commands that change a database: each appends a db-history.jsonl line.
 CHANGING = ("run", "shell", "upgrade", "test", "isolate", "login")
 CHANGING += ("fresh", "fixtures", "rehearse", "order")
-# Commands that wait for a held database (as `serve` with another profile
-# and the eviction of a held database's server do).
+# Commands that wait for a hold held by another holder (as `serve` with
+# another profile and the eviction of a held database's server do). A
+# command given the hold's own holder id passes through its hold.
 WAIT_FOR_HOLD = ("upgrade", "test", "fresh", "order", "rehearse")
 # Commands that run on scratch only.
 SCRATCH_ONLY = ("fresh", "fixtures", "rehearse", "order")
+# Holds (C4): `hold <db> --holder <id>` records the id the agent passes
+# (or $ODOO_ENV_HOLDER, which the runner sets to the session id). A hold
+# lasts until `release <db> --holder <id>` or the session's end (the runner
+# clears STATE_DIR's holds then); it does not depend on any process. The
+# holder's own commands (same id) are never blocked by its hold.
+HOLDER_ENV = "ODOO_ENV_HOLDER"
+HOLDER = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+# The static gate (ADR 0011): until static_gate_open(), commands that would
+# run the PR's or a companion's code exit EXIT_GATED. Reading (`status`,
+# `wait`, `psql`, `stop`, `hold`, `release`) and work at `--code base` stay
+# open. `order` and `rehearse` always run PR or companion code.
+GATED_ALWAYS = ("order", "rehearse")
+GATED_UNLESS_BASE = ("run", "shell", "upgrade", "test", "serve", "fresh")
+# `psql` on anon is read-only and never waits for the bring-up or the gate.
+PSQL_OPTIONS = {session.ANON: "-c default_transaction_read_only=on"}
+# Commands whose arguments after the first `--` go to the program as they
+# are (main() splits argv there before parsing).
+PASS_THROUGH = {"run": "odoo_args", "psql": "psql_args"}
 
 
 def _modules(text: str) -> list[str]:
@@ -182,13 +211,16 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("-u", dest="update", type=_modules, default=[])
         p.add_argument("-i", dest="install", type=_modules, default=[])
 
+    def holder(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--holder", type=_holder, default=None)
+
     command("status", "Databases, states, bring-up, servers, profiles, holds.")
     p = command("wait", "Block until a database's bring-up has ended.")
     database(p, optional=True)
     p = command("run", "odoo-bin with these arguments (after --).")
     database(p)
     code(p)
-    p.add_argument("odoo_args", nargs=argparse.REMAINDER)
+    p.set_defaults(odoo_args=[])
     p = command("shell", "odoo-bin shell --no-http; a script on stdin or by path.")
     database(p)
     code(p)
@@ -209,7 +241,7 @@ def build_parser() -> argparse.ArgumentParser:
     database(p)
     p = command("psql", "psql as the review's role (after --).")
     database(p)
-    p.add_argument("psql_args", nargs=argparse.REMAINDER)
+    p.set_defaults(psql_args=[])
     p = command("isolate", "Crons, jobs, providers, Connect and URLs isolated.")
     database(p)
     p = command("login", "Set up a company-context user; prints how to log in.")
@@ -233,7 +265,47 @@ def build_parser() -> argparse.ArgumentParser:
     database(p)
     p = command("release", "Release a database's hold.")
     database(p)
+    for name in (*WAIT_FOR_HOLD, "serve", "hold", "release"):
+        holder(sub.choices[name])
     return parser
+
+
+def _holder(text: str) -> str:
+    if not HOLDER.fullmatch(text):
+        raise argparse.ArgumentTypeError("a holder id is 1 to 64 of A-Z a-z 0-9 _ . -")
+    return text
+
+
+def holder_of(args: argparse.Namespace) -> str | None:
+    """The holder id a command acts for: --holder, else $ODOO_ENV_HOLDER."""
+    given = getattr(args, "holder", None) or os.environ.get(HOLDER_ENV)
+    return given if given and HOLDER.fullmatch(given) else None
+
+
+def gated(args: argparse.Namespace) -> bool:
+    """Whether the command would run the PR's or a companion's code."""
+    if args.command in GATED_ALWAYS:
+        return True
+    return (
+        args.command in GATED_UNLESS_BASE
+        and getattr(args, "code", session.BASE) != session.BASE
+    )
+
+
+def parse(argv: Sequence[str]) -> argparse.Namespace:
+    """Parse argv, giving `run` and `psql` everything after the first `--`
+    untouched (`odoo-env run anon --code base -- -u m`)."""
+    argv = list(argv)
+    rest: list[str] = []
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, rest = argv[:cut], argv[cut + 1 :]
+    args = build_parser().parse_args(argv)
+    if rest:
+        if args.command not in PASS_THROUGH:
+            build_parser().error(f"{args.command} takes no arguments after --")
+        setattr(args, PASS_THROUGH[args.command], rest)
+    return args
 
 
 # --- the runtime 7.4a provides and 7.4b uses -------------------------------------
@@ -259,15 +331,26 @@ class Runtime(Protocol):
         ...
 
     def require(self, database: str, purpose: str) -> None:
-        """Raise NotReady unless the database's state allows `purpose`
-        (`query`, `serve`, `change`), and wait for its bring-up step if one
-        is running on it."""
+        """Raise NotReady unless the database's state allows `purpose`:
+        `read` (psql; never waits), `query` (shell or run without -u/-i),
+        `serve` (also `test` without -u/-i: the code must match the
+        database, so a data_only anon is refused), `change`. For `query`,
+        `serve` and `change`, wait for a bring-up step running on it (not
+        for one recorded `waiting_static`)."""
         ...
 
-    def changing(self, database: str, profile: str) -> AbstractContextManager[None]:
-        """Take the database's lock for a change (waits for a hold up to
-        BUSY_WAIT_SECONDS, else Busy); stop its server while inside and
-        restart it after if it ran (with the same profile)."""
+    def changing(
+        self, database: str, profile: str, holder: str | None
+    ) -> AbstractContextManager[None]:
+        """Take the database's lock for a change (waits for a hold of
+        another holder up to BUSY_WAIT_SECONDS, else Busy); stop its server
+        while inside and restart it after if it ran (same profile)."""
+        ...
+
+    def free_port(self) -> int:
+        """A port of env.json's `ports` that no running server uses (the
+        third, `test` port, unless a server holds it), for `odoo-env test`'s
+        own HTTP server; waits up to BUSY_WAIT_SECONDS, else Busy."""
         ...
 
     def partition(
@@ -297,18 +380,28 @@ class Runtime(Protocol):
 
 def static_gate_open(out: Path = OUT) -> bool:
     """True once the checkpoint watcher has taken a checkpoint holding
-    findings.json (checkpoint.json `kind` static or full): before, no step
-    runs the PR's code (C8)."""
-    meta = out / session.CHECKPOINT_DIR / session.CHECKPOINT_META
+    findings.json (the current generation's checkpoint.json says `static`
+    or `full`): before, no step runs the PR's code (C8)."""
+    current = session.current_checkpoint(out)
+    if current is None:
+        return False
     try:
-        kind = json.loads(meta.read_bytes()).get("kind")
+        kind = json.loads((current / session.CHECKPOINT_META).read_bytes()).get("kind")
     except (OSError, ValueError, AttributeError):
         return False
     return kind in ("static", "full")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = parse(sys.argv[1:] if argv is None else argv)
+    if gated(args) and not static_gate_open():
+        print(
+            f"odoo-env {args.command}: no database runs the pull request's or a"
+            " companion's code before your static checkpoint (write"
+            " findings.json first); --code base is open",
+            file=sys.stderr,
+        )
+        return EXIT_GATED
     owner = importlib.import_module(f"{__name__}.{OWNER[args.command]}")
     try:
         databases = importlib.import_module(f"{__name__}.databases")
@@ -323,3 +416,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except OdooEnvError as e:
         print(f"odoo-env {args.command}: {e}", file=sys.stderr)
         return e.code
+    except Exception as e:  # a bug, not a failed Odoo step
+        print(
+            f"odoo-env {args.command}: internal error ({type(e).__name__})",
+            file=sys.stderr,
+        )
+        return EXIT_INTERNAL

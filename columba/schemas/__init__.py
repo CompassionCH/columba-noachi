@@ -147,6 +147,27 @@ def validate_env_setup(data: Any) -> None:
     validate("env-setup", data)
 
 
+def validate_env_status(data: Any) -> None:
+    validate("env-status", data)
+
+
+def validate_stop(data: Any) -> None:
+    validate("stop", data)
+
+
+def declared_checks(
+    required: list[dict[str, Any]], notes: dict[str, Any] | None
+) -> dict[str, dict[str, Any]]:
+    """Every declared required check by id (C8, C9): the lines of
+    required.jsonl, then those of `notes.json` not yet in it (a check
+    declared in the last write, before the watcher's next poll). A check
+    dropped from notes.json stays: required.jsonl only grows."""
+    found = {record["id"]: record for record in required}
+    for check in (notes or {}).get("required_checks") or ():
+        found.setdefault(check["id"], check)
+    return found
+
+
 def read_jsonl(name: str, raw: bytes) -> tuple[list[dict[str, Any]], list[str]]:
     """Parse and check one of JSONL_SCHEMAS's files. Returns the valid
     records and one problem per refused line, by line number and field path
@@ -242,7 +263,8 @@ def checkpoint_problems(
     required = [check["id"] for check in notes.get("required_checks") or ()]
     if len(set(required)) != len(required):
         problems.append("notes.json/required_checks: ids must be unique")
-    if findings is not None and changes_modules and not required:
+    known_checks = set(required) | set(declared)
+    if findings is not None and changes_modules and not known_checks:
         problems.append(
             "notes.json/required_checks: the static checkpoint must declare at"
             " least one when the PR changes Odoo modules"
@@ -260,7 +282,6 @@ def checkpoint_problems(
                     " names a case e2e.json does not have"
                 )
                 break
-    known_checks = set(required) | set(declared)
     for index, case in enumerate(cases):
         where = f"e2e.json/cases/{index}"
         if case["finding"] is not None and case["finding"] not in titles:
