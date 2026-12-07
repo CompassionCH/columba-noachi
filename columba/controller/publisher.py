@@ -6,9 +6,10 @@ import fcntl
 import json
 import logging
 import re
+import sqlite3
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -38,6 +39,7 @@ from columba.controller.render import (
     Verdict,
     finding_paragraph,
     pause_text,
+    render_live_review,
     render_review,
     review_marker,
     started_body,
@@ -45,6 +47,7 @@ from columba.controller.render import (
     started_marker,
     verdict_title,
 )
+from columba.controller.report import STOP, Report
 from columba.controller.sanitize import plain_text, sanitize
 from columba.controller.state import State
 from columba.schemas import SchemaError, read_findings_archive, validate_findings
@@ -150,6 +153,35 @@ def _key_of(repo: str, pr: int, sha: str) -> HeadKey:
     ):
         raise ValueError("invalid publication head")
     return (repo, pr, sha)
+
+
+Query = Callable[[str, tuple[Any, ...]], "sqlite3.Row | None"]
+
+
+def _query_reader(state: State) -> Query:
+    """One-row reads of committed state on a connection of their own (timer
+    threads call them), or on the state's own when it is in memory."""
+    filename = state.db.execute("PRAGMA database_list").fetchone()["file"]
+    if not filename:
+        return lambda sql, params: state.db.execute(sql, params).fetchone()
+    uri = Path(filename).as_uri() + "?mode=ro"
+
+    def read(sql: str, params: tuple[Any, ...]) -> sqlite3.Row | None:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            return db.execute(sql, params).fetchone()
+
+    return read
+
+
+def _with_review_marker(payload: Payload, sha: str, rerun: int) -> Payload:
+    """Story 7.6 D11: a rerun's review ends with its own marker, so it is a
+    new post and never matches the head's earlier review."""
+    body = payload.get("body")
+    old = review_marker(sha)
+    if not rerun or not isinstance(body, str) or not body.endswith(old):
+        return payload
+    return {**payload, "body": body[: -len(old)] + review_marker(sha, rerun)}
 
 
 def _write_file(path: Path, contents: str) -> None:
@@ -302,13 +334,13 @@ class Publisher:
             write_timing=WriteTiming(self._read_write_time, self._record_write_time),
         )
         self._state = state
-        self._read_post = state.post_reader()
+        self._query = _query_reader(state)
         self._now = now
         self._monotonic = monotonic
         self._call_later = call_later
         self._allow_inline = allow_inline
         self._progress: dict[HeadKey, _Progress] = {}
-        self._review_urls: dict[HeadKey, str] = {}
+        self._review_urls: dict[tuple[str, int, str, int], str] = {}
 
     def may_write(self, repo: str, pr: int) -> bool:
         return self.cfg.mode == "live" and any(
@@ -328,8 +360,40 @@ class Publisher:
         return self._dry_directory_of(_key(head))
 
     def _dry_directory_of(self, key: HeadKey) -> Path:
-        repo, pr, sha = key
-        return self.cfg.state_dir / "dry-run" / repo / str(pr) / sha
+        repo, pr, _ = key
+        return self.cfg.state_dir / "dry-run" / repo / str(pr) / self._head_dir(key)
+
+    # --- story 7.6 D11: the head's current rerun ---------------------------
+
+    def rerun(self, repo: str, pr: int, sha: str) -> int:
+        """The head's current rerun: its job's `reruns` (0 without a job).
+        Every post, remote marker and id, and local record of the head is
+        keyed by it, so a rerun never adopts an earlier review's post."""
+        row = self._query(
+            "SELECT reruns FROM jobs WHERE repo = ? AND pr = ? AND head_sha = ?",
+            (repo, pr, sha),
+        )
+        return int(row["reruns"]) if row is not None else 0
+
+    def _rerun(self, head: PullHead) -> int:
+        return self.rerun(head.repo, head.number, head.head_sha)
+
+    def _url_key(self, head: PullHead) -> tuple[str, int, str, int]:
+        return (*_key(head), self._rerun(head))
+
+    def _head_dir(self, key: HeadKey) -> str:
+        """A head's local directory name: its SHA, `~r<n>` for rerun n."""
+        rerun = self.rerun(*key)
+        return key[2] if not rerun else f"{key[2]}~r{rerun}"
+
+    def _read_post(
+        self, repo: str, pr: int, sha: str, kind: str, rerun: int
+    ) -> sqlite3.Row | None:
+        return self._query(
+            "SELECT state, github_id, updated_at FROM posts WHERE repo = ?"
+            " AND pr = ? AND head_sha = ? AND kind = ? AND rerun = ?",
+            (repo, pr, sha, kind, rerun),
+        )
 
     def _read_write_time(self) -> float | None:
         try:
@@ -353,9 +417,10 @@ class Publisher:
             case "review":
                 return f"{repo}/pulls/{head.number}/reviews"
 
-    @staticmethod
-    def _external_id(head: PullHead) -> str:
-        return f"{head.repo}#{head.number}@{head.head_sha}"
+    def _external_id(self, head: PullHead) -> str:
+        rerun = self._rerun(head)
+        suffix = f"~r{rerun}" if rerun else ""
+        return f"{head.repo}#{head.number}@{head.head_sha}{suffix}"
 
     @cached_property
     def _identity(self) -> tuple[int, str]:
@@ -370,10 +435,11 @@ class Publisher:
                 and (item.get("app") or {}).get("id") == app_id
                 and item.get("external_id") == self._external_id(head)
             )
+        rerun = self._rerun(head)
         marker = (
-            started_marker(head.head_sha)
+            started_marker(head.head_sha, rerun)
             if kind == "started"
-            else review_marker(head.head_sha)
+            else review_marker(head.head_sha, rerun)
         )
         user = item.get("user") or {}
         return (
@@ -422,10 +488,11 @@ class Publisher:
         self, head: PullHead, kind: Kind, *, reserve: bool = False
     ) -> _Reconciliation:
         key = _key(head)
-        row = self._state.get_post(*key, kind)
+        rerun = self._rerun(head)
+        row = self._state.get_post(*key, kind, rerun=rerun)
         reserved_here = row is None and reserve
         if reserved_here:
-            self._state.save_post(*key, kind, None, self._now())
+            self._state.save_post(*key, kind, None, self._now(), rerun=rerun)
 
         try:
             existing = self._remote_object(head, kind)
@@ -440,7 +507,7 @@ class Publisher:
             if existing is None:
                 return _Reconciliation(pending=True)
         if existing is not None:
-            self._state.save_post(*key, kind, existing["id"], self._now())
+            self._state.save_post(*key, kind, existing["id"], self._now(), rerun=rerun)
             return _Reconciliation(item=existing)
         return _Reconciliation(
             pending=row is not None and self._recent_attempt(row["updated_at"]),
@@ -453,7 +520,7 @@ class Publisher:
     def _writes_blocked(self, head: PullHead) -> bool:
         if not self.may_write(head.repo, head.number):
             return False
-        row = self._read_post(*_key(head), "review")
+        row = self._read_post(*_key(head), "review", self._rerun(head))
         if row is None or row["state"] != "pending":
             return False
         if self._recent_attempt(row["updated_at"]):
@@ -472,6 +539,7 @@ class Publisher:
     ) -> tuple[Payload | None, bool]:
         """Reconcile a possible remote create under the publisher lock."""
         key = _key(head)
+        rerun = self._rerun(head)
         existing = self._reconcile(head, kind, reserve=True)
         if existing.item is not None or existing.pending:
             return existing.item, False
@@ -479,16 +547,16 @@ class Publisher:
 
         def mark_attempt() -> None:
             nonlocal attempted
-            self._state.save_post(*key, kind, None, self._now())
+            self._state.save_post(*key, kind, None, self._now(), rerun=rerun)
             attempted = True
 
         try:
             item = create(mark_attempt)
         except _TargetChanged:
             if existing.reserved_here and not attempted:
-                self._state.discard_pending_post(*key, kind)
+                self._state.discard_pending_post(*key, kind, rerun=rerun)
             raise
-        self._state.save_post(*key, kind, item["id"], self._now())
+        self._state.save_post(*key, kind, item["id"], self._now(), rerun=rerun)
         return item, True
 
     def _create_object(
@@ -553,7 +621,8 @@ class Publisher:
 
     def _write_status(self, head: PullHead, body: str) -> bool:
         if self.may_write(head.repo, head.number):
-            row = self._read_post(*_key(head), "started")
+            rerun = self._rerun(head)
+            row = self._read_post(*_key(head), "started", rerun)
             github_id = row["github_id"] if row is not None else None
             if github_id is None:
                 listed = self._remote_object(head, "started")
@@ -564,7 +633,9 @@ class Publisher:
             if comment is None:
                 return False
             if row is None or row["github_id"] is None:
-                self._state.save_post(*_key(head), "started", github_id, self._now())
+                self._state.save_post(
+                    *_key(head), "started", github_id, self._now(), rerun=rerun
+                )
             if body == comment["body"] or started_is_final(comment["body"]):
                 return True
             path = self._object_path(head, "started", github_id)
@@ -588,6 +659,7 @@ class Publisher:
             status,
             gate_ratio=self.cfg.spend.gate_ratio,
             runaway_factor=self.cfg.spend.runaway_factor,
+            rerun=self._rerun(head),
             **details,
         )
 
@@ -645,9 +717,10 @@ class Publisher:
         return self._check_state_path_of(_key(head))
 
     def _check_state_path_of(self, key: HeadKey) -> Path:
-        repo, pr, sha = key
+        repo, pr, _ = key
         if self.may_write(repo, pr):
-            directory = self.cfg.state_dir / "publication" / repo / str(pr) / sha
+            name = self._head_dir(key)
+            directory = self.cfg.state_dir / "publication" / repo / str(pr) / name
         else:
             directory = self._dry_directory_of(key)
         return directory / ".check-state.json"
@@ -667,16 +740,20 @@ class Publisher:
         """Whether a started comment was created, or its create attempted."""
         key = _key_of(repo, pr, sha)
         if self.may_write(repo, pr):
-            return self._state.get_post(*key, "started") is not None
+            return (
+                self._state.get_post(*key, "started", rerun=self.rerun(*key))
+                is not None
+            )
         return (self._dry_directory_of(key) / "started.md").is_file()
 
     def _findings_directory(self, head: PullHead) -> Path:
         return self._findings_directory_of(_key(head))
 
     def _findings_directory_of(self, key: HeadKey) -> Path:
-        repo, pr, sha = key
+        repo, pr, _ = key
         if self.may_write(repo, pr):
-            return self.cfg.state_dir / "findings" / repo / str(pr) / sha
+            name = self._head_dir(key)
+            return self.cfg.state_dir / "findings" / repo / str(pr) / name
         return self._dry_directory_of(key)
 
     def publication_attempted(self, repo: str, pr: int, sha: str) -> bool:
@@ -690,7 +767,9 @@ class Publisher:
         ).is_file():
             return True
         if self.may_write(repo, pr):
-            return self._state.get_post(*key, "review") is not None
+            return (
+                self._state.get_post(*key, "review", rerun=self.rerun(*key)) is not None
+            )
         return (self._dry_directory_of(key) / "review.json").is_file()
 
     def archived_findings(self, head: PullHead) -> Payload | None:
@@ -708,7 +787,7 @@ class Publisher:
         review file was written. None otherwise, or when held. Local only."""
         key = _key_of(repo, pr, sha)
         if self.may_write(repo, pr):
-            row = self._state.get_post(*key, "review")
+            row = self._state.get_post(*key, "review", rerun=self.rerun(*key))
             if row is None or row["state"] != "done":
                 return None
         elif not (self._dry_directory_of(key) / "review.json").is_file():
@@ -727,6 +806,18 @@ class Publisher:
             return None
         return Decision.from_json(data)
 
+    def archived_unfinished(self, head: PullHead) -> bool:
+        """Whether the archived result was an unfinished live review (its
+        stop.json names a stop, story 7.6 C11)."""
+        path = self._findings_directory(head) / STOP
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return isinstance(data, dict) and (
+            data.get("stop") is not None or data.get("wrap_up") is not None
+        )
+
     def held_record(self, head: PullHead) -> bool:
         """Whether the guard held a result for this head."""
         return (self._findings_directory(head) / "held" / "findings.json").is_file()
@@ -734,7 +825,7 @@ class Publisher:
     def published_review_url(self, head: PullHead) -> str | None:
         """The URL of the App's review of this head, also after a restart:
         read from GitHub when this publisher did not post it."""
-        key = _key(head)
+        key = self._url_key(head)
         if key in self._review_urls or not self.may_write(head.repo, head.number):
             return self._review_urls.get(key)
         with self._locked():
@@ -758,7 +849,7 @@ class Publisher:
             and state.github_id is None
             and self.may_write(head.repo, head.number)
         ):
-            row = self._state.get_post(*_key(head), "check")
+            row = self._state.get_post(*_key(head), "check", rerun=self._rerun(head))
             if row is not None:
                 state.github_id = row["github_id"]
         return state
@@ -1113,10 +1204,12 @@ class Publisher:
         live: bool,
         held: bool = False,
         decision: Decision | None = None,
+        report: Report | None = None,
     ) -> None:
         if live:
-            repo, pr, sha = _key(head)
-            directory = self.cfg.state_dir / "findings" / repo / str(pr) / sha
+            repo, pr, _ = key = _key(head)
+            name = self._head_dir(key)
+            directory = self.cfg.state_dir / "findings" / repo / str(pr) / name
         else:
             directory = self._dry_directory(head)
         if held:
@@ -1127,6 +1220,14 @@ class Publisher:
                 json.dumps(decision.to_json(), indent=2) + "\n",
             )
         _write_file(directory / "findings.json", json.dumps(findings, indent=2) + "\n")
+        if report is not None:  # C11: a live review's files beside it
+            for name, data in (
+                ("notes.json", report.notes),
+                ("e2e.json", report.e2e),
+                (STOP, report.stop_record()),
+            ):
+                if data is not None:
+                    _write_file(directory / name, json.dumps(data, indent=2) + "\n")
 
     def _review_status(self, head: PullHead) -> Outcome | None:
         if not self.may_write(head.repo, head.number):
@@ -1180,6 +1281,7 @@ class Publisher:
         decision: Decision | None = None,
         fan_out: bool = False,
         since: Since | None = None,
+        report: Report | None = None,
     ) -> Payload:
         archived = False
 
@@ -1187,7 +1289,9 @@ class Publisher:
             nonlocal archived
             self._assert_target(head)
             if not archived:
-                self._store_findings(head, findings, live=True, decision=decision)
+                self._store_findings(
+                    head, findings, live=True, decision=decision, report=report
+                )
                 archived = True
             mark_attempt()
 
@@ -1197,24 +1301,47 @@ class Publisher:
             before_send=before_send,
         )
 
+        rerun = self._rerun(head)
         try:
-            return post(payload)
+            return post(_with_review_marker(payload, head.head_sha, rerun))
         except GitHubError as error:
             if error.status != 422:
                 raise
         return post(
-            render_review(
-                findings,
-                diff,
-                blockers=blockers,
-                inline=False,
-                done_by=done_by,
-                e2e=e2e,
-                decision=decision,
-                fan_out=fan_out,
-                since=since,
+            _with_review_marker(
+                self._render(
+                    findings,
+                    diff,
+                    blockers=blockers,
+                    inline=False,
+                    done_by=done_by,
+                    e2e=e2e,
+                    decision=decision,
+                    fan_out=fan_out,
+                    since=since,
+                    report=report,
+                ),
+                head.head_sha,
+                rerun,
             )
         )
+
+    def _render(
+        self,
+        findings: Payload,
+        diff: Diff,
+        *,
+        report: Report | None,
+        blockers: Collection[object],
+        e2e: E2E | None,
+        **kw: Any,
+    ) -> Payload:
+        """A live review (story 7.6) or today's two-phase one."""
+        if report is not None:
+            return render_live_review(
+                report, findings, diff, org=self.cfg.github.org, **kw
+            )
+        return render_review(findings, diff, blockers=blockers, e2e=e2e, **kw)
 
     def publish_review(
         self,
@@ -1228,12 +1355,14 @@ class Publisher:
         decision: Decision | None = None,
         fan_out: bool = False,
         since: Since | None = None,
+        report: Report | None = None,
     ) -> Outcome:
         """Publish the review of `findings` (and of `e2e`, story 2.6) with
         `decision`, the stored verdict, when given; `fan_out` when the PR
         was reviewed area by area (story 3.1); `since` the previous review
-        (story 3.3)."""
-        key = _key(head)
+        (story 3.3); `report` a live result (story 7.6), rendered in place
+        of `e2e`, its prose and generated secrets guarded too (D8)."""
+        key = self._url_key(head)
         if not valid_findings(head, findings):
             return Outcome.INVALID
 
@@ -1263,11 +1392,20 @@ class Publisher:
             titles = (
                 {item["title"] for item in archive["findings"]} if archive else set()
             )
-            held = self._guard_hits(
-                findings, diff, secrets, e2e.prose if e2e is not None else None, titles
-            )
+            prose = e2e.prose if e2e is not None else None
+            held = False
+            if report is not None:
+                prose = report.prose()
+                if report.secrets is None:  # gate A1: fail closed
+                    log.error("generated secrets unreadable: result held")
+                    held = True
+                else:
+                    secrets = (*secrets, *report.secrets)
+            held = held or self._guard_hits(findings, diff, secrets, prose, titles)
             if held:
-                self._store_findings(head, findings, live=live, held=True)
+                self._store_findings(
+                    head, findings, live=live, held=True, report=report
+                )
             if previous == Outcome.PENDING:
                 return self._target_outcome(head) or previous
             if previous is not None:
@@ -1283,7 +1421,7 @@ class Publisher:
                     or Outcome.HELD
                 )
 
-            payload = render_review(
+            payload = self._render(
                 findings,
                 diff,
                 blockers=blockers,
@@ -1293,11 +1431,14 @@ class Publisher:
                 decision=decision,
                 fan_out=fan_out,
                 since=since,
+                report=report,
             )
             if not live:
                 if outcome := self._target_outcome(head):
                     return outcome
-                self._store_findings(head, findings, live=False, decision=decision)
+                self._store_findings(
+                    head, findings, live=False, decision=decision, report=report
+                )
                 _write_file(directory / "review.md", payload["body"])
                 _write_file(
                     directory / "review.json", json.dumps(payload, indent=2) + "\n"
@@ -1317,6 +1458,7 @@ class Publisher:
                     decision=decision,
                     fan_out=fan_out,
                     since=since,
+                    report=report,
                 )
 
             try:
@@ -1332,4 +1474,4 @@ class Publisher:
             return Outcome.PUBLISHED
 
     def review_url(self, head: PullHead) -> str | None:
-        return self._review_urls.get(_key(head))
+        return self._review_urls.get(self._url_key(head))

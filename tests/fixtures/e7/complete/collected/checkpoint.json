@@ -1,0 +1,12 @@
+{
+  "seq": 7,
+  "attempt": 1,
+  "taken_at": "2026-12-07T10:20:00.000+00:00",
+  "kind": "full",
+  "files": [
+    "notes.json",
+    "findings.json",
+    "e2e.json"
+  ],
+  "carried_from": null
+}
