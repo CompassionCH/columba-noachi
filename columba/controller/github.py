@@ -42,7 +42,7 @@ class SecretFileError(RuntimeError):
 class Role(StrEnum):
     """What a token is for. Each role gets its own scoped token."""
 
-    READER = "reader"  # PRs, code, roster of the watched repos
+    READER = "reader"  # PRs, code, roster; watched repos plus read_repos
     PUBLISHER = "publisher"  # comments, reviews, checks on the watched repos
     ALERTS = "alerts"  # issues on the alerts repo
     INVENTORY = "inventory"  # metadata only: which repos the App can see
@@ -51,9 +51,11 @@ class Role(StrEnum):
 def role_scopes(cfg: Config) -> dict[Role, dict[str, Any]]:
     """Request bodies for POST /app/installations/{id}/access_tokens."""
     watched = [repo.name for repo in cfg.repos]
+    # Story 7.3 D5: the reader also finds and fetches companion PRs.
+    read = watched + [r for r in cfg.review.read_repos if r not in watched]
     return {
         Role.READER: {
-            "repositories": watched,
+            "repositories": read,
             "permissions": {
                 "contents": "read",
                 "pull_requests": "read",

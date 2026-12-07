@@ -24,11 +24,21 @@ from columba.config import ProxyConfig, RepoConfig
 from columba.controller import launcher, proxy, stats
 from columba.controller.jobs import REPLAY, Job, JobState, load_jobs
 from columba.controller.ledger import Ledger, TokenStore, Usage
-from columba.controller.loop import NO_POLL, Controller, Poll, listed
+from columba.controller.loop import (
+    INVALID_FINDINGS as INVALID,
+)
+from columba.controller.loop import (
+    NO_POLL,
+    UNFINISHED,
+    Controller,
+    Poll,
+    listed,
+)
 from columba.controller.publisher import Publisher
 from columba.controller.queue import Queue, Scheduler
 from columba.controller.state import State
 from columba.controller.triage import triage
+from columba.session import stop_text
 from tests.test_proxy import FAKE_KEY
 from tests.test_publisher import make_app
 from tests.test_render import finding, result
@@ -2501,3 +2511,302 @@ def test_a_rewritten_history_gets_a_full_review_that_says_so(h):
     assert body.splitlines()[2] == (
         "Full review: the branch history was rewritten since `aaaaaaa`."
     )
+
+
+# --- story 7.6: a live result (D9) --------------------------------------------------
+
+
+def live_launch(h, *, stop=None, wrap_up=None, notes=True):
+    """The fake launch, its result a live collected directory (C8)."""
+    from tests.test_report import FIXTURES
+
+    def launch(head, cfg, **kw):
+        ran = h.launches(head, cfg, **kw)
+        collected = ran.frozen.dir
+        source = FIXTURES / "complete" / "collected"
+        for path in source.rglob("*"):
+            if path.is_file():
+                target = collected / path.relative_to(source)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                text = path.read_text().replace(
+                    "0123456789abcdef" * 2 + "01234567", head.head_sha
+                )
+                target.write_text(text)
+        (collected / "stop.json").write_text(
+            json.dumps(
+                {"schema_version": 1, "stop": stop, "wrap_up": wrap_up, "minutes": 120}
+            )
+        )
+        (collected.parent / "generated-secrets.json").write_text(
+            json.dumps({"attempts": {"1": ["fixture-role-pw-1"]}})
+        )
+        if not notes:
+            (collected / "notes.json").unlink()
+        return ran
+
+    return launch
+
+
+def test_a_live_result_publishes_and_stores_its_verdict(h):
+    h.world.add(1)
+    c = h.started(launch=live_launch(h))
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.DONE, None)
+        (review,) = h.world.reviews[1]
+        assert review["body"].startswith("**Columba review of `aaaaaaa`: Changes")
+        assert "### End-to-end tests" in review["body"]
+        verdict = h.tmp_path / "frozen" / job.review_id / "verdict.json"
+        assert json.loads(verdict.read_text())["verdict"] == "changes_requested"
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("stop", ["time_limit", "session_failed"])
+def test_a_stopped_live_result_publishes_unfinished(h, stop):
+    h.world.add(1)
+    c = h.started(launch=live_launch(h, stop=stop))
+    try:
+        cycle(c)
+        assert (h.job(1).state, h.job(1).reason) == (JobState.DONE, UNFINISHED)
+        (review,) = h.world.reviews[1]
+        assert "Unfinished review" in review["body"]
+    finally:
+        c.close()
+
+
+def test_a_latched_live_run_with_a_checkpoint_publishes_unfinished(h):
+    h.world.add(1)
+    h.launches.latch = True
+    c = h.started(launch=live_launch(h))
+    try:
+        cycle(c)
+        assert (h.job(1).state, h.job(1).reason) == (JobState.DONE, UNFINISHED)
+        (review,) = h.world.reviews[1]
+        assert (
+            "**Unfinished review.** The review reached its spending limit."
+            in (review["body"])
+        )
+    finally:
+        c.close()
+
+
+def test_a_latched_run_without_any_checkpoint_pauses(h):
+    h.world.add(1)
+    h.launches.latch = True
+    c = h.started(launch=live_launch(h, notes=False))
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.PAUSED
+        assert h.world.reviews[1] == []
+        assert "Columba paused its review" in h.world.body(1)
+    finally:
+        c.close()
+
+
+def test_a_superseded_live_review_publishes_nothing(h):
+    h.world.add(1)
+    c = h.started(launch=live_launch(h, stop="time_limit"))
+    h.launches.during = lambda kw: (h.world.move(1, NEW), c.poll())
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.SUPERSEDED
+        assert h.world.reviews[1] == []
+    finally:
+        c.close()
+
+
+def test_an_incoherent_live_result_without_a_stop_is_invalid(h):
+    def broken(head, cfg, **kw):
+        ran = live_launch(h)(head, cfg, **kw)
+        e2e = ran.frozen.dir / "e2e.json"
+        data = json.loads(e2e.read_text())
+        data["cases"][0]["test_refs"] = ["T9"]
+        e2e.write_text(json.dumps(data))
+        return ran
+
+    h.world.add(1)
+    c = h.started(launch=broken)
+    try:
+        cycle(c)
+        assert (h.job(1).state, h.job(1).reason) == (JobState.FAILED, INVALID)
+        assert h.world.reviews[1] == []
+    finally:
+        c.close()
+
+
+def test_publish_only_recovery_publishes_the_collected_result(h):
+    """D9: an already collected live result publishes without a model
+    call."""
+    from columba.controller import resume as resumes
+    from tests.test_report import Collected
+
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        root = h.cfg.state_dir.resolve() / "reviews" / "r-1-x"
+        root.parent.mkdir(parents=True)
+        collected = Collected(h.tmp_path, "complete")
+        collected.retarget(SHA)
+        collected.stop("interrupted")
+        collected.root.rename(root)
+        set_job(
+            h,
+            1,
+            state="paused",
+            review_id="r-1",
+            budget_usd=1.5,
+            review_dir=str(root),
+        )
+        c.scheduler.checkpoint = lambda job: resumes.Checkpoint(resumes.FROZEN)
+        cycle(c)
+        assert h.launches.calls == []
+        job = h.job(1)
+        assert (job.state, job.resume_from, job.reason) == (
+            JobState.DONE,
+            "publish",
+            UNFINISHED,
+        )
+        (review,) = h.world.reviews[1]
+        assert stop_text("interrupted", 120) in review["body"]
+    finally:
+        c.close()
+
+
+# --- story 7.6 D11: a fresh review of an unfinished head ----------------------
+
+
+def _go(n: int, created_at: str, sha: str = SHA) -> dict:
+    return {
+        "id": n,
+        "node_id": f"IC_{n}",
+        "body": f"/columba go {sha}",
+        "user": {"login": "Approver", "type": "User"},
+        "created_at": created_at,
+    }
+
+
+def _graphql(h):
+    def answer(request):
+        wanted = json.loads(request.content)["variables"]["id"]
+        for comment in h.world.comments[1]:
+            if comment.get("node_id") == wanted:
+                return {
+                    "data": {
+                        "node": {
+                            "body": comment["body"],
+                            "lastEditedAt": None,
+                            "author": {"login": comment["user"]["login"]},
+                        }
+                    }
+                }
+        return {"data": {"node": None}}
+
+    h.world.fake.on("POST", "/graphql", answer)
+
+
+AFTER = "2027-02-01T00:00:00Z"  # the fake clock publishes in January 2027
+
+
+def test_a_go_command_reviews_an_unfinished_head_afresh_once(h):
+    from columba.controller.loop import UNFINISHED
+
+    h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("approver",)))
+    _graphql(h)
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    assert len(h.world.reviews[1]) == 1
+    set_job(h, 1, reason=UNFINISHED)  # its review was published unfinished
+    # a command older than the publication does nothing
+    h.world.comments[1].append(_go(5, "2026-01-01T00:00:00Z"))
+    assert h.controller().run(once=True) == 0
+    assert (h.job(1).state, h.job(1).reruns) == (JobState.DONE, 0)
+
+    h.world.comments[1].append(_go(900, AFTER))
+    assert h.controller().run(once=True) == 0
+    job = h.job(1)
+    assert (job.state, job.reruns, job.rerun_comment_id) == (JobState.DONE, 1, 900)
+    first, second = h.world.reviews[1]
+    assert first["body"].endswith(f"<!-- columba:head={SHA} -->")
+    assert second["body"].endswith(f"<!-- columba:head={SHA} rerun=1 -->")
+    assert [c["external_id"] for c in h.world.checks] == [
+        f"site#1@{SHA}",
+        f"site#1@{SHA}~r1",
+    ]
+    # the same comment polled again, and a restart: no further review
+    set_job(h, 1, reason=UNFINISHED)
+    for _ in range(2):
+        assert h.controller().run(once=True) == 0
+    assert len(h.world.reviews[1]) == 2
+    # a second command after the rerun's publication: one more review
+    h.world.comments[1].append(_go(901, "2027-03-01T00:00:00Z"))
+    assert h.controller().run(once=True) == 0
+    assert len(h.world.reviews[1]) == 3 and h.job(1).reruns == 2
+
+
+def test_a_go_command_on_a_complete_head_does_nothing(h):
+    h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("approver",)))
+    _graphql(h)
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    h.world.comments[1].append(_go(900, AFTER))
+    assert h.controller().run(once=True) == 0
+    assert h.job(1).reruns == 0 and len(h.world.reviews[1]) == 1
+
+
+def test_a_rerun_is_a_full_review_never_a_delta(h):
+    """Decisions Log 2026-12-03: `/columba go <sha>` on an unfinished head
+    is a fresh full review: no delta, no previous review, a full
+    estimate."""
+    from columba.controller.loop import UNFINISHED
+
+    h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("approver",)))
+    _graphql(h)
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    full = h.job(1).triage
+    delta = {
+        **full,
+        "estimate_usd": 0.01,
+        "previous": {"head_sha": NEW, "findings_path": "/review/previous"},
+        "delta": {
+            "files": [],
+            "changed_lines": 0,
+            "areas": [],
+            "previously_incomplete": [],
+        },
+    }
+    set_job(h, 1, reason=UNFINISHED, triage_json=json.dumps(delta), estimate_usd=0.01)
+    h.world.comments[1].append(_go(900, AFTER))
+    assert h.controller().run(once=True) == 0
+    job = h.job(1)
+    assert job.reruns == 1 and len(h.world.reviews[1]) == 2
+    sent = h.launches.calls[-1]["triage"]
+    assert "previous" not in sent and "delta" not in sent
+    assert job.estimate_usd == full["estimate_usd"] == sent["estimate_usd"]
+
+
+def test_a_rerun_stays_a_full_review_when_the_base_moved(h, monkeypatch):
+    """Gate O1: a queued rerun re-triaged for a moved base reads no
+    previous review, so it never turns into a delta."""
+    from columba.controller import delta as deltas
+
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    set_job(h, 1, state="queued", reruns=1, reason=None)
+
+    def forbidden(*args):
+        raise AssertionError("a rerun read a previous review")
+
+    monkeypatch.setattr(deltas, "previous_review", forbidden)
+    h.world.prs[1]["base"] = {"sha": "d" * 40, "ref": "18.0"}
+    c = h.started()
+    try:
+        c.poll()
+        job = h.job(1)
+        assert job.base_sha == "d" * 40
+        assert "previous" not in job.triage and "delta" not in job.triage
+    finally:
+        c.close()

@@ -117,6 +117,15 @@ def _check_postgres(cfg: Config) -> list[tuple[bool, str]]:
     return lines
 
 
+def _check_read_repos(cfg: Config, installed: set[str]) -> tuple[bool, str]:
+    """Story 7.3 D5: every repo in review.read_repos is one the App is
+    installed on, so companion PRs there can be found and fetched."""
+    missing = [r for r in cfg.review.read_repos if r not in installed]
+    if missing:
+        return False, "read_repos the App is not installed on: " + ", ".join(missing)
+    return True, f"all {len(cfg.review.read_repos)} read_repos are covered"
+
+
 def cmd_check_setup(cfg: Config) -> int:
     """Check the one-time setup without printing any secret."""
     problems = 0
@@ -165,6 +174,7 @@ def cmd_check_setup(cfg: Config) -> int:
         report(repo.name in names, f"watched repo {repo.name} is covered")
     alerts = cfg.github.alerts_repo
     report(alerts in names, f"alerts repo {alerts} is covered")
+    report(*_check_read_repos(cfg, names))
 
     print("Scoped tokens:")
     for role in Role:
@@ -572,9 +582,17 @@ def _review_local(
     if ended is not None and ended.state == JobState.RUNNING:
         print("Its budget stays reserved until recovery confirms the cleanup.")
         return 4
-    if replay and result.outcome == "ok":
+    if replay and (result.outcome == "ok" or _live(result)):
         return _write_replay(cfg, state, ran.claim, head, result, diff)
     return {"ok": 0, "invalid_findings": 3}.get(result.outcome, 4)
+
+
+def _live(result) -> bool:
+    """Story 7.6 D10: a live result is replayed whatever stopped it."""
+    from columba.controller import report
+
+    frozen = result.frozen.dir if result.frozen is not None else None
+    return report.collected_dir(frozen, result.session_dir) is not None
 
 
 def _write_replay(cfg: Config, state: State, claim, head, result, diff) -> int:
@@ -587,11 +605,15 @@ def _write_replay(cfg: Config, state: State, claim, head, result, diff) -> int:
     if replayed is None:
         print("Findings invalid: no review written")
         return 3
-    assert result.frozen is not None
+    from columba.controller import report
+
+    frozen = result.frozen.dir if result.frozen is not None else None
+    source = report.collected_dir(frozen, result.session_dir) or frozen
+    assert source is not None
     out = replays.directory(cfg, head)
     replays.write(
         out,
-        result.frozen.dir,
+        source,
         body=None if replayed.payload is None else replayed.payload["body"],
         findings=replayed.findings,
         decision=replayed.decision.to_json(),
