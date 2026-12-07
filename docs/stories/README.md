@@ -649,8 +649,10 @@ Shared rules for E7:
   `fresh`, `order`, `rehearse`, a `serve` with another profile and the
   eviction of its server wait for another holder, then exit busy; the
   holder's own commands pass. `fresh`, `fixtures`, `order` and `rehearse`
-  run on `scratch` only. `test` gives Odoo's HTTP server a port of the pool
-  no running server uses (`Runtime.free_port()`), and without `-u`/`-i`
+  run on `scratch` only. `test` leases a port of the pool for Odoo's HTTP
+  server (`Runtime.lease_port()`: a port no running server uses, locked by
+  an exclusive flock on `STATE_DIR/ports/<port>.lock` held until the test
+  exits, so two tests never share one), and without `-u`/`-i`
   needs a database it could serve (a `data_only` `anon` exits 5). `psql`
   on `anon` is read-only (`PSQL_OPTIONS`) and never waits for the bring-up
   or the gate. The static gate (ADR 0011) is `static_gate_open(out)`: true
@@ -745,13 +747,15 @@ Shared rules for E7:
   (`env_failed`), a required check is missing (`required_check_missing`)
   or blocked, interrupted or failed with `caused_by_pr: unknown`
   (`required_check_unresolved`); a failure with `caused_by_pr: no` counts
-  only when the base comparison shows the same scenario failing the same
-  way: for a test, the same method (module, class, method) fails with the
-  same outcome (`fail` or `error`) in a completed invocation with profile
-  `base` on the same database; for another kind, the case names the base
-  case that repeats it (same kind, database, context and steps, `code`
-  `base`) and that case fails with the same `issue`; else it counts as
-  `unknown`; otherwise "No blocking issues". The declared checks are
+  only when the base comparison shows the same failure: for a test, the
+  same method (module, class, method) in a completed invocation with
+  profile `base` on the same database has the same outcome and the same
+  normalized `failure` (`session.failure_id`: the exception class and the
+  first message line with numbers, ids and addresses replaced, written by
+  `odoo-env test` on every `fail` and `error` method record); for another
+  kind, the same case (same id) carries a `base` run (`e2e.json`
+  `cases[].base`) that failed at the same `failed_step` with the same
+  `issue`; else it counts as `unknown`; otherwise "No blocking issues". The declared checks are
   `schemas.declared_checks(required.jsonl, collected notes.json)`, so a
   check declared in the last write is not lost. The controller's own
   required checks: for each changed Odoo module (the PR's, and with profile
@@ -823,7 +827,17 @@ Shared rules for E7:
   `save_post` and `discard_pending_post` take `rerun=` (default 0, today's
   behaviour). `/columba go <sha>` by an approver on a head published
   unfinished reopens its job once per command; its review posts with the
-  new `rerun`.
+  new `rerun`. For `rerun` n of 1 or more, the remote markers and ids carry
+  it (review marker `<!-- columba:head=<sha> rerun=<n> -->`, started marker
+  likewise, check `external_id` `<repo>#<pr>@<sha>~r<n>`; rerun 0 keeps
+  today's), and reconciliation and recovery match the exact marker or id
+  of the job's current rerun, so a rerun never adopts the unfinished
+  review's GitHub post. Only a command posted after the unfinished review
+  was published counts, and its comment id is consumed atomically with the
+  requeue (one `UPDATE jobs ... WHERE state = 'done' AND
+  (rerun_comment_id IS NULL OR rerun_comment_id < :comment_id)`, the new
+  id stored); the head's original spending approval and any older command
+  never count.
 
 Acceptance (in this order, on `anon` and `scratch` only; replays write
 `review.md` locally, the live run is the only GitHub write): replay #442

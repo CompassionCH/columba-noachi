@@ -130,3 +130,20 @@ def test_the_e2e_tester_is_registered():
 
     assert "e2e-tester.md" in launcher.AGENT_FILES
     assert (launcher.AGENTS_DIR / "e2e-tester.md").is_file()
+
+
+def test_failure_ids_normalize_numbers_ids_and_addresses():
+    a = session.failure_id(
+        "AssertionError", "1250.5 != 1300 for res.partner(42,) at 0x7f3a\nmore"
+    )
+    b = session.failure_id(
+        "AssertionError", "17 != 99 for res.partner(7,) at 0x1b2c\nother"
+    )
+    assert a == b == "AssertionError: <n> != <n> for res.partner(<n>,) at <addr>"
+    assert session.failure_id("AssertionError", "False is not true") != a
+    assert session.failure_id("ValueError", "17 != 99") != session.failure_id(
+        "AssertionError", "17 != 99"
+    )
+    uuid = "123e4567-e89b-12d3-a456-426614174000"
+    assert session.failure_id("KeyError", uuid) == "KeyError: <uuid>"
+    assert len(session.failure_id("E", "x" * 1000)) == session.FAILURE_MAX
