@@ -484,3 +484,305 @@ search check failing for the planted bug (5.2), the donation tour in both
 company contexts (5.5). About 1.8 to 2.8 USD and 13 to 19 minutes per run.
 **E5 accepted on 2026-12-02.** Not yet seen live: a PayU sandbox card
 payment, and a back-office company context (`ch_only`, `pl_only`).
+
+## E7: one live review session
+
+Goal (ADR 0011; Decisions Log 2026-12-02 and 2026-12-03): a review is one
+Agent SDK session in one container. From its first minute the reviewer has
+the PR merged into its base, the companion PRs it depends on, two
+PostgreSQL databases owned by the review's role and full power on them
+through one command, `odoo-env`. It reads first and writes what it found by
+reading before any database runs the PR's code (the static gate); then it
+runs the modules' tests, scripts, upgrades, deploy orders and browser
+checks, and keeps its findings, notes and test report current as a
+coherent checkpoint. Whatever stops it, the controller publishes the last
+coherent checkpoint. The freeze of phase A, the hand-over and phase B go.
+
+The two databases (no demo database, 2026-12-03):
+
+- `anon` (`cr_<hex>`): a clone of the anonymized template, the main
+  database. A live PR's base step (catch-up at `--code base`) runs from
+  minute 0; after the static gate the PR's modules are upgraded (`-u`) or
+  installed (`-i`) at `--code pr`. It is `data_only` (queried, never
+  served) when its changed modules are `ahead`, and always in a replay.
+- `scratch` (`cs_<hex>`): empty, with `pg_trgm` and `unaccent`. Every
+  install there goes through `odoo-env`: `l10n_ch` first, then the
+  requested modules, their dependencies and the fixtures' modules in one
+  `-i`, with `--load-language en_US,de_DE,fr_CH,it_IT,pl_PL`, then the
+  fixture script, then the isolation. It carries the PR's upgrade path when
+  `anon` cannot (a replay, `ahead`, a failed base step, `unavailable`),
+  the migration rehearsal, deploy orders and the agent's experiments.
+
+A review says which database state each result proved: the copy's, or a
+fresh install's. A fresh Odoo 18 Boolean column has no `DEFAULT`
+(spike 7.0), so a migration is never called correct from `scratch` alone.
+
+| Story | Builder | Status | Depends on |
+|---|---|---|---|
+| 7.0 Spike on the dedicated machine | conductor | Done 2026-12-03 (no code) | — |
+| 7.1 Demo template | — | Dropped 2026-12-03 (number kept) | — |
+| [7.2 The review environment](7.2-review-environment.md) | Opus 5.5 medium | Draft | contracts |
+| [7.3 Companion PRs](7.3-companion-prs.md) | Opus 5.5 medium | Draft | contracts |
+| [7.4a `odoo-env`: databases and servers](7.4a-odoo-env-databases.md) | Opus 5.5 medium | Draft | contracts |
+| [7.4b `odoo-env test`: execution and records](7.4b-odoo-env-test.md) | Opus 5.5 medium | Draft | contracts (C4's `Runtime`, faked) |
+| [7.5 One live session: runner, launcher, proxy](7.5-live-session.md) | Opus 5.5 medium, Opus high review at the gate | Draft | 7.2, 7.4a, 7.4b |
+| [7.6 Results, verdict, unfinished review, guard](7.6-results-verdict.md) | Opus 5.5 medium | Draft | contracts |
+| [7.7 Prompts](7.7-prompts.md) | Opus 5.5 medium; the maintainer reviews | Draft | contracts |
+| [7.8 Dead code removal](7.8-dead-code.md) | pi (small local model) | Draft | 7.5, 7.6, 7.7 merged |
+| [7.9 Retention and disk](7.9-retention.md) | pi (small local model) | Draft | contracts |
+
+Waves: wave 1 in parallel, 7.3, 7.4a, 7.4b, 7.6 and 7.9; wave 2, 7.2 then
+7.5, with 7.7 alongside; then 7.8, then the docs (the conductor's:
+`docs/design.md`, the README's shape of a review, AGENTS.md's ADR 0006
+rule, `docs/operations.md`).
+
+Shared rules for E7:
+
+- **Nothing that runs today breaks until 7.5 switches.** New schema
+  versions are read beside the old ones, new config keys have defaults,
+  the migration is additive, `stack.addons_path` still takes a repo name.
+  Each wave-1 story adds its code beside the two-phase pipeline and is
+  wired in by 7.5 (runner, launcher, proxy) or 7.6 (loader, render, loop);
+  7.8 removes the old path.
+- **Controller text, not model text,** for every stop reason, E2E reason,
+  environment line, copy-state line, companion line and progress label
+  (`columba/session.py`). The agent's prose (findings, notes, e2e report)
+  reaches GitHub only through the identifier guard, which also matches
+  exactly every secret the controller generated for the review (ADR 0011).
+- **Real data stays out of tracked files and tests.** Unit tests use fakes
+  and the samples in `columba/schemas/`; `-m e2e` tests run on
+  `columba-pg` with databases and roles named after the story (`t72_*`,
+  `t74a_*`, ...), dropped at the end, and never on the anonymized template
+  except by cloning it the way the controller does.
+- **No paid model calls and no GitHub writes by builders.** Read-only
+  GitHub calls are allowed in 7.3's integration test.
+- **Contract files are the conductor's.** A builder who needs a change in
+  `columba/session.py`, `columba/schemas/*`, `columba/runner/odoo_env/__init__.py`,
+  `columba/config.py`, `config/columba.yaml`, `columba/phases.py` or the
+  migrations asks the conductor instead of editing them.
+
+### Contracts (landed on `e7/contracts` before any builder)
+
+- **C1 Old and new side by side.** `findings.schema.json` reads versions 1
+  to 6; `e2e-plan` and `cases` stay until 7.8. `phases.CONTROLLER_PHASES`
+  and `CONTAINER_PHASES` are the union of today's and E7's
+  (`LIVE_CONTROLLER_PHASES`, `LIVE_CONTAINER_PHASES` are E7's own lists);
+  `contexts.CONTEXTS` is unchanged and `LIVE_CONTEXTS` adds the two
+  cross-site contexts. `e2e.timeout_minutes` and `e2e.http_port` stay until
+  7.8. `config/columba.yaml` carries E7's values for keys that exist today
+  (`review.timeout_minutes` 120, `review.delta_base_usd` 3.5, `e2e.memory`
+  9g, `tools` in `review.read_repos`); their dataclass defaults change with
+  the story that switches their meaning (7.5 for the timeout, 7.2 for the
+  other two). `spend.monthly_cap_usd` stays 200 until go-live (250).
+- **C2 Paths and files** (`columba/session.py`). In the container:
+  `/review/base` (ro), `/review/head` (rw), `/review/pr` (ro, the head
+  merged into `base_sha`), `/review/companions/<repo>/{head,base,merged}`
+  (ro), `/stack` (ro), `/review/env` (ro, controller-written: `env.json`,
+  `db.env`, `odoo-<db>-<profile>.conf` per database and profile, `wrap-up`
+  when the final turn is due), `/review/evidence` (rw), `/review/odoo-data`
+  (rw), `/review/out` (rw, this attempt's), `/review/session` (rw),
+  `/review/previous` (ro, delta reviews), `/review/github/token` (ro). On
+  the host, per review directory: `attempts/<n>/out/` per attempt
+  (mounted as `/review/out`), `env/`, `evidence/`, `odoo-data/`,
+  `companions/`, `collected/` (replaces `frozen/`) and
+  `generated-secrets.json` (0600, C3). The files of `out/` are
+  `session.OUT_FILES`; the checkpoint lives in `out/checkpoint/`.
+- **C3 `env.json` version 1, `db.env` and the generated secrets.**
+  `columba/schemas/env.schema.json` and `env-sample.json`: the review id
+  and attempt, `replay`, the role, PostgreSQL's host and port, each
+  database (name, port from `e2e.http_ports` in the order `anon`,
+  `scratch`, dataset, state, reason, template age, production's pins or
+  null, the conf file per profile, URLs), `changed_modules` (repo, the
+  profiles whose trees hold it, installed on `anon`), `copy_state` per
+  changed module with its basis (`versions`, `probe`, `pin`) and versions,
+  `partition` (on `anon`, per profile, `install` and `upgrade`),
+  `catch_up`, `not_installed`, `missing_in_stack`, `rehearsal_needed` and
+  its reasons, `profiles` (per profile, the tree and SHA of the PR repo and
+  each companion repo), `companions` (repo, number, SHAs, merged,
+  eligibility `run`/`read_only`/`not_readable`, reason, in the stack,
+  found by), `wiring` (no secret: staging, payments, public values),
+  `limits` and `contexts`. No password: `db.env` holds the secrets as
+  `KEY=value` lines, 0600 for uid 1000: `PGHOST`, `PGPORT`, `PGUSER`,
+  `PGPASSWORD` (the role), `ODOO_ADMIN_PASSWORD`, and one
+  `CONTEXT_PASSWORD_<CONTEXT>` per context (upper case, e.g.
+  `CONTEXT_PASSWORD_CH_DONOR_ON_PL_SITE`). Logins: `admin`, the users of
+  `contexts.USERS`, and `columba_ch_donor`, `columba_pl_donor` for the
+  cross-site contexts. The controller generates every secret before launch
+  and appends them to `<review dir>/generated-secrets.json`
+  (`{"attempts": {"1": ["<secret>", ...]}}`, 0600, never logged); the guard
+  matches every secret of every attempt. After the run the controller
+  writes `collected/env-status.json`:
+
+  ```json
+  {"schema_version": 1, "e2e": "runs", "merge": "ok",
+   "template_age_days": 26.0,
+   "databases": {"anon": {"state": "ready", "reason": null},
+                 "scratch": {"state": "failed", "reason": "stack_failed"}},
+   "copy_state": {"website_compassion": "behind"},
+   "companions": [{"repo": "compassion-accounting", "number": 298,
+                   "head_sha": "<40 hex>", "eligibility": "run", "reason": null}]}
+  ```
+
+  `e2e` is `runs`, `merge_conflict` or `no_stack`; each database's state
+  is the last one of `env-setup.json` (C5) or, if the bring-up never wrote
+  it, the launch state; `reason` is one of `template_missing`,
+  `template_too_old`, `ahead`, `replay`, `base_step_failed`,
+  `pr_step_failed`, `stack_failed` or null.
+- **C4 `odoo-env`** (`columba/runner/odoo_env/__init__.py`): the commands
+  and arguments (`build_parser()`), the exit codes (0 ok, 1 failed, 2
+  usage, 3 busy, 4 timeout, 5 not ready, 6 refused, 7 stack failed, 69 not
+  built yet, 70 internal), the errors that carry them, the `Runtime`
+  protocol that 7.4a implements (`databases.load_runtime()`) and 7.4b's
+  `test` uses, and the module split: `databases.py` is 7.4a's (every
+  command but `test`), `testing.py` is 7.4b's, `__init__.py` and
+  `__main__.py` are the contract's. Locks, holds and servers: at most
+  `e2e.max_servers` servers; a `serve` past the limit stops a running
+  server only if its database is not held, otherwise waits up to
+  `BUSY_WAIT_SECONDS`, then exits busy; `hold <db>` makes `upgrade`,
+  `test` with `-u`/`-i`, `fresh`, `order`, `rehearse`, a `serve` with
+  another profile and the eviction of its server wait, then exit busy;
+  `fresh`, `fixtures`, `order` and `rehearse` run on `scratch` only. The
+  static gate is `static_gate_open(out)`: true once
+  `out/checkpoint/checkpoint.json` says `static` or `full`; no step with
+  `--code pr` runs before. The fixture step's modules, languages and
+  records are constants of the module (`FIXTURE_MODULES`, `LANGUAGES`,
+  `FIXTURES`).
+- **C5 Runtime records**, written only by `odoo-env` and the bring-up:
+  `tests.jsonl` (`test-record.schema.json`: one `invocation` record per
+  `odoo-env test`, id `T<n>`, then one `method` record per test method,
+  and one with `method: null`, outcome `error`, per class whose setup
+  failed), `db-history.jsonl` (`db-history.schema.json`: one record per
+  command that changes a database, with the trees' SHAs and the modules
+  installed and upgraded; `order` records carry `first`) and
+  `env-setup.json` (`env-setup.schema.json`: the static gate, each
+  database's state, path and steps). Samples in `columba/schemas/`;
+  `schemas.read_jsonl()` checks a JSON Lines file line by line.
+- **C6 Profiles and companions** (`columba/controller/stack.py`):
+  `stack.profile(name, pr_repo, companions)` and
+  `stack.addons_path(cfg, profile)`; `pr` puts `/review/pr` and the
+  companions' `merged` trees, `pr-only` `/review/pr` and their own `base`,
+  `companions-only` `/review/base` and `merged`, `base` `/review/base` and
+  their own `base`; every other repo stays at the stack's pin. Only
+  companions with eligibility `run`, a merged tree and a repo in the stack
+  are passed. `stack.companion_tree(repo, tree)` gives
+  `/review/companions/<repo>/{head,base,merged}`; a repo outside the stack
+  (`tools`) has `head` and `base` only.
+- **C7 The agent's files**: `findings.schema.json` version 6 (each finding
+  has `verified`: `state` `reproduced`/`read`/`not_reproduced`, `how` when
+  reproduced, `cases` naming `E<n>` cases; no free-text evidence),
+  `notes.schema.json` version 1 (`investigated`, `now`, `left`,
+  `required_checks` with ids `R<n>`), `e2e.schema.json` version 1
+  (`databases_used`, `cases` with `id`, `kind`, `database`, `code`,
+  `context`, `modules`, `required_check`, `title`, `checked`, `outcome`,
+  `issue`, `caused_by_pr`, `finding`, `test_refs` and, for a browser case,
+  `reached`; `not_tested`). A `test_refs` entry is `T3`, `a1:T3` (carried
+  from attempt 1) or either narrowed to `/Class` or `/Class.method`
+  (`session.TEST_REF`). A test case's outcome is derived by the controller
+  from `tests.jsonl`, never taken from the agent: `pass` only if the
+  invocation completed and every referenced method passed.
+- **C8 The checkpoint.** `schemas.checkpoint_problems(files,
+  invocations=, declared=, changes_modules=)` is the coherence rule both
+  the watcher (7.5) and the controller (7.6) apply: `notes.json` first,
+  `findings.json` (version 6) before `e2e.json`, every present file
+  schema-valid, one head, a finding's `verified.cases` naming cases of
+  `e2e.json`, a case's `finding` naming a finding's title, its `test_refs`
+  naming known invocations, its `required_check` a declared check (in
+  `notes.json` or `required.jsonl`), unique ids, and at least one declared
+  check at the static checkpoint when the PR or a companion changes Odoo
+  modules. The watcher polls `out/` every 10 s and copies a coherent set
+  to `out/checkpoint/` (temporary name, then rename), writes
+  `checkpoint.json` last (`checkpoint.schema.json`: `seq`, `attempt`,
+  `taken_at`, `kind` `notes`/`static`/`full`, `files`, `carried_from`) and
+  appends each newly declared check to `required.jsonl`
+  (`required.schema.json`), which only grows. A resumed attempt's `out/`
+  and `out/checkpoint/` are seeded with the earlier attempt's last
+  checkpoint, its `test_refs` qualified (`a1:T3`). At collection the
+  controller copies to `collected/`: the chosen checkpoint's
+  `notes.json`, `findings.json`, `e2e.json`, `checkpoint.json` and
+  `required.jsonl`, plus `collected/a<n>/tests.jsonl`, `db-history.jsonl`
+  and `env-setup.json` for the newest attempt and each attempt its
+  references name, and `collected/env-status.json` and `collected/stop.json`.
+- **C9 Stops, reasons and the verdict** (`columba/session.py`):
+  `STOP_TEXTS` (`time_limit`, `budget`, `funds`, `runaway`,
+  `interrupted`, `session_failed`, `stopped`; `stop_text(reason,
+  minutes)`), the heading "Unfinished review", the new E2E reasons
+  `env_failed`, `stack_failed`, `required_check_missing`,
+  `required_check_unresolved` with their texts. The launcher writes
+  `collected/stop.json`: `{"stop": <reason or null>, "wrap_up": "time" |
+  "final_due" | null, "minutes": <the deadline>}`; a run whose wrap-up was
+  signalled is unfinished even when its files are complete. The verdict
+  rule (7.6): "Changes requested" for a `must_fix` finding or a case that
+  fails with `caused_by_pr: yes`; otherwise no verdict when coverage is
+  incomplete, the review is unfinished, no database reached `ready`
+  (`env_failed`), a required check is missing (`required_check_missing`)
+  or blocked, interrupted or failed with `caused_by_pr: unknown`
+  (`required_check_unresolved`); a failure with `caused_by_pr: no` counts
+  only when the base comparison shows it (the same method fails in a
+  `base` invocation on the same database, or a sibling case with profile
+  `base` fails the same way), else it counts as `unknown`; otherwise "No
+  blocking issues". The controller's own required checks: for each changed
+  Odoo module (the PR's, and with profile `pr` the companions'), a
+  completed invocation of its own tests with profile `pr`, or a browser
+  case whose `modules` include it.
+- **C10 Labels, phases, contexts, final turn.** `session.PROGRESS_LABELS`
+  (the step `reviewing <area>` shows the area when it is a triage area,
+  else "reviewing an area"); `phases.LIVE_CONTAINER_PHASES` (`bring_up`,
+  `catch_up`, `rehearsal`, `upgrade`, `odoo_start`, `test`,
+  `browser_case`, `final_turn`; `case_id` a database, `T<n>` or `E<n>`)
+  and the controller's new `environment`; `contexts.LIVE_CONTEXTS` with
+  `ch_donor_on_pl_site` and `pl_donor_on_ch_site`;
+  `session.FINAL_TURN_MESSAGE` and `MAX_CORRECTIONS` (2).
+- **C11 The delta session (FR18).** Hard stop
+  `review.delta_timeout_minutes` (60), target
+  `review.delta_target_minutes` (30, the same proportion), the same final
+  turn; estimate `review.delta_base_usd` (3.5) in place of
+  `spend.estimate_base_usd`, plus the per-line price of the delta, capped
+  at the full estimate (`triage.py`, 7.2); `/review/previous/` holds
+  `session.PREVIOUS_FILES` (findings, notes, e2e report) of the previous
+  published review (7.2; 7.6 archives `notes.json`, `e2e.json` and
+  `stop.json` beside the archived `findings.json` at publication); after an
+  unfinished review (the archive's `stop.json` names a stop) the triage's
+  `previous` gets `"unfinished": true` and the full estimate (7.2),
+  `carry_coverage()` carries only `reviewed` areas, and the session gets
+  the full review's limits (7.5).
+- **C12 Money: the final reserve.** Config: `review.final_turn_calls` 3,
+  `final_turn_max_output_tokens` 8000, `final_turn_input_margin_tokens`
+  20000, `final_turn_minutes` 15, `target_minutes` 60, `timeout_minutes`
+  120, `spend.estimate_base_usd` 5. Migration 13 adds `final_due_at` and
+  `final_open_at` to `proxy_tokens`. The final bound: input tokens = the
+  largest request the ledger recorded for the review (`input_tokens +
+  cache_write_5m_tokens + cache_write_1h_tokens + cache_read_tokens` of one
+  call) plus the margin; output = the cap; no priced tool. The reserve =
+  `final_turn_calls` x `worst_case_usd` of one call at that bound. Before
+  `final_open`, a call is admitted only if its worst case (by bytes, as
+  today) fits the budget minus the reserve; one that does not is refused
+  without latching and sets `final_due_at`, and so is every later ordinary
+  call and every expired WAIT. After `final_open_at`, the proxy measures
+  each call's input by forwarding the same body to
+  `/v1/messages/count_tokens` (free) and admits it, against the full
+  budget, only within the bound (input at most the bound, `max_tokens` at
+  most the cap, no web search), reserved at its counted input plus its
+  `max_tokens` (refused without latching outside the bound; a call within
+  it that does not fit latches).
+- **C13 Bring-up timeouts and servers** (`e2e` config): clone of the
+  anonymized template 10 minutes (controller), catch-up 15, upgrade 10,
+  install from nothing 15 (the fixtures' modules included), fixture script
+  3, server start 3; `http_ports` 8069 and 8070 (`anon`, `scratch`),
+  `max_servers` 2, `memory` 9g; `review.max_companions` 4.
+
+Acceptance (in this order, on `anon` and `scratch` only; replays write
+`review.md` locally, the live run is the only GitHub write): replay #442
+(CompassionCH/compassion-accounting#298 at its matching commit, both deploy
+orders on a clean `scratch`, the PR-first order failing in the hook the PR
+overrides: a must fix reproduced by `deploy_order`, "Changes requested");
+replay #419 (on `scratch` by default, the PR's upgrade held until the
+static checkpoint, the jsonb cast in the static findings from reading, the
+pass on `scratch` not called correct, the column's state on `anon`
+reported, a cross-company case, a count on `anon`); replay #443
+(CompassionCH/tools#31 read and its script run on `scratch`, consent links,
+a forced post, an edited footer from base to PR, the destination documents
+against the requirement, a later condition reported as a deployment
+condition); three "nothing is lost" runs (stop `budget` without a latch,
+stop `time_limit`, the container killed after the static checkpoint:
+`session_failed`); a live run on compassion-website#456 and a delta review
+on its next push, the estimate recalibrated.
