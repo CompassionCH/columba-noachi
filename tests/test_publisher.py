@@ -1888,6 +1888,7 @@ def test_a_live_review_archives_notes_e2e_and_stop_beside_its_findings(
     assert json.loads((archive / "notes.json").read_text()) == report.notes
     assert json.loads((archive / "e2e.json").read_text()) == report.e2e
     assert json.loads((archive / "stop.json").read_text())["stop"] == "budget"
+    assert pub.archived_unfinished(head)  # a recovery keeps it reopenable
     body = (
         remote.reviews[1][0]["body"]
         if mode == "live"
@@ -1913,3 +1914,59 @@ def test_a_generated_secret_in_a_live_result_holds_it(setup, fake, tmp_path):
     )
     assert remote.reviews[1] == []
     assert pub.held_record(head)
+
+
+# --- story 7.6 D11: a fresh review of an unfinished head ----------------------
+
+
+def _job_row(cfg, reruns=0):
+    state = State(cfg.db_path)
+    with closing(state.db), state.db:
+        state.db.execute(
+            "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
+            " estimate_usd, changed_lines, triage_json, enqueued_at)"
+            " VALUES ('site', 1, ?, ?, 'person', 'done', 1, 1, '{}', 'now')"
+            " ON CONFLICT(repo, pr, head_sha) DO UPDATE SET reruns = ?",
+            (SHA, BASE, reruns),
+        )
+
+
+def test_a_rerun_posts_anew_and_never_adopts_the_unfinished_review(setup, fake):
+    cfg, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    _job_row(cfg)
+    first = publisher(setup)
+    first.start(head, 1)
+    assert first.publish_review(head, result(finding()), secrets=()) == (
+        Outcome.PUBLISHED
+    )
+    first.finish(head, Verdict.CHANGES_REQUESTED, None)
+    first.set_status(head, Status.DONE, verdict=Verdict.CHANGES_REQUESTED)
+    assert remote.reviews[1][0]["body"].endswith(f"<!-- columba:head={SHA} -->")
+    assert remote.checks[0]["external_id"] == f"site#1@{SHA}"
+
+    _job_row(cfg, reruns=1)  # an approver's command reopened the head
+    second = publisher(setup)  # also after a restart
+    assert not second.has_started("site", 1, SHA)
+    assert not second.publication_attempted("site", 1, SHA)
+    assert second.published_findings("site", 1, SHA) is None
+    second.start(head, 1)
+    assert len(remote.comments[1]) == len(remote.checks) == 2
+    assert remote.comments[1][1]["body"].endswith(
+        f"<!-- columba:started head={SHA} rerun=1 -->"
+    )
+    assert remote.checks[1]["external_id"] == f"site#1@{SHA}~r1"
+    assert second.publish_review(head, result(finding()), secrets=()) == (
+        Outcome.PUBLISHED
+    )
+    assert len(remote.reviews[1]) == 2
+    assert remote.reviews[1][1]["body"].endswith(f"<!-- columba:head={SHA} rerun=1 -->")
+    # the rerun's own post is found again; nothing is posted twice
+    third = publisher(setup)
+    assert third.publish_review(head, result(finding()), secrets=()) == (
+        Outcome.ALREADY_PUBLISHED
+    )
+    assert len(remote.reviews[1]) == 2
+    # the first review keeps its own records
+    assert (cfg.state_dir / "findings" / "site" / "1" / SHA).is_dir()
+    assert (cfg.state_dir / "findings" / "site" / "1" / f"{SHA}~r1").is_dir()

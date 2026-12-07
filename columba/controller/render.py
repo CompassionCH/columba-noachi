@@ -294,12 +294,19 @@ def verdict_title(result: Verdict | None, reason: Reasons | None = None) -> str:
             raise ValueError("a verdict or a controller reason is required")
 
 
-def started_marker(sha: str) -> str:
-    return f"<!-- columba:started head={sha} -->"
+def _rerun_suffix(rerun: int) -> str:
+    """Story 7.6 D11: rerun n >= 1 of a head is part of every remote key."""
+    if type(rerun) is not int or rerun < 0:
+        raise ValueError("a rerun is a non-negative integer")
+    return f" rerun={rerun}" if rerun else ""
 
 
-def review_marker(sha: str) -> str:
-    return f"<!-- columba:head={sha} -->"
+def started_marker(sha: str, rerun: int = 0) -> str:
+    return f"<!-- columba:started head={sha}{_rerun_suffix(rerun)} -->"
+
+
+def review_marker(sha: str, rerun: int = 0) -> str:
+    return f"<!-- columba:head={sha}{_rerun_suffix(rerun)} -->"
 
 
 def _model_name(model: str) -> str:
@@ -364,6 +371,7 @@ def started_body(
     pause: PauseReason | None = None,
     runaway_factor: float | None = None,
     attempt: int | None = None,
+    rerun: int = 0,
 ) -> str:
     short = f"`{sha[:7]}`"
     match Status(status):
@@ -440,7 +448,7 @@ def started_body(
                 body += f" The review: {review_url}"
         case Status.FAILED:
             body = f"Columba could not finish reviewing {short}."
-    return f"{body}\n\n{started_marker(sha)}"
+    return f"{body}\n\n{started_marker(sha, rerun)}"
 
 
 def _wire_size(value: Any) -> int:
