@@ -52,6 +52,7 @@ if not _server_up():
 
 class T21Postgres(Postgres):
     clone_prefix = f"{RUN}_cr_"
+    scratch_prefix = f"{RUN}_cs_"
     import_role = f"{RUN}_import"
     build_role = BUILD
 

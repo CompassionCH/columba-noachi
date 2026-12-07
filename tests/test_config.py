@@ -85,7 +85,7 @@ def test_fan_out_keys_have_defaults_and_are_read_from_review():
 
 
 def test_delta_base_has_a_default_and_is_read_from_review():
-    assert config.parse(copy.deepcopy(BASE_CONFIG)).review.delta_base_usd == 0.20
+    assert config.parse(copy.deepcopy(BASE_CONFIG)).review.delta_base_usd == 3.5
     data = {**BASE_CONFIG, "review": {"delta_base_usd": 0.35}}
     assert config.parse(data).review.delta_base_usd == 0.35
     with pytest.raises(config.ConfigError, match="delta_base_usd"):

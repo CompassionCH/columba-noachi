@@ -556,3 +556,406 @@ def _skips(decorators: list[ast.expr]) -> bool:
         if name == "skipUnless" and call.args[0].value is False:
             return True
     return False
+
+
+# --- story 7.2: copy state, the schema probe's columns, rehearsal -------------
+
+# What a stored field becomes in PostgreSQL (information_schema's data_type),
+# Odoo 18. A translated Char/Text/Html and a company-dependent field are
+# jsonb; a Binary or Image is an attachment unless `attachment=False`.
+_COLUMN_TYPES = {
+    "Char": "character varying",
+    "Selection": "character varying",
+    "Reference": "character varying",
+    "Text": "text",
+    "Html": "text",
+    "Integer": "integer",
+    "Many2one": "integer",
+    "Many2oneReference": "integer",
+    "Monetary": "numeric",
+    "Boolean": "boolean",
+    "Date": "date",
+    "Datetime": "timestamp without time zone",
+    "Json": "jsonb",
+    "Properties": "jsonb",
+    "PropertiesDefinition": "jsonb",
+    "Binary": "bytea",
+    "Image": "bytea",
+}
+_NO_COLUMN = ("One2many", "Many2many")
+_TRANSLATABLE = ("Char", "Text", "Html")
+PROBE_WHY = ("added", "retyped", "company_dependent", "migration")
+REHEARSAL_REASONS = ("migrations", "field_type", "company_dependent", "init_hook")
+MAX_PROBE_COLUMNS = 200
+_IDENT = re.compile(r"^[a-z0-9_]{1,100}$")
+_MODEL = re.compile(r"^[a-z0-9_.]{1,100}$")
+
+
+@dataclass(frozen=True)
+class FieldInfo:
+    """A field as one class body declares it, read with `ast`."""
+
+    model: str
+    table: str
+    kind: str  # fields.<kind>
+    stored: bool
+    column_type: str | None  # the PostgreSQL type, None when unknown
+    company_dependent: bool
+
+
+@dataclass(frozen=True)
+class ProbeColumn:
+    """One column of env.json `probe_columns` (C3), with the shapes the
+    copy-state probe expects at the base and at the PR (not in env.json)."""
+
+    module: str
+    model: str
+    field: str
+    table: str
+    column: str
+    why: str  # PROBE_WHY
+    base_type: str | None = None  # None: absent at the base (or unknown)
+    pr_type: str | None = None
+
+    def to_json(self) -> dict[str, str]:
+        return {
+            "module": self.module,
+            "model": self.model,
+            "field": self.field,
+            "table": self.table,
+            "column": self.column,
+            "why": self.why,
+        }
+
+
+def changed_modules(changed: Iterable[str], tree: Path) -> list[str]:
+    """The module directories of `tree` that the changed paths touch."""
+    tops = sorted({p.split("/", 1)[0] for p in changed if "/" in p})
+    return [m for m in tops if MODULE.fullmatch(m) and _is_module(tree / m)]
+
+
+def _const(node: ast.expr | None) -> Any:
+    return node.value if isinstance(node, ast.Constant) else None
+
+
+def _class_fields(cls: ast.ClassDef) -> list[tuple[str, FieldInfo]]:
+    """The fields one model class declares, with its model and table."""
+    name = inherit = table = None
+    assigns: list[tuple[str, ast.Call]] = []
+    for node in cls.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, ast.Name):
+            continue
+        if target.id == "_name":
+            name = _const(node.value)
+        elif target.id == "_inherit":
+            value = node.value
+            if isinstance(value, ast.List | ast.Tuple) and len(value.elts) == 1:
+                value = value.elts[0]
+            inherit = _const(value)
+        elif target.id == "_table":
+            table = _const(node.value)
+        elif (
+            isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+            and isinstance(node.value.func.value, ast.Name)
+            and node.value.func.value.id == "fields"
+        ):
+            assigns.append((target.id, node.value))
+    model = name if isinstance(name, str) else inherit
+    if not isinstance(model, str) or not _MODEL.fullmatch(model):
+        return []
+    if not isinstance(table, str) or not _IDENT.fullmatch(table):
+        table = model.replace(".", "_")
+    found = []
+    for field_name, call in assigns:
+        if not _IDENT.fullmatch(field_name):
+            continue
+        kind = call.func.attr  # type: ignore[union-attr]
+        kw = {k.arg: k.value for k in call.keywords if k.arg is not None}
+        store = _const(kw.get("store"))
+        computed = "compute" in kw or "related" in kw
+        attachment = _const(kw.get("attachment"))
+        cd = _const(kw.get("company_dependent")) is True
+        stored = (
+            kind not in _NO_COLUMN
+            and (store is True or (not computed and store is not False) or cd)
+            and not (kind in ("Binary", "Image") and attachment is not False)
+        )
+        column_type = _COLUMN_TYPES.get(kind)
+        if kind == "Float":
+            column_type = "numeric" if "digits" in kw else "double precision"
+        translate = kw.get("translate")
+        if (
+            kind in _TRANSLATABLE
+            and translate is not None
+            and _const(translate) is not False
+        ):
+            column_type = "jsonb"
+        if cd:
+            column_type = "jsonb"
+        found.append(
+            (field_name, FieldInfo(model, table, kind, stored, column_type, cd))
+        )
+    return found
+
+
+def model_fields(
+    tree: Path, paths: Iterable[str]
+) -> dict[tuple[str, str, str], FieldInfo]:
+    """(module, model, field) -> FieldInfo over the Python files `paths`
+    of `tree` (outside tests/ and migrations/)."""
+    found: dict[tuple[str, str, str], FieldInfo] = {}
+    for path in paths:
+        parts = path.split("/")
+        if (
+            len(parts) < 2
+            or not path.endswith(".py")
+            or not MODULE.fullmatch(parts[0])
+            or "tests" in parts[1:-1]
+            or "migrations" in parts[1:-1]
+        ):
+            continue
+        tree_module = _parse(tree / path)
+        if tree_module is None:
+            continue
+        for node in ast.walk(tree_module):
+            if isinstance(node, ast.ClassDef):
+                for field_name, info in _class_fields(node):
+                    found[(parts[0], info.model, field_name)] = info
+    return found
+
+
+def field_columns(changed: Iterable[str], base: Path, head: Path) -> list[ProbeColumn]:
+    """D4b: the stored fields the change adds, retypes or makes
+    company-dependent, read from the changed Python files at the base and
+    at the head."""
+    changed = list(changed)
+    before = model_fields(base, changed)
+    after = model_fields(head, changed)
+    columns = []
+    for (module, model, name), info in sorted(after.items()):
+        if not info.stored:
+            continue
+        old = before.get((module, model, name))
+        if old is None or not old.stored:
+            why = "added"
+        elif info.company_dependent and not old.company_dependent:
+            why = "company_dependent"
+        elif info.kind != old.kind or info.column_type != old.column_type:
+            why = "retyped"
+        else:
+            continue
+        columns.append(
+            ProbeColumn(
+                module,
+                model,
+                name,
+                info.table,
+                name,
+                why,
+                base_type=old.column_type if old is not None and old.stored else None,
+                pr_type=info.column_type,
+            )
+        )
+    return columns
+
+
+_SQL_ALTER = re.compile(
+    r"ALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?\"?(\w+)\"?\s+"
+    r"(?:ADD|ALTER|DROP|RENAME)\s+(?:COLUMN\s+)?(?:IF\s+(?:NOT\s+)?EXISTS\s+)?\"?(\w+)\"?",
+    re.IGNORECASE,
+)
+_SQL_UPDATE = re.compile(
+    r"UPDATE\s+\"?(\w+)\"?\s+(?:AS\s+)?(?:\w+\s+)?SET\s+\"?(\w+)\"?\s*=", re.IGNORECASE
+)
+_COLUMN_EXISTS = re.compile(
+    r"column_exists\(\s*[\w.]+\s*,\s*['\"](\w+)['\"]\s*,\s*['\"](\w+)['\"]"
+)
+_TABLE_TUPLES = re.compile(
+    r"(?:rename_columns|copy_columns)\(\s*[\w.]+\s*,\s*\{(.*?)\}\s*\)", re.DOTALL
+)
+_TABLE_ENTRY = re.compile(r"['\"](\w+)['\"]\s*:\s*\[(.*?)\]", re.DOTALL)
+_PAIR = re.compile(r"\(\s*['\"](\w+)['\"]\s*,\s*(?:['\"](\w+)['\"]|None)")
+_ADD_FIELDS = re.compile(r"add_fields\(\s*[\w.]+\s*,\s*\[(.*?)\]\s*\)", re.DOTALL)
+_ADD_FIELD = re.compile(
+    r"\(\s*['\"](\w+)['\"]\s*,\s*['\"]([\w.]+)['\"]\s*,\s*(?:['\"](\w+)['\"]|False|None)"
+)
+_SQL_WORDS = {"set", "where", "from", "type", "column", "constraint", "default"}
+
+
+def migration_columns(changed: Iterable[str], head: Path) -> list[ProbeColumn]:
+    """D4b: the columns the changed `migrations/` scripts name in SQL or
+    through openupgrade helpers, read at the head (never run)."""
+    found: dict[tuple[str, str], ProbeColumn] = {}
+
+    def add(module: str, table: str, column: str, model: str | None = None) -> None:
+        table, column = table.lower(), column.lower()
+        if (
+            not _IDENT.fullmatch(table)
+            or not _IDENT.fullmatch(column)
+            or column in _SQL_WORDS
+        ):
+            return
+        model = model if model and _MODEL.fullmatch(model) else table.replace("_", ".")
+        found.setdefault(
+            (table, column),
+            ProbeColumn(module, model, column, table, column, "migration"),
+        )
+
+    for path in sorted(set(changed)):
+        parts = path.split("/")
+        if (
+            len(parts) < 3
+            or not MODULE.fullmatch(parts[0])
+            or parts[1] != "migrations"
+            or not path.endswith((".py", ".sql"))
+        ):
+            continue
+        file = head / path
+        try:
+            if not _is_file(file) or os.lstat(file).st_size > MAX_TEST_FILE_BYTES:
+                continue
+            text = file.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        module = parts[0]
+        for pattern in (_SQL_ALTER, _SQL_UPDATE, _COLUMN_EXISTS):
+            for table, column in pattern.findall(text):
+                add(module, table, column)
+        for block in _TABLE_TUPLES.findall(text):
+            for table, pairs in _TABLE_ENTRY.findall(block):
+                for old, new in _PAIR.findall(pairs):
+                    add(module, table, old)
+                    if new:
+                        add(module, table, new)
+        for block in _ADD_FIELDS.findall(text):
+            for field_name, model, table in _ADD_FIELD.findall(block):
+                add(module, table or model.replace(".", "_"), field_name, model)
+    return list(found.values())
+
+
+def probe_columns(changed: Iterable[str], base: Path, head: Path) -> list[ProbeColumn]:
+    """D4b: field columns first, then the migrations' (one entry per
+    table and column), at most MAX_PROBE_COLUMNS."""
+    changed = list(changed)
+    columns = field_columns(changed, base, head)
+    seen = {(c.table, c.column) for c in columns}
+    for column in migration_columns(changed, head):
+        if (column.table, column.column) not in seen:
+            seen.add((column.table, column.column))
+            columns.append(column)
+    return columns[:MAX_PROBE_COLUMNS]
+
+
+def rehearsal_needed(
+    changed: Iterable[str], base: Path, head: Path, columns: Iterable[ProbeColumn]
+) -> list[str]:
+    """D5: why the PR's upgrade path deserves a rehearsal on `scratch`, in
+    REHEARSAL_REASONS order; empty when it does not."""
+    changed = list(changed)
+    reasons = set()
+    for path in changed:
+        parts = path.split("/")
+        if (
+            len(parts) >= 3
+            and MODULE.fullmatch(parts[0])
+            and parts[1] == "migrations"
+            and _is_file(head / path)
+        ):
+            reasons.add("migrations")
+    for column in columns:
+        if column.why == "retyped":
+            reasons.add("field_type")
+        elif column.why == "company_dependent":
+            reasons.add("company_dependent")
+    for module in changed_modules(changed, head):
+        after = read_manifest(head / module) or {}
+        before = read_manifest(base / module) or {}
+        for hook in ("pre_init_hook", "post_init_hook"):
+            if after.get(hook) and after.get(hook) != before.get(hook):
+                reasons.add("init_hook")
+    return [r for r in REHEARSAL_REASONS if r in reasons]
+
+
+def probe_verdict(
+    columns: Iterable[ProbeColumn], shapes: Mapping[tuple[str, str], Any]
+) -> str | None:
+    """The schema probe on one database for one module's columns: `pr`
+    when every column with an expectation has the PR's shape, `base` when
+    every one has the base's, `mixed` otherwise; None without a column to
+    judge (a migration's column has no expectation)."""
+    verdicts = set()
+    for column in columns:
+        shape = shapes.get((column.table, column.column))
+        found = getattr(shape, "type", None)
+        if column.why == "added":
+            pr = found is not None and (
+                column.pr_type is None or found == column.pr_type
+            )
+            base = found is None
+        elif column.why in ("retyped", "company_dependent"):
+            if found is None or column.pr_type is None:
+                verdicts.add("mixed")
+                continue
+            pr = found == column.pr_type
+            base = found != column.pr_type and (
+                column.base_type is None or found == column.base_type
+            )
+        else:
+            continue
+        verdicts.add("pr" if pr else "base" if base else "mixed")
+    if not verdicts:
+        return None
+    return verdicts.pop() if len(verdicts) == 1 else "mixed"
+
+
+def copy_state(
+    *,
+    installed: str | None,
+    is_installed: bool,
+    base_version: str | None,
+    head_version: str | None,
+    probe: str | None = None,
+    pin: str | None = None,
+) -> dict[str, Any]:
+    """D4: where `anon`'s copy stands for one changed module, with what it
+    rests on. `installed`: the module's `latest_version` on `anon`;
+    `probe`: `probe_verdict()`; `pin`: `ahead` when production's recorded
+    pin holds the PR's head, `behind` when it is at or before the base,
+    None when no pin was recorded (it then plays no part)."""
+    versions = {
+        "installed_version": installed,
+        "base_version": base_version,
+        "head_version": head_version,
+    }
+    if not is_installed:
+        return {"state": "not_installed", "basis": [], **versions}
+    pv = parse_version
+    bumped = head_version is not None and (
+        base_version is None or pv(head_version) > pv(base_version)
+    )
+    v_ahead = bumped and pv(installed or "") >= pv(head_version or "")
+    v_behind = head_version is not None and pv(installed or "") < pv(head_version)
+    extra_pin = lambda side: ["pin"] if pin == side else []  # noqa: E731
+    if probe == "pr":
+        basis = ["probe", *(["versions"] if v_ahead else []), *extra_pin("ahead")]
+        return {"state": "ahead", "basis": basis, **versions}
+    if v_ahead and probe != "base":
+        return {
+            "state": "ahead",
+            "basis": ["versions", *extra_pin("ahead")],
+            **versions,
+        }
+    if pin == "ahead" and probe != "base" and not v_behind:
+        return {"state": "ahead", "basis": ["pin"], **versions}
+    if v_behind and (probe == "base" or (probe is None and bumped)):
+        basis = ["versions", *(["probe"] if probe else []), *extra_pin("behind")]
+        return {"state": "behind", "basis": basis, **versions}
+    if pin == "behind" and probe in ("base", None) and not v_ahead:
+        basis = [*(["probe"] if probe else []), "pin"]
+        return {"state": "behind", "basis": basis, **versions}
+    basis = ["versions", *(["probe"] if probe is not None else [])]
+    return {"state": "unknown", "basis": basis, **versions}

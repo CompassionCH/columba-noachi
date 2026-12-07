@@ -89,6 +89,8 @@ class Triage:
     # Story 5.4 D2: the test files the PR changes, and how many were cut.
     tests_changed: list[dict[str, str]] = field(default_factory=list)
     tests_changed_more: int = 0
+    # Story 7.2 D9: the previous published review was unfinished.
+    previous_unfinished: bool = False
 
     def to_json(self) -> dict[str, Any]:
         data = {
@@ -109,6 +111,8 @@ class Triage:
                 "head_sha": self.previous_head,
                 "findings_path": deltas.PREVIOUS_FINDINGS,
             }
+            if self.previous_unfinished:
+                data["previous"]["unfinished"] = True
             data["delta"] = {
                 "files": _files_json(self.delta_files),
                 "changed_lines": sum(f.changed_lines for f in self.delta_files),
@@ -207,9 +211,14 @@ def _review_plan(
     return large, fan_out, children
 
 
-def _estimate(lines: int, children: list[Child], cfg: Config) -> Decimal:
+def _estimate(
+    lines: int, children: list[Child], cfg: Config, base_usd: float | None = None
+) -> Decimal:
+    """The base (spend.estimate_base_usd, or a delta's review.delta_base_usd,
+    story 7.2 D9), the per-line price and the fan-out's children."""
+    base = cfg.spend.estimate_base_usd if base_usd is None else base_usd
     return (
-        Decimal(str(cfg.spend.estimate_base_usd))
+        Decimal(str(base))
         + Decimal(str(cfg.spend.estimate_per_line_usd)) * lines
         + Decimal(str(cfg.review.estimate_per_child_usd)) * len(children)
     )
@@ -262,11 +271,21 @@ def triage(
         review_lines = sum(file.changed_lines for file in delta)
     large, fan_out, children = _review_plan(reviewed, review_lines, cfg)
     tests = tests_changed(changes)
-    estimate = _estimate(review_lines, children, cfg)
-    if delta is not None:  # D7: re-reading the previous findings
-        estimate += Decimal(str(cfg.review.delta_base_usd))
+    if delta is None:
+        estimate = _estimate(review_lines, children, cfg)
+    else:
+        # Story 7.2 D9 (C11): a delta session costs delta_base_usd plus the
+        # delta's lines, capped at the full review of the same head; after
+        # an unfinished review it gets the full estimate (and limits).
         _, _, full_children = _review_plan(areas, lines, cfg)
-        estimate = min(estimate, _estimate(lines, full_children, cfg))
+        full = _estimate(lines, full_children, cfg)
+        if previous is not None and previous.unfinished:
+            estimate = full
+        else:
+            delta_estimate = _estimate(
+                review_lines, children, cfg, cfg.review.delta_base_usd
+            )
+            estimate = min(delta_estimate, full)
     return Triage(
         changes,
         lines,
@@ -282,6 +301,7 @@ def triage(
             if path is not None
         ),
         previous_head=previous.head_sha if previous is not None else None,
+        previous_unfinished=previous is not None and previous.unfinished,
         full_reason=compared if isinstance(compared, str) else None,
         delta_files=delta,
         delta_areas=delta_areas,
