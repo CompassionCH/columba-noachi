@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "columba:checkpoint/1",
+  "title": "The checkpoint's own record (out/checkpoint/checkpoint.json)",
+  "description": "Written last, by rename, each time the watcher takes a coherent set (story 7.5).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "seq",
+    "attempt",
+    "taken_at",
+    "kind",
+    "files"
+  ],
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "taken_at": {
+      "$ref": "#/$defs/time"
+    },
+    "kind": {
+      "enum": [
+        "notes",
+        "static",
+        "full"
+      ]
+    },
+    "files": {
+      "type": "array",
+      "uniqueItems": true,
+      "minItems": 1,
+      "items": {
+        "enum": [
+          "notes.json",
+          "findings.json",
+          "e2e.json"
+        ]
+      }
+    },
+    "carried_from": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1,
+      "description": "The earlier attempt whose checkpoint seeded this one."
+    }
+  },
+  "$defs": {
+    "sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "module": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,100}$"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,100}$"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time",
+      "maxLength": 40
+    }
+  }
+}

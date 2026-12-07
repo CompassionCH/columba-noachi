@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Collection
 from functools import cache
 from importlib import resources
 from pathlib import Path
@@ -115,3 +116,161 @@ def error_paths(name: str, data: Any) -> list[str]:
         for e in _validator(name).iter_errors(data)
     }
     return sorted(paths)[:20]
+
+
+# --- E7: the live session's files (docs/stories/README.md "E7", C7 and C8) ---
+
+LIVE_FINDINGS_VERSION = 6
+# Schema name of each JSON Lines file, validated line by line.
+JSONL_SCHEMAS = {
+    "tests.jsonl": "test-record",
+    "db-history.jsonl": "db-history",
+    "required.jsonl": "required",
+}
+MAX_JSONL_LINES = 20_000
+MAX_JSONL_LINE_BYTES = 8192
+
+
+def validate_notes(data: Any) -> None:
+    validate("notes", data)
+
+
+def validate_e2e(data: Any) -> None:
+    validate("e2e", data)
+
+
+def validate_env(data: Any) -> None:
+    validate("env", data)
+
+
+def validate_env_setup(data: Any) -> None:
+    validate("env-setup", data)
+
+
+def read_jsonl(name: str, raw: bytes) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse and check one of JSONL_SCHEMAS's files. Returns the valid
+    records and one problem per refused line, by line number and field path
+    only (never a value)."""
+    schema = JSONL_SCHEMAS[name]
+    records: list[dict[str, Any]] = []
+    problems: list[str] = []
+    for number, line in enumerate(raw.splitlines(), start=1):
+        if not line.strip():
+            continue
+        if number > MAX_JSONL_LINES:
+            problems.append(f"line {number}: more than {MAX_JSONL_LINES} lines")
+            break
+        if len(line) > MAX_JSONL_LINE_BYTES:
+            problems.append(f"line {number}: longer than {MAX_JSONL_LINE_BYTES} bytes")
+            continue
+        try:
+            data = json.loads(line)
+        except (ValueError, RecursionError):
+            problems.append(f"line {number}: not JSON")
+            continue
+        paths = error_paths(schema, data)
+        if paths:
+            problems.append(f"line {number}: {', '.join(paths)}")
+            continue
+        records.append(data)
+    return records, problems
+
+
+def invocation_ids(
+    records: list[dict[str, Any]], attempt: int | None = None
+) -> set[str]:
+    """The ids a case's test_refs may name for these tests.jsonl records:
+    `T3` for the current attempt (attempt None), `a1:T3` for attempt 1's."""
+    prefix = "" if attempt is None else f"a{attempt}:"
+    return {
+        prefix + record["id"]
+        for record in records
+        if record.get("record") == "invocation"
+    }
+
+
+def checkpoint_kind(files: dict[str, Any]) -> str:
+    """`notes`, `static` (notes and findings) or `full` (with e2e.json)."""
+    if "e2e.json" in files:
+        return "full"
+    return "static" if "findings.json" in files else "notes"
+
+
+def checkpoint_problems(
+    files: dict[str, Any],
+    *,
+    invocations: Collection[str],
+    declared: Collection[str] = (),
+    changes_modules: bool = False,
+) -> list[str]:
+    """Why a set of result files is not a coherent checkpoint (C8), or [].
+
+    `files` maps notes.json, findings.json and e2e.json, those present, to
+    their parsed data. `invocations` are the ids test_refs may name
+    (`invocation_ids` of this attempt's tests.jsonl and of carried
+    attempts'); `declared` the required-check ids already in required.jsonl;
+    `changes_modules` whether the PR or a companion changes Odoo modules.
+    The runner's watcher takes a checkpoint only when this returns [], and
+    the controller checks again at collection. Paths only, never values.
+    """
+    problems: list[str] = []
+    if "notes.json" not in files:
+        return ["notes.json: missing (written first)"]
+    if "e2e.json" in files and "findings.json" not in files:
+        return ["findings.json: missing (written before e2e.json)"]
+    checks = {
+        "notes.json": "notes",
+        "findings.json": "findings",
+        "e2e.json": "e2e",
+    }
+    for name, schema in checks.items():
+        if name in files:
+            problems += [f"{name}: {p}" for p in error_paths(schema, files[name])]
+    if problems:
+        return problems
+    notes = files["notes.json"]
+    findings = files.get("findings.json")
+    e2e = files.get("e2e.json") or {"cases": [], "head_sha": notes["head_sha"]}
+    heads = {notes["head_sha"], e2e["head_sha"]}
+    if findings is not None:
+        heads.add(findings["head_sha"])
+        if findings["schema_version"] != LIVE_FINDINGS_VERSION:
+            problems.append("findings.json/schema_version: must be 6")
+        problems += [f"findings.json: {p}" for p in findings_rule_problems(findings)]
+    if len(heads) > 1:
+        problems.append("head_sha: the files name different heads")
+    required = [check["id"] for check in notes.get("required_checks") or ()]
+    if len(set(required)) != len(required):
+        problems.append("notes.json/required_checks: ids must be unique")
+    if findings is not None and changes_modules and not required:
+        problems.append(
+            "notes.json/required_checks: the static checkpoint must declare at"
+            " least one when the PR changes Odoo modules"
+        )
+    cases = e2e["cases"]
+    case_ids = [case["id"] for case in cases]
+    if len(set(case_ids)) != len(case_ids):
+        problems.append("e2e.json/cases: ids must be unique")
+    titles = {item["title"] for item in (findings or {"findings": []})["findings"]}
+    for index, item in enumerate((findings or {"findings": []})["findings"]):
+        for ref in item.get("verified", {}).get("cases", ()):
+            if ref not in case_ids:
+                problems.append(
+                    f"findings.json/findings/{index}/verified/cases:"
+                    " names a case e2e.json does not have"
+                )
+                break
+    known_checks = set(required) | set(declared)
+    for index, case in enumerate(cases):
+        where = f"e2e.json/cases/{index}"
+        if case["finding"] is not None and case["finding"] not in titles:
+            problems.append(f"{where}/finding: no finding has this title")
+        check = case["required_check"]
+        if check is not None and check not in known_checks:
+            problems.append(f"{where}/required_check: not a declared check")
+        for ref in case["test_refs"]:
+            invocation = ref.split("/", 1)[0]
+            if invocation not in invocations:
+                problems.append(f"{where}/test_refs: names an unknown invocation")
+                break
+    return problems

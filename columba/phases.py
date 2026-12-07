@@ -32,6 +32,7 @@ CONTROLLER_PHASES = (
     "publish",  # the review and the check on GitHub
     "cleanup",  # drop the clone and the role, remove the container
     "resume",  # an interrupted review claimed again: its next attempt (3.2)
+    "environment",  # E7: companions, both databases, wiring, env/ (story 7.2)
 )
 # Steps the runner times inside the container (phase B).
 CONTAINER_PHASES = (
@@ -43,6 +44,35 @@ CONTAINER_PHASES = (
     "odoo_start",  # the server until /web/login answers
     "browser",  # the agent's whole browser session
     "browser_case",  # one planned browser check (case_id B<n>[@<context>])
+    # E7 (ADR 0011): the live session's steps; case_id names the database
+    # (`anon`, `scratch`), the invocation (`T<n>`) or the case (`E<n>`).
+    "bring_up",  # the background bring-up of one database
+    "rehearsal",  # the migration rehearsal on scratch
+    "test",  # one `odoo-env test` invocation (case_id T<n>)
+    "final_turn",  # recorded once the interrupt has returned (story 7.5)
+)
+# The phases of a live session (E7); story 7.8 drops the others: the
+# controller's `handover` and `clone`, the container's `contexts`, `tours`,
+# `tour` and `browser`.
+LIVE_CONTROLLER_PHASES = (
+    "queue",
+    "prepare",
+    "environment",
+    "review",  # the whole session
+    "check",
+    "publish",
+    "cleanup",
+    "resume",
+)
+LIVE_CONTAINER_PHASES = (
+    "bring_up",
+    "catch_up",
+    "rehearsal",
+    "upgrade",
+    "odoo_start",
+    "test",
+    "browser_case",  # one case of e2e.json (case_id E<n>)
+    "final_turn",
 )
 PHASES = CONTROLLER_PHASES + CONTAINER_PHASES
 OUTCOMES = ("ok", "failed", "timeout", "skipped", "blocked", "pass", "fail", "missing")
@@ -53,6 +83,8 @@ MAX_LINE_BYTES = 512
 CASE_ID = re.compile(
     r"^[TB][0-9]{1,2}(\.[A-Za-z_][A-Za-z0-9_]{0,80})?"
     r"(@(ch_only|pl_only|both_ch|both_pl))?$"  # story 5.5: a company context
+    # E7: an `odoo-env test` invocation, a case of e2e.json, a database
+    r"|^T[0-9]{1,4}$|^E[0-9]{1,3}$|^(anon|scratch)$"
 )
 
 

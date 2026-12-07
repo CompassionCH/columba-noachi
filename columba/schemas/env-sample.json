@@ -1,0 +1,209 @@
+{
+  "schema_version": 1,
+  "review_id": "compassion-website-456-0123456-20261207T095000Z-0ce68657",
+  "attempt": 1,
+  "replay": false,
+  "role": "cr_0123456789abcdef",
+  "postgres": {
+    "host": "columba-pg",
+    "port": 5432
+  },
+  "databases": {
+    "anon": {
+      "name": "cr_0123456789abcdef",
+      "port": 8069,
+      "dataset": "anonymized",
+      "state": "empty",
+      "reason": null,
+      "template_age_days": 26.0,
+      "template_revisions": null,
+      "confs": {
+        "pr": "odoo-anon-pr.conf",
+        "pr-only": "odoo-anon-pr-only.conf",
+        "companions-only": "odoo-anon-companions-only.conf",
+        "base": "odoo-anon-base.conf"
+      },
+      "urls": {
+        "base": "http://127.0.0.1:8069"
+      }
+    },
+    "scratch": {
+      "name": "cs_0123456789abcdef",
+      "port": 8070,
+      "dataset": "scratch",
+      "state": "empty",
+      "reason": null,
+      "template_age_days": null,
+      "template_revisions": null,
+      "confs": {
+        "pr": "odoo-scratch-pr.conf",
+        "pr-only": "odoo-scratch-pr-only.conf",
+        "companions-only": "odoo-scratch-companions-only.conf",
+        "base": "odoo-scratch-base.conf"
+      },
+      "urls": {
+        "base": "http://127.0.0.1:8070"
+      }
+    }
+  },
+  "changed_modules": {
+    "website_compassion": {
+      "repo": "compassion-website",
+      "present_in": [
+        "pr",
+        "pr-only",
+        "companions-only",
+        "base"
+      ],
+      "installed_on_anon": true
+    },
+    "account_compassion": {
+      "repo": "compassion-accounting",
+      "present_in": [
+        "pr",
+        "pr-only",
+        "companions-only",
+        "base"
+      ],
+      "installed_on_anon": true
+    }
+  },
+  "copy_state": {
+    "website_compassion": {
+      "state": "behind",
+      "basis": [
+        "versions",
+        "probe"
+      ],
+      "installed_version": "18.0.1.0.2",
+      "base_version": "18.0.1.0.3",
+      "head_version": "18.0.1.0.4"
+    },
+    "account_compassion": {
+      "state": "unknown",
+      "basis": [
+        "versions"
+      ],
+      "installed_version": "18.0.1.2.0",
+      "base_version": "18.0.1.2.0",
+      "head_version": "18.0.1.2.0"
+    }
+  },
+  "partition": {
+    "pr": {
+      "install": [],
+      "upgrade": [
+        "account_compassion",
+        "website_compassion"
+      ]
+    },
+    "pr-only": {
+      "install": [],
+      "upgrade": [
+        "website_compassion"
+      ]
+    },
+    "companions-only": {
+      "install": [],
+      "upgrade": [
+        "account_compassion"
+      ]
+    },
+    "base": {
+      "install": [],
+      "upgrade": []
+    }
+  },
+  "catch_up": [
+    "partner_compassion"
+  ],
+  "not_installed": [],
+  "missing_in_stack": [],
+  "rehearsal_needed": false,
+  "rehearsal_reasons": [],
+  "profiles": {
+    "pr": {
+      "compassion-website": {
+        "path": "/review/pr",
+        "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "compassion-accounting": {
+        "path": "/review/companions/compassion-accounting/merged",
+        "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "pr-only": {
+      "compassion-website": {
+        "path": "/review/pr",
+        "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "compassion-accounting": {
+        "path": "/review/companions/compassion-accounting/base",
+        "sha": "fedcba9876543210fedcba9876543210fedcba98"
+      }
+    },
+    "companions-only": {
+      "compassion-website": {
+        "path": "/review/base",
+        "sha": "89abcdef0123456789abcdef0123456789abcdef"
+      },
+      "compassion-accounting": {
+        "path": "/review/companions/compassion-accounting/merged",
+        "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "base": {
+      "compassion-website": {
+        "path": "/review/base",
+        "sha": "89abcdef0123456789abcdef0123456789abcdef"
+      },
+      "compassion-accounting": {
+        "path": "/review/companions/compassion-accounting/base",
+        "sha": "fedcba9876543210fedcba9876543210fedcba98"
+      }
+    }
+  },
+  "companions": [
+    {
+      "repo": "compassion-accounting",
+      "number": 298,
+      "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "base_sha": "fedcba9876543210fedcba9876543210fedcba98",
+      "merged": true,
+      "eligibility": "run",
+      "reason": null,
+      "in_stack": true,
+      "found_by": "body_link"
+    }
+  ],
+  "wiring": {
+    "staging": "staging",
+    "staging_url": "http://host.docker.internal:8789",
+    "payments": {
+      "payu": "sandbox",
+      "postfinance": "no_credentials"
+    },
+    "public": {
+      "connect_client_id": "columba-dummy"
+    }
+  },
+  "limits": {
+    "timeout_minutes": 120,
+    "target_minutes": 60,
+    "final_turn_minutes": 15,
+    "max_servers": 2,
+    "catch_up_timeout_minutes": 15,
+    "upgrade_timeout_minutes": 10,
+    "install_timeout_minutes": 15,
+    "fixtures_timeout_minutes": 3,
+    "server_start_timeout_minutes": 3
+  },
+  "contexts": [
+    "ch_only",
+    "pl_only",
+    "both_ch",
+    "both_pl",
+    "ch_donor_on_pl_site",
+    "pl_donor_on_ch_site"
+  ]
+}

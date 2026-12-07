@@ -1,0 +1,291 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "columba:e2e/1",
+  "title": "Columba end-to-end report (out/e2e.json)",
+  "description": "Written by the review orchestrator from its first case on and kept current (E7, ADR 0011). A test case's outcome is derived by the controller from tests.jsonl, never taken from this file; a browser case's `reached` must name its `database`. Plain text; never a value read from a database.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "head_sha",
+    "databases_used",
+    "cases",
+    "not_tested"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "head_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "databases_used": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 2,
+      "items": {
+        "enum": [
+          "anon",
+          "scratch"
+        ]
+      }
+    },
+    "cases": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "#/$defs/case"
+      }
+    },
+    "not_tested": {
+      "description": "What was not tested, and why (FR7).",
+      "type": "array",
+      "maxItems": 30,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "what",
+          "why"
+        ],
+        "properties": {
+          "what": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "why": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "database",
+        "code",
+        "context",
+        "modules",
+        "required_check",
+        "title",
+        "checked",
+        "outcome",
+        "issue",
+        "caused_by_pr",
+        "finding",
+        "test_refs"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^E[0-9]{1,3}$"
+        },
+        "kind": {
+          "enum": [
+            "test",
+            "browser",
+            "shell",
+            "script",
+            "upgrade",
+            "deploy_order"
+          ]
+        },
+        "database": {
+          "enum": [
+            "anon",
+            "scratch"
+          ]
+        },
+        "code": {
+          "enum": [
+            "pr",
+            "pr-only",
+            "companions-only",
+            "base"
+          ],
+          "description": "The code profile the case ran with."
+        },
+        "context": {
+          "enum": [
+            "ch_only",
+            "pl_only",
+            "both_ch",
+            "both_pl",
+            "ch_donor_on_pl_site",
+            "pl_donor_on_ch_site",
+            null
+          ]
+        },
+        "modules": {
+          "type": "array",
+          "maxItems": 20,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,100}$"
+          },
+          "description": "The changed modules the case covers."
+        },
+        "required_check": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^R[0-9]{1,3}$",
+          "description": "The declared required check this case answers."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "checked": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "One or two sentences on what was checked."
+        },
+        "outcome": {
+          "enum": [
+            "pass",
+            "fail",
+            "blocked"
+          ]
+        },
+        "issue": {
+          "enum": [
+            "crash",
+            "wrong_result",
+            "stuck",
+            "layout",
+            "console_error",
+            "access",
+            "slow",
+            "other",
+            null
+          ]
+        },
+        "caused_by_pr": {
+          "enum": [
+            "yes",
+            "no",
+            "unknown"
+          ]
+        },
+        "finding": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The title of a finding of findings.json this case supports."
+        },
+        "test_refs": {
+          "type": "array",
+          "maxItems": 20,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^(a[0-9]{1,2}:)?T[0-9]{1,4}(/[A-Za-z_][A-Za-z0-9_]{0,120}(\\.[A-Za-z_][A-Za-z0-9_]{0,120})?)?$"
+          },
+          "description": "Invocations of tests.jsonl (`T3`, or `a1:T3` for one carried from attempt 1), optionally narrowed to a class or method (`T3/TestPay.test_blik`)."
+        },
+        "reached": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "database",
+            "website"
+          ],
+          "description": "A browser case: the database the server answered for and the company of the website reached, as `odoo-env serve` and the tester checked them.",
+          "properties": {
+            "database": {
+              "enum": [
+                "anon",
+                "scratch"
+              ]
+            },
+            "website": {
+              "enum": [
+                "CH",
+                "PL",
+                null
+              ]
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "browser"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "reached"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "reached"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "test"
+              },
+              "outcome": {
+                "enum": [
+                  "pass",
+                  "fail"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "test_refs": {
+                "minItems": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "const": "fail"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "issue": {
+                "const": null
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,110 @@
+"""E7 contracts: the live session's shared names (columba.session), the
+new phases and the cross-site contexts (docs/stories/README.md, "E7")."""
+
+import pytest
+
+from columba import contexts, phases, session
+from columba.controller.render import E2E_REASONS
+
+
+def test_stop_reasons_and_their_controller_texts():
+    assert session.STOP_REASONS == (
+        "time_limit",
+        "budget",
+        "funds",
+        "runaway",
+        "interrupted",
+        "session_failed",
+        "stopped",
+    )
+    assert (
+        session.stop_text("time_limit", 120)
+        == "The review reached its 120-minute limit."
+    )
+    assert session.stop_text("time_limit", 60).startswith("The review reached its 60")
+    for reason in session.STOP_REASONS:
+        text = session.stop_text(reason, 120)
+        assert text.endswith(".") and "{" not in text
+
+
+def test_new_e2e_reasons_do_not_clash_with_todays():
+    assert set(session.E2E_REASONS) == {
+        "env_failed",
+        "stack_failed",
+        "required_check_missing",
+        "required_check_unresolved",
+    }
+    assert not set(session.E2E_REASONS) & set(E2E_REASONS)
+
+
+def test_conf_names_per_database_and_profile():
+    assert session.conf_name("anon", "pr") == "odoo-anon-pr.conf"
+    assert session.conf_name("scratch", "companions-only") == (
+        "odoo-scratch-companions-only.conf"
+    )
+    with pytest.raises(ValueError):
+        session.conf_name("demo", "pr")
+
+
+def test_database_names_and_prefixes():
+    assert session.DATABASES == ("anon", "scratch")
+    assert session.DB_PREFIXES == {"anon": "cr_", "scratch": "cs_"}
+
+
+@pytest.mark.parametrize(
+    "ref, ok",
+    [
+        ("T1", True),
+        ("a1:T12", True),
+        ("T3/TestPay", True),
+        ("a2:T3/TestPay.test_blik", True),
+        ("T3/TestPay.test_blik.extra", False),
+        ("E1", False),
+        ("a:T1", False),
+    ],
+)
+def test_test_refs(ref, ok):
+    assert bool(session.TEST_REF.fullmatch(ref)) is ok
+
+
+def test_live_phases_are_accepted_beside_todays():
+    for phase in session_phases():
+        phases.check(phases.Event(phase, phases.now()))
+    for case_id in ("T12", "E3", "anon", "scratch", "T1.test_x@both_ch"):
+        phases.check(phases.Event("test", phases.now(), case_id=case_id))
+    with pytest.raises(phases.PhaseError):
+        phases.check(phases.Event("test", phases.now(), case_id="demo"))
+
+
+def session_phases():
+    return phases.LIVE_CONTROLLER_PHASES + phases.LIVE_CONTAINER_PHASES
+
+
+def test_live_phase_lists_match_the_plan():
+    assert phases.LIVE_CONTAINER_PHASES == (
+        "bring_up",
+        "catch_up",
+        "rehearsal",
+        "upgrade",
+        "odoo_start",
+        "test",
+        "browser_case",
+        "final_turn",
+    )
+    assert "environment" in phases.LIVE_CONTROLLER_PHASES
+    assert not {"handover", "clone"} & set(phases.LIVE_CONTROLLER_PHASES)
+
+
+def test_cross_site_contexts_have_labels_and_leave_the_old_ones_alone():
+    assert contexts.CONTEXTS == ("ch_only", "pl_only", "both_ch", "both_pl")
+    assert contexts.LIVE_CONTEXTS[-2:] == (
+        "ch_donor_on_pl_site",
+        "pl_donor_on_ch_site",
+    )
+    assert set(contexts.LABELS) == set(contexts.LIVE_CONTEXTS)
+
+
+def test_progress_labels_are_fixed_controller_text():
+    assert len(set(session.PROGRESS_LABELS)) == len(session.PROGRESS_LABELS) == 12
+    assert "preparing the databases" in session.PROGRESS_LABELS
+    assert all(label == label.lower() for label in session.PROGRESS_LABELS)
