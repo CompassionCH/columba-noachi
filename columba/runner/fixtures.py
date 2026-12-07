@@ -165,9 +165,10 @@ class Fixtures:
         ):
             if not company:
                 continue
-            site = self.env["website"].search(
-                [("company_id", "=", company.id)], limit=1
-            )
+            websites = self.env["website"].search([("company_id", "=", company.id)])
+            # The company's MyCompassion site when it has one (demo data
+            # makes one), else its first website.
+            site = websites.filtered("is_my_compassion")[:1] or websites[:1]
             lang = self.env["res.lang"]._lang_get(code) or self.env[
                 "res.lang"
             ]._lang_get("en_US")
