@@ -420,6 +420,18 @@ def test_probe_verdict(column, found, verdict):
             ["versions", "probe", "pin"],
         ),
         (dict(installed="18.0.1.0.1", pin="behind"), "unknown", ["versions", "pin"]),
+        # a pin ahead against a probe in the base's shape (gate recheck 5)
+        (
+            dict(
+                installed="18.0.1.0.0",
+                base_version="18.0.1.0.0",
+                head_version="18.0.1.0.0",
+                probe="base",
+                pin="ahead",
+            ),
+            "unknown",
+            ["versions", "probe", "pin"],
+        ),
     ],
 )
 def test_copy_state(kwargs, state, basis):
