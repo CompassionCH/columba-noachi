@@ -18,6 +18,7 @@ proxy per database: a lock file next to it is held from startup to shutdown.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import fcntl
 import inspect
 import json
@@ -29,7 +30,7 @@ import sys
 import threading
 import time
 import zlib
-from collections.abc import Awaitable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal
@@ -41,7 +42,8 @@ from aiohttp import web
 from multidict import CIMultiDict
 from yarl import URL
 
-from columba.config import Config, PricesConfig
+from columba import session
+from columba.config import Config, PricesConfig, ReviewConfig
 from columba.controller.github import SecretFileError, read_secret
 from columba.controller.ledger import (
     MICRO,
@@ -76,6 +78,12 @@ MAX_BODY = 32 * 1024 * 1024
 UPSTREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=10, sock_read=600)
 
 WEB_SEARCH_MAX_USES = 5
+# Story 7.5: a final-turn call's count_tokens request (free) and the
+# request whose headers it carries (the handler's task's own value).
+COUNT_TIMEOUT = aiohttp.ClientTimeout(total=60, connect=10)
+_REQUEST: contextvars.ContextVar[tuple[Mapping[str, str], bool]] = (
+    contextvars.ContextVar("columba_proxy_request")
+)
 BUDGET_EXHAUSTED = "Columba: this review reached its spending limit"
 # How long a call that does not fit waits for the review's calls in flight to
 # settle before it is refused and the review latched (story 1.5).
@@ -194,6 +202,22 @@ WAIT = Wait()
 STALE_TOKEN = Refusal(401, "authentication_error", "Columba: invalid token")
 # 403, never 429: Claude Code retries a 429
 SPENDING_LIMIT = Refusal(403, "permission_error", BUDGET_EXHAUSTED)
+# Story 7.5 (C12): refusals that never latch. The session's turn ends on
+# them (a 403 is not retried); the runner's final turn follows.
+FINAL_DUE = Refusal(
+    403,
+    "permission_error",
+    "Columba: this review's budget is kept for its final turn",
+)
+FINAL_BOUND = Refusal(
+    403,
+    "permission_error",
+    "Columba: a final-turn call must stay within its bound"
+    " (input, max_tokens, no web search)",
+)
+FINAL_UNCOUNTED = Refusal(
+    403, "permission_error", "Columba: the final-turn call could not be counted"
+)
 
 
 class Hooks(Protocol):
@@ -316,27 +340,51 @@ class BudgetHooks:
     """Design §5: refuse what cannot be bounded, cap web search, and reserve the
     worst case of the bytes sent against the token's hard budget.
 
-    The runaway guard (story 1.5, FR35): a call whose worst case does not fit
-    the budget left while other calls of its review hold reservations gets
-    WAIT; past the proxy's deadline, or with no reservation left to free, it
-    is refused and latches the review. A settlement that leaves the review
-    above its budget latches it too (in the ledger, with the settlement).
-    Once latched, every later paid call of the review is refused, however
-    small, also after a restart (the latch is in SQLite). Money is compared
+    The final reserve (story 7.5 D5, C12): until the runner's final turn
+    opens it (`final_open`), a call is admitted only if its worst case fits
+    the budget minus the reserve (`final_turn_calls` calls at the final
+    bound). One that does not is refused without latching (FINAL_DUE) and
+    marks the review `final_due`; so is every later ordinary call, and a
+    call whose wait for room expires. Once the reserve is open, only calls
+    within the final bound are admitted, against the full budget, reserved
+    at their input as /v1/messages/count_tokens counts it plus their
+    max_tokens: one outside the bound, or whose count fails, is refused
+    without latching; one within it that still does not fit latches.
+
+    The runaway guard (story 1.5, FR35): a settlement that leaves the review
+    above its budget latches it (in the ledger, with the settlement). Once
+    latched, every later paid call of the review is refused, however small,
+    also after a restart (the latch is in SQLite). Money is compared
     exactly, as Decimal."""
 
-    def __init__(self, ledger: Ledger, prices: PricesConfig, tokens: TokenStore):
+    def __init__(
+        self,
+        ledger: Ledger,
+        prices: PricesConfig,
+        tokens: TokenStore,
+        review: ReviewConfig | None = None,
+        count_tokens: Callable[[dict[str, Any]], Awaitable[int | None]] | None = None,
+    ):
         self._ledger = ledger
         self._prices = prices
         self._tokens = tokens
+        self._review = review if review is not None else ReviewConfig()
+        self._count_tokens = count_tokens
 
-    def _fits(self, call_id: int, token: TokenInfo, worst: Decimal) -> bool:
-        committed = self._ledger.committed_usd(token.review_id, exclude_call_id=call_id)
-        return committed + worst <= usd(token.budget_usd)
+    def _committed(self, call_id: int, token: TokenInfo) -> Decimal:
+        return self._ledger.committed_usd(token.review_id, exclude_call_id=call_id)
 
     def _latch(self, review_id: str) -> None:
         if self._tokens.mark_exhausted(review_id):
             log.warning("review=%s reached its spending limit", review_id)
+
+    def _final_due(self, review_id: str) -> Refusal:
+        if self._tokens.mark_final_due(review_id):
+            log.warning("review=%s reached its final reserve", review_id)
+        return FINAL_DUE
+
+    def reserve_usd(self, review_id: str) -> Decimal:
+        return self._ledger.final_reserve_usd(review_id, self._review, self._prices)
 
     def before_forward(
         self, call_id: int, review_id: str, endpoint: str, body: dict[str, Any]
@@ -355,16 +403,21 @@ class BudgetHooks:
         endpoint: str,
         body: dict[str, Any],
         wire_bytes: int,
-    ) -> Refusal | Wait | None:
+    ) -> Refusal | Wait | None | Awaitable[Refusal | Wait | None]:
         if endpoint != MESSAGES:
             return None
-        if self._tokens.exhausted(token.review_id):
+        review_id = token.review_id
+        if self._tokens.exhausted(review_id):
             return SPENDING_LIMIT
         searches = _web_searches(body)
         if not _is_int(body.get("max_tokens")) or not all(
             _is_int(t.get("max_uses")) for t in searches
         ):
             return Refusal(400, "invalid_request_error", "Columba: cannot bound cost")
+        if self._tokens.final_open(review_id):
+            return self._admit_final(call_id, token, body)
+        if self._tokens.final_due(review_id):
+            return FINAL_DUE
         model = body.get("model")
         worst = worst_case_usd(
             model if isinstance(model, str) else None,
@@ -373,21 +426,76 @@ class BudgetHooks:
             web_search_uses=sum(max(0, t["max_uses"]) for t in searches),
             prices=self._prices,
         ).quantize(MICRO, rounding=ROUND_CEILING)  # exactly what is reserved
-        if self._fits(call_id, token, worst):
+        room = usd(token.budget_usd) - self.reserve_usd(review_id)
+        if self._committed(call_id, token) + worst <= room:
             self._ledger.reserve(call_id, worst)
             return None
-        if self._ledger.reserved_in_flight(token.review_id, exclude_call_id=call_id):
+        if self._ledger.reserved_in_flight(review_id, exclude_call_id=call_id):
             return WAIT
-        self._latch(token.review_id)
+        return self._final_due(review_id)
+
+    async def _admit_final(
+        self, call_id: int, token: TokenInfo, body: dict[str, Any]
+    ) -> Refusal | Wait | None:
+        """A call of the final turn: within the bound, against the full
+        budget, reserved at its counted input plus its max_tokens."""
+        review_id = token.review_id
+        bound = self._ledger.final_bound(review_id, self._review)
+        if _web_searches(body):
+            return FINAL_BOUND
+        if body["max_tokens"] > bound.output_tokens or body["max_tokens"] < 0:
+            return FINAL_BOUND
+        counted = None
+        if self._count_tokens is not None:
+            try:
+                counted = await self._count_tokens(count_tokens_body(body))
+            except Exception as error:  # noqa: BLE001 - refused, never latched
+                log.warning(
+                    "review=%s count_tokens failed (%s)",
+                    review_id,
+                    type(error).__name__,
+                )
+        if not _is_int(counted) or counted < 0:
+            return FINAL_UNCOUNTED
+        if counted > bound.input_tokens:
+            return FINAL_BOUND
+        if self._tokens.exhausted(review_id):  # meanwhile
+            return SPENDING_LIMIT
+        model = body.get("model")
+        worst = worst_case_usd(
+            model if isinstance(model, str) else None,
+            body_bytes=counted,
+            max_tokens=body["max_tokens"],
+            web_search_uses=0,
+            prices=self._prices,
+        ).quantize(MICRO, rounding=ROUND_CEILING)
+        committed = self._committed(call_id, token)
+        if committed + worst <= usd(token.budget_usd):
+            self._ledger.reserve(call_id, worst)
+            return None
+        if self._ledger.reserved_in_flight(review_id, exclude_call_id=call_id):
+            return WAIT
+        self._latch(review_id)
         return SPENDING_LIMIT
 
     def wait_expired(self, call_id: int, token: TokenInfo) -> Refusal:
-        """Nothing freed room before the deadline: refuse and latch."""
-        self._latch(token.review_id)
-        return SPENDING_LIMIT
+        """Nothing freed room before the deadline. A final-turn call within
+        its bound latches; any other is refused without latching, the
+        review marked `final_due`."""
+        if self._tokens.final_open(token.review_id):
+            self._latch(token.review_id)
+            return SPENDING_LIMIT
+        return self._final_due(token.review_id)
 
     def after_call(self, call_id: int, row: dict[str, Any]) -> None:
         return None
+
+
+def count_tokens_body(body: dict[str, Any]) -> dict[str, Any]:
+    """C12: the /v1/messages/count_tokens body of a final-turn call: only
+    `session.COUNT_TOKENS_FIELDS` that the call has (never max_tokens,
+    stream, metadata or sampling fields, which the endpoint refuses)."""
+    return {name: body[name] for name in session.COUNT_TOKENS_FIELDS if name in body}
 
 
 # --- usage readers -----------------------------------------------------------
@@ -850,7 +958,13 @@ class Proxy:
         self._key = api_key
         self.ledger = Ledger(state)
         self.tokens = TokenStore(state)
-        self.hooks: Hooks = hooks or BudgetHooks(self.ledger, cfg.prices, self.tokens)
+        self.hooks: Hooks = hooks or BudgetHooks(
+            self.ledger,
+            cfg.prices,
+            self.tokens,
+            cfg.review,
+            count_tokens=self.count_tokens,
+        )
         self._timeout = timeout
         self._locks: dict[str, asyncio.Lock] = {}
         self.wait_seconds = wait_seconds
@@ -942,6 +1056,7 @@ class Proxy:
             endpoint=path,
             started=time.monotonic(),
         )
+        _REQUEST.set((request.headers, query == "beta=true"))
         try:
             refusal, data = await self._admit(call, token, raw, pristine)
         except asyncio.CancelledError:
@@ -1047,6 +1162,32 @@ class Proxy:
                 pass
             finally:
                 self.waiting -= 1
+
+    async def count_tokens(self, body: dict[str, Any]) -> int | None:
+        """Story 7.5 (C12): the input of a final-turn call, counted upstream
+        by /v1/messages/count_tokens (free, not metered) with the client's
+        own headers (its API version and betas). None when it fails."""
+        assert self._session is not None, "the proxy has not started"
+        headers, beta = _REQUEST.get((CIMultiDict(), False))
+        url = self._origin.with_path(COUNT_TOKENS)
+        if beta:
+            url = url.with_query("beta=true")
+        upstream = self._upstream_headers(headers)
+        upstream["Content-Type"] = "application/json"
+        data = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+        async with self._session.post(
+            url,
+            data=data,
+            headers=upstream,
+            allow_redirects=False,
+            timeout=COUNT_TIMEOUT,
+        ) as response:
+            if response.status != 200:
+                log.warning("count_tokens answered %d", response.status)
+                return None
+            answer = await response.json(content_type=None)
+        count = answer.get("input_tokens") if isinstance(answer, dict) else None
+        return count if _is_int(count) and count >= 0 else None
 
     def _upstream_headers(self, headers: Mapping[str, str]) -> CIMultiDict[str]:
         stop = _hop_by_hop(headers)
