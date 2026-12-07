@@ -108,3 +108,12 @@ def test_children_may_try_things_but_never_own_the_databases():
         child = text(name)
         assert "`odoo-env shell scratch <script>`" in child
         assert "the orchestrator owns the databases" in child
+
+
+def test_gate_7_7_fixes(orchestrator):
+    assert "`copy_state` is `ahead` (always so in a replay)" in orchestrator
+    assert "the copy's later state" in orchestrator
+    assert "half-deployed" in orchestrator and "`--code pr-only`" in orchestrator
+    assert "each companion with eligibility `run` (`env.json` `changed_modules`)" in (
+        orchestrator
+    )
