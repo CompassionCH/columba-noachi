@@ -181,7 +181,9 @@ def test_configured_effort_reaches_the_agents_and_run_record(remote, config):
     (call,) = session.calls
     options = call["options"]
     assert options.effort == "xhigh"
-    assert {name: agent.effort for name, agent in options.agents.items()} == {
+    efforts = {name: agent.effort for name, agent in options.agents.items()}
+    efforts.pop("e2e-tester")  # its file may set its own (story 7.7)
+    assert efforts == {
         "code-reviewer": "xhigh",
         "second-opinion": "xhigh",
     }
@@ -697,11 +699,11 @@ def mounts(args):
 
 
 def test_phase_a_may_outlive_the_github_tokens_hour(remote, config):
-    """Story 3.2 D6: the token is renewed, so the default phase A lasts 90
-    minutes and a longer one is allowed."""
-    assert parse(BASE_CONFIG).review.timeout_minutes == 90
+    """Story 3.2 D6: the token is renewed, so the default session lasts 120
+    minutes (story 7.5) and a longer one is allowed."""
+    assert parse(BASE_CONFIG).review.timeout_minutes == 120
     long = dataclasses.replace(
-        config, review=dataclasses.replace(config.review, timeout_minutes=120)
+        config, review=dataclasses.replace(config.review, timeout_minutes=150)
     )
     dirs = prepare(remote, long)
     docker = FakeDocker(run_ok_steps(dirs, remote))
@@ -1230,7 +1232,7 @@ def test_two_launches_receive_different_github_tokens(remote, config, app):
 def test_proxy_token_is_issued_per_review_with_budget_and_ttl(remote, config, app):
     tokens = FakeTokens()
     result = do_launch(remote, config, app, tokens, LaunchDocker(remote))
-    assert tokens.issued == [(result.review_id, 2.0, (90 + 15) * 60)]
+    assert tokens.issued == [(result.review_id, 2.0, (120 + 15) * 60)]
 
 
 @pytest.mark.parametrize("path", ["ok", "create", "start", "timeout", "interrupt"])
@@ -1267,7 +1269,7 @@ def test_every_exit_path_revokes_the_proxy_token_and_removes_the_container(
     # The review's GitHub tokens are revoked on every path, each by itself;
     # a run past 40 minutes renewed its token (story 3.2 D6).
     minted = review_mints(app)
-    assert len(minted) == (3 if path == "timeout" else 1)
+    assert len(minted) == (4 if path == "timeout" else 1)  # 120 minutes
     assert len(app.revoked) == len(minted)
     assert all(header.startswith("Bearer ghs_") for header in app.revoked)
 
@@ -2534,7 +2536,7 @@ def test_launch_uses_the_claims_id_triage_and_budget_with_unique_attempt_dirs(
             "tour_edits": [],
         }
         assert job["review_id"] == review_id
-    assert tokens.issued == [(review_id, 1.23, (90 + 15) * 60)] * 2
+    assert tokens.issued == [(review_id, 1.23, (120 + 15) * 60)] * 2
     assert all(isinstance(budget, float) for _, budget, _ in tokens.issued)
 
 
@@ -3320,9 +3322,26 @@ class LiveDocker(LaunchDocker):
         self.calls.append(("connect", network, cid))
 
     def start(self, cid, log=None):
-        # D7: the staging window opens right before `docker start`
         self.window_open_at_start = bool(self.window._open)
-        return super().start(cid, log)
+        out = Path(mounts(self.args)["/review/out"][0])
+        self.steps = [lambda: write_live(out, self.remote.head_sha)]
+        return FakeDocker.start(self, cid, log)
+
+
+def live_files(head_sha: str) -> dict[str, dict]:
+    """A live session's static checkpoint (story 7.5) for `head_sha`."""
+    root = Path("columba/schemas")
+    notes = json.loads((root / "notes-sample.json").read_text())
+    findings = json.loads((root / "findings-v6-sample.json").read_text())
+    for item in findings["findings"]:
+        item["verified"] = {"state": "read", "how": None, "cases": []}
+    notes["head_sha"] = findings["head_sha"] = head_sha
+    return {"notes.json": notes, "findings.json": findings}
+
+
+def write_live(out: Path, head_sha: str) -> None:
+    for name, data in live_files(head_sha).items():
+        (out / name).write_text(json.dumps(data))
 
 
 def _live_world(config, tmp_path):
@@ -3381,7 +3400,7 @@ def test_a_live_launch_prepares_the_environment_and_cleans_it_up(
         e2e_deps=deps,
         staging=staging,
     )
-    assert result.outcome == "ok", result
+    assert result.outcome == "ok" and result.stop is None, result
     assert "env.json" in docker.env_at_create and "db.env" in docker.env_at_create
     assert len([n for n in docker.env_at_create if n.endswith(".conf")]) == 8
     names = [c[0] for c in docker.calls]
@@ -3472,3 +3491,484 @@ def test_a_renewed_github_token_is_recorded_before_the_file_holds_it(tmp_path):
     access.renew(2 * launcher.GITHUB_RENEW_SECONDS + 2)
     assert (tmp_path / "token").read_text() == "ghs_2"
     assert "ghs_3" in revoked and "ghs_3" not in access.unrevoked()
+
+
+# -- story 7.5: one live session: wrap-up, final reserve, stops, collection --
+
+
+class Signals:
+    """The proxy's final reserve as the supervisor sees it (FinalSignals)."""
+
+    def __init__(self, *, due_after=None, exhausted=False):
+        self.due_after = due_after  # final_due from this many asks on
+        self.asks = 0
+        self.due = False
+        self.opened = False
+        self.latched = exhausted
+        self.calls: list[str] = []
+
+    def final_due(self, review_id):
+        self.asks += 1
+        if self.due_after is not None and self.asks >= self.due_after:
+            self.due = True
+        return self.due
+
+    def open_final(self, review_id):
+        self.calls.append("open_final")
+        first = not self.opened
+        self.opened = True
+        return first
+
+    def final_open(self, review_id):
+        return self.opened
+
+    def exhausted(self, review_id):
+        return self.latched
+
+
+class SessionDocker(LiveDocker):
+    """Plays a live session: `steps(out, env)` returns the container's
+    steps (one per supervision round), then it exits with `code`."""
+
+    def __init__(self, remote, window, steps, **kwargs):
+        super().__init__(remote, window, **kwargs)
+        self.make_steps = steps
+
+    def start(self, cid, log=None):
+        self.window_open_at_start = bool(self.window._open)
+        out = Path(mounts(self.args)["/review/out"][0])
+        env = Path(mounts(self.args)["/review/env"][0])
+        self.steps = self.make_steps(out, env)
+        return FakeDocker.start(self, cid, log)
+
+
+def live_launch(remote, config, app, tmp_path, steps, *, code=0, **kwargs):
+    config, state, pg, deps, staging, _ = _live_world(config, tmp_path)
+    docker = SessionDocker(remote, staging.window, steps, code=code)
+    kwargs.setdefault("final_signals", Signals())
+    result = do_launch(
+        remote,
+        config,
+        app,
+        FakeTokens(),
+        docker,
+        live=True,
+        state=state,
+        e2e_deps=deps,
+        staging=staging,
+        poll_seconds=60,
+        **kwargs,
+    )
+    root = Path(mounts(docker.args)["/review/out"][0]).parents[2]
+    return result, root, config
+
+
+def stop_json(root):
+    return json.loads((root / "collected" / "stop.json").read_text())
+
+
+def final_turn_line():
+    from columba import phases
+
+    return phases.event_line(phases.Event("final_turn", phases.now(), phases.now()))
+
+
+def test_a_live_job_json_carries_the_attempt_env_and_limits(
+    remote, config, tmp_path
+):
+    from columba.controller import environment
+
+    config = _live_world(config, tmp_path)[0]
+    dirs = prepare(remote, config, live=True, e2e=environment.E2EStart("runs"))
+    job = json.loads(dirs.job.read_text())
+    assert "phase" not in job and "dataset" not in job and "e2e" not in job
+    assert job["env"] == "/review/env/env.json"
+    assert job["databases"] == ["anon", "scratch"] and job["attempt"] == 1
+    assert job["timeout_minutes"] == config.review.timeout_minutes
+    assert job["target_minutes"] == config.review.target_minutes
+    assert job["final_turn_minutes"] == config.review.final_turn_minutes
+    assert job["final_turn_max_output_tokens"] == 8000
+    assert job["carried_invocations"] == []
+    loaded = runner.load_job(dirs.job)
+    assert loaded.live and loaded.attempt == 1
+    no_stack = prepare(remote, config, live=True, e2e=environment.E2EStart("no_stack"))
+    assert json.loads(no_stack.job.read_text())["databases"] == []
+
+
+def test_the_timeout_default_is_the_live_sessions():
+    from columba.config import ReviewConfig
+
+    assert ReviewConfig().timeout_minutes == 120
+
+
+def test_a_session_that_ends_by_itself_publishes_finished(
+    remote, config, app, tmp_path
+):
+    def steps(out, env):
+        return [lambda: write_live(out, remote.head_sha)]
+
+    result, root, _ = live_launch(remote, config, app, tmp_path, steps)
+    assert result.outcome == "ok" and result.stop is None
+    assert result.frozen.dir == root / "collected"
+    assert stop_json(root) == {
+        "schema_version": 1,
+        "stop": None,
+        "wrap_up": None,
+        "minutes": 120,
+    }
+    collected = sorted(p.name for p in (root / "collected").iterdir())
+    assert collected == [
+        "a1",
+        "checkpoint.json",
+        "env-status.json",
+        "findings.json",
+        "notes.json",
+        "required.jsonl",
+        "stop.json",
+    ]
+    meta = json.loads((root / "collected" / "checkpoint.json").read_text())
+    assert meta["kind"] == "static" and meta["attempt"] == 1
+    assert not (root / "env" / "wrap-up").exists()
+
+
+def test_wrap_up_by_time_then_the_hard_stop(remote, config, app, tmp_path):
+    seen = {}
+
+    def steps(out, env):
+        def look():
+            seen.setdefault("wrap", (env / "wrap-up").exists())
+
+        # one step per 60-second round: the wrap-up is due at minute 105
+        return [
+            lambda: write_live(out, remote.head_sha),
+            *([None] * 104),
+            look,
+            *([None] * 30),  # never exits: the hard stop at 120
+        ]
+
+    result, root, _ = live_launch(remote, config, app, tmp_path, steps)
+    assert seen["wrap"] is True
+    assert result.outcome == "ok" and result.stop == "time_limit"
+    assert stop_json(root)["stop"] == "time_limit"
+    assert stop_json(root)["wrap_up"] == "time"
+    assert (root / "env" / "wrap-up").exists()
+
+
+def test_wrap_up_by_final_due_then_the_final_reserve_opens(
+    remote, config, app, tmp_path
+):
+    signals = Signals(due_after=3)
+    seen = []
+
+    def steps(out, env):
+        def final_turn():
+            seen.append(("wrap-up", (env / "wrap-up").exists()))
+            # the reserve opens only after the runner's final_turn phase
+            seen.append(("opened before the phase", signals.opened))
+            (out / "phases.jsonl").write_text(final_turn_line())
+
+        def after():
+            seen.append(("final-open", (env / "final-open").exists()))
+
+        return [lambda: write_live(out, remote.head_sha), None, None, final_turn, after]
+
+    result, root, _ = live_launch(
+        remote, config, app, tmp_path, steps, final_signals=signals
+    )
+    assert seen == [
+        ("wrap-up", True),
+        ("opened before the phase", False),
+        ("final-open", True),
+    ]
+    assert signals.calls == ["open_final"]
+    assert result.stop == "budget" and stop_json(root)["wrap_up"] == "final_due"
+
+
+def test_a_final_due_seen_only_at_the_end_still_stops_by_budget(
+    remote, config, app, tmp_path
+):
+    signals = Signals()
+
+    def steps(out, env):
+        def due():
+            signals.due = True
+
+        return [lambda: write_live(out, remote.head_sha), due]
+
+    result, root, _ = live_launch(
+        remote, config, app, tmp_path, steps, final_signals=signals
+    )
+    assert result.stop == "budget"
+
+
+def test_the_latch_stops_as_runaway(remote, config, app, tmp_path):
+    def steps(out, env):
+        return [lambda: write_live(out, remote.head_sha)]
+
+    result, root, _ = live_launch(
+        remote, config, app, tmp_path, steps, final_signals=Signals(exhausted=True)
+    )
+    assert result.stop == "runaway" and stop_json(root)["stop"] == "runaway"
+
+
+def test_an_operator_stop_collects_with_stop_stopped(remote, config, app, tmp_path):
+    asked = []
+
+    def should_stop():
+        return "operator" if asked else None
+
+    def steps(out, env):
+        def stop():
+            asked.append(1)
+
+        return [lambda: write_live(out, remote.head_sha), stop, *([None] * 50)]
+
+    result, root, _ = live_launch(
+        remote, config, app, tmp_path, steps, should_stop=should_stop
+    )
+    assert result.stop == "stopped" and stop_json(root)["stop"] == "stopped"
+
+
+def test_a_crashed_session_publishes_its_last_checkpoint(remote, config, app, tmp_path):
+    """The runner dies after its static checkpoint: the generation stands
+    and the live files, half written, are not used."""
+    from columba import checkpoint as cp
+
+    def steps(out, env):
+        def checkpoint():
+            files = live_files(remote.head_sha)
+            write_live(out, remote.head_sha)
+            cp.write_generation(
+                out,
+                files,
+                attempt=1,
+                required=cp.declared([], files["notes.json"], attempt=1, seq=1),
+            )
+            (out / "findings.json").write_text('{"schema_version": 6, "he')
+
+        return [checkpoint]
+
+    result, root, _ = live_launch(remote, config, app, tmp_path, steps, code=137)
+    assert result.outcome == "ok" and result.stop == "session_failed"
+    collected = root / "collected"
+    assert json.loads((collected / "findings.json").read_text())["head_sha"] == (
+        remote.head_sha
+    )
+    assert json.loads((collected / "checkpoint.json").read_text())["seq"] == 1
+    assert len((collected / "required.jsonl").read_text().splitlines()) == 2
+
+
+def test_a_final_turn_without_a_signal_is_a_failed_session(
+    remote, config, app, tmp_path
+):
+    def steps(out, env):
+        def failed():
+            write_live(out, remote.head_sha)
+            (out / "phases.jsonl").write_text(final_turn_line())
+
+        return [failed, None]
+
+    result, root, _ = live_launch(remote, config, app, tmp_path, steps)
+    assert result.stop == "session_failed"
+    assert (root / "env" / "final-open").exists()  # the reserve opened for it
+
+
+def test_no_checkpoint_is_an_error_without_collection(remote, config, app, tmp_path):
+    result, root, _ = live_launch(
+        remote, config, app, tmp_path, lambda out, env: [], code=4
+    )
+    assert result.outcome == "error" and result.error == "no_checkpoint"
+    assert not (root / "collected" / "notes.json").exists()
+
+
+# -- collection (D8) -------------------------------------------------------------
+
+
+def live_review(remote, config, attempt=1):
+    from columba.controller import environment
+
+    dirs = prepare(remote, config, live=True, e2e=environment.E2EStart("no_stack"))
+    return dataclasses.replace(dirs, attempt=attempt)
+
+
+E2E_CASE = {
+    "id": "E1",
+    "kind": "test",
+    "database": "scratch",
+    "code": "pr",
+    "context": None,
+    "modules": ["website_compassion"],
+    "required_check": "R2",
+    "title": "The module's tests",
+    "checked": "The module's own tests at the PR's code.",
+    "outcome": "pass",
+    "issue": None,
+    "caused_by_pr": None,
+    "finding": None,
+    "test_refs": ["T1"],
+}
+
+
+def full_files(head_sha, refs=("T1",)):
+    files = live_files(head_sha)
+    e2e = json.loads(Path("columba/schemas/e2e-sample.json").read_text())
+    e2e["head_sha"] = head_sha
+    case = {**e2e["cases"][0], "test_refs": list(refs)}
+    e2e["cases"] = [case]
+    files["e2e.json"] = e2e
+    return files
+
+
+def test_collection_takes_coherent_live_files_newer_than_the_generation(remote, config):
+    from columba import checkpoint as cp
+
+    dirs = live_review(remote, config)
+    files = live_files(remote.head_sha)
+    cp.write_generation(
+        dirs.out,
+        files,
+        attempt=1,
+        required=cp.declared([], files["notes.json"], attempt=1, seq=1),
+    )
+    newer = full_files(remote.head_sha)
+    tests = Path("columba/schemas/test-records-sample.jsonl").read_bytes()
+    (dirs.out / "tests.jsonl").write_bytes(tests)
+    for name, data in newer.items():
+        (dirs.out / name).write_text(json.dumps(data))
+    chosen = launcher.choose_checkpoint(dirs)
+    assert chosen.live and chosen.meta["kind"] == "full" and chosen.meta["seq"] == 2
+    frozen = launcher.write_collected(
+        dirs, chosen, stop=None, wrap_up=None, minutes=120
+    )
+    assert (frozen.dir / "a1" / "tests.jsonl").read_bytes() == tests
+    # a dangling reference in the live files: the generation stands
+    newer["e2e.json"]["cases"][0]["test_refs"] = ["T9"]
+    (dirs.out / "e2e.json").write_text(json.dumps(newer["e2e.json"]))
+    chosen = launcher.choose_checkpoint(dirs)
+    assert not chosen.live and chosen.meta["seq"] == 1
+
+
+def test_collection_copies_the_records_of_the_attempts_its_references_name(
+    remote, config
+):
+    from columba import checkpoint as cp
+
+    dirs = live_review(remote, config, attempt=2)
+    first = launcher.attempt_out(dirs.root, 1)
+    first.mkdir(parents=True, exist_ok=True)
+    tests = Path("columba/schemas/test-records-sample.jsonl").read_bytes()
+    (first / "tests.jsonl").write_bytes(tests)
+    (first / "db-history.jsonl").write_text("")
+    dirs.out.mkdir(parents=True)
+    files = full_files(remote.head_sha, refs=("a1:T1",))
+    cp.write_generation(
+        dirs.out,
+        files,
+        attempt=2,
+        required=cp.declared([], files["notes.json"], attempt=2, seq=1),
+        carried_from=1,
+    )
+    chosen = launcher.choose_checkpoint(dirs)
+    assert chosen is not None and chosen.meta["carried_from"] == 1
+    frozen = launcher.write_collected(
+        dirs, chosen, stop="time_limit", wrap_up="time", minutes=120
+    )
+    assert (frozen.dir / "a1" / "tests.jsonl").read_bytes() == tests
+    assert (frozen.dir / "a2").is_dir()
+    # the loader of story 7.6 reads it as a live result
+    from columba.controller import report
+
+    loaded = report.load(frozen.dir, None)
+    assert not isinstance(loaded, report.Refused), loaded
+    assert loaded.stop == "time_limit" and "a1:T1" in loaded.invocations
+
+
+def test_publish_only_recovery_collects_with_stop_interrupted(remote, config):
+    from columba import checkpoint as cp
+
+    dirs = live_review(remote, config)
+    files = live_files(remote.head_sha)
+    cp.write_generation(
+        dirs.out,
+        files,
+        attempt=1,
+        required=cp.declared([], files["notes.json"], attempt=1, seq=1),
+    )
+    found = launcher.live_dirs(
+        launcher.resumed_dirs(
+            pull_head(remote), config, dirs.root, dirs.review_id, dirs.e2e
+        )
+    )
+    assert found.live and found.attempt == 1
+    frozen = launcher.collect_interrupted(found)
+    assert frozen is not None
+    assert stop_json(dirs.root)["stop"] == "interrupted"
+    empty = live_review(remote, config)
+    assert launcher.collect_interrupted(empty) is None
+
+
+# -- attempts and resume (D7) --------------------------------------------------------
+
+
+def test_a_resumed_attempt_is_seeded_with_the_last_checkpoint(remote, config):
+    from columba import checkpoint as cp
+    from columba.controller import environment
+
+    e2e = environment.E2EStart("no_stack")
+    first = prepare(remote, config, live=True, e2e=e2e)
+    tests = Path("columba/schemas/test-records-sample.jsonl").read_bytes()
+    (first.out / "tests.jsonl").write_bytes(tests)
+    files = full_files(remote.head_sha)
+    cp.write_generation(
+        first.out,
+        files,
+        attempt=1,
+        required=cp.declared([], files["notes.json"], attempt=1, seq=1),
+    )
+    resume = launcher.Resume(launcher.SESSION, first.root, "sess-1")
+    dirs = launcher.reuse(
+        pull_head(remote),
+        config,
+        "reader",
+        resume,
+        review_id=first.review_id,
+        remote_url=remote.url,
+        e2e=e2e,
+        live=True,
+    )
+    assert dirs.attempt == 2 and dirs.out == first.root / "attempts" / "2" / "out"
+    job = json.loads(dirs.job.read_text())
+    assert job["attempt"] == 2 and job["resume_session"] == "sess-1"
+    assert job["carried_invocations"] == ["a1:T1"]
+    seeded = cp.current(dirs.out)
+    assert seeded.path.name == "gen-000001" and seeded.meta["carried_from"] == 1
+    assert seeded.files["e2e.json"]["cases"][0]["test_refs"] == ["a1:T1"]
+    assert json.loads((dirs.out / "e2e.json").read_text())["cases"][0]["test_refs"] == [
+        "a1:T1"
+    ]
+    assert dirs.base.is_dir() and dirs.head.is_dir()  # cloned again
+    # the runner's watcher and the collection accept the carried reference
+    assert launcher.choose_checkpoint(dirs).meta["carried_from"] == 1
+
+
+def test_a_resume_with_pinned_companions_needs_the_reader(remote, config):
+    from columba.controller import environment
+
+    e2e = environment.E2EStart("no_stack")
+    first = prepare(remote, config, live=True, e2e=e2e)
+    job = json.loads(first.job.read_text())
+    job["companions"] = [{"repo": "tools", "number": 3}]
+    first.job.unlink()
+    first.job.write_text(json.dumps(job))
+    resume = launcher.Resume(launcher.SESSION, first.root, "sess-1")
+    with pytest.raises(LaunchError, match="companions"):
+        launcher.reuse(
+            pull_head(remote),
+            config,
+            "reader",
+            resume,
+            review_id=first.review_id,
+            remote_url=remote.url,
+            e2e=e2e,
+            live=True,
+        )

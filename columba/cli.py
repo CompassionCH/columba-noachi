@@ -8,6 +8,7 @@ import sys
 import time
 
 import anthropic
+import httpx
 
 from columba import config as config_mod
 from columba.config import Config
@@ -515,13 +516,25 @@ def _review_local(
             print(f"Context7 left out: {e}")
             context7_key = ""
 
+    try:
+        # story 7.5: the companion PRs, found with the reader's client
+        search = launcher.companion_search(reader, cfg, head)
+    except (GitHubError, RosterUnreadable, httpx.HTTPError) as e:
+        print(f"Cannot read the PR: {e}")
+        return 1
+
     def show(step: str) -> None:
         # Only a fixed label: the agent's words may quote the PR or a secret.
-        label = launcher.progress_label(step)
+        label = launcher.progress_label(step, areas=areas)
         if label:
             print(f"  ... {label}")
 
     job = Queue(state).enqueue(head, triage, mode=REPLAY if replay else None)
+    areas = tuple(
+        a["name"]
+        for a in (job.triage or {}).get("areas") or ()
+        if isinstance(a, dict) and isinstance(a.get("name"), str)
+    )
     if replay and job.mode != REPLAY:
         # story 6.1: a replay never touches the controller's jobs
         return not_reviewed("this commit has a review job of its own; not replayed")
@@ -548,6 +561,8 @@ def _review_local(
                 should_stop=should_stop,
                 state=worker,
                 staging=staging,
+                live=True,
+                companion_search=search,
                 **({"replay": True} if replay else {}),
             )
         finally:
