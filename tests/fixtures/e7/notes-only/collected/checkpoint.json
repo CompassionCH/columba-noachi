@@ -1,0 +1,10 @@
+{
+  "seq": 1,
+  "attempt": 1,
+  "taken_at": "2026-12-07T09:52:00.000+00:00",
+  "kind": "notes",
+  "files": [
+    "notes.json"
+  ],
+  "carried_from": null
+}
