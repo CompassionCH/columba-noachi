@@ -24,11 +24,21 @@ from columba.config import ProxyConfig, RepoConfig
 from columba.controller import launcher, proxy, stats
 from columba.controller.jobs import REPLAY, Job, JobState, load_jobs
 from columba.controller.ledger import Ledger, TokenStore, Usage
-from columba.controller.loop import NO_POLL, Controller, Poll, listed
+from columba.controller.loop import (
+    INVALID_FINDINGS as INVALID,
+)
+from columba.controller.loop import (
+    NO_POLL,
+    UNFINISHED,
+    Controller,
+    Poll,
+    listed,
+)
 from columba.controller.publisher import Publisher
 from columba.controller.queue import Queue, Scheduler
 from columba.controller.state import State
 from columba.controller.triage import triage
+from columba.session import stop_text
 from tests.test_proxy import FAKE_KEY
 from tests.test_publisher import make_app
 from tests.test_render import finding, result
@@ -2501,3 +2511,162 @@ def test_a_rewritten_history_gets_a_full_review_that_says_so(h):
     assert body.splitlines()[2] == (
         "Full review: the branch history was rewritten since `aaaaaaa`."
     )
+
+
+# --- story 7.6: a live result (D9) --------------------------------------------------
+
+
+def live_launch(h, *, stop=None, wrap_up=None, notes=True):
+    """The fake launch, its result a live collected directory (C8)."""
+    from tests.test_report import FIXTURES
+
+    def launch(head, cfg, **kw):
+        ran = h.launches(head, cfg, **kw)
+        collected = ran.frozen.dir
+        source = FIXTURES / "complete" / "collected"
+        for path in source.rglob("*"):
+            if path.is_file():
+                target = collected / path.relative_to(source)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                text = path.read_text().replace(
+                    "0123456789abcdef" * 2 + "01234567", head.head_sha
+                )
+                target.write_text(text)
+        (collected / "stop.json").write_text(
+            json.dumps(
+                {"schema_version": 1, "stop": stop, "wrap_up": wrap_up, "minutes": 120}
+            )
+        )
+        if not notes:
+            (collected / "notes.json").unlink()
+        return ran
+
+    return launch
+
+
+def test_a_live_result_publishes_and_stores_its_verdict(h):
+    h.world.add(1)
+    c = h.started(launch=live_launch(h))
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.DONE, None)
+        (review,) = h.world.reviews[1]
+        assert review["body"].startswith("**Columba review of `aaaaaaa`: Changes")
+        assert "### End-to-end tests" in review["body"]
+        verdict = h.tmp_path / "frozen" / job.review_id / "verdict.json"
+        assert json.loads(verdict.read_text())["verdict"] == "changes_requested"
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("stop", ["time_limit", "session_failed"])
+def test_a_stopped_live_result_publishes_unfinished(h, stop):
+    h.world.add(1)
+    c = h.started(launch=live_launch(h, stop=stop))
+    try:
+        cycle(c)
+        assert (h.job(1).state, h.job(1).reason) == (JobState.DONE, UNFINISHED)
+        (review,) = h.world.reviews[1]
+        assert "Unfinished review" in review["body"]
+    finally:
+        c.close()
+
+
+def test_a_latched_live_run_with_a_checkpoint_publishes_unfinished(h):
+    h.world.add(1)
+    h.launches.latch = True
+    c = h.started(launch=live_launch(h))
+    try:
+        cycle(c)
+        assert (h.job(1).state, h.job(1).reason) == (JobState.DONE, UNFINISHED)
+        (review,) = h.world.reviews[1]
+        assert (
+            "**Unfinished review.** The review reached its spending limit."
+            in (review["body"])
+        )
+    finally:
+        c.close()
+
+
+def test_a_latched_run_without_any_checkpoint_pauses(h):
+    h.world.add(1)
+    h.launches.latch = True
+    c = h.started(launch=live_launch(h, notes=False))
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.PAUSED
+        assert h.world.reviews[1] == []
+        assert "Columba paused its review" in h.world.body(1)
+    finally:
+        c.close()
+
+
+def test_a_superseded_live_review_publishes_nothing(h):
+    h.world.add(1)
+    c = h.started(launch=live_launch(h, stop="time_limit"))
+    h.launches.during = lambda kw: (h.world.move(1, NEW), c.poll())
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.SUPERSEDED
+        assert h.world.reviews[1] == []
+    finally:
+        c.close()
+
+
+def test_an_incoherent_live_result_without_a_stop_is_invalid(h):
+    def broken(head, cfg, **kw):
+        ran = live_launch(h)(head, cfg, **kw)
+        e2e = ran.frozen.dir / "e2e.json"
+        data = json.loads(e2e.read_text())
+        data["cases"][0]["test_refs"] = ["T9"]
+        e2e.write_text(json.dumps(data))
+        return ran
+
+    h.world.add(1)
+    c = h.started(launch=broken)
+    try:
+        cycle(c)
+        assert (h.job(1).state, h.job(1).reason) == (JobState.FAILED, INVALID)
+        assert h.world.reviews[1] == []
+    finally:
+        c.close()
+
+
+def test_publish_only_recovery_publishes_the_collected_result(h):
+    """D9: an already collected live result publishes without a model
+    call."""
+    from columba.controller import resume as resumes
+    from tests.test_report import Collected
+
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        root = h.cfg.state_dir.resolve() / "reviews" / "r-1-x"
+        root.parent.mkdir(parents=True)
+        collected = Collected(h.tmp_path, "complete")
+        collected.retarget(SHA)
+        collected.stop("interrupted")
+        collected.root.rename(root)
+        set_job(
+            h,
+            1,
+            state="paused",
+            review_id="r-1",
+            budget_usd=1.5,
+            review_dir=str(root),
+        )
+        c.scheduler.checkpoint = lambda job: resumes.Checkpoint(resumes.FROZEN)
+        cycle(c)
+        assert h.launches.calls == []
+        job = h.job(1)
+        assert (job.state, job.resume_from, job.reason) == (
+            JobState.DONE,
+            "publish",
+            UNFINISHED,
+        )
+        (review,) = h.world.reviews[1]
+        assert stop_text("interrupted", 120) in review["body"]
+    finally:
+        c.close()
