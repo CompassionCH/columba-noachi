@@ -33,7 +33,7 @@ def test_findings_of_version_1_and_group_coverage_are_valid():
 @pytest.mark.parametrize(
     "change, where",
     [
-        (lambda d: d.update(schema_version=6), "schema_version"),
+        (lambda d: d.update(schema_version=7), "schema_version"),
         (lambda d: d.update(head_sha="abc"), "head_sha"),
         (lambda d: d["findings"][0].update(level="blocker"), "findings/0/level"),
         (lambda d: d["findings"][0].pop("fix"), "findings/0"),

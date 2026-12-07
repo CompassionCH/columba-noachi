@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "static_gate": "open",
+  "ended": true,
+  "databases": {
+    "anon": {
+      "state": "ready",
+      "path": "pr_upgrade",
+      "steps": [
+        {
+          "step": "catch_up",
+          "profile": "base",
+          "result": "ok",
+          "started_at": "2026-12-07T09:53:00.000+00:00",
+          "finished_at": "2026-12-07T09:55:00.000+00:00",
+          "log": "/review/evidence/odoo/1-bring_up.log"
+        },
+        {
+          "step": "probe",
+          "profile": "base",
+          "result": "ok",
+          "started_at": "2026-12-07T09:55:00.000+00:00",
+          "finished_at": "2026-12-07T09:55:02.000+00:00"
+        },
+        {
+          "step": "upgrade",
+          "profile": "pr",
+          "result": "ok",
+          "started_at": "2026-12-07T09:58:10.000+00:00",
+          "finished_at": "2026-12-07T09:58:40.000+00:00"
+        },
+        {
+          "step": "isolate",
+          "profile": "pr",
+          "result": "ok",
+          "started_at": "2026-12-07T09:58:40.000+00:00",
+          "finished_at": "2026-12-07T09:58:42.000+00:00"
+        }
+      ]
+    },
+    "scratch": {
+      "state": "ready",
+      "path": "pr_install",
+      "steps": [
+        {
+          "step": "install",
+          "profile": "pr",
+          "result": "ok",
+          "started_at": "2026-12-07T09:58:42.000+00:00",
+          "finished_at": "2026-12-07T09:59:00.000+00:00"
+        },
+        {
+          "step": "fixtures",
+          "profile": "pr",
+          "result": "ok",
+          "started_at": "2026-12-07T09:59:00.000+00:00",
+          "finished_at": "2026-12-07T09:59:40.000+00:00"
+        }
+      ]
+    }
+  }
+}

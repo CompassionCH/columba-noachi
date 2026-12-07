@@ -197,6 +197,15 @@ MIGRATIONS = [
     # head, 'replay' for `review-local --sha`, a past commit reviewed for
     # comparison only.
     "ALTER TABLE jobs ADD COLUMN mode TEXT;",
+    # 13: E7's final turn (ADR 0011, story 7.5). When the proxy marked the
+    # review `final_due` (an ordinary call refused at the final reserve,
+    # without latching) and when the supervisor opened the final turn
+    # (`final_open`: from then only calls within the final bound, against
+    # the full budget). NULL until it happens; set once.
+    """
+    ALTER TABLE proxy_tokens ADD COLUMN final_due_at TEXT;
+    ALTER TABLE proxy_tokens ADD COLUMN final_open_at TEXT;
+    """,
 ]
 
 

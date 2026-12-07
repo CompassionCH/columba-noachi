@@ -51,3 +51,14 @@ def test_jobs_gain_the_resume_columns(tmp_path):
         "SELECT review_dir, session_id, resumes, resume_from FROM jobs"
     ).fetchone()
     assert tuple(row) == (None, None, 0, None)
+
+
+def test_migration_13_adds_the_final_turn_marks_to_proxy_tokens():
+    """E7 contracts: `final_due_at` and `final_open_at`, NULL until set."""
+    state = State(":memory:")
+    columns = {
+        row["name"]: row for row in state.db.execute("PRAGMA table_info(proxy_tokens)")
+    }
+    for name in ("final_due_at", "final_open_at"):
+        assert columns[name]["type"] == "TEXT"
+        assert columns[name]["dflt_value"] is None
