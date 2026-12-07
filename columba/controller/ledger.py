@@ -28,7 +28,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from typing import Any
 
-from columba.config import LongContextPrice, ModelPrice, PricesConfig
+from columba.config import LongContextPrice, ModelPrice, PricesConfig, ReviewConfig
 from columba.controller.state import State
 
 log = logging.getLogger("columba.ledger")
@@ -242,6 +242,39 @@ class TokenStore:
                 (_iso_precise(self._clock()), review_id),
             )
         return cursor.rowcount == 1
+
+    # --- the final reserve (story 7.5 D5, C12) -----------------------------
+
+    def _stamp_once(self, column: str, review_id: str) -> bool:
+        with _writing(self._db):
+            cursor = self._db.execute(
+                f"UPDATE proxy_tokens SET {column} = ?"
+                f" WHERE review_id = ? AND {column} IS NULL",
+                (_iso_precise(self._clock()), review_id),
+            )
+        return cursor.rowcount == 1
+
+    def _stamped(self, column: str, review_id: str) -> bool:
+        row = self._db.execute(
+            f"SELECT {column} FROM proxy_tokens WHERE review_id = ?", (review_id,)
+        ).fetchone()
+        return row is not None and row[0] is not None
+
+    def mark_final_due(self, review_id: str) -> bool:
+        """The review reached its final reserve: ordinary calls are refused
+        from now on (without latching). Set once; True if this call set it."""
+        return self._stamp_once("final_due_at", review_id)
+
+    def final_due(self, review_id: str) -> bool:
+        return self._stamped("final_due_at", review_id)
+
+    def open_final(self, review_id: str) -> bool:
+        """The runner is in its final turn: the reserve opens, to bounded
+        calls only. Set once; True if this call set it."""
+        return self._stamp_once("final_open_at", review_id)
+
+    def final_open(self, review_id: str) -> bool:
+        return self._stamped("final_open_at", review_id)
 
 
 # --- usage and prices --------------------------------------------------------
@@ -561,6 +594,77 @@ def worst_case_usd(
     )
 
 
+# --- the final bound and reserve (story 7.5 D5, C12) -------------------------
+
+
+@dataclass(frozen=True)
+class FinalBound:
+    """What one call of the final turn may be: at most `input_tokens` of
+    input (counted by /v1/messages/count_tokens), at most `output_tokens`
+    of max_tokens, no priced tool."""
+
+    input_tokens: int
+    output_tokens: int
+
+
+def largest_request_tokens(db: Any, review_id: str) -> int:
+    """The largest request the ledger recorded for the review, in tokens:
+    input + cache writes + cache reads of one call."""
+    row = db.execute(
+        "SELECT MAX(COALESCE(input_tokens, 0) + COALESCE(cache_write_5m_tokens, 0)"
+        " + COALESCE(cache_write_1h_tokens, 0) + COALESCE(cache_read_tokens, 0))"
+        " FROM calls WHERE review_id = ? AND endpoint = '/v1/messages'",
+        (review_id,),
+    ).fetchone()
+    return int(row[0] or 0)
+
+
+def final_bound(db: Any, review_id: str, review: ReviewConfig) -> FinalBound:
+    return FinalBound(
+        min(
+            largest_request_tokens(db, review_id)
+            + review.final_turn_input_margin_tokens,
+            MAX_INPUT_TOKENS,
+        ),
+        review.final_turn_max_output_tokens,
+    )
+
+
+def review_models(db: Any, review_id: str, review: ReviewConfig) -> list[str | None]:
+    """The models the reserve is priced at: the review's configured model
+    and every model its calls named (the dearest of them counts)."""
+    rows = db.execute(
+        "SELECT DISTINCT model FROM calls WHERE review_id = ?", (review_id,)
+    ).fetchall()
+    return [review.model, *(row[0] for row in rows if row[0])]
+
+
+def final_call_usd(
+    db: Any, review_id: str, review: ReviewConfig, prices: PricesConfig
+) -> Decimal:
+    """The worst case of one call at the final bound, at the dearest of
+    the review's models, no web search."""
+    bound = final_bound(db, review_id, review)
+    return max(
+        worst_case_usd(
+            model,
+            body_bytes=bound.input_tokens,
+            max_tokens=bound.output_tokens,
+            web_search_uses=0,
+            prices=prices,
+        )
+        for model in review_models(db, review_id, review)
+    ).quantize(MICRO, rounding=ROUND_CEILING)
+
+
+def final_reserve_usd(
+    db: Any, review_id: str, review: ReviewConfig, prices: PricesConfig
+) -> Decimal:
+    """`review.final_turn_calls` calls at the final bound: what ordinary
+    calls may never use."""
+    return review.final_turn_calls * final_call_usd(db, review_id, review, prices)
+
+
 # --- call rows ---------------------------------------------------------------
 
 
@@ -634,6 +738,19 @@ class Ledger:
         """Settled + incomplete cost + reservations of in-flight calls,
         exactly (Decimal)."""
         return held_usd(self._db, review_id, exclude_call_id=exclude_call_id)
+
+    def final_bound(self, review_id: str, review: ReviewConfig) -> FinalBound:
+        return final_bound(self._db, review_id, review)
+
+    def final_call_usd(
+        self, review_id: str, review: ReviewConfig, prices: PricesConfig
+    ) -> Decimal:
+        return final_call_usd(self._db, review_id, review, prices)
+
+    def final_reserve_usd(
+        self, review_id: str, review: ReviewConfig, prices: PricesConfig
+    ) -> Decimal:
+        return final_reserve_usd(self._db, review_id, review, prices)
 
     def reserved_in_flight(
         self, review_id: str, *, exclude_call_id: int | None = None
