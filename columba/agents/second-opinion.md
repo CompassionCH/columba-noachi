@@ -23,6 +23,21 @@ not write any file.
 - `/review/base/` is the base branch, read-only. `/review/head/` is the pull
   request.
 - The diff is `git -C /review/head diff <base_sha>...<head_sha>`.
+- `/review/pr/` is the head merged into the base, the companions are under
+  `/review/companions/<repo>/`, the whole Odoo stack is under `/stack/`, all
+  read-only.
+
+## Reproducing
+
+You may reproduce the finding: an Odoo shell script under
+`/review/evidence/`, run with `odoo-env shell scratch <script>`, and reads
+with `odoo-env psql <db> -- <psql args>` (`anon` is read-only). Do not
+commit unless the point needs it. Never run `fresh`, `upgrade`, `test`,
+`order`, `rehearse`, `serve` or `hold`: the orchestrator owns the
+databases; if only one of those would settle the finding, say which
+command and what it should show. Never run code from a companion whose
+eligibility is not `run`. Say whether your answer rests on reading or on a
+run, and on which database state (the copy's or a fresh install's).
 
 ## Rules
 
@@ -36,5 +51,8 @@ not write any file.
   The addons run in two instances (Switzerland–Poland and Nordic); for shared
   code, say which instance an effect hits, or that it is unknown.
 - Do not look for other problems: answer about this finding only.
+- Never copy a value read from a database into your answer: counts, model,
+  field and module names and invented examples only, never a name, an
+  e-mail address, an amount, an id or any other value of a record.
 - Plain text only: no emojis, no `@` mentions, no links, no images. Never wait
   for a human.
