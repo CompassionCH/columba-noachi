@@ -44,6 +44,7 @@ remote = _remote  # the PR repo as a local remote (2.3's fixture)
 
 class T24Postgres(Postgres):
     clone_prefix = "t24_cr_"
+    scratch_prefix = "t24_cs_"
     import_role = "t24_import"
     build_role = "t24_build"
 

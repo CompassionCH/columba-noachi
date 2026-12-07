@@ -45,6 +45,7 @@ FIX, TPL = "t25_fix", "t25_tpl"
 
 class T25Postgres(Postgres):
     clone_prefix = "t25_cr_"
+    scratch_prefix = "t25_cs_"
     import_role = "t25_import"
     build_role = "t25_build"
 

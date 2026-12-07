@@ -316,7 +316,10 @@ class Controller:
                 (JobState.RUNNING,),
             )
         }
-        return handover.drop_orphans(postgres, running)
+        # story 7.2 D8: both prefixes (cr_ roles and anon, cs_ scratch)
+        from columba.controller import environment
+
+        return environment.drop_orphans(postgres, running)
 
     def sweep_retention(self) -> list[Path]:
         """Story 7.9 (FR39, D3): at most once per UTC day, delete the review

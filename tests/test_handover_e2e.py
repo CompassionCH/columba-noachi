@@ -45,6 +45,7 @@ REPO = "compassion-website"
 
 class T23Postgres(Postgres):
     clone_prefix = f"{RUN}_cr_"
+    scratch_prefix = f"{RUN}_cs_"
     import_role = f"{RUN}_import"
     build_role = f"{RUN}_build"
     seen: dict[str, str | None] = {}

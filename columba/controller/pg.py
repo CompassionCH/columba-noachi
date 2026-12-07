@@ -22,7 +22,7 @@ import re
 import secrets
 import sqlite3
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -41,6 +41,9 @@ _SQLSTATE = re.compile(r"ERROR:\s+([0-9A-Z]{5})")
 LOCK_KEY = 0x636F6C756D6261  # "columba"
 _LOCK = f"DO $$BEGIN PERFORM pg_advisory_lock({LOCK_KEY}); END$$;"
 _UNLOCK = f"DO $$BEGIN PERFORM pg_advisory_unlock({LOCK_KEY}); END$$;"
+
+
+_PBKDF2 = re.compile(r"\$pbkdf2-sha512\$[0-9]+\$[A-Za-z0-9./]+\$[A-Za-z0-9./]+")
 
 
 class PgError(RuntimeError):
@@ -75,9 +78,44 @@ class ReviewDb:
         return f"ReviewDb(dbname={self.dbname!r}, user={self.user!r}, password=***)"
 
 
+@dataclass(frozen=True)
+class ReviewDbs:
+    """Story 7.2 D1: one review's role and its two databases (E7)."""
+
+    role: str  # "cr_<16 hex>", LOGIN NOCREATEDB NOCREATEROLE
+    password: str  # generated here; never logged or in a message
+    anon: str | None  # "cr_<16 hex>", None when the template is not usable
+    scratch: str  # "cs_<16 hex>"
+    host: str
+    port: int
+
+    def __repr__(self) -> str:
+        return (
+            f"ReviewDbs(role={self.role!r}, anon={self.anon!r},"
+            f" scratch={self.scratch!r}, password=***)"
+        )
+
+
+@dataclass(frozen=True)
+class ColumnShape:
+    """A column as `information_schema.columns` describes it (story 7.2
+    D1): its type, its default expression and whether it is NOT NULL."""
+
+    type: str
+    default: str | None
+    not_null: bool
+
+
+# The extensions Odoo 18 wants on a database made from template0; the
+# superuser creates them, so `DROP OWNED BY` the review's role keeps them.
+SCRATCH_EXTENSIONS = ("pg_trgm", "unaccent")
+
+
 class Postgres:
     # Role and clone names; the integration tests use their own prefix.
     clone_prefix = "cr_"
+    # Story 7.2: the empty `scratch` database (same 16 hex as the clone).
+    scratch_prefix = "cs_"
     import_role = "columba_import"
     build_role = "columba_build"
 
@@ -329,35 +367,229 @@ ALTER DATABASE {n} ALLOW_CONNECTIONS true;
         self.drop_clone(clone_name(review_id, self.clone_prefix))
 
     def drop_clone(self, name: str) -> None:
-        """`drop_review_db` by name, for the names `orphan_review_dbs` lists."""
-        if not re.fullmatch(re.escape(self.clone_prefix) + "[0-9a-f]{16}", name):
+        """`drop_review_db` by name, for the names `orphan_review_dbs` lists.
+        A role's name also drops its `scratch` database first (E7: the role
+        owns it); a `scratch` name drops that database only."""
+        suffix = self._review_suffix(name)
+        if suffix is None:
             raise PgError("not a review clone name")
         n = ident(name)
+        if name.startswith(self.scratch_prefix):
+            self.psql(
+                f"""
+SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+ WHERE datname = {literal(name)};
+DROP DATABASE IF EXISTS {n} WITH (FORCE);
+""",
+                what="drop the review database",
+            )
+            return
+        scratch = self.scratch_prefix + suffix
+        s = ident(scratch)
         self.psql(
             f"""
 SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
- WHERE datname = {literal(name)} OR usename = {literal(name)};
+ WHERE datname IN ({literal(name)}, {literal(scratch)}) OR usename = {literal(name)};
 DROP DATABASE IF EXISTS {n} WITH (FORCE);
+DROP DATABASE IF EXISTS {s} WITH (FORCE);
 DROP ROLE IF EXISTS {n};
 """,
             what="drop the review database",
         )
 
+    def _review_suffix(self, name: str) -> str | None:
+        """The 16 hex of a review clone, scratch or role name, else None."""
+        for prefix in (self.clone_prefix, self.scratch_prefix):
+            m = re.fullmatch(re.escape(prefix) + "([0-9a-f]{16})", name)
+            if m is not None:
+                return m.group(1)
+        return None
+
     def orphan_review_dbs(self, running: set[str]) -> list[str]:
-        """Clone names (database or role) whose review is not in `running`."""
-        keep = {clone_name(r, self.clone_prefix) for r in running}
-        pattern = literal(self.clone_prefix.replace("_", r"\_") + "%")
+        """Clone names (database or role, `cr_` and `cs_`, story 7.2 D1)
+        whose review is not in `running`."""
+        keep = {
+            clone_name(r, prefix)
+            for r in running
+            for prefix in (self.clone_prefix, self.scratch_prefix)
+        }
+        patterns = " OR ".join(
+            f"{{column}} LIKE {literal(prefix.replace('_', chr(92) + '_') + '%')}"
+            for prefix in (self.clone_prefix, self.scratch_prefix)
+        )
         rows = self.psql(
             f"""
-SELECT datname FROM pg_database WHERE datname LIKE {pattern}
-UNION SELECT rolname FROM pg_roles WHERE rolname LIKE {pattern};
+SELECT datname FROM pg_database WHERE {patterns.format(column="datname")}
+UNION SELECT rolname FROM pg_roles WHERE {patterns.format(column="rolname")};
 """,
             what="list review databases",
         )
-        shape = re.compile(re.escape(self.clone_prefix) + "[0-9a-f]{16}")
         return sorted(
-            row[0] for row in rows if shape.fullmatch(row[0]) and row[0] not in keep
+            row[0]
+            for row in rows
+            if self._review_suffix(row[0]) is not None and row[0] not in keep
         )
+
+    # -- the two databases of a live review (story 7.2) ----------------------
+
+    def create_review_dbs(
+        self,
+        review_id: str,
+        attempt: int,
+        *,
+        template_oid: int | None = None,
+        clone_timeout_minutes: int | None = None,
+    ) -> ReviewDbs:
+        """D1: the review's role (LOGIN NOCREATEDB NOCREATEROLE), `anon`
+        cloned from the template when `template_oid` names the approved
+        one (checked again right after the clone), and `scratch` from
+        template0 with the superuser's extensions; both owned by the role,
+        CONNECT revoked from PUBLIC. What an earlier attempt left is dropped
+        first (same names); a failure drops what this call made."""
+        if attempt < 1:
+            raise PgError("invalid attempt")
+        self.ensure_server()
+        role = clone_name(review_id, self.clone_prefix)
+        scratch = clone_name(review_id, self.scratch_prefix)
+        r, sc = ident(role), ident(scratch)
+        password = secrets.token_hex(24)
+        minutes = clone_timeout_minutes or self.cfg.e2e.clone_timeout_minutes
+        self.drop_clone(role)
+        try:
+            self.psql(
+                f"""
+CREATE ROLE {r} LOGIN NOCREATEDB NOCREATEROLE NOSUPERUSER
+  PASSWORD {literal(password)};
+CREATE DATABASE {sc} TEMPLATE template0 ENCODING 'UTF8' OWNER {r}
+  ALLOW_CONNECTIONS false;
+REVOKE CONNECT ON DATABASE {sc} FROM PUBLIC;
+GRANT CONNECT ON DATABASE {sc} TO {r};
+ALTER DATABASE {sc} ALLOW_CONNECTIONS true;
+""",
+                what="create the review role and scratch",
+            )
+            self.psql(
+                "\n".join(
+                    f"CREATE EXTENSION IF NOT EXISTS {ident(e)};"
+                    for e in SCRATCH_EXTENSIONS
+                ),
+                db=scratch,
+                what="create scratch's extensions",
+            )
+            anon = None
+            if template_oid is not None:
+                anon = role
+                tpl = ident(self.cfg.e2e.template)
+                self.psql(
+                    f"""
+SET statement_timeout = '{int(minutes)}min';
+CREATE DATABASE {r} TEMPLATE {tpl} OWNER {r} STRATEGY FILE_COPY
+  ALLOW_CONNECTIONS false;
+RESET statement_timeout;
+REVOKE CONNECT ON DATABASE {r} FROM PUBLIC;
+GRANT CONNECT ON DATABASE {r} TO {r};
+ALTER DATABASE {r} ALLOW_CONNECTIONS true;
+""",
+                    what="clone the template",
+                )
+                # The clone must come from the approved template: a
+                # promotion in between would change its data and label.
+                if self.database_oid(self.cfg.e2e.template) != template_oid:
+                    raise PgError("the template changed before the clone")
+        except BaseException:
+            with suppress(PgError):
+                self.drop_clone(role)
+            raise
+        return ReviewDbs(
+            role=role,
+            password=password,
+            anon=anon,
+            scratch=scratch,
+            host=self.cfg.e2e.postgres_host,
+            port=self.cfg.e2e.postgres_port,
+        )
+
+    def drop_review_dbs(self, review_id: str) -> None:
+        """Idempotent: both databases, then the role."""
+        self.drop_clone(clone_name(review_id, self.clone_prefix))
+
+    def column_shapes(
+        self, db: str, columns: Iterable[tuple[str, str]]
+    ) -> dict[tuple[str, str], ColumnShape]:
+        """Story 7.2 D1: the shape of each (table, column) that exists in
+        `db`'s public schema, from `information_schema.columns` (the DDL,
+        never row data). A column that does not exist is absent."""
+        ident(db)
+        wanted = sorted({(ident(t) and t, ident(c) and c) for t, c in columns})
+        if not wanted:
+            return {}
+        values = ",\n  ".join(f"({literal(t)}, {literal(c)})" for t, c in wanted)
+        rows = self.psql(
+            f"""
+SELECT c.table_name, c.column_name, c.data_type,
+       coalesce(c.column_default, '\\N'), c.is_nullable
+  FROM information_schema.columns c
+  JOIN (VALUES
+  {values}) AS w (t, col) ON c.table_name = w.t AND c.column_name = w.col
+ WHERE c.table_schema = 'public';
+""",
+            db=db,
+            what="read the column shapes",
+        )
+        return {
+            (row[0], row[1]): ColumnShape(
+                type=row[2],
+                default=None if row[3] == "\\N" else row[3],
+                not_null=row[4] == "NO",
+            )
+            for row in rows
+            if len(row) == 5
+        }
+
+    def quiesce(self, db: str) -> dict[str, int]:
+        """Story 7.2 D3: crons off and queued jobs cancelled on a review's
+        clone (the template is already wired; this is the attempt's)."""
+        ident(db)
+        has_queue = self.psql(
+            "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+            " WHERE n.nspname = 'public' AND c.relkind = 'r'"
+            " AND relname = 'queue_job';",
+            db=db,
+            what="read the clone's tables",
+        )
+        script = [
+            "WITH u AS (UPDATE ir_cron SET active = false WHERE active RETURNING 1)"
+            " SELECT 'crons_disabled', count(*) FROM u;"
+        ]
+        if has_queue:
+            script.append(
+                "WITH u AS (UPDATE queue_job SET state = 'cancelled' WHERE state IN"
+                " ('wait_dependencies', 'pending', 'enqueued', 'started')"
+                " RETURNING 1) SELECT 'queue_jobs_cancelled', count(*) FROM u;"
+            )
+        rows = self.psql("\n".join(script), db=db, what="quiesce the clone")
+        return {row[0]: int(row[1]) for row in rows if len(row) == 2}
+
+    def set_admin_password(self, db: str, hashed: str) -> None:
+        """Story 7.2 D3 (C3): `base.user_admin`'s password, as Odoo stores
+        it (a passlib pbkdf2-sha512 hash, never the password itself)."""
+        ident(db)
+        if not _PBKDF2.fullmatch(hashed):
+            raise PgError("not a password hash")
+        rows = self.psql(
+            f"""
+WITH u AS (
+  UPDATE res_users SET password = {literal(hashed)}
+   WHERE id = (SELECT res_id FROM ir_model_data
+                WHERE module = 'base' AND name = 'user_admin')
+  RETURNING 1)
+SELECT count(*) FROM u;
+""",
+            db=db,
+            what="set the admin password",
+        )
+        if rows != [["1"]]:
+            raise PgError("set the admin password failed (no base.user_admin)")
 
 
 # -- the template in use (FR30) --------------------------------------------

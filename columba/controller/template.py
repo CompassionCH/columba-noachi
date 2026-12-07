@@ -18,9 +18,9 @@ import hashlib
 import json
 import re
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -275,6 +275,45 @@ class Outcome:
 class TemplateInventory:
     modules: list[str]
     companies: int
+    # Story 7.2 D4c: production's pins (repo path -> SHA, as
+    # `stack.revisions()` gives them) when the import was given them; None
+    # is unknown, and then the pin plays no part in a review's copy state.
+    revisions: dict[str, str] | None = None
+
+
+_REVISION_PATH = re.compile(r"[A-Za-z0-9_.-]{1,100}(/[A-Za-z0-9_.-]{1,100}){0,3}")
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def check_revisions(revisions: Mapping[str, str]) -> dict[str, str]:
+    """Production's pins as given to `import --revisions`: repo paths to
+    full SHAs, nothing else (story 7.2 D4c)."""
+    if not isinstance(revisions, Mapping) or len(revisions) > 200:
+        raise TemplateError("--revisions must map repo paths to SHAs")
+    pins = {}
+    for path, sha in revisions.items():
+        if (
+            not isinstance(path, str)
+            or not isinstance(sha, str)
+            or not _REVISION_PATH.fullmatch(path)
+            or ".." in path.split("/")
+            or not _SHA.fullmatch(sha)
+        ):
+            raise TemplateError("--revisions must map repo paths to 40-hex SHAs")
+        pins[path] = sha
+    return pins
+
+
+def recorded_revisions(state: State, cfg: Config) -> dict[str, str] | None:
+    """The pins the current approval recorded, or None (unknown)."""
+    row = current_template(state, cfg.e2e.template)
+    if row is None or row["inventory_json"] is None:
+        return None
+    try:
+        pins = json.loads(row["inventory_json"]).get("revisions")
+        return check_revisions(pins) if pins is not None else None
+    except (ValueError, AttributeError, TemplateError):
+        return None
 
 
 def _inventory(pg: Postgres, db: str) -> TemplateInventory:
@@ -379,7 +418,11 @@ ORDER BY 1, 2;
 
 
 def wire(pg: Postgres, db: str, port: int) -> dict[str, int]:
-    """Test configuration, not cleaning; idempotent. Returns counts."""
+    """Test configuration, not cleaning; idempotent. Returns counts. The
+    part done once at import (a new identity, outside URLs replaced, crons
+    and mail off, the admin login, credentials cleared), then
+    `wire_urls()` for `port` (story 7.2 D3: a review sets the URLs again
+    for its own database's port)."""
     base = literal(f"http://localhost:{port}")
     optional = {
         row[0]
@@ -408,14 +451,13 @@ def wire(pg: Postgres, db: str, port: int) -> dict[str, int]:
 
     parts = [
         "BEGIN;",
-        # Parameters Odoo reads at start: a new identity, the local URL.
-        f"""
+        # Parameters Odoo reads at start: a new identity (the local URL is
+        # wire_urls()').
+        """
 CREATE TEMP TABLE wired (key text, value text) ON COMMIT DROP;
 INSERT INTO wired VALUES
   ('database.secret', gen_random_uuid()::text),
-  ('database.uuid', gen_random_uuid()::text),
-  ('web.base.url', {base}),
-  ('web.base.url.freeze', 'True');
+  ('database.uuid', gen_random_uuid()::text);
 UPDATE ir_config_parameter p SET value = w.value FROM wired w WHERE p.key = w.key;
 INSERT INTO ir_config_parameter (key, value)
   SELECT key, value FROM wired w
@@ -486,6 +528,44 @@ INSERT INTO ir_config_parameter (key, value)
                 " ('wait_dependencies', 'pending', 'enqueued', 'started')",
             )
         )
+    parts.append("COMMIT;")
+    counts = {
+        label: int(value)
+        for label, value in pg.psql("\n".join(parts), db=db, what="wire the template")
+    }
+    if counts.get("admin_user") != 1:
+        raise PgError("wire the template failed (no base.user_admin)")
+    return counts | wire_urls(pg, db, port)
+
+
+def wire_urls(pg: Postgres, db: str, port: int) -> dict[str, int]:
+    """Story 7.2 D3: `web.base.url` (frozen) and the website domains for
+    `port`, on the template at import and on a review's `anon` for its
+    database's port; idempotent. Returns the websites' count."""
+    base = literal(f"http://localhost:{int(port)}")
+    optional = {
+        row[0]
+        for row in pg.psql(
+            "SELECT relname FROM pg_class c JOIN pg_namespace n"
+            " ON n.oid = c.relnamespace WHERE n.nspname = 'public'"
+            " AND c.relkind = 'r' AND relname = 'website';",
+            db=db,
+            what="read the wired tables",
+        )
+    }
+    parts = [
+        "BEGIN;",
+        f"""
+CREATE TEMP TABLE wired (key text, value text) ON COMMIT DROP;
+INSERT INTO wired VALUES
+  ('web.base.url', {base}),
+  ('web.base.url.freeze', 'True');
+UPDATE ir_config_parameter p SET value = w.value FROM wired w WHERE p.key = w.key;
+INSERT INTO ir_config_parameter (key, value)
+  SELECT key, value FROM wired w
+   WHERE NOT EXISTS (SELECT FROM ir_config_parameter p WHERE p.key = w.key);
+""",
+    ]
     if "website" in optional:
         # As in the team's local Odoo setup, each website gets its own
         # *.localhost name based on its domain with dashes for dots, or
@@ -510,13 +590,10 @@ WITH host AS (
 """
         )
     parts.append("COMMIT;")
-    counts = {
+    return {
         label: int(value)
-        for label, value in pg.psql("\n".join(parts), db=db, what="wire the template")
+        for label, value in pg.psql("\n".join(parts), db=db, what="wire the URLs")
     }
-    if counts.get("admin_user") != 1:
-        raise PgError("wire the template failed (no base.user_admin)")
-    return counts
 
 
 # -- promotion -----------------------------------------------------------
@@ -699,10 +776,15 @@ def import_dump(
     name: str | None = None,
     pg: Postgres | None = None,
     now: datetime | None = None,
+    revisions: Mapping[str, str] | None = None,
 ) -> Outcome:
-    """`columba template import`: provenance, restore, check, wire, promote."""
+    """`columba template import`: provenance, restore, check, wire, promote.
+    `revisions` (story 7.2 D4c): production's pins (repo path -> SHA, as
+    `stack.revisions()` gives them), recorded in the approval's
+    `inventory_json`; without them the pin is unknown."""
     name = name or cfg.e2e.template
     _check_name(name)
+    pins = check_revisions(revisions) if revisions is not None else None
     pg = pg or Postgres(cfg)
     now = now or _now()
     import_dir = (cfg.state_dir / "pg-import").resolve()
@@ -809,7 +891,7 @@ SELECT oid FROM pg_database WHERE datname = {literal(candidate)};
             pg.drop_database(candidate)
             return refuse(report, created_at, sha)
         with timer("inventory"):
-            inventory = _inventory(pg, candidate)
+            inventory = replace(_inventory(pg, candidate), revisions=pins)
         with timer("promote"):
             promote(pg, candidate, name, pg.import_role)
     except PgError as error:

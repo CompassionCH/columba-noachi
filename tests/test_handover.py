@@ -537,7 +537,7 @@ def test_e2e_mounts_memory_and_job(world, remote, config):
     result = world.launch()
     args = world.docker.args
     root = result.frozen.dir.parent
-    assert args[args.index("--memory") + 1] == "12g"
+    assert args[args.index("--memory") + 1] == "9g"
     found = mounts(args)
     assert found["/stack"] == (str(config.e2e.stack_dir.resolve()), True)
     assert found["/review/pr"] == (str(root / "pr"), True)
