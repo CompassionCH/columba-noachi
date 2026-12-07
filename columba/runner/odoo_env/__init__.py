@@ -347,6 +347,13 @@ class Runtime(Protocol):
         while inside and restart it after if it ran (same profile)."""
         ...
 
+    def using(self, database: str) -> AbstractContextManager[None]:
+        """Take the database's lock shared, so no change (`fresh`, an
+        upgrade, `rehearse`, `order`) runs under a command that only reads
+        or runs the code (`test` without -u/-i); waits up to
+        BUSY_WAIT_SECONDS for a change to end, else Busy."""
+        ...
+
     def lease_port(self) -> AbstractContextManager[int]:
         """Lease a port of env.json's `ports` for `odoo-env test`'s own HTTP
         server: one no running server uses whose lock

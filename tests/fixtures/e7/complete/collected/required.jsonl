@@ -1,0 +1,2 @@
+{"id": "R1", "modules": ["website_compassion"], "kind": "browser", "what": "A donation below the minimum amount is refused by the server, not only by the browser.", "attempt": 1, "seq": 2, "declared_at": "2026-12-07T09:58:00.000+00:00"}
+{"id": "R2", "modules": ["website_compassion"], "kind": "test", "what": "The module's own tests pass at the PR's code.", "attempt": 1, "seq": 2, "declared_at": "2026-12-07T09:58:00.000+00:00"}

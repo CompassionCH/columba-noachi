@@ -89,6 +89,12 @@ class FakeRuntime:
         self.calls.append(("changed", database))
 
     @contextlib.contextmanager
+    def using(self, database):
+        self.calls.append(("using", database))
+        yield
+        self.calls.append(("used", database))
+
+    @contextlib.contextmanager
     def lease_port(self):
         assert self.port_free.is_set()
         self.port_free.clear()
@@ -263,16 +269,21 @@ def test_the_holder_defaults_to_the_session(env, monkeypatch):
     assert env.records()[-1]["update"] == ["demo_alpha"]
 
 
-def test_without_modules_no_lock_no_partition_no_isolation(env):
+def test_without_modules_a_shared_lock_no_partition_no_isolation(env):
+    """The shared lock (gate fix 7.4a Opus 6): no `fresh`, `order` or
+    upgrade runs under the test run."""
     code = env.run("anon", "--tags", "/demo_alpha", "--code", "base", log=CLEAN)
     assert code == odoo_env.EXIT_OK
     assert env.runtime.names() == [
         "require",
         "lease",
+        "using",
         "odoo_argv",
         "history",
+        "used",
         "unlease",
     ]
+    assert ("using", "anon") in env.runtime.calls
     assert ("require", "anon", "serve") in env.runtime.calls
     head = env.records()[-1]
     assert head["phases"] == ["at_install", "post_install"]

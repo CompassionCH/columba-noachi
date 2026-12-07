@@ -75,12 +75,9 @@ def test_exit_codes_are_distinct():
     assert odoo_env.EXIT_USAGE == 2  # argparse's own
 
 
-@pytest.mark.parametrize("command, story", [("status", "7.4a"), ("test", "7.4b")])
-def test_unbuilt_commands_say_which_story_builds_them(command, story, capsys):
-    argv = [command] if command == "status" else [command, "anon", "--tags", "/x"]
-    argv += [] if command == "status" else ["--code", "base"]
-    assert odoo_env.main(argv) == odoo_env.EXIT_NOT_BUILT
-    assert story in capsys.readouterr().err
+def test_without_env_json_a_command_is_not_ready(capsys):
+    assert odoo_env.main(["status"]) == odoo_env.EXIT_NOT_READY
+    assert "env.json" in capsys.readouterr().err
 
 
 def test_errors_map_to_their_exit_codes(monkeypatch, capsys):

@@ -22,7 +22,8 @@
       "enum": [
         "runs",
         "merge_conflict",
-        "no_stack"
+        "no_stack",
+        "disabled"
       ]
     },
     "merge": {
@@ -177,6 +178,7 @@
             "merge_conflict",
             "app_not_installed",
             "outside_stack",
+            "other_branch",
             null
           ]
         }

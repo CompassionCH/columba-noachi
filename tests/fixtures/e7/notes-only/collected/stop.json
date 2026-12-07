@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "stop": "time_limit",
+  "wrap_up": "time",
+  "minutes": 120
+}

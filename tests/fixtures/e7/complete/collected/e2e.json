@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "head_sha": "0123456789abcdef0123456789abcdef01234567",
+  "databases_used": [
+    "anon",
+    "scratch"
+  ],
+  "cases": [
+    {
+      "id": "E1",
+      "kind": "test",
+      "database": "scratch",
+      "code": "pr",
+      "context": null,
+      "modules": [
+        "website_compassion"
+      ],
+      "required_check": "R2",
+      "title": "website_compassion's own tests",
+      "checked": "Ran the module's tests at install and post-install on a fresh install with demo data.",
+      "outcome": "pass",
+      "issue": null,
+      "caused_by_pr": "unknown",
+      "finding": null,
+      "test_refs": [
+        "T1"
+      ]
+    },
+    {
+      "id": "E2",
+      "kind": "browser",
+      "database": "anon",
+      "code": "pr",
+      "context": "both_ch",
+      "modules": [
+        "website_compassion"
+      ],
+      "required_check": "R1",
+      "title": "A negative amount posted past the browser's check",
+      "checked": "Posted the donation form with a negative amount after removing the browser's check; the server created the invoice line.",
+      "outcome": "fail",
+      "issue": "wrong_result",
+      "caused_by_pr": "yes",
+      "finding": "Amount read from the request without validation",
+      "test_refs": [],
+      "reached": {
+        "database": "anon",
+        "website": "CH"
+      }
+    }
+  ],
+  "not_tested": [
+    {
+      "what": "BLIK payment",
+      "why": "The PayU sandbox did not answer."
+    }
+  ]
+}
