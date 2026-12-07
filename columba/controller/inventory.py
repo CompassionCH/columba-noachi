@@ -949,6 +949,12 @@ def copy_state(
         or (probe == "base" and v_ahead)
     ):
         return {"state": "unknown", "basis": ["versions", "probe"], **versions}
+    if probe == "base" and pin == "ahead":  # a pin against the base's shape
+        return {
+            "state": "unknown",
+            "basis": ["versions", "probe", "pin"],
+            **versions,
+        }
     if probe == "pr" or v_ahead or (pin == "ahead" and not v_behind):
         if pin == "behind":
             return {
