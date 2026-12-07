@@ -90,6 +90,9 @@ IMAGE_RETRY_SECONDS = 60 * 60
 FIRST_RETRY_SECONDS = 5.0
 MAX_RETRY_SECONDS = 120.0
 INVALID_FINDINGS = "findings_invalid"
+# Story 7.6: the reason of a job whose review was published unfinished; a
+# `/columba go <sha>` posted after it reopens the job once (D11).
+UNFINISHED = "published unfinished"
 
 HeadKey = tuple[str, int, str]
 
@@ -438,6 +441,7 @@ class Controller:
         ):
             # nothing an enqueue would change: spare the triage reads
             queue.supersede_pr(head.repo, head.number, head.head_sha)
+            self._rerun(queue, job)
             return
         # story 3.3 D1: the PR's last published review, for a delta review
         previous = (
@@ -450,6 +454,34 @@ class Controller:
         except TriageIncomplete as incomplete:
             found = incomplete
         queue.enqueue(head, found)
+
+    def _rerun(self, queue: Queue, job: Job) -> None:
+        """Story 7.6 D11: a head published unfinished, still the PR's
+        eligible head, is reviewed afresh once per approver's
+        `/columba go <sha>` posted after that publication. A head whose
+        review was complete, a command already consumed, the original
+        approval and an older command change nothing."""
+        if job.state != JobState.DONE or job.reason != UNFINISHED:
+            return
+        post = self.state.get_post(
+            job.repo, job.pr, job.head_sha, "review", rerun=job.reruns
+        )
+        if post is None or post["state"] != "done":
+            return
+        command = money.rerun_command(
+            self.reader, self.cfg, self.state, job, published_at=post["updated_at"]
+        )
+        if command is None:
+            return
+        if queue.rerun(job.id, command.comment_id, reason=UNFINISHED):
+            log.info(
+                "job %d: fresh review of an unfinished head (rerun %d)",
+                job.id,
+                job.reruns + 1,
+            )
+            # the new review is reconciled and shown afresh
+            self._settled.discard(job.id)
+            self._no_review.discard(job.id)
 
     # --- D3.2: image -------------------------------------------------------------
 
