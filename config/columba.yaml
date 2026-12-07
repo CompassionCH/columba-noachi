@@ -34,12 +34,14 @@ retention_days: 365
 state_dir: var
 
 spend:
-  monthly_cap_usd: 200
+  monthly_cap_usd: 200 # 250 at go-live (Decisions Log 2026-12-02)
   alert_ratio: 0.75 # FR33
   admit_ratio: 0.95 # admission stops here
   gate_ratio: 0.20 # a review estimated above this waits for /columba go (FR34)
   runaway_factor: 3 # FR35: a review's token budget is this times its estimate
-  # Estimate = base + per changed line (FR15); recalibrated after the replay.
+  # Estimate = base + per changed line (FR15). E7: kept at 5 so the 15 USD
+  # budget holds the final reserve (spike 7.0's session cost 3.15 USD);
+  # recalibrated after the acceptance replays.
   # Generous during the test phase so tests can spend ~50 USD. The 3x budget
   # must hold several of the proxy's per-call worst cases (request bytes at
   # the 1-hour cache-write price plus Claude Code's 128k output tokens, about
@@ -67,7 +69,21 @@ review:
   image: columba-review:dev
   memory: 8g
   cpus: 2
-  timeout_minutes: 90 # phase A; the agents' read-only GitHub token is renewed every 40 min
+  # The hard deadline (E7: the live session's; phase A's until story 7.5);
+  # the agents' read-only GitHub token is renewed every 40 min.
+  timeout_minutes: 120
+  # E7, the live session (ADR 0011): the target told to the agent, and the
+  # final turn, which starts final_turn_minutes before the deadline at the
+  # latest. The final reserve holds final_turn_calls calls of at most the
+  # largest recorded request plus the margin (tokens) as input and the
+  # output cap as output (spike 7.0).
+  target_minutes: 60
+  final_turn_minutes: 15
+  final_turn_calls: 3
+  final_turn_max_output_tokens: 8000
+  final_turn_input_margin_tokens: 20000
+  delta_timeout_minutes: 60 # a delta session's hard stop; its target is 30 (FR18)
+  max_companions: 4 # companion PRs checked out with a review (story 7.3)
   max_resumes: 2 # an interrupted review resumes at most this often, then fails (story 3.2)
   model: claude-opus-5-5
   effort: high
@@ -82,7 +98,11 @@ review:
   fan_out_min_areas: 3
   fan_out_min_lines: 30
   estimate_per_child_usd: 0.30 # added to the estimate per child (calibrate after a live run)
-  delta_base_usd: 0.20 # story 3.3: a delta review re-reads the previous findings
+  # Story 3.3, then E7: the delta session's base (7.2 uses it in place of
+  # estimate_base_usd). Unmeasured: its 10.5 USD budget holds the final
+  # reserve at spike 7.0's largest request plus one ordinary call;
+  # recalibrated on the acceptance's delta review.
+  delta_base_usd: 3.5
   # The Odoo stack the agents may read with their read-only token, besides
   # the watched repos: what the App is installed on (2026-11-23).
   read_repos:
@@ -92,7 +112,7 @@ review:
      compassion-accounting, compassion-modules, compassion-nordic,
      compassion-switzerland, ebilling-postfinance, hr, l10n-switzerland,
      mis-builder, paid-addons, partner-contact, report-print-send,
-     translation-platform-web]
+     tools, translation-platform-web]
   plugin_dirs: []
   # Critical paths (story 3.4): a changed path matching a pattern adds its
   # reason to the review's human-needed block. `**/` is any number of
@@ -123,9 +143,21 @@ e2e:
   network: columba-e2e
   stack_dir: var/stack
   stack_branch: "18.0"
-  memory: 12g
-  timeout_minutes: 45 # phase B, on top of review.timeout_minutes
-  http_port: 8069
+  memory: 9g # two Odoo servers and a live session (spike 7.0)
+  timeout_minutes: 45 # phase B, on top of review.timeout_minutes; removed by story 7.8
+  http_port: 8069 # phase B and odoo-run; removed by story 7.8
+  # E7: the port pool: anon's, scratch's, then a spare for `odoo-env test`
+  # while both are served; at most max_servers Odoo servers at once (spike
+  # 7.0: two fit; the CPUs are the limit).
+  http_ports: [8069, 8070, 8071]
+  max_servers: 2
+  # Bring-up step timeouts in minutes (spike 7.0).
+  clone_timeout_minutes: 10 # the anonymized template's clone (controller)
+  catch_up_timeout_minutes: 15
+  upgrade_timeout_minutes: 10
+  install_timeout_minutes: 15 # from nothing, the fixtures' modules included
+  fixtures_timeout_minutes: 3 # the fixture script alone
+  server_start_timeout_minutes: 3
   # Story 5.2: staging Connect through the controller's staging proxy, off
   # (connect_fake) without $COLUMBA_SECRETS_DIR/staging.yaml.
   staging_proxy_port: 8789

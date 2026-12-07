@@ -83,6 +83,7 @@ AGENT_FILES = (
     "code-reviewer.md",
     "second-opinion.md",
     "e2e-browser.md",
+    "e2e-tester.md",  # E7: landed by the contracts, written by story 7.7
 )
 # Cleanup and revocation: tries, with a pause between them.
 CLEANUP_ATTEMPTS = 3

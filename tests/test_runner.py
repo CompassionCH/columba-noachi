@@ -422,6 +422,8 @@ def test_environment_sends_every_model_call_through_the_proxy(job, paths):
         "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL": "1",
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+        "BASH_DEFAULT_TIMEOUT_MS": "1800000",
+        "BASH_MAX_TIMEOUT_MS": "2400000",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
     }
     # The proxy URL and token come from the container's environment as given.

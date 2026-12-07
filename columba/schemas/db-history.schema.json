@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "columba:db-history/1",
+  "title": "One line of out/db-history.jsonl",
+  "description": "Appended by `odoo-env` and the bring-up (stories 7.4a, 7.4b) for every command that changes a database: database, command, profile, each repo tree's SHA, the modules installed or upgraded, the result. The controller renders the deploy orders tried from the `order` records (story 7.6). Enums, names and SHAs only.",
+  "$ref": "#/$defs/record",
+  "$defs": {
+    "sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "module": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,100}$"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,100}$"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time",
+      "maxLength": 40
+    },
+    "record": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "database",
+        "command",
+        "profile",
+        "shas",
+        "installed",
+        "upgraded",
+        "result",
+        "at"
+      ],
+      "properties": {
+        "database": {
+          "enum": [
+            "anon",
+            "scratch"
+          ]
+        },
+        "command": {
+          "enum": [
+            "bring_up",
+            "run",
+            "shell",
+            "upgrade",
+            "test",
+            "isolate",
+            "login",
+            "fresh",
+            "fixtures",
+            "rehearse",
+            "order"
+          ]
+        },
+        "step": {
+          "enum": [
+            "catch_up",
+            "install",
+            "upgrade",
+            "fixtures",
+            "probe",
+            "isolate",
+            "reset"
+          ],
+          "description": "The bring-up's or a compound command's step."
+        },
+        "profile": {
+          "enum": [
+            "pr",
+            "pr-only",
+            "companions-only",
+            "base"
+          ]
+        },
+        "shas": {
+          "type": "object",
+          "maxProperties": 50,
+          "propertyNames": {
+            "$ref": "#/$defs/repo"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/sha"
+          },
+          "description": "The SHA of each repo's tree Odoo saw (the PR repo and each companion repo; the others are at the stack's pins)."
+        },
+        "installed": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/$defs/module"
+          }
+        },
+        "upgraded": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/$defs/module"
+          }
+        },
+        "demo": {
+          "type": "boolean"
+        },
+        "first": {
+          "enum": [
+            "pr",
+            "companions"
+          ],
+          "description": "`order`: which side was deployed first."
+        },
+        "fixtures": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "made",
+            "skipped"
+          ],
+          "properties": {
+            "made": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "pl_company",
+                  "websites",
+                  "languages",
+                  "payu_provider",
+                  "funds",
+                  "child"
+                ]
+              }
+            },
+            "skipped": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "pl_company",
+                  "websites",
+                  "languages",
+                  "payu_provider",
+                  "funds",
+                  "child"
+                ]
+              }
+            }
+          }
+        },
+        "invocation": {
+          "type": "string",
+          "pattern": "^T[0-9]{1,4}$"
+        },
+        "result": {
+          "enum": [
+            "ok",
+            "failed",
+            "timeout",
+            "busy",
+            "stack_failed",
+            "cancelled"
+          ]
+        },
+        "at": {
+          "$ref": "#/$defs/time"
+        },
+        "log": {
+          "type": "string",
+          "maxLength": 300,
+          "pattern": "^/review/evidence/"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "columba:env-setup/1",
+  "title": "The bring-up's record (out/env-setup.json)",
+  "description": "Written by the runner's bring-up thread (story 7.4a) and rewritten after each step; enums and times only. `static_gate` is `waiting` until the first checkpoint holding findings.json exists: no step with the PR's code runs before.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "static_gate",
+    "databases",
+    "ended"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "static_gate": {
+      "enum": [
+        "waiting",
+        "open"
+      ]
+    },
+    "databases": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "anon",
+        "scratch"
+      ],
+      "properties": {
+        "anon": {
+          "$ref": "#/$defs/database"
+        },
+        "scratch": {
+          "$ref": "#/$defs/database"
+        }
+      }
+    },
+    "ended": {
+      "type": "boolean",
+      "description": "true once the bring-up has ended on both databases."
+    }
+  },
+  "$defs": {
+    "sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "module": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,100}$"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,100}$"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time",
+      "maxLength": 40
+    },
+    "database": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "path",
+        "steps"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "ready",
+            "data_only",
+            "empty",
+            "failed",
+            "unavailable"
+          ]
+        },
+        "path": {
+          "enum": [
+            "pr_upgrade",
+            "rehearsal",
+            "pr_install",
+            "none"
+          ],
+          "description": "What the bring-up does on this database: the PR's upgrade path, the migration rehearsal, the lowest-priority install at the PR with demo data, or nothing."
+        },
+        "failed_step": {
+          "enum": [
+            "catch_up",
+            "install",
+            "upgrade",
+            "fixtures",
+            "probe",
+            "isolate",
+            "rehearsal"
+          ]
+        },
+        "steps": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "$ref": "#/$defs/step"
+          }
+        },
+        "probe": {
+          "type": "array",
+          "maxItems": 200,
+          "description": "The schema probe's result: the shape of each column of env.json `probe_columns` on this database, at the code it was read (base before the PR's step). `null` type: the column does not exist.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "table",
+              "column",
+              "profile",
+              "type",
+              "default",
+              "not_null"
+            ],
+            "properties": {
+              "table": {
+                "type": "string",
+                "pattern": "^[a-z0-9_]{1,100}$"
+              },
+              "column": {
+                "type": "string",
+                "pattern": "^[a-z0-9_]{1,100}$"
+              },
+              "profile": {
+                "enum": [
+                  "pr",
+                  "pr-only",
+                  "companions-only",
+                  "base"
+                ]
+              },
+              "type": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 100
+              },
+              "default": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "maxLength": 200,
+                "description": "information_schema's column_default, an expression from the DDL, never row data."
+              },
+              "not_null": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "step",
+        "profile",
+        "result",
+        "started_at",
+        "finished_at"
+      ],
+      "properties": {
+        "step": {
+          "enum": [
+            "catch_up",
+            "install",
+            "upgrade",
+            "fixtures",
+            "probe",
+            "isolate",
+            "rehearsal"
+          ]
+        },
+        "profile": {
+          "enum": [
+            "pr",
+            "pr-only",
+            "companions-only",
+            "base"
+          ]
+        },
+        "result": {
+          "enum": [
+            "ok",
+            "failed",
+            "timeout",
+            "stack_failed",
+            "cancelled",
+            "running",
+            "waiting_static"
+          ]
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "log": {
+          "type": "string",
+          "maxLength": 300,
+          "pattern": "^/review/evidence/"
+        }
+      }
+    }
+  }
+}

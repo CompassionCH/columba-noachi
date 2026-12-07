@@ -35,12 +35,19 @@ ALLOWED = {
 ACTIVE = {"ch_only": "CH", "pl_only": "PL", "both_ch": "CH", "both_pl": "PL"}
 # D4: the user of a one-company context; `both_*` runs as the admin.
 USERS = {"ch_only": "columba_ch", "pl_only": "columba_pl"}
+# E7 (ADR 0011, #419): a portal donor of one company, with invented
+# values, on the other company's website; set up by `odoo-env login`.
+CROSS_SITE_CONTEXTS = ("ch_donor_on_pl_site", "pl_donor_on_ch_site")
+# Every context of a live session (e2e.json `context`, `odoo-env login`).
+LIVE_CONTEXTS = CONTEXTS + CROSS_SITE_CONTEXTS
 # D1: the labels on GitHub, controller text.
 LABELS = {
     "ch_only": "Switzerland only",
     "pl_only": "Poland only",
     "both_ch": "both companies, Switzerland active",
     "both_pl": "both companies, Poland active",
+    "ch_donor_on_pl_site": "a Switzerland donor on the Poland website",
+    "pl_donor_on_ch_site": "a Poland donor on the Switzerland website",
 }
 # Why the hand-over dropped an asked context (hand-over log and
 # expected.json only, nothing on GitHub).

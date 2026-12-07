@@ -1,15 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "columba:findings/5",
-  "title": "Columba review findings (phase A, out/findings.json)",
+  "$id": "columba:findings/6",
+  "title": "Columba review findings (out/findings.json)",
   "description": "Written by the review orchestrator, frozen and validated by the controller, rendered into one COMMENT review by the controller (ADR 0006). Lines are line numbers in the head version of the file (the diff's right side). Prose fields are plain text: the controller strips mentions, links, images, HTML and emojis, and holds the whole result if the identifier guard trips.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "head_sha", "summary", "findings", "coverage"],
   "properties": {
     "schema_version": {
-      "enum": [1, 2, 3, 4, 5],
-      "description": "5 adds expected impact per instance; 4 added delta reviews; 3 required a path and line for each question; 2 added grouped coverage. Versions 1 to 4 are still read for archives."
+      "enum": [1, 2, 3, 4, 5, 6],
+      "description": "6 (E7, the live session) requires `verified` on each finding; 5 added expected impact per instance; 4 added delta reviews; 3 required a path and line for each question; 2 added grouped coverage. Versions 1 to 5 are still read for archives and for the two-phase pipeline until story 7.8."
     },
     "head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "summary": {
@@ -106,7 +106,12 @@
     },
     {
       "if": {"required": ["impact"]},
-      "then": {"properties": {"schema_version": {"const": 5}}}
+      "then": {"properties": {"schema_version": {"minimum": 5}}}
+    },
+    {
+      "if": {"properties": {"schema_version": {"const": 6}}},
+      "then": {"properties": {"findings": {"items": {"required": ["verified"]}}}},
+      "else": {"properties": {"findings": {"items": {"not": {"required": ["verified"]}}}}}
     },
     {
       "if": {"properties": {"schema_version": {"type": "integer", "minimum": 3}}},
@@ -147,8 +152,32 @@
         "what": {"type": "string", "minLength": 1, "maxLength": 2000},
         "why": {"type": "string", "minLength": 1, "maxLength": 2000},
         "fix": {"type": "string", "minLength": 1, "maxLength": 3000},
-        "area": {"type": "string", "maxLength": 200}
+        "area": {"type": "string", "maxLength": 200},
+        "verified": {"$ref": "#/$defs/verified"}
       }
+    },
+    "verified": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "how", "cases"],
+      "description": "Version 6: how the finding was checked. `reproduced`: shown running (`how` says by what, `cases` names the e2e.json cases that show it); `read`: from the code only; `not_reproduced`: tried and not shown, so the finding says it is uncertain. No free-text evidence: paths and logs stay in the transcript and evidence/.",
+      "properties": {
+        "state": {"enum": ["reproduced", "read", "not_reproduced"]},
+        "how": {"enum": ["test", "script", "shell", "browser", "upgrade", "deploy_order", null]},
+        "cases": {
+          "type": "array",
+          "maxItems": 20,
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^E[0-9]{1,3}$"}
+        }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"state": {"const": "reproduced"}}},
+          "then": {"properties": {"how": {"type": "string"}}},
+          "else": {"properties": {"how": {"const": null}}}
+        }
+      ]
     },
     "area": {
       "type": "object",

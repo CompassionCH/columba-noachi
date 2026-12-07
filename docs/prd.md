@@ -53,21 +53,44 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   Suggestion (the levels of the team's `code-rules`). Each finding says what is wrong, why (the
   convention, rule or risk), and how to fix it, with file and line. No emojis;
   no mentions, links or images produced by the model.
-- **FR7** — The review ends with an E2E section: head SHA; each case with its
-  layer, dataset (fixture or anonymized copy) and company context; outcome
-  (pass, fail, missing, blocked) or "not applicable" with the reason; and what
-  remains for a human tester. A fixture-only pass says so.
-- **FR8** — "No blocking issues" requires every required E2E case to have
-  run. A confirmed failure is enough for "Changes requested". If a required
-  case can't run (head pushed by a non-employee, anonymized copy too old,
-  case blocked), Columba publishes no verdict; the started comment says what
-  is missing and why.
-- **FR9** — Nothing derived from the anonymized DB reaches GitHub: not in
-  reviews, comments, alert issues, logs or artifacts. GitHub gets case names,
-  outcomes, and explanations derived from source code or fixture runs only.
-- **FR10** — If a review can't finish (funds, the large-review gate, the
-  runaway guard), Columba keeps the finished parts, shows the reason in the
-  started comment, and resumes on the same head.
+- **FR7** — The review ends with an E2E section: head SHA; the environment
+  (each database's state, the anonymized copy's age and copy state, the
+  companion PRs at their pinned commits and the deploy orders tried); each
+  case with its kind (test, browser, shell, script, upgrade, deploy order),
+  database (anonymized copy or scratch), code profile and company context;
+  outcome (pass, fail, blocked) or "not applicable" with the reason; which
+  database state a result proved (the copy's or a fresh install's); and what
+  was not tested, and why (E7, ADR 0011).
+- **FR8** — "No blocking issues" requires full coverage and every
+  required check answered: the controller's own (each changed module's own
+  tests, or a browser case covering it) and those the reviewer declared at
+  its static checkpoint, before their results existed; a declared check is
+  never withdrawn. A Must fix, or a case that fails because of the PR, is
+  enough for "Changes requested". If a required check is missing, blocked,
+  interrupted or failed with an unknown cause, if no database was brought
+  up, or if the review is unfinished, Columba publishes no verdict and says
+  why. A failure the base comparison shows is not the PR's is reported and
+  does not withhold the verdict.
+- **FR9** — Nothing copied from the anonymized DB reaches GitHub: not in
+  reviews, comments, alert issues, logs or artifacts. The reviewer is told
+  never to copy a value read from a database into its result files (counts,
+  model, field and module names and invented examples only); every string
+  it writes passes the identifier guard, which also matches exactly every
+  secret the controller generated for the review, and a hit holds the
+  result on the machine. Screenshots, logs and transcripts never reach
+  GitHub. A hold on names and addresses is required before the repository
+  goes public (ADR 0011).
+- **FR10** — If a review can't finish (time limit, budget, the month's
+  funds, runaway guard, crash, an interruption it cannot resume from, an
+  operator's stop), Columba publishes it as an unfinished review from its
+  last coherent checkpoint: the stop reason in the controller's words, every
+  finding so far, what was investigated and what is left, and no verdict
+  unless a Must fix. A review interrupted by a controller restart resumes
+  from its checkpoint when its budget still holds one call and the final
+  reserve. Columba does not retry an unfinished head by itself: the next
+  head's review takes over what was left, and a person can ask for a fresh
+  full review of the same head with `/columba go <sha>`. A review held by
+  the large-review gate waits for approval as before.
 - **FR11** — A result for an old head is never shown as valid for a newer
   one; a new head supersedes unfinished work on the old one.
 - **FR12** — After a restart, Columba reconciles with the comments and
@@ -94,8 +117,12 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 - **FR17** — The latest Sonnet runs the review and its children; the latest
   Opus is called for a second opinion on a consequential, ambiguous finding.
   Models are named by alias, so a new model is used as soon as it ships.
-- **FR18** — On a new head, Columba reviews what changed since its last
-  reviewed head and says what it re-checked; if the branch history was
+- **FR18** — On a new head whose history extends the last reviewed head,
+  Columba runs a shorter delta session (its own deadline and estimate) that
+  reviews what changed since that head, re-runs the checks tied to the
+  findings the delta claims to fix and the required checks of the modules it
+  touches, and says what it re-checked; the areas an unfinished previous
+  review did not reach are reviewed in full. If the branch history was
   rewritten, it reviews the full diff again.
 - **FR19** — Columba reads the repo's agent docs (ADRs, coding rules, business
   rules) from the base branch, never from the PR head, as they are, with no
@@ -112,30 +139,35 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 
 ### End-to-end tests
 
-- **FR22** — **Scripted layer:** Columba picks the Odoo tour tests
-  (`HttpCase.start_tour`) from the base branch by the flows the change
-  affects: other modules that call or depend on the changed code, and the
-  edge cases it opens (the donation and contact tours live in
-  `my_compassion`). Pertinent tests only, no over-testing. It runs them
-  by class name and records pass, fail, missing or blocked per case. A PR that edits a
-  tour's own assertions is flagged.
-- **FR23** — Scripted runs install the PR's modules on a fresh database with
-  fixture data and, once the anonymized copy exists, upgrade a disposable
-  clone of it with the PR's code.
-- **FR24** — The scripted runner is the team's `tours.yml`, adopted into
-  Columba: its test steps run locally on the dedicated machine (no GitHub
-  Actions, no Actions token, no test logs on GitHub), with explicit test
-  selection and per-case results.
-- **FR25** — **Agent-driven layer, on every PR:** the agent
-  always has the browser and decides what to test: what the PR affects,
-  across modules, dependencies and edge cases, where pertinent, without
-  over-testing. Claude drives the flow in a real browser (`agent-browser`) and
-  queries its own database clones, on fixture data and on an
-  anonymized clone, and reports one line per case with what it checked.
+- **FR22** — **Tests:** the reviewer picks the modules' own tests and the
+  tours of the modules that depend on the changed code (triage gives the
+  installed dependents, the tests the PR changes and the tours whose steps it
+  edits), pertinent tests only, and runs them through `odoo-env test`. The
+  outcome of each test method comes from Odoo's log, recorded by `odoo-env`,
+  never from the agent. A PR that edits a tour's own assertions is
+  flagged.
+- **FR23** — Each review gets two databases: a clone of the anonymized
+  copy, brought to the PR's base and upgraded with the PR's code
+  (production's path), and a scratch database where only the changed
+  modules and their dependencies are installed from nothing, with scripted
+  fixtures (replays, new modules, a copy that cannot catch up, deploy
+  orders, migration rehearsals from the base). A review says which database
+  state each result proved.
+- **FR24** — Tests run locally on the dedicated machine through
+  `odoo-env` (no GitHub Actions, no Actions token, no test logs on GitHub),
+  with explicit test selection and per-method results.
+- **FR25** — **Agent-driven layer, on every PR:** the reviewer decides
+  what to test: what the PR affects, across modules, dependencies, companion
+  PRs and edge cases, where pertinent, without over-testing. It queries and
+  changes its own databases (shell scripts, upgrades, deploy orders), and an
+  E2E tester subagent drives the flow in a real browser (`agent-browser`)
+  after checking that the server answers for the database and website the
+  scenario names. Each case is reported in one line with what it checked.
 - **FR26** — E2E of shared or company-dependent code runs in each relevant
   company context of the Switzerland–Poland instance: a user limited to each
-  company, then a user allowed both with each company active in turn. The
-  report names the contexts that ran; Nordic is reported "untested".
+  company, a user allowed both with each company active in turn, and a donor
+  of one company on the other company's website. The report names the
+  contexts that ran; Nordic is reported "untested".
 - **FR27** — E2E never reaches a production system. Test databases (fixture
   and anonymized copy) are staging databases: the payment provider is its
   staging system, as on the team's dev databases, on both datasets;
@@ -312,6 +344,13 @@ from the code).
    live PRs; alerts; retention; capacity figures (FR38, FR39, FR40, FR46) · 6.3 Close the per-repo
    dispatcher PRs CompassionCH/compassion-switzerland#1827 and
    CompassionCH/compassion-modules#2159 (a human).
+7. **E7 — One live review session, built before E6's go-live** (Decisions
+   Log 2026-12-02 and 2026-12-03, ADR 0011). 7.2 The review environment:
+   two databases, one role (FR23, FR31) · 7.3 Companion PRs · 7.4a, 7.4b
+   `odoo-env`: databases, servers and tests (FR22, FR24, FR25) · 7.5 One
+   session, checkpoints, final turn (FR10, FR18) · 7.6 Results, verdict,
+   unfinished review, guard (FR7, FR8, FR9) · 7.7 Prompts · 7.8 Dead code ·
+   7.9 Retention (FR39).
 
 ## Out of scope (v1 anti-scope)
 

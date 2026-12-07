@@ -1,0 +1,289 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "columba:test-record/1",
+  "title": "One line of out/tests.jsonl",
+  "description": "Written only by `odoo-env test` (story 7.4b), from Odoo's log parsed by `LogState`, never by the agent (E7, ADR 0011). One invocation record per `odoo-env test` run, then one record per test method, and one per class whose setup failed before its first method (`method: null`, outcome `error`). Names come from the code; no prose.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/invocation"
+    },
+    {
+      "$ref": "#/$defs/method"
+    }
+  ],
+  "$defs": {
+    "sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "module": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]{1,100}$"
+    },
+    "repo": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]{1,100}$"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time",
+      "maxLength": 40
+    },
+    "invocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record",
+        "id",
+        "database",
+        "profile",
+        "shas",
+        "tags",
+        "update",
+        "install",
+        "phases",
+        "exit_status",
+        "completion",
+        "counts",
+        "started_at",
+        "finished_at",
+        "log"
+      ],
+      "properties": {
+        "record": {
+          "const": "invocation"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^T[0-9]{1,4}$"
+        },
+        "database": {
+          "enum": [
+            "anon",
+            "scratch"
+          ]
+        },
+        "profile": {
+          "enum": [
+            "pr",
+            "pr-only",
+            "companions-only",
+            "base"
+          ]
+        },
+        "shas": {
+          "type": "object",
+          "maxProperties": 50,
+          "propertyNames": {
+            "$ref": "#/$defs/repo"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/sha"
+          },
+          "description": "The SHA of each repo's tree Odoo saw (the PR repo and each companion repo; the others are at the stack's pins)."
+        },
+        "tags": {
+          "type": "string",
+          "maxLength": 500,
+          "pattern": "^[A-Za-z0-9_/:.,*+-]*$",
+          "description": "Odoo's --test-tags as given."
+        },
+        "update": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/module"
+          },
+          "description": "-u modules."
+        },
+        "install": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "#/$defs/module"
+          },
+          "description": "-i modules."
+        },
+        "phases": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 2,
+          "items": {
+            "enum": [
+              "at_install",
+              "post_install"
+            ]
+          },
+          "description": "Without -u or -i only post_install tests run, and this says so."
+        },
+        "exit_status": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "completion": {
+          "enum": [
+            "completed",
+            "interrupted",
+            "timeout"
+          ]
+        },
+        "counts": {
+          "$ref": "#/$defs/counts"
+        },
+        "started_at": {
+          "$ref": "#/$defs/time"
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "log": {
+          "type": "string",
+          "maxLength": 300,
+          "pattern": "^/review/evidence/",
+          "description": "The invocation's Odoo log."
+        }
+      }
+    },
+    "method": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "record",
+        "invocation",
+        "module",
+        "class",
+        "method",
+        "phase",
+        "outcome",
+        "duration_s"
+      ],
+      "properties": {
+        "record": {
+          "const": "method"
+        },
+        "invocation": {
+          "type": "string",
+          "pattern": "^T[0-9]{1,4}$"
+        },
+        "module": {
+          "$ref": "#/$defs/module"
+        },
+        "class": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,120}$"
+        },
+        "method": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,120}$",
+          "description": "null: the class's setup failed before its first method (outcome error)."
+        },
+        "phase": {
+          "enum": [
+            "at_install",
+            "post_install"
+          ]
+        },
+        "outcome": {
+          "enum": [
+            "pass",
+            "fail",
+            "error",
+            "skipped"
+          ]
+        },
+        "duration_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "failure": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 300,
+          "description": "For fail and error: session.failure_id(exception class, first message line), normalized; null otherwise."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": null
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "outcome": {
+                "const": "error"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "enum": [
+                  "pass",
+                  "skipped"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "failure": {
+                "const": null
+              }
+            }
+          }
+        }
+      ]
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pass",
+        "fail",
+        "error",
+        "skipped"
+      ],
+      "properties": {
+        "pass": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fail": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

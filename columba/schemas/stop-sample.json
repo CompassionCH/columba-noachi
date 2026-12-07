@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "stop": "budget",
+  "wrap_up": "final_due",
+  "minutes": 120
+}

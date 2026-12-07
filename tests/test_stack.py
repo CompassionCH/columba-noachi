@@ -72,6 +72,77 @@ def test_addons_path_never_matches_another_owner(stack_cfg):
         stack.addons_path(stack_cfg, "hr")
 
 
+# --- E7 contract C6: profiles and the companion layout -------------------------
+
+
+@pytest.mark.parametrize(
+    "name, pr_tree, companion_tree",
+    [
+        ("pr", "/review/pr", "/review/companions/paid-addons/merged"),
+        ("pr-only", "/review/pr", "/review/companions/paid-addons/base"),
+        ("companions-only", "/review/base", "/review/companions/paid-addons/merged"),
+        ("base", "/review/base", "/review/companions/paid-addons/base"),
+    ],
+)
+def test_each_profile_puts_the_pr_and_companion_trees_in_place(
+    stack_cfg, name, pr_tree, companion_tree
+):
+    profile = stack.profile(name, "site", ["paid-addons"])
+    entries = stack.addons_path(stack_cfg, profile).split(",")
+    assert entries == [
+        "/stack/odoo/addons",
+        "/stack/addons-compassion-base/web",
+        pr_tree,
+        companion_tree,
+        "/stack/addons-compassion-switzerland/hr",
+        pr_tree,
+    ]
+
+
+def test_a_profile_without_companions_leaves_every_other_repo_at_its_pin(
+    stack_cfg,
+):
+    entries = stack.addons_path(stack_cfg, stack.profile("base", "site")).split(",")
+    assert entries.count("/review/base") == 2
+    assert "/stack/addons-compassion-base/paid-addons" in entries
+
+
+def test_the_pr_profile_matches_the_legacy_repo_argument(stack_cfg):
+    assert stack.addons_path(stack_cfg, stack.profile("pr", "site")) == (
+        stack.addons_path(stack_cfg, "site")
+    )
+
+
+def test_a_companion_outside_the_stack_is_refused(stack_cfg):
+    # tools is never on the addons path: story 7.3 never passes it.
+    profile = stack.profile("pr", "site", ["tools"])
+    with pytest.raises(StackError, match="tools is not a submodule"):
+        stack.addons_path(stack_cfg, profile)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda: stack.profile("head", "site"),
+        lambda: stack.profile("pr", "site", ["site"]),
+        lambda: stack.companion_tree("..", "base"),
+        lambda: stack.companion_tree("tools", "pr"),
+        lambda: stack.companion_tree("a/b", "head"),
+    ],
+)
+def test_unknown_profiles_and_trees_are_refused(call):
+    with pytest.raises(ValueError):
+        call()
+
+
+def test_companion_layout():
+    assert [stack.companion_tree("tools", t) for t in ("head", "base", "merged")] == [
+        "/review/companions/tools/head",
+        "/review/companions/tools/base",
+        "/review/companions/tools/merged",
+    ]
+
+
 def test_pr_in_stack_names_every_pinned_copy_of_the_prs_repo(stack_cfg):
     root = stack_cfg.e2e.stack_dir.resolve()
     assert stack.pr_in_stack(stack_cfg, "site") == (
