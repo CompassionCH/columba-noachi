@@ -141,10 +141,9 @@ class ReviewConfig:
     image: str = "columba-review:dev"
     memory: str = "8g"
     cpus: float = 2
-    # The review's hard deadline (E7: the live session's; until story 7.5,
-    # phase A's). The agents' GitHub token is renewed meanwhile (3.2).
-    # config/columba.yaml sets E7's 120; story 7.5 makes it the default.
-    timeout_minutes: int = 90
+    # The review's hard deadline (E7, story 7.5: the live session's). The
+    # agents' GitHub token is renewed meanwhile (3.2).
+    timeout_minutes: int = 120
     model: str = "sonnet"
     effort: ReviewEffort = DEFAULT_REVIEW_EFFORT
     background_model: str = "claude-haiku-5-5"
