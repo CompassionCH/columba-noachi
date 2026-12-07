@@ -376,3 +376,68 @@ def test_every_write_of_env_setup_is_valid(fake):
     bring_up(fake)
     assert len(fake.writes) > 5
     assert fake.writes[0]["databases"][ANON]["steps"] == []
+
+
+def drop_owned(fake):
+    return [c for c in fake.calls("psql") if "DROP OWNED BY" in c["script"]]
+
+
+def wait_for(check, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not check() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert check()
+
+
+def test_an_agents_fresh_before_the_gate_keeps_its_scratch(fake):
+    """Gate fix Opus 3: the agent's `fresh` during anon's catch-up; the
+    rehearsal's base install never resets it."""
+    fake.env["rehearsal_needed"] = True
+    fake.env["rehearsal_reasons"] = ["migrations"]
+    fake.write()
+    fake.rule("odoo-anon-base.conf", sleep=1)
+    up = bring_up(fake, wait=False)
+    wait_for(lambda: fake.calls())
+    rt = fake.runtime(verbose=False)
+    rt.cancel_bringup_install()  # what `fresh`, `rehearse` and `order` do
+    rt.set_state(SCRATCH, state="ready", installed=True, profile="base")
+    up.join(60)
+    assert fake.setup()["ended"]
+    assert drop_owned(fake) == []
+    assert all(not conf(c).startswith("odoo-scratch") for c in fake.calls())
+    scratch = fake.setup()["databases"][SCRATCH]
+    assert (scratch["path"], scratch["state"]) == ("none", "ready")
+    assert scratch["steps"] == []
+    assert fake.setup()["databases"][ANON]["state"] == "ready"
+
+
+def test_an_agents_fresh_after_the_gate_is_never_upgraded(fake):
+    """Gate fix Opus 3: the agent's `fresh scratch --code pr` during anon's
+    PR upgrade; no rehearsal is run on it or recorded."""
+    fake.env["rehearsal_needed"] = True
+    fake.env["rehearsal_reasons"] = ["migrations"]
+    fake.write()
+    fake.rule("odoo-anon-pr.conf", sleep=1)
+    up = bring_up(fake, wait=False)
+    wait_for(lambda: any(conf(c) == "odoo-anon-pr.conf" for c in fake.calls()))
+    fake.runtime(verbose=False).cancel_bringup_install()
+    up.join(60)
+    assert all(conf(c) != "odoo-scratch-pr.conf" for c in fake.calls())
+    scratch = fake.setup()["databases"][SCRATCH]
+    assert scratch["path"] == "none" and "probe" not in scratch
+    assert steps(fake, SCRATCH)[-1] == ("upgrade", "pr", "cancelled")
+    assert not any(s[2] == "waiting_static" for s in steps(fake, SCRATCH))
+
+
+def test_the_bringup_waits_for_an_agents_hold(fake):
+    """Gate fix Astra A5: the bring-up changes a database through the hold-
+    aware lifecycle, so it never upgrades one the agent holds."""
+    rt = fake.runtime(verbose=False)
+    assert rt.claim_hold(ANON, "agent") is None
+    up = bring_up(fake, wait=False)
+    time.sleep(1)
+    assert all(not conf(c).startswith("odoo-anon") for c in fake.calls())
+    assert steps(fake, ANON) == []  # not `running`: the agent is not blocked
+    assert rt.release_hold(ANON, "agent") is None
+    up.join(60)
+    assert fake.setup()["databases"][ANON]["state"] == "ready"

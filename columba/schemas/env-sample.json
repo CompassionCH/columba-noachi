@@ -184,7 +184,13 @@
       "postfinance": "no_credentials"
     },
     "public": {
-      "connect_client_id": "columba-dummy"
+      "payu_gpo_pos_id": "300746",
+      "payu_gpo_client_id": "300746",
+      "payu_gpo_client_secret": "2ee86a66e5d97e3fadc400c9f19b065d",
+      "payu_gpo_second_key": "b6ca15b0d1020e8094d9b5f8d163db54",
+      "connect_api_key": "columba-dummy",
+      "connect_client": "columba-dummy",
+      "connect_secret": "columba-dummy"
     }
   },
   "limits": {

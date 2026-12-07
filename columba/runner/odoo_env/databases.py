@@ -137,6 +137,19 @@ LOGINS = {
 ADMIN_PASSWORD = "ODOO_ADMIN_PASSWORD"
 
 
+class NoEndToEnd(NotReady):
+    """env.json says end-to-end checks do not run in this review (story
+    7.2: `e2e` other than `runs`, a minimal env.json without databases)."""
+
+
+# Why a review has no databases, by env.json's `e2e` (story 7.2 D2).
+NO_E2E = {
+    "merge_conflict": "the pull request has a merge conflict with its base",
+    "no_stack": "a repository of the change is outside the Odoo stack",
+    "disabled": "end-to-end checks are disabled for this review",
+}
+
+
 class Cancelled(OdooEnvError):
     """SIGTERM or SIGINT (the Bash tool's timeout, the final turn), or the
     bring-up stopped: the Odoo process was stopped."""
@@ -483,6 +496,8 @@ class LocalRuntime:
         self._cancel = threading.Event()
         self._proc: subprocess.Popen | None = None
         self._proc_lock = threading.Lock()
+        # Databases a change left unisolated (isolate_partial failed).
+        self._unisolated: set[str] = set()
 
     # --- env.json --------------------------------------------------------------------
 
@@ -555,6 +570,13 @@ class LocalRuntime:
             raise NotReady(f"{database} is unavailable ({why})")
         if purpose == "read":
             return
+        # A bring-up step running on it (scratch's first install) may make
+        # it ready: wait for it first, then read the state again.
+        self.wait_bringup(database)
+        state = self.state(database)
+        current = state["state"]
+        if current == "unavailable":
+            raise NotReady(f"{database} is unavailable")
         if current == "data_only" and purpose in ("serve", "change"):
             raise NotReady(DATA_ONLY.get(state.get("reason") or "", DATA_ONLY["ahead"]))
         if purpose in ("query", "serve") and not state.get("installed"):
@@ -562,28 +584,61 @@ class LocalRuntime:
                 f"{database} is empty: install it first"
                 " (odoo-env fresh scratch -i <modules> --code base)"
             )
-        self.wait_bringup(database)
 
     @contextlib.contextmanager
     def changing(
-        self, database: str, profile: str, holder: str | None
+        self,
+        database: str,
+        profile: str,
+        holder: str | None,
+        *,
+        patient: bool = False,
+        stop: Callable[[], bool] | None = None,
     ) -> Iterator[None]:
-        deadline = time.monotonic() + contract.BUSY_WAIT_SECONDS
-        self.wait_hold(database, holder, deadline)
-        with self.lock(database, exclusive=True, deadline=deadline):
-            self.wait_hold(database, holder, deadline)
+        """The change lifecycle (C4). `patient` (the bring-up): wait for
+        another holder's hold and the lock without a limit, until `stop`.
+        The server is restarted only when the change left the database
+        isolated."""
+        deadline = None if patient else time.monotonic() + contract.BUSY_WAIT_SECONDS
+        self.wait_hold(database, holder, deadline, stop=stop)
+        with self.lock(database, exclusive=True, deadline=deadline, stop=stop):
+            self.wait_hold(database, holder, deadline, stop=stop)
             server = self.server(database)
             if server is not None:
                 self.stop_server(database)
+            self._unisolated.discard(database)
             try:
                 yield
             finally:
-                if server is not None and not self._cancel.is_set():
+                if database in self._unisolated:
+                    if server is not None:
+                        self.say(
+                            f"{database}: the server was not restarted: the"
+                            " database is not isolated after the change"
+                        )
+                elif server is not None and not self._cancel.is_set():
                     try:
                         self.start_server(database, server["profile"])
                         self.say(f"{database}: server restarted ({server['profile']})")
                     except OdooEnvError as error:
                         self.say(f"{database}: the server did not restart: {error}")
+
+    def isolate_partial(self, database: str, profile: str) -> None:
+        """After a change that did not pass (failed, timed out, cancelled):
+        the modules loaded before it stopped may have committed, so isolate
+        before anything serves the database; when that fails too, it is
+        marked and `changing` does not restart its server."""
+        try:
+            self.isolate(database, profile)
+        except OdooEnvError as error:
+            self._unisolated.add(database)
+            self.say(f"{database}: not isolated after the change: {error}")
+
+    @contextlib.contextmanager
+    def using(self, database: str) -> Iterator[None]:
+        deadline = time.monotonic() + contract.BUSY_WAIT_SECONDS
+        with self.lock(database, exclusive=False, deadline=deadline):
+            yield
 
     @contextlib.contextmanager
     def lease_port(self) -> Iterator[int]:
@@ -798,14 +853,49 @@ class LocalRuntime:
         stop: Callable[[], bool] | None = None,
     ) -> Iterator[None]:
         """The database's lock; Busy past `deadline` (None: no limit)."""
+        with self._locked(
+            self.db_lock(database),
+            exclusive=exclusive,
+            deadline=deadline,
+            stop=stop,
+            busy=f"{database} is busy with another command",
+            waiting=f"waiting for {database}: another command is using it",
+        ):
+            yield
+
+    @contextlib.contextmanager
+    def login_lock(self, database: str, deadline: float) -> Iterator[None]:
+        """One `login` at a time on a database: `both_ch` and `both_pl`
+        both set the admin's company, and every context makes users."""
+        with self._locked(
+            self.paths.state_dir / "locks" / f"{database}-login.lock",
+            exclusive=True,
+            deadline=deadline,
+            stop=None,
+            busy=f"another login on {database} is running",
+            waiting=f"waiting for another login on {database}",
+        ):
+            yield
+
+    @contextlib.contextmanager
+    def _locked(
+        self,
+        path: Path,
+        *,
+        exclusive: bool,
+        deadline: float | None,
+        stop: Callable[[], bool] | None,
+        busy: str,
+        waiting: str,
+    ) -> Iterator[None]:
         said = False
-        while (fd := self._try_lock(self.db_lock(database), exclusive)) is None:
+        while (fd := self._try_lock(path, exclusive)) is None:
             if stop is not None and stop():
                 raise Cancelled("stopped")
             if deadline is not None and time.monotonic() >= deadline:
-                raise Busy(f"{database} is busy with another command")
+                raise Busy(busy)
             if not said:
-                self.say(f"waiting for {database}: another command is using it")
+                self.say(waiting)
                 said = True
             self.sleep(POLL_SECONDS)
         try:
@@ -819,25 +909,51 @@ class LocalRuntime:
         holder = data.get("holder") if isinstance(data, dict) else None
         return holder if isinstance(holder, str) else None
 
-    def wait_hold(self, database: str, holder: str | None, deadline: float) -> None:
+    def wait_hold(
+        self,
+        database: str,
+        holder: str | None,
+        deadline: float | None,
+        *,
+        stop: Callable[[], bool] | None = None,
+    ) -> None:
         said = False
         while (held := self.hold_of(database)) is not None and held != holder:
-            if time.monotonic() >= deadline:
+            if stop is not None and stop():
+                raise Cancelled("stopped")
+            if deadline is not None and time.monotonic() >= deadline:
                 raise Busy(f"{database} is held by {held}; wait for its release")
             if not said:
                 self.say(f"{database} is held by {held}: waiting")
                 said = True
             self.sleep(POLL_SECONDS)
 
-    def set_hold(self, database: str, holder: str | None) -> None:
+    def claim_hold(self, database: str, holder: str) -> str | None:
+        """Hold the database for `holder` unless another holds it: the check
+        and the write under the state lock, so two holders never both
+        succeed. None when claimed (or already ours), else the holder."""
         path = self.paths.state_dir / "holds" / f"{database}.json"
         with self.state_lock():
-            if holder is None:
-                with contextlib.suppress(FileNotFoundError):
-                    path.unlink()
-                return
+            held = self.hold_of(database)
+            if held is not None and held != holder:
+                return held
             path.parent.mkdir(parents=True, exist_ok=True)
             write_atomic(path, json.dumps({"holder": holder, "at": now()}) + "\n")
+        return None
+
+    def release_hold(self, database: str, holder: str | None) -> str | None:
+        """Drop the hold if `holder` has it (check and removal under the
+        state lock). None when released or not held, else the holder."""
+        path = self.paths.state_dir / "holds" / f"{database}.json"
+        with self.state_lock():
+            held = self.hold_of(database)
+            if held is None:
+                return None
+            if held != holder:
+                return held
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+        return None
 
     # --- processes -------------------------------------------------------------------
 
@@ -1013,7 +1129,11 @@ class LocalRuntime:
         wiring = self.env.get("wiring") or {}
         public = wiring.get("public") or {}
         payu = {}
-        if (wiring.get("payments") or {}).get("payu") == "sandbox":
+        # anon's PayU provider gets the sandbox values when 7.2 wired it;
+        # scratch's (the fixture's) whenever env.json carries them, whatever
+        # became of anon.
+        sandbox = (wiring.get("payments") or {}).get("payu") == "sandbox"
+        if sandbox or database == SCRATCH:
             payu = {
                 k: str(v)
                 for k, v in public.items()
@@ -1299,9 +1419,19 @@ END IF; END$web$;"""
 
     # --- Odoo steps ------------------------------------------------------------------
 
-    def judge(self, database: str, code: int | None, log: Path) -> Outcome:
+    def judge(
+        self,
+        database: str,
+        code: int | None,
+        log: Path,
+        *,
+        profile: str = BASE,
+        upgrading: bool = False,
+    ) -> Outcome:
         """ok, timeout, failed, or stack_failed (an install on scratch that
-        failed in a module no PR or companion changes, D7)."""
+        failed in a module no PR or companion changes, D7). A `-u` with the
+        PR's or a companion's code also upgrades the changed modules'
+        unchanged dependents: one failing there is the change's, `failed`."""
         if code is None:
             return Outcome("timeout", log)
         if code == 0 and not log_failed(log):
@@ -1311,6 +1441,7 @@ END IF; END$web$;"""
             database == SCRATCH
             and module is not None
             and module not in self.env["changed_modules"]
+            and not (upgrading and profile != BASE)
         ):
             return Outcome("stack_failed", log, module)
         return Outcome("failed", log, module)
@@ -1328,7 +1459,8 @@ END IF; END$web$;"""
         isolate: bool = True,
     ) -> Outcome:
         """One `-i`/`-u` run (`--load-language` with an install on scratch),
-        then the isolation."""
+        then the isolation (`isolate=False`: the caller's, when it passed;
+        a run that did not pass is isolated here, whatever it committed)."""
         args = ["--stop-after-init", "--no-http"]
         if install:
             args += ["-i", ",".join(install)]
@@ -1344,13 +1476,18 @@ END IF; END$web$;"""
         try:
             code = self.run_odoo(argv, log, timeout, stop=stop)
         except Cancelled:
+            self.isolate_partial(database, profile)
             return Outcome(
                 "cancelled", log, installed=list(install), upgraded=list(upgrade)
             )
-        outcome = self.judge(database, code, log)
+        outcome = self.judge(
+            database, code, log, profile=profile, upgrading=bool(upgrade)
+        )
         outcome.installed, outcome.upgraded = list(install), list(upgrade)
         if outcome.ok and isolate:
             self.isolate(database, profile)
+        elif not outcome.ok:
+            self.isolate_partial(database, profile)
         return outcome
 
     def reset_scratch(self) -> None:
@@ -1400,8 +1537,10 @@ END IF; END$web$;"""
                 judged = self.judge(SCRATCH, code, log)
                 if not judged.ok:
                     judged.installed = installed
+                    self.isolate_partial(SCRATCH, profile)
                     return judged
         except Cancelled:
+            self.isolate_partial(SCRATCH, profile)
             return Outcome("cancelled", log, installed=installed)
         self.isolate(SCRATCH, profile)
         return Outcome("ok", log, installed=installed)
@@ -1422,6 +1561,7 @@ END IF; END$web$;"""
                 stop=stop,
             )
         except Cancelled:
+            self.isolate_partial(SCRATCH, profile)
             return Outcome("cancelled", log)
         try:
             text = log.read_text(encoding="utf-8", errors="replace")
@@ -1435,6 +1575,8 @@ END IF; END$web$;"""
         outcome.fixtures = {"made": made, "skipped": skipped}
         if code is not None:
             self.isolate(SCRATCH, profile)
+        else:
+            self.isolate_partial(SCRATCH, profile)
         return outcome
 
     def probe(self, database: str, profile: str) -> list[dict[str, Any]]:
@@ -1506,6 +1648,14 @@ def load_runtime(
         raise NotReady("no env.json: odoo-env runs inside a review session") from error
     except (OSError, ValueError) as error:
         raise NotReady("env.json cannot be read") from error
+    # Before the schema: a minimal env.json has no database to act on.
+    e2e = env.get("e2e", "runs") if isinstance(env, dict) else "runs"
+    if e2e != "runs":
+        why = NO_E2E.get(e2e) if isinstance(e2e, str) else None
+        raise NoEndToEnd(
+            f"no database in this review ({why or 'end-to-end checks do not run'}):"
+            " odoo-env has nothing to run; review the code without it"
+        )
     try:
         validate_env(env)
     except SchemaError as error:
@@ -1721,7 +1871,11 @@ def cmd_wait(args: argparse.Namespace, rt: LocalRuntime) -> int:
                     line += f", failed at {entry['failed_step']}"
                 print(line + ")")
             return contract.EXIT_OK
-        else:
+        elif not rt.gate_open():
+            # Exit 5 at once rather than block: the agent that runs `wait`
+            # is the one that writes the checkpoint. Once the gate is open,
+            # a step still recorded `waiting_static` is queued behind the
+            # other database's PR step: keep waiting.
             waiting = [db for db in wanted if gate_waiting(setup, db)]
             if waiting and all(db in waiting or db_ended(setup, db) for db in wanted):
                 raise NotReady(
@@ -1792,7 +1946,7 @@ def cmd_run(args: argparse.Namespace, rt: LocalRuntime) -> int:
         if rt.cancelled:
             outcome = Outcome("cancelled", log)
         elif changing:
-            outcome = rt.judge(db, code, log)
+            outcome = rt.judge(db, code, log, profile=profile, upgrading=bool(update))
         elif code is None:
             outcome = Outcome("timeout", log)
         else:
@@ -1801,6 +1955,8 @@ def cmd_run(args: argparse.Namespace, rt: LocalRuntime) -> int:
         if outcome.ok and changing:
             rt.isolate(db, profile)
             rt.set_state(db, installed=True, profile=profile)
+        elif changing:
+            rt.isolate_partial(db, profile)
         rt.record(db, "run", profile, outcome)
     if outcome.ok:
         print(tail(log))
@@ -1859,6 +2015,8 @@ def cmd_shell(args: argparse.Namespace, rt: LocalRuntime) -> int:
         if result in ("ok", "failed"):
             # The script may have changed anything: isolated again.
             rt.isolate(db, rt.step_profile(db))
+        else:  # stopped part way: what it committed is isolated too
+            rt.isolate_partial(db, rt.step_profile(db))
         rt.record(db, "shell", profile, outcome)
     with contextlib.suppress(OSError):
         data = log.read_bytes()
@@ -1974,7 +2132,6 @@ def cmd_login(args: argparse.Namespace, rt: LocalRuntime) -> int:
     if not password:
         raise NotReady(f"db.env has no {variable}")
     rt.require(db, "query")
-    profile = rt.step_profile(db)
     spec = {
         "kind": kind,
         "home": home,
@@ -1988,7 +2145,12 @@ def cmd_login(args: argparse.Namespace, rt: LocalRuntime) -> int:
         "COLUMBA_LOGIN_PASSWORD": "" if kind == "admin" else password,
     }
     deadline = time.monotonic() + contract.BUSY_WAIT_SECONDS
-    with rt.lock(db, exclusive=False, deadline=deadline):
+    with (
+        rt.lock(db, exclusive=False, deadline=deadline),
+        rt.login_lock(db, deadline),
+    ):
+        # Under the lock: no change moves the profile meanwhile.
+        profile = rt.step_profile(db)
         log = rt.log_path("login")
         argv = rt.odoo_argv(db, profile, ["shell", "--no-http"])
         try:
@@ -2177,8 +2339,11 @@ def cmd_hold(args: argparse.Namespace, rt: LocalRuntime) -> int:
     if holder is None:
         raise UsageError("hold needs --holder <id> (or $ODOO_ENV_HOLDER)")
     rt.require(db, "read")
-    rt.wait_hold(db, holder, time.monotonic() + contract.BUSY_WAIT_SECONDS)
-    rt.set_hold(db, holder)
+    deadline = time.monotonic() + contract.BUSY_WAIT_SECONDS
+    while rt.claim_hold(db, holder) is not None:
+        # Waits as wait_hold does, then claims again: another holder may
+        # take it between the two.
+        rt.wait_hold(db, holder, deadline)
     print(f"{db}: held by {holder} until odoo-env release {db} --holder {holder}")
     return contract.EXIT_OK
 
@@ -2186,13 +2351,12 @@ def cmd_hold(args: argparse.Namespace, rt: LocalRuntime) -> int:
 def cmd_release(args: argparse.Namespace, rt: LocalRuntime) -> int:
     db = args.database
     holder = contract.holder_of(args)
-    held = rt.hold_of(db)
-    if held is None:
+    if rt.hold_of(db) is None:
         print(f"{db}: not held")
         return contract.EXIT_OK
-    if held != holder:
+    held = rt.release_hold(db, holder)
+    if held is not None:
         raise Refused(f"{db} is held by {held}, not by {holder or 'you'}")
-    rt.set_hold(db, None)
     print(f"{db}: released")
     return contract.EXIT_OK
 
