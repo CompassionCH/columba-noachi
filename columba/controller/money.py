@@ -363,6 +363,72 @@ def approval_is_current(github: GitHub, cfg: Config, job: Job) -> Approval | Non
     return None
 
 
+def _after(created_at: str, published_at: str) -> bool:
+    try:
+        created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        published = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if created.tzinfo is None or published.tzinfo is None:
+        return False
+    return created > published
+
+
+def rerun_command(
+    github: GitHub, cfg: Config, state: State, job: Job, *, published_at: str
+) -> Approval | None:
+    """Story 7.6 D11: the `/columba go <sha>` that buys a fresh review of a
+    head published unfinished. A gate approver's command, never edited,
+    posted after the unfinished review was published (`published_at`, its
+    post's `updated_at`), with an id above the job's `rerun_comment_id`
+    and other than the head's original spending approval. The oldest such
+    command, or None. Read-only; never logs a comment body."""
+    sha = job.head_sha
+    approvers = {login.lower() for login in cfg.github.gate_approvers}
+    if not approvers or not isinstance(sha, str) or not _FULL_SHA.fullmatch(sha):
+        return None
+    spent = {
+        row[0]
+        for row in state.db.execute(
+            "SELECT comment_id FROM approvals WHERE repo = ? AND pr = ?"
+            " AND head_sha = ?",
+            (job.repo, job.pr, sha),
+        )
+    }
+    floor = job.rerun_comment_id or 0
+    path = f"/repos/{cfg.github.org}/{job.repo}/issues/{job.pr}/comments"
+    try:
+        candidates = sorted(
+            (
+                comment
+                for comment in github.paginate(path)
+                if _go_from_approver(comment, sha, approvers)
+                and comment["id"] > floor
+                and comment["id"] not in spent
+                and _after(comment["created_at"], published_at)
+            ),
+            key=lambda comment: comment["id"],
+        )
+        for comment in candidates:
+            if _never_edited(github, comment):
+                return Approval(
+                    repo=job.repo,
+                    pr=job.pr,
+                    head_sha=sha,
+                    approver=comment["user"]["login"],
+                    comment_id=comment["id"],
+                    approved_at=comment["created_at"],
+                )
+    except (GitHubError, httpx.HTTPError, ValueError, TypeError) as error:
+        log.warning(
+            "rerun command of %s#%d unreadable (%s)",
+            job.repo,
+            job.pr,
+            type(error).__name__,
+        )
+    return None
+
+
 def record_approval(state: State, approval: Approval) -> bool:
     """Store the audit row of the approval a claim relied on. False if the
     head already has one (the first is kept). Inside the caller's transaction
