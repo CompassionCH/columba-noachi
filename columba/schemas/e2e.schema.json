@@ -223,6 +223,66 @@
               ]
             }
           }
+        },
+        "failed_step": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 100,
+          "description": "A failing browser, shell, script or deploy-order case: the number of the step that failed, as the case's scenario numbers them; null otherwise."
+        },
+        "base": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "outcome",
+            "issue",
+            "failed_step",
+            "test_refs"
+          ],
+          "description": "The same case (same id, steps, database and context) run again with `code: base`, for the base comparison: a failure counts as not caused by the PR only when the base run fails at the same step with the same issue (tests: the same normalized failure, from tests.jsonl).",
+          "properties": {
+            "outcome": {
+              "enum": [
+                "pass",
+                "fail",
+                "blocked"
+              ]
+            },
+            "issue": {
+              "enum": [
+                "crash",
+                "wrong_result",
+                "stuck",
+                "layout",
+                "console_error",
+                "access",
+                "slow",
+                "other",
+                null
+              ]
+            },
+            "failed_step": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 100
+            },
+            "test_refs": {
+              "type": "array",
+              "maxItems": 20,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^(a[0-9]{1,2}:)?T[0-9]{1,4}(/[A-Za-z_][A-Za-z0-9_]{0,120}(\\.[A-Za-z_][A-Za-z0-9_]{0,120})?)?$"
+              },
+              "description": "Invocations of tests.jsonl (`T3`, or `a1:T3` for one carried from attempt 1), optionally narrowed to a class or method (`T3/TestPay.test_blik`)."
+            }
+          }
         }
       },
       "allOf": [

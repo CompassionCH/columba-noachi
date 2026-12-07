@@ -347,10 +347,12 @@ class Runtime(Protocol):
         while inside and restart it after if it ran (same profile)."""
         ...
 
-    def free_port(self) -> int:
-        """A port of env.json's `ports` that no running server uses (the
-        third, `test` port, unless a server holds it), for `odoo-env test`'s
-        own HTTP server; waits up to BUSY_WAIT_SECONDS, else Busy."""
+    def lease_port(self) -> AbstractContextManager[int]:
+        """Lease a port of env.json's `ports` for `odoo-env test`'s own HTTP
+        server: one no running server uses whose lock
+        (STATE_DIR/session.PORT_LEASE_DIR/<port>.lock, exclusive flock) it
+        takes; held until the block exits (the test process ended). Waits
+        up to BUSY_WAIT_SECONDS for one, else Busy."""
         ...
 
     def partition(

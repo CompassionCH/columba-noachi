@@ -85,6 +85,11 @@ WRAP_UP = "wrap-up"  # appears in env/ when the final turn is due
 # turn and the last checkpoint stands (C12).
 FINAL_OPEN = "final-open"
 FINAL_OPEN_WAIT_SECONDS = 120  # four supervisor rounds and margin
+# `odoo-env test` leases its HTTP port: an exclusive flock on
+# STATE_DIR/ports/<port>.lock, taken before Odoo starts and held until the
+# test process exits; a port is free only if no running server uses it and
+# its lock can be taken.
+PORT_LEASE_DIR = "ports"
 
 
 def conf_name(database: str, profile: str) -> str:
@@ -165,6 +170,32 @@ TEST_REF = re.compile(
     r"(?:\.(?P<method>[A-Za-z_][A-Za-z0-9_]{0,120}))?)?$"
 )
 MODULE = re.compile(r"^[a-z0-9_]{1,100}$")
+
+# A test failure's identifier for the base comparison (C9): the exception
+# class, then the first line of its message with addresses, UUIDs, hex ids
+# and numbers replaced, so the same failure on base and PR compares equal
+# and a different assertion does not. `odoo-env test` writes it on each
+# `fail` or `error` method record (`failure`).
+_ADDRESS = re.compile(r"0x[0-9a-fA-F]+")
+_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_HEX = re.compile(r"\b[0-9a-fA-F]{12,}\b")
+_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+FAILURE_MAX = 300
+
+
+def failure_id(exception: str, message: str) -> str:
+    """`<ExceptionClass>: <first line, normalized>`, at most FAILURE_MAX."""
+    first = (message.strip().splitlines() or [""])[0]
+    for pattern, token in (
+        (_ADDRESS, "<addr>"),
+        (_UUID, "<uuid>"),
+        (_HEX, "<hex>"),
+        (_NUMBER, "<n>"),
+    ):
+        first = pattern.sub(token, first)
+    text = f"{exception.strip()}: {' '.join(first.split())}"
+    return text[:FAILURE_MAX]
+
 
 # --- results (C7) ---------------------------------------------------------------
 

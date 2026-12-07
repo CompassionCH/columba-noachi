@@ -383,3 +383,35 @@ def test_declared_checks_join_required_jsonl_and_the_last_notes():
     )
     assert set(declared_checks(records, notes)) == {"R1", "R2", "R3"}
     assert set(declared_checks(records, {"required_checks": []})) == {"R1", "R2"}
+
+
+def test_a_failed_method_carries_its_failure_id_and_a_passed_one_none():
+    line = {
+        "record": "method",
+        "invocation": "T1",
+        "module": "website_compassion",
+        "class": "TestCheckout",
+        "method": "test_amount",
+        "phase": "post_install",
+        "outcome": "fail",
+        "duration_s": 0.3,
+        "failure": "AssertionError: <n> != <n>",
+    }
+    assert error_paths("test-record", line) == []
+    assert error_paths("test-record", {**line, "outcome": "pass"}) != []
+
+
+def test_a_case_may_carry_its_base_run():
+    data = load("e2e-sample.json")
+    case = data["cases"][1]
+    case["failed_step"] = 3
+    case["base"] = {
+        "outcome": "fail",
+        "issue": "wrong_result",
+        "failed_step": 3,
+        "test_refs": [],
+    }
+    validate_e2e(data)
+    case["base"]["outcome"] = "maybe"
+    with pytest.raises(SchemaError, match="cases/1/base/outcome"):
+        validate_e2e(data)

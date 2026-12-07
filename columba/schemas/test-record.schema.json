@@ -209,6 +209,14 @@
             "null"
           ],
           "minimum": 0
+        },
+        "failure": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 300,
+          "description": "For fail and error: session.failure_id(exception class, first message line), normalized; null otherwise."
         }
       },
       "allOf": [
@@ -224,6 +232,25 @@
             "properties": {
               "outcome": {
                 "const": "error"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "outcome": {
+                "enum": [
+                  "pass",
+                  "skipped"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "failure": {
+                "const": null
               }
             }
           }
