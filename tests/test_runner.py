@@ -332,7 +332,7 @@ def test_first_message_cannot_close_its_data_block(job):
 
 def test_agents_come_from_the_agent_files_with_their_models(job, paths):
     o = runner.build_options(job, paths, context7=True)
-    assert set(o.agents) == {"code-reviewer", "second-opinion"}
+    assert set(o.agents) == {"code-reviewer", "second-opinion", "e2e-tester"}
     reviewer, second = o.agents["code-reviewer"], o.agents["second-opinion"]
     assert reviewer.model == "inherit"  # children use the review's model (3.1)
     assert second.model == "opus"
