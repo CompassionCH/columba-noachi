@@ -36,6 +36,16 @@
           "started_at": "2026-12-07T09:58:40.000+00:00",
           "finished_at": "2026-12-07T09:58:42.000+00:00"
         }
+      ],
+      "probe": [
+        {
+          "table": "res_partner",
+          "column": "donation_minimum",
+          "profile": "base",
+          "type": "integer",
+          "default": null,
+          "not_null": false
+        }
       ]
     },
     "scratch": {

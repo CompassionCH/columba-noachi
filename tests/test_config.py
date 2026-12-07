@@ -159,7 +159,7 @@ def test_live_session_keys_have_v4_defaults():
     assert review.delta_base_usd == 3.5
     assert review.max_companions == 4
     e2e = config.parse(BASE_CONFIG).e2e
-    assert (e2e.http_ports, e2e.max_servers) == ((8069, 8070), 2)
+    assert (e2e.http_ports, e2e.max_servers) == ((8069, 8070, 8071), 2)
     assert (
         e2e.clone_timeout_minutes,
         e2e.catch_up_timeout_minutes,
@@ -176,7 +176,7 @@ def test_repo_config_holds_the_live_session_values():
     assert cfg.review.delta_base_usd == 3.5
     assert cfg.spend.estimate_base_usd == 5
     assert "tools" in cfg.review.read_repos
-    assert cfg.e2e.http_ports == (8069, 8070)
+    assert cfg.e2e.http_ports == (8069, 8070, 8071)
     assert cfg.e2e.memory == "9g"
 
 
@@ -213,10 +213,11 @@ def test_live_session_limits_are_checked(review, where):
     [
         ({"http_ports": [8069]}, "http_ports"),
         ({"http_ports": [8069, 8069]}, "http_ports"),
+        ({"http_ports": [8069, 8070, 8071, 8072, 8073, 8074]}, "http_ports"),
         ({"http_ports": [80, 8070]}, "http_ports"),
         ({"http_ports": [8069, 70000]}, "http_ports"),
         ({"http_ports": "8069"}, "http_ports"),
-        ({"max_servers": 3}, "max_servers"),
+        ({"max_servers": 3, "http_ports": [8069, 8070, 8071]}, "max_servers"),
         ({"max_servers": 0}, "max_servers"),
         ({"install_timeout_minutes": 0}, "install_timeout_minutes"),
     ],

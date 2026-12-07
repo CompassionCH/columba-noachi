@@ -235,9 +235,11 @@ class E2EConfig:
     timeout_minutes: int = 45
     # Until story 7.8: the single port of phase B and of `columba odoo-run`.
     http_port: int = 8069
-    # E7: one port per review database, in the order of
-    # columba.session.DATABASES (anon, scratch), fixed for the review.
-    http_ports: tuple[int, ...] = (8069, 8070)
+    # E7: the port pool. The first two serve the review databases, in the
+    # order of columba.session.DATABASES (anon, scratch), fixed for the
+    # review; `odoo-env test` takes any port of the pool no running server
+    # uses (the third when both databases are served).
+    http_ports: tuple[int, ...] = (8069, 8070, 8071)
     # At most this many Odoo servers at once in a review container.
     max_servers: int = 2
     # Bring-up step timeouts, in minutes (spike 7.0): the clone of the
@@ -665,11 +667,12 @@ def _e2e(data: dict[str, Any]) -> E2EConfig:
         )
     e2e = E2EConfig(**kwargs)
     ports = e2e.http_ports
-    # One port per review database (columba.session.DATABASES: two).
-    if len(ports) != 2 or len(set(ports)) != 2 or max(ports) > 65535:
-        raise ConfigError("e2e.http_ports must be two different ports, 1024-65535")
-    if e2e.max_servers > len(ports):
-        raise ConfigError("e2e.max_servers must not exceed the number of http_ports")
+    # One port per review database (columba.session.DATABASES), then the
+    # spare ports for `odoo-env test`.
+    if not 2 <= len(ports) <= 5 or len(set(ports)) != len(ports) or max(ports) > 65535:
+        raise ConfigError("e2e.http_ports must be 2 to 5 different ports, 1024-65535")
+    if e2e.max_servers > 2:
+        raise ConfigError("e2e.max_servers must not exceed 2 (one per database)")
     return e2e
 
 

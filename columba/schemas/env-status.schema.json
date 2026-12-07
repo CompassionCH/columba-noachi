@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "columba:env-status/1",
+  "title": "The environment's status (collected/env-status.json)",
+  "description": "Written by the controller after each run (story 7.2's Environment.status()), read by the render (7.6). Enums, module names, numbers and SHAs only; copy_state has env.json's object form.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "e2e",
+    "merge",
+    "template_age_days",
+    "databases",
+    "copy_state",
+    "companions"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "e2e": {
+      "enum": [
+        "runs",
+        "merge_conflict",
+        "no_stack"
+      ]
+    },
+    "merge": {
+      "enum": [
+        "ok",
+        "conflict"
+      ]
+    },
+    "template_age_days": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "databases": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "anon",
+        "scratch"
+      ],
+      "properties": {
+        "anon": {
+          "$ref": "#/$defs/database"
+        },
+        "scratch": {
+          "$ref": "#/$defs/database"
+        }
+      }
+    },
+    "copy_state": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z0-9_]{1,100}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/copy_state"
+      }
+    },
+    "companions": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "$ref": "#/$defs/companion"
+      }
+    }
+  },
+  "$defs": {
+    "database": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "reason"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "ready",
+            "data_only",
+            "empty",
+            "failed",
+            "unavailable"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "template_missing",
+            "template_too_old",
+            "ahead",
+            "replay",
+            "base_step_failed",
+            "pr_step_failed",
+            "stack_failed",
+            null
+          ]
+        }
+      }
+    },
+    "copy_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state",
+        "basis"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "behind",
+            "ahead",
+            "unknown",
+            "not_installed"
+          ]
+        },
+        "basis": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "versions",
+              "probe",
+              "pin"
+            ]
+          }
+        }
+      }
+    },
+    "companion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "repo",
+        "number",
+        "head_sha",
+        "eligibility",
+        "reason"
+      ],
+      "properties": {
+        "repo": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{1,100}$"
+        },
+        "number": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "head_sha": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "eligibility": {
+          "enum": [
+            "run",
+            "read_only",
+            "not_readable"
+          ]
+        },
+        "reason": {
+          "enum": [
+            "outside_roster",
+            "no_push_proof",
+            "not_own_commit",
+            "merge_conflict",
+            "app_not_installed",
+            "outside_stack",
+            null
+          ]
+        }
+      }
+    }
+  }
+}

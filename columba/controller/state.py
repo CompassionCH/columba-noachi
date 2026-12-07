@@ -206,6 +206,34 @@ MIGRATIONS = [
     ALTER TABLE proxy_tokens ADD COLUMN final_due_at TEXT;
     ALTER TABLE proxy_tokens ADD COLUMN final_open_at TEXT;
     """,
+    # 14: a fresh full review of a head published unfinished (Decisions Log
+    # 2026-12-03, story 7.6 D11). `/columba go <sha>` by an approver reopens
+    # the head's job: `reruns` counts the reopenings, `rerun_comment_id` is
+    # the command that bought the current one (one command, one review).
+    # Posts gain `rerun` in their key, so the new review is a new post and
+    # every earlier post of the head stays deduplicated (0: the first).
+    """
+    ALTER TABLE jobs ADD COLUMN reruns INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE jobs ADD COLUMN rerun_comment_id INTEGER;
+    CREATE TABLE posts_14 (
+        repo        TEXT    NOT NULL,
+        pr          INTEGER NOT NULL,
+        head_sha    TEXT    NOT NULL,
+        kind        TEXT    NOT NULL CHECK (kind IN ('started', 'check', 'review')),
+        state       TEXT    NOT NULL CHECK (state IN ('pending', 'done')),
+        github_id   INTEGER,
+        created_at  TEXT    NOT NULL,
+        updated_at  TEXT    NOT NULL,
+        rerun       INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (repo, pr, head_sha, kind, rerun)
+    );
+    INSERT INTO posts_14 (repo, pr, head_sha, kind, state, github_id,
+                          created_at, updated_at, rerun)
+        SELECT repo, pr, head_sha, kind, state, github_id, created_at,
+               updated_at, 0 FROM posts;
+    DROP TABLE posts;
+    ALTER TABLE posts_14 RENAME TO posts;
+    """,
 ]
 
 
@@ -259,18 +287,23 @@ class State:
         return row[0]
 
     def get_post(
-        self, repo: str, pr: int, head_sha: str, kind: str
+        self, repo: str, pr: int, head_sha: str, kind: str, *, rerun: int = 0
     ) -> sqlite3.Row | None:
-        return self._get_post(self.db, repo, pr, head_sha, kind)
+        return self._get_post(self.db, repo, pr, head_sha, kind, rerun)
 
     @staticmethod
     def _get_post(
-        db: sqlite3.Connection, repo: str, pr: int, head_sha: str, kind: str
+        db: sqlite3.Connection,
+        repo: str,
+        pr: int,
+        head_sha: str,
+        kind: str,
+        rerun: int = 0,
     ) -> sqlite3.Row | None:
         return db.execute(
             "SELECT state, github_id, updated_at FROM posts"
-            " WHERE repo = ? AND pr = ? AND head_sha = ? AND kind = ?",
-            (repo, pr, head_sha, kind),
+            " WHERE repo = ? AND pr = ? AND head_sha = ? AND kind = ? AND rerun = ?",
+            (repo, pr, head_sha, kind, rerun),
         ).fetchone()
 
     def post_reader(self) -> Callable[[str, int, str, str], sqlite3.Row | None]:
@@ -295,27 +328,38 @@ class State:
         kind: str,
         github_id: int | None,
         when: datetime,
+        *,
+        rerun: int = 0,
     ) -> None:
         status = "pending" if github_id is None else "done"
         timestamp = when.isoformat()
         with self.db:
             self.db.execute(
-                "INSERT INTO posts"
-                " (repo, pr, head_sha, kind, state, github_id, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-                " ON CONFLICT(repo, pr, head_sha, kind) DO UPDATE SET"
+                "INSERT INTO posts (repo, pr, head_sha, kind, state, github_id,"
+                " created_at, updated_at, rerun) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " ON CONFLICT(repo, pr, head_sha, kind, rerun) DO UPDATE SET"
                 " state = excluded.state, github_id = excluded.github_id,"
                 " updated_at = excluded.updated_at",
-                (repo, pr, head_sha, kind, status, github_id, timestamp, timestamp),
+                (
+                    repo,
+                    pr,
+                    head_sha,
+                    kind,
+                    status,
+                    github_id,
+                    timestamp,
+                    timestamp,
+                    rerun,
+                ),
             )
 
     def discard_pending_post(
-        self, repo: str, pr: int, head_sha: str, kind: str
+        self, repo: str, pr: int, head_sha: str, kind: str, *, rerun: int = 0
     ) -> None:
         """Release a reservation created under the lock before any create attempt."""
         with self.db:
             self.db.execute(
                 "DELETE FROM posts WHERE repo = ? AND pr = ? AND head_sha = ?"
-                " AND kind = ? AND state = 'pending'",
-                (repo, pr, head_sha, kind),
+                " AND kind = ? AND rerun = ? AND state = 'pending'",
+                (repo, pr, head_sha, kind, rerun),
             )
