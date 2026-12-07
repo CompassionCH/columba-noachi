@@ -132,35 +132,42 @@ def run(args: argparse.Namespace, runtime: Runtime) -> int:
         )
         write_records(Path(OUT) / session.TESTS, records)
         summary(records)
+        # D2 step 4, signalled or not: a committed upgrade must not be served
+        # unisolated when `changing` restarts the server; then db-history,
+        # before that restart, so a second signal during it cannot lose it.
         isolation: odoo_env.OdooEnvError | None = None
-        if changes and not outcome.signalled:
+        if changes:
             try:
                 runtime.isolate(database, profile)
             except odoo_env.OdooEnvError as e:
                 isolation = e  # raised once db-history has the run
-    head = records[-1]
-    failed = head["counts"]["fail"] + head["counts"]["error"]
-    if outcome.completion == "timeout":
-        code, result = odoo_env.EXIT_TIMEOUT, "timeout"
-    elif outcome.completion == "completed" and not failed and outcome.exit_status == 0:
-        code, result = odoo_env.EXIT_OK, "ok"
-    else:
-        code = odoo_env.EXIT_FAILED
-        result = "cancelled" if outcome.signalled else "failed"
-    history = {
-        "database": database,
-        "command": "test",
-        "profile": profile,
-        "shas": head["shas"],
-        "installed": install,
-        "upgraded": update,
-        "invocation": invocation,
-        "result": result,
-        "at": _now(),
-        "log": head["log"],
-    }
-    schemas.validate("db-history", history)
-    runtime.history(history)
+        head = records[-1]
+        failed = head["counts"]["fail"] + head["counts"]["error"]
+        if outcome.completion == "timeout":
+            code, result = odoo_env.EXIT_TIMEOUT, "timeout"
+        elif (
+            outcome.completion == "completed"
+            and not failed
+            and outcome.exit_status == 0
+        ):
+            code, result = odoo_env.EXIT_OK, "ok"
+        else:
+            code = odoo_env.EXIT_FAILED
+            result = "cancelled" if outcome.signalled else "failed"
+        history = {
+            "database": database,
+            "command": "test",
+            "profile": profile,
+            "shas": head["shas"],
+            "installed": install,
+            "upgraded": update,
+            "invocation": invocation,
+            "result": result,
+            "at": _now(),
+            "log": head["log"],
+        }
+        schemas.validate("db-history", history)
+        runtime.history(history)
     if isolation is not None:
         raise isolation
     return code

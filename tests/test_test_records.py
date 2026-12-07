@@ -113,6 +113,7 @@ class FakeRuntime:
         return {"compassion-website": SHA}
 
     def history(self, record):
+        self.calls.append(("history",))
         self.histories.append(record)
 
     def names(self):
@@ -229,6 +230,7 @@ def test_with_install_the_database_is_locked_partitioned_and_isolated(env, monke
         "changing",
         "odoo_argv",
         "isolate",
+        "history",
         "changed",
         "unlease",
     ]
@@ -264,7 +266,13 @@ def test_the_holder_defaults_to_the_session(env, monkeypatch):
 def test_without_modules_no_lock_no_partition_no_isolation(env):
     code = env.run("anon", "--tags", "/demo_alpha", "--code", "base", log=CLEAN)
     assert code == odoo_env.EXIT_OK
-    assert env.runtime.names() == ["require", "lease", "odoo_argv", "unlease"]
+    assert env.runtime.names() == [
+        "require",
+        "lease",
+        "odoo_argv",
+        "history",
+        "unlease",
+    ]
     assert ("require", "anon", "serve") in env.runtime.calls
     head = env.records()[-1]
     assert head["phases"] == ["at_install", "post_install"]
@@ -370,7 +378,9 @@ def test_sigterm_stops_odoo_and_still_writes_the_records(env):
     head = env.records()[-1]
     assert head["completion"] == "interrupted"
     assert env.runtime.histories[0]["result"] == "cancelled"
-    assert "isolate" not in env.runtime.names()  # stopping fast
+    # Isolated even when signalled, and db-history written before the
+    # server's restart (`changed`).
+    assert env.runtime.names()[-4:] == ["isolate", "history", "changed", "unlease"]
     assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL  # restored
 
 
