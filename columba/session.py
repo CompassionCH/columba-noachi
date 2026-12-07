@@ -63,6 +63,7 @@ COMPANION_REASONS = (
     "merge_conflict",  # it does not merge into its own base
     "app_not_installed",  # its repository is not in review.read_repos
     "outside_stack",  # never on the addons path (e.g. tools); may run as a script
+    "other_branch",  # its base branch is not the stack's branch for that repo
 )
 
 # --- container paths and files (C2) ---------------------------------------------

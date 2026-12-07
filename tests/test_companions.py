@@ -142,7 +142,15 @@ def head(**changes) -> PullHead:
     return PullHead(**(fields | changes))
 
 
-def pull_json(repo: Repo, *, author="alice", state="open", ref="feature"):
+def pull_json(
+    repo: Repo,
+    *,
+    author="alice",
+    state="open",
+    ref="feature",
+    base="18.0",
+    merged_at=None,
+):
     return {
         "number": repo.number,
         "head": {
@@ -151,7 +159,8 @@ def pull_json(repo: Repo, *, author="alice", state="open", ref="feature"):
             "repo": {"full_name": f"acme/{repo.name}"},
         },
         "user": {"login": author, "type": "User"},
-        "base": {"ref": "18.0", "sha": repo.tip_sha},
+        "base": {"ref": base, "sha": repo.tip_sha},
+        "merged_at": merged_at,
         "draft": False,
         "title": "t",
         "state": state,
@@ -278,6 +287,52 @@ def test_same_branch_replay_takes_a_pr_with_a_commit_by_then(gh, fake, config, r
     found = run_find(gh, config, "", replay_date=at(10))
 
     assert [c.repo for c in found.companions] == ["accounting"]
+
+
+def test_live_skips_a_linked_pr_that_is_not_open(gh, fake, config, repos):
+    serve(fake, repos["accounting"], state="closed")
+    no_branch_matches(fake, "accounting", "tools", "clash", "empty")
+    assert run_find(gh, config, "acme/accounting#298").companions == ()
+
+
+def test_replay_skips_a_linked_pr_merged_by_then(gh, fake, config, repos):
+    merged = at(8).isoformat().replace("+00:00", "Z")
+    serve(fake, repos["accounting"], state="closed", merged_at=merged)
+    no_branch_matches(fake, "accounting", "tools", "clash", "empty")
+    body = "acme/accounting#298"
+    assert run_find(gh, config, body, replay_date=at(10)).companions == ()
+    (c,) = run_find(gh, config, body, replay_date=at(7)).companions
+    assert c.head_sha == repos["accounting"].first_sha
+
+
+def test_a_link_to_an_issue_leaves_the_repo_to_the_same_branch_search(
+    gh, fake, config, repos
+):
+    acc = repos["accounting"]
+    serve(fake, acc)
+    fake.on("GET", "/repos/acme/accounting/pulls/2100", 404)  # an issue
+    fake.on("GET", "/repos/acme/accounting/pulls", [pull_json(acc)])
+    no_branch_matches(fake, "tools", "clash", "empty")
+    config = dataclasses.replace(
+        config, review=dataclasses.replace(config.review, max_companions=1)
+    )
+
+    found = run_find(gh, config, "Fixes acme/accounting#2100")
+
+    assert [(c.repo, c.number, c.found_by) for c in found.companions] == [
+        ("accounting", 298, "same_branch")
+    ]
+
+
+def test_a_companion_on_another_branch_is_read_only(gh, fake, config, repos):
+    acc = repos["accounting"]
+    git(f"--git-dir={acc.url}", "update-ref", "refs/heads/14.0", acc.tip_sha)
+    serve(fake, acc, base="14.0")
+    no_branch_matches(fake, "tools", "clash", "empty")
+    found = run_find(gh, config, "acme/accounting#298")
+    (c,) = found.companions
+    assert (c.eligibility, c.reason) == ("read_only", "other_branch")
+    assert found.runnable() == []
 
 
 def test_a_fork_branch_name_is_not_searched(gh, fake, config):
