@@ -45,6 +45,7 @@ CAUGHT: list[str] = []  # the module set back
 
 class T27Postgres(Postgres):
     clone_prefix = f"{RUN}_cr_"
+    scratch_prefix = f"{RUN}_cs_"
     import_role = f"{RUN}_import"
     build_role = f"{RUN}_build"
     fail_catch_up = False

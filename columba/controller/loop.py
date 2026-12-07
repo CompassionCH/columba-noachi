@@ -34,6 +34,7 @@ from columba.config import REVIEW_EFFORTS, Config
 from columba.controller import delta as deltas
 from columba.controller import e2e as e2e_results
 from columba.controller import handover, image, launcher, money, retention, rules
+from columba.controller import report as reports
 from columba.controller import resume as resumes
 from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead, recheck
@@ -65,8 +66,11 @@ from columba.controller.render import (
     Reason,
     Status,
     decide,
+    decide_live,
     done_by_line,
     duration_text,
+    notes_only_findings,
+    render_live_review,
     render_review,
 )
 from columba.controller.state import State
@@ -74,6 +78,7 @@ from columba.controller.triage import (
     TriageIncomplete,
     complete_coverage,
     fetch_triage,
+    full_review,
 )
 from columba.schemas import previous_findings_problems, previous_review_head
 
@@ -90,6 +95,11 @@ IMAGE_RETRY_SECONDS = 60 * 60
 FIRST_RETRY_SECONDS = 5.0
 MAX_RETRY_SECONDS = 120.0
 INVALID_FINDINGS = "findings_invalid"
+# Story 7.6: the reason of a job whose live review published unfinished;
+# `/columba go <sha>` may reopen it (D11).
+UNFINISHED = "published unfinished"
+# D9: a latched run's stop, by the runaway guard's reason.
+LATCH_STOPS = {PauseReason.FUNDS: "funds"}
 
 HeadKey = tuple[str, int, str]
 
@@ -316,7 +326,10 @@ class Controller:
                 (JobState.RUNNING,),
             )
         }
-        return handover.drop_orphans(postgres, running)
+        # story 7.2 D8: both prefixes (cr_ roles and anon, cs_ scratch)
+        from columba.controller import environment
+
+        return environment.drop_orphans(postgres, running)
 
     def sweep_retention(self) -> list[Path]:
         """Story 7.9 (FR39, D3): at most once per UTC day, delete the review
@@ -438,11 +451,13 @@ class Controller:
         ):
             # nothing an enqueue would change: spare the triage reads
             queue.supersede_pr(head.repo, head.number, head.head_sha)
+            self._rerun(queue, job, head)
             return
-        # story 3.3 D1: the PR's last published review, for a delta review
+        # story 3.3 D1: the PR's last published review, for a delta review;
+        # never for a rerun, a fresh full review (story 7.6, gate O1)
         previous = (
             deltas.previous_review(self.state, self._publisher, head)
-            if self._publisher is not None
+            if self._publisher is not None and not (job is not None and job.reruns)
             else None
         )
         try:
@@ -450,6 +465,42 @@ class Controller:
         except TriageIncomplete as incomplete:
             found = incomplete
         queue.enqueue(head, found)
+
+    def _rerun(self, queue: Queue, job: Job, head: PullHead) -> None:
+        """Story 7.6 D11: a head published unfinished, still the PR's
+        eligible head, is reviewed afresh once per approver's
+        `/columba go <sha>` posted after that publication. A head whose
+        review was complete, a command already consumed, the original
+        approval and an older command change nothing."""
+        if job.state != JobState.DONE or job.reason != UNFINISHED:
+            return
+        post = self.state.get_post(
+            job.repo, job.pr, job.head_sha, "review", rerun=job.reruns
+        )
+        if post is None or post["state"] != "done":
+            return
+        command = money.rerun_command(
+            self.reader, self.cfg, self.state, job, published_at=post["updated_at"]
+        )
+        if command is None:
+            return
+        # Decisions Log 2026-12-03: a fresh full review, never a delta
+        full = full_review(job.triage, self.cfg) if "areas" in job.triage else None
+        if queue.rerun(
+            job.id,
+            command.comment_id,
+            reason=UNFINISHED,
+            triage=full,
+            base_sha=head.base_sha,
+        ):
+            log.info(
+                "job %d: fresh review of an unfinished head (rerun %d)",
+                job.id,
+                job.reruns + 1,
+            )
+            # the new review is reconciled and shown afresh
+            self._settled.discard(job.id)
+            self._no_review.discard(job.id)
 
     # --- D3.2: image -------------------------------------------------------------
 
@@ -674,7 +725,10 @@ class Controller:
                 status=Status.DONE,
                 review_url=_review_url(publisher.published_review_url(head)),
             )
-            Queue(self.state).mark_published(job.id, "published")
+            unfinished = publisher.archived_unfinished(head)  # story 7.6
+            Queue(self.state).mark_published(
+                job.id, UNFINISHED if unfinished else "published"
+            )
         elif outcome is None and publisher.held_record(head):
             # no review and no create in doubt: the hold is confirmed
             publisher.finalize(head, None, Reason.RESULT_HELD, status=Status.HELD)
@@ -709,6 +763,14 @@ def _attempt(job: Job) -> dict[str, int]:
     return {"attempt": job.resumes + 1} if job.resumes else {}
 
 
+def _with_collected(result: launcher.RunResult, collected: Path) -> launcher.RunResult:
+    """The run's result read from its collected directory (story 7.6)."""
+    if result.frozen is not None and result.frozen.dir == collected:
+        return result
+    files = result.frozen.files if result.frozen is not None else {}
+    return replace(result, frozen=launcher.Frozen(collected, files, {}, ()))
+
+
 def _latched(cfg: Config, review_id: str) -> bool:
     """Read on its own connection: the stop monitor's thread calls it too."""
     state = State(cfg.db_path)
@@ -735,6 +797,7 @@ class _Worker:
         self.publisher = publisher
         assert claim.review_id is not None
         self.review_id = claim.review_id
+        self.live: reports.Report | None = None  # story 7.6: a live result
 
     def stop(self) -> str | None:
         """The scheduler's stop, or the review's latch (FR35)."""
@@ -908,6 +971,23 @@ class _Worker:
         (E2E `phase_b_interrupted` when phase B did not finish), after the
         usual head and push re-checks of the publication."""
         claim = self.claim
+        collected = Path(claim.review_dir or "") / reports.COLLECTED
+        if claim.review_dir and reports.is_live(collected):
+            # story 7.6 D9: the collected live result, without a model call
+            result = launcher.RunResult(
+                self.review_id,
+                "ok",
+                None,
+                0,
+                launcher.Frozen(collected, {}, {}, ()),
+                Path(claim.review_dir) / "session",
+                secrets=tuple(s for s in (self.c.context7_key,) if s),
+            )
+            try:
+                return self.after(head, result)
+            except Exception as error:  # never hold the slot
+                log.error("job %d: after the run: %s", claim.id, _describe(error))
+                return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
         try:
             dirs = launcher.resumed_dirs(
                 head,
@@ -934,6 +1014,11 @@ class _Worker:
             return Ending(JobState.FAILED, result.error, result)
         if self.scheduler_stop() is not None:
             return Ending(JobState.FAILED, result.error, result)  # the stop applies
+        collected = reports.collected_dir(
+            result.frozen.dir if result.frozen else None, result.session_dir
+        )
+        if collected is not None:
+            return self.after_live(head, result, collected)
         if self._pauses(result):
             return self.paused(head, result)
         match result.outcome:
@@ -944,10 +1029,42 @@ class _Worker:
             case _:
                 return Ending(JobState.FAILED, result.error or result.outcome, result)
 
+    def after_live(
+        self, head: PullHead, result: launcher.RunResult, collected: Path
+    ) -> Ending:
+        """Story 7.6: a live result publishes its last coherent checkpoint,
+        unfinished at a stop; a latched run too, with stop `funds` or
+        `runaway` (D9). Refused (incoherent without a stop): invalid
+        findings; refused and latched: paused as today."""
+        loaded = reports.load(
+            collected,
+            reports.read_env(collected),
+            minutes=self.cfg.review.timeout_minutes,
+        )
+        latched = _latched(self.cfg, self.review_id)
+        result = _with_collected(result, collected)
+        if isinstance(loaded, reports.Refused):
+            log.warning(
+                "job %d: live result refused (%s)",
+                self.claim.id,
+                "; ".join(loaded.problems[:5]),
+            )
+            if latched:
+                return self.paused(head, result)
+            return Ending(JobState.FAILED, INVALID_FINDINGS, result)
+        if latched and loaded.stop not in ("funds", "runaway"):
+            pause = money.pause_reason(self.claim, self.cfg)
+            loaded.with_stop(LATCH_STOPS.get(pause, "runaway"))
+        self.live = loaded
+        return self.publish(head, result)
+
     def _pauses(self, result: launcher.RunResult) -> bool:
         """The latch pauses the review, except after the hand-over: it then
         ends phase B only, and phase A's frozen results publish with
-        phase_b_interrupted (story 2.3 D8)."""
+        phase_b_interrupted (story 2.3 D8). A live result publishes as
+        unfinished instead (story 7.6 D9)."""
+        if self.live is not None:
+            return False
         if result.handed_over and result.outcome == "ok":
             return False
         return _latched(self.cfg, self.review_id)
@@ -1080,6 +1197,8 @@ class _Worker:
         """The findings as they publish, with the E2E results and the
         verdict decided and stored (`self.e2e`, `self.decision`); None when
         they are invalid. Shared with a replay (story 6.1)."""
+        if self.live is not None:
+            return self._checked_live(head, result)
         findings = self._frozen_findings(result)
         previous_head = previous_review_head(self.claim.triage)
         previous = (
@@ -1099,6 +1218,39 @@ class _Worker:
         findings = self._apply_rules(head, findings, result)
         self.findings = findings
         self.decision = self._check(head, result)
+        return findings
+
+    def _checked_live(
+        self, head: PullHead, result: launcher.RunResult
+    ) -> dict[str, Any] | None:
+        """Story 7.6: a live result's findings as they publish (a
+        notes-only checkpoint gives none and every area not reviewed), the
+        verdict decided by C9's rule and stored in `collected/`."""
+        report = self.live
+        assert report is not None
+        self.e2e = None
+        findings = report.findings
+        if findings is None:
+            findings = notes_only_findings(report, self.claim.triage)
+        previous_head = previous_review_head(self.claim.triage)
+        previous = (
+            self._previous_findings(previous_head)
+            if previous_head is not None
+            else None
+        )
+        if report.findings is not None and previous_findings_problems(
+            findings, previous_head, previous
+        ):
+            return None
+        if previous is not None and report.findings is not None:
+            findings = deltas.carry_coverage(findings, self.claim.triage, previous)
+        findings = complete_coverage(findings, self.claim.triage or {})
+        if report.findings is not None:
+            findings = self._apply_rules(head, findings, result)
+        self.findings = findings
+        self.decision = decide_live(report, findings)
+        path = report.collected / "verdict.json"
+        path.write_text(json.dumps(self.decision.to_json()) + "\n", encoding="utf-8")
         return findings
 
     def publish(self, head: PullHead, result: launcher.RunResult) -> Ending:
@@ -1192,6 +1344,7 @@ class _Worker:
                 decision=self.decision,
                 fan_out=self.claim.triage.get("fan_out") is True,
                 since=deltas.since(self.claim.triage),
+                report=self.live,
             )
             match outcome:
                 case Outcome.PUBLISHED | Outcome.ALREADY_PUBLISHED:
@@ -1219,7 +1372,10 @@ class _Worker:
             status=Status.DONE,
             review_url=_review_url(url),
         )
-        return Ending(JobState.DONE, None, result) if finished is None else None
+        if finished is not None:
+            return None
+        unfinished = self.live is not None and self.live.unfinished
+        return Ending(JobState.DONE, UNFINISHED if unfinished else None, result)
 
     def _new_head(self, head: PullHead) -> str | None:
         path = f"/repos/{self.cfg.github.org}/{head.repo}/pulls/{head.number}"
@@ -1269,6 +1425,11 @@ def replay_review(
     controller: Any = _NoController(cfg)
     publisher: Any = None
     worker = _Worker(controller, claim, lambda: None, state, publisher)
+    collected = reports.collected_dir(
+        result.frozen.dir if result.frozen else None, result.session_dir
+    )
+    if collected is not None:  # story 7.6 D10: the live format
+        return _replay_live(cfg, worker, claim, head, result, diff, collected)
     findings = worker.checked(head, result)
     if findings is None:
         return None
@@ -1283,5 +1444,43 @@ def replay_review(
         e2e=worker.e2e,
         decision=worker.decision,
         fan_out=claim.triage.get("fan_out") is True,
+    )
+    return Replayed(payload, findings, worker.decision)
+
+
+def _replay_live(
+    cfg: Config,
+    worker: _Worker,
+    claim: Job,
+    head: PullHead,
+    result: launcher.RunResult,
+    diff: Diff,
+    collected: Path,
+) -> Replayed | None:
+    """D10: a replayed live result through the same checks, verdict, guard
+    and render as its publication."""
+    loaded = reports.load(
+        collected, reports.read_env(collected), minutes=cfg.review.timeout_minutes
+    )
+    if isinstance(loaded, reports.Refused):
+        return None
+    worker.live = loaded
+    result = _with_collected(result, collected)
+    findings = worker.checked(head, result)
+    if findings is None:
+        return None
+    held = loaded.secrets is None  # gate A1: fail closed
+    secrets = (*result.secrets, *(loaded.secrets or ()))
+    if held or guard_hits(cfg, findings, diff, secrets, loaded.prose()):
+        return Replayed(None, findings, worker.decision)
+    payload = render_live_review(
+        loaded,
+        findings,
+        diff,
+        inline=False,
+        done_by=worker._done_by(result),
+        decision=worker.decision,
+        fan_out=claim.triage.get("fan_out") is True,
+        org=cfg.github.org,
     )
     return Replayed(payload, findings, worker.decision)

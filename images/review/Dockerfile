@@ -143,6 +143,11 @@ RUN printf '%s\n' '#!/bin/sh' \
 
 COPY --from=build /opt/columba /opt/columba
 
+# Story 7.4a: odoo-env, the review agent's only way to run Odoo (ADR 0011).
+RUN printf '%s\n' '#!/bin/sh' \
+      'exec /opt/columba/bin/python -m columba.runner.odoo_env "$@"' > /usr/local/bin/odoo-env \
+ && chmod 755 /usr/local/bin/odoo-env
+
 # The SDK's linux x86_64 wheel bundles the Claude Code CLI: link it, no
 # separate install. The clones are mounted from the host, owned by another
 # uid: git may still read them.
@@ -151,6 +156,8 @@ RUN ln -s /opt/columba/lib/python3.12/site-packages/claude_agent_sdk/_bundled/cl
  && claude --version \
  && git config --system --add safe.directory /review/base \
  && git config --system --add safe.directory /review/head \
+ && git config --system --add safe.directory /review/pr \
+ && git config --system --add safe.directory '/review/companions/*' \
  && useradd --uid 1000 --user-group --create-home --shell /bin/bash reviewer
 
 ENV PATH=/opt/columba/bin:$PATH \

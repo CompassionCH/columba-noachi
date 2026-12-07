@@ -68,6 +68,10 @@ class Job:
     resumes: int = 0  # resumed attempts so far (the attempt is resumes + 1)
     resume_from: str | None = None  # publish | phase_b | session | start
     mode: str | None = None  # None, or REPLAY (story 6.1)
+    # Story 7.6 D11: fresh reviews of a head published unfinished, and the
+    # `/columba go <sha>` comment that bought the current one.
+    reruns: int = 0
+    rerun_comment_id: int | None = None
 
     @classmethod
     def from_row(cls, row: Any) -> Job:
@@ -95,6 +99,8 @@ class Job:
             resumes=int(row["resumes"]),
             resume_from=row["resume_from"],
             mode=row["mode"],
+            reruns=int(row["reruns"]),
+            rerun_comment_id=row["rerun_comment_id"],
         )
 
 

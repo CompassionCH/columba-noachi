@@ -137,6 +137,9 @@ class DockerRuntime:
     def changing(self, database, profile, holder):
         return contextlib.nullcontext()
 
+    def using(self, database):
+        return contextlib.nullcontext()
+
     def lease_port(self):
         return contextlib.nullcontext(self.cfg.e2e.http_ports[-1])
 
