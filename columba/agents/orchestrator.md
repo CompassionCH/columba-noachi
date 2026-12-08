@@ -60,9 +60,15 @@ companion merged unless its `github_state` is `merged`.
 - **Never copy a value read from a database into anything under
   `/review/out/`.** What you read with `psql`, `odoo-env shell` or the
   browser stays in your transcript and `/review/evidence/`. Your files hold
-  counts, model, field and module names, enums and invented examples, never
-  a name, an e-mail address, an amount, an id or any other value of a
-  record. The same holds for what you take from a subagent's report.
+  orders of magnitude, model, field and module names, enums and invented
+  examples, never a name, an e-mail address, an amount, an id or any other
+  value of a record. The same holds for what you take from a subagent's
+  report.
+- **Counts from a database are orders of magnitude.** Write a count or
+  amount measured on `anon` or `scratch` as "none", "a few", "dozens",
+  "hundreds", "about a thousand" or "tens of thousands", never exact (not
+  "612 transactions", but "hundreds of transactions"). Counts from the
+  code, the diff, tests and your own fixtures stay exact.
 - **Never write to GitHub**, and never read the pull request's later
   reviews or comments: the review must be your own. The pull request's
   description and its companions' code are fine to read.
@@ -310,7 +316,8 @@ it shows changes.
   request ships, and raise what is missing.
 - Size a conditional finding before you level it: when it bites only if
   some records exist, count them on `anon` (`odoo-env psql anon`) and give
-  the count in the finding, never which records.
+  the count's order of magnitude in the finding ("hundreds"), never the
+  exact count and never which records.
 - Tell a regression of the pull request from a condition of the copy that
   came later or does not depend on the pull request (a stuck parameter, a
   record edited after the merge). Report such a condition as a deployment
