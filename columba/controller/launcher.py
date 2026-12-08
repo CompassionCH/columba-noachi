@@ -1072,10 +1072,11 @@ def _grant_reviewer(dirs: ReviewDirs) -> None:
 
 
 def handover_file_mode() -> int:
-    """The files the controller hands the container (`env/`, the GitHub
-    token): for the container's uid only when the controller runs as that
-    uid, else readable by others under the review's 0700 root, as the other
-    mounted trees (`_grant_reviewer`)."""
+    """The mode of the files the controller writes for the container to
+    read (`env/`, the GitHub token), named for the pre-E7 hand-over: for the
+    container's uid only when the controller runs as that uid, else
+    readable by others under the review's 0700 root, as the other mounted
+    trees (`_grant_reviewer`)."""
     return 0o600 if os.getuid() == CONTAINER_UID else 0o644
 
 

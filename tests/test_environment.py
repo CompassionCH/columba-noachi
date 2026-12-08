@@ -1163,3 +1163,77 @@ def test_cli_import_passes_the_revisions_file(cfg, tmp_path, monkeypatch):
     monkeypatch.setattr(template, "import_dump", fake)
     assert cli.main(["template", "import", "x.dump", "--revisions", str(path)]) == 0
     assert seen == {"revisions": {"addons-compassion-base/site": "b" * 40}}
+
+
+def test_status_takes_odoo_env_s_runtime_state_over_env_setup(world):
+    """Milestone 2 E1: the agent took scratch over and brought it up;
+    env-setup.json still says `empty`, odoo-env's state file says `ready`."""
+    env, _ = env_for(world)
+    env.prepare()
+    sample = json.loads(
+        (Path(schemas.__file__).parent / "env-setup-sample.json").read_text()
+    )
+    sample["databases"]["scratch"].update(state="empty", path="none")
+    sample["databases"]["scratch"].pop("failed_step", None)
+    sample["databases"]["scratch"].pop("probe", None)
+    assert env.status(sample)["databases"]["scratch"]["state"] == "empty"
+
+    states = world.dirs.odoo_data / ".odoo-env" / "databases"
+    states.mkdir(parents=True)
+    (states / "scratch.json").write_text(
+        json.dumps({"state": "ready", "installed": True, "profile": "pr"})
+    )
+    status = env.status(sample)
+    schemas.validate_env_status(status)
+    assert status["databases"]["scratch"] == {"state": "ready", "reason": None}
+
+    # with no env-setup.json at all (the bring-up never wrote it)
+    assert env.status(None)["databases"]["scratch"]["state"] == "ready"
+
+    # an agent's failed upgrade at the PR
+    (states / "scratch.json").write_text(
+        json.dumps({"state": "failed", "failed_step": "upgrade", "profile": "pr"})
+    )
+    assert env.status(sample)["databases"]["scratch"] == {
+        "state": "failed",
+        "reason": "pr_step_failed",
+    }
+
+    # untrusted: off-enum values and links are ignored
+    (states / "scratch.json").write_text(json.dumps({"state": "owned"}))
+    assert env.status(sample)["databases"]["scratch"]["state"] == "empty"
+    (states / "scratch.json").unlink()
+    target = world.dirs.root / "elsewhere.json"
+    target.write_text(json.dumps({"state": "ready"}))
+    (states / "scratch.json").symlink_to(target)
+    assert env.status(sample)["databases"]["scratch"]["state"] == "empty"
+
+
+def test_probe_columns_are_capped_in_all_the_pr_s_first(world, monkeypatch, caplog):
+    """Milestone 2 E4: 150 columns on each side would be 300, over the
+    schema's 200: env.json keeps the PR's 150, then 50 of the companion's,
+    and logs what it dropped."""
+    real = inventory.probe_columns
+
+    def many(changed, base, head):
+        changed = list(changed)
+        if not changed:
+            return real(changed, base, head)
+        module = "site_mod" if "site_mod" in " ".join(changed) else "acc_mod"
+        return [
+            inventory.ProbeColumn(
+                module, "res.partner", f"f{i}", "res_partner", f"{module}_{i}", "added"
+            )
+            for i in range(150)
+        ]
+
+    monkeypatch.setattr(inventory, "probe_columns", many)
+    env, _ = env_for(world)
+    with caplog.at_level("WARNING"):
+        data = env.prepare()
+    schemas.validate_env(data)
+    modules = [c["module"] for c in data["probe_columns"]]
+    assert len(modules) == inventory.MAX_PROBE_COLUMNS
+    assert modules[:150] == ["site_mod"] * 150
+    assert modules[150:] == ["acc_mod"] * 50
+    assert "100 probe columns over the 200 kept" in caplog.text

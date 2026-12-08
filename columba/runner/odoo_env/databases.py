@@ -1860,13 +1860,34 @@ def refuse_run_args(args: Sequence[str]) -> None:
             )
 
 
+# What a `run` may do on a database that is only queried (data_only anon):
+# print Odoo's version or help, or open `odoo-bin shell` as `odoo-env shell`.
+QUERY_RUN_FLAGS = ("--version", "--help", "-h")
+QUERY_RUN_SUBCOMMANDS = ("shell",)
+
+
+def run_purpose(args: Sequence[str]) -> str:
+    """`change` with -i/-u; `query` for --version, --help or the shell
+    subcommand; any other launch (a server, another subcommand) `serve`
+    (milestone 2 E2: a data_only anon is never served or changed)."""
+    install, update = module_flags(args)
+    if install or update:
+        return "change"
+    items = list(args)
+    if items and not items[0].startswith("-"):
+        return "query" if items[0] in QUERY_RUN_SUBCOMMANDS else "serve"
+    if any(arg in QUERY_RUN_FLAGS for arg in items):
+        return "query"
+    return "serve"
+
+
 def cmd_run(args: argparse.Namespace, rt: LocalRuntime) -> int:
     db, profile = args.database, args.code
     odoo_args = list(args.odoo_args)
     refuse_run_args(odoo_args)
     install, update = module_flags(odoo_args)
     changing = bool(install or update)
-    rt.require(db, "change" if changing else "query")
+    rt.require(db, run_purpose(odoo_args))
     argv = rt.odoo_argv(db, profile, odoo_args)
     key = "install_timeout_minutes" if install else "upgrade_timeout_minutes"
     if changing:

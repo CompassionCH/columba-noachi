@@ -15,6 +15,7 @@ which the container could change.
 from __future__ import annotations
 
 import ast
+import logging
 import os
 import re
 import stat
@@ -23,6 +24,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 MODULE = re.compile(r"^[a-z0-9_]{1,80}$")
 MAX_TEST_FILE_BYTES = 1024 * 1024
@@ -551,6 +554,12 @@ def probe_columns(changed: Iterable[str], base: Path, head: Path) -> list[ProbeC
         if (column.table, column.column) not in seen:
             seen.add((column.table, column.column))
             columns.append(column)
+    if len(columns) > MAX_PROBE_COLUMNS:
+        log.warning(
+            "%d probe columns over the %d kept, not probed",
+            len(columns) - MAX_PROBE_COLUMNS,
+            MAX_PROBE_COLUMNS,
+        )
     return columns[:MAX_PROBE_COLUMNS]
 
 
