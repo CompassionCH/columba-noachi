@@ -1207,3 +1207,33 @@ def test_status_takes_odoo_env_s_runtime_state_over_env_setup(world):
     target.write_text(json.dumps({"state": "ready"}))
     (states / "scratch.json").symlink_to(target)
     assert env.status(sample)["databases"]["scratch"]["state"] == "empty"
+
+
+def test_probe_columns_are_capped_in_all_the_pr_s_first(world, monkeypatch, caplog):
+    """Milestone 2 E4: 150 columns on each side would be 300, over the
+    schema's 200: env.json keeps the PR's 150, then 50 of the companion's,
+    and logs what it dropped."""
+    real = inventory.probe_columns
+
+    def many(changed, base, head):
+        changed = list(changed)
+        if not changed:
+            return real(changed, base, head)
+        module = "site_mod" if "site_mod" in " ".join(changed) else "acc_mod"
+        return [
+            inventory.ProbeColumn(
+                module, "res.partner", f"f{i}", "res_partner", f"{module}_{i}", "added"
+            )
+            for i in range(150)
+        ]
+
+    monkeypatch.setattr(inventory, "probe_columns", many)
+    env, _ = env_for(world)
+    with caplog.at_level("WARNING"):
+        data = env.prepare()
+    schemas.validate_env(data)
+    modules = [c["module"] for c in data["probe_columns"]]
+    assert len(modules) == inventory.MAX_PROBE_COLUMNS
+    assert modules[:150] == ["site_mod"] * 150
+    assert modules[150:] == ["acc_mod"] * 50
+    assert "100 probe columns over the 200 kept" in caplog.text
