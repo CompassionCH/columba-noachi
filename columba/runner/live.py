@@ -13,8 +13,9 @@ three ways:
   (`wait_message`, at most `MAX_WAITS` times) and the runner reads on
   until they have finished and the agent has used their results. A result
   is final only once the CLI reports itself idle (a finished task may still
-  owe a turn); background shells and monitors hold the session at most
-  `SHELL_WAIT_SECONDS` in all;
+  owe a turn); background shells and monitors hold the idle session for
+  at most `SHELL_WAIT_SECONDS` in all. Active polling runs until the
+  commands finish or wrap-up is due;
 - the controller writes `/review/env/wrap-up` (time, or the proxy's final
   reserve reached): the session is interrupted, and once the interrupt has
   returned (the CLI process gone: no subagent, no call in flight) the
@@ -86,9 +87,8 @@ MAX_WAITS = 3
 WAIT_STEP = "wait_tasks"  # its progress line, and its phase
 # Subagents and workflows are waited for up to the wrap-up: their end wakes
 # the session for a turn that brings their results. A background shell or
-# monitor may never end, and the agent cannot stop one: the session waits
-# for those at most this long in all, then ends without them (the agent's
-# files are what count).
+# monitor may never end: the session waits idle for those at most this
+# long in all. Active turns do not spend this allowance.
 SHELL_WAIT_SECONDS = 15 * 60
 AGENT_TASK_TYPES = frozenset({"subagent", "workflow"})  # Stop hook `type`
 AGENT_STREAM_TYPES = frozenset({"local_agent", "local_workflow"})  # task_type
@@ -124,7 +124,7 @@ def correction_message(problems: list[str]) -> str:
     )
 
 
-def wait_message(running: Mapping[str, str]) -> str:
+def wait_message(running: Mapping[str, str], *, poll_shells: bool = False) -> str:
     """The message that holds the session open for its running tasks; the
     tasks named by their type only (their descriptions are the agent's)."""
     kinds = sorted(set(running.values()))
@@ -133,12 +133,18 @@ def wait_message(running: Mapping[str, str]) -> str:
         what = "subagent or background task"
     else:
         what = "subagents or background tasks"
+    instruction = (
+        "Resume polling each background command with bounded tool calls every"
+        " 3 to 4 minutes. Keep polling until each command completes or Columba"
+        " calls for wrap-up."
+        if poll_shells
+        else "Reply in one line and stop your turn. Each task's result reaches"
+        " you in a new message when it ends."
+    )
     return (
         f"Do not end the review yet: {count} {what} you started"
         f" ({', '.join(kinds)}) {'is' if count == 1 else 'are'} still running,"
-        " and ending now would stop them. Wait for each to finish: reply in"
-        " one line and stop your turn, and each task's result reaches you in"
-        " a new message when it ends. Then collect their results, bring"
+        f" and ending now would stop them. {instruction} Collect their results, bring"
         " findings.json, notes.json and e2e.json up to date with them, and"
         " end only when none is running."
     )
@@ -266,7 +272,7 @@ class Live:
         self.wrap_poll = wrap_poll
         self.final_open_wait = final_open_wait
         self.interrupt_wait = interrupt_wait
-        self.shell_wait = shell_wait
+        self.shell_idle_left = shell_wait
         self.record = RunRecord(review_id=job.review_id, effort=job.effort)
         self.stderr = _StderrCounter(self.record)
         self.session_id = job.resume_session or str(uuid.uuid4())
@@ -289,7 +295,6 @@ class Live:
         self.told: set[str] = set()  # task ids the agent was told to wait for
         self.waits = 0  # wait messages sent, every client of the run
         self.wait_started: str | None = None
-        self.shell_deadline: float | None = None  # loop time, the run's whole
         self.check_turns = 0  # turns asking for the open required checks
         self.interrupting = False
 
@@ -447,11 +452,18 @@ class Live:
         failed: str | None = None
         result = states = False
         state: str | None = None
-        limit: float | None = None  # loop time: stop reading on, shells only
+        idle_tasks: dict[str, tuple[str, bool]] = {}
         loop = asyncio.get_running_loop()
         messages = client.receive_messages().__aiter__()
         while True:
-            timeout = None if limit is None else max(0.0, limit - loop.time())
+            idle_with_shells = any(not agent for _, agent in idle_tasks.values())
+            idle_since = loop.time() if idle_with_shells else None
+            timeout = (
+                max(0.0, self.shell_idle_left)
+                if idle_with_shells
+                and not any(agent for _, agent in idle_tasks.values())
+                else None
+            )
             try:
                 message = await asyncio.wait_for(messages.__anext__(), timeout)
             except StopAsyncIteration:
@@ -459,6 +471,9 @@ class Live:
             except TimeoutError:
                 self.end_wait("timeout")  # only shells left, their time used
                 break
+            finally:
+                if idle_since is not None:
+                    self.shell_idle_left -= loop.time() - idle_since
             self.track(message)
             if isinstance(message, ResultMessage):
                 self.record.on_result(message)
@@ -474,9 +489,10 @@ class Live:
                 states = True
                 state = message.data.get("state")
                 if state != "idle":
-                    limit = None  # the CLI took up work
+                    idle_tasks = {}  # the CLI took up work
             else:
-                limit = None  # the session moved on
+                if not states:
+                    idle_tasks = {}  # stream activity is the only sign of a turn
                 if isinstance(message, SystemMessage) and message.subtype == "init":
                     self._on_init(message)
                 continue
@@ -486,14 +502,22 @@ class Live:
                 break
             if states and state != "idle":
                 continue  # a turn is still owed: the CLI is not idle
-            action, limit, running = self._after_result(loop.time())
+            action, running = self._after_result()
             if action == "end":
                 break
             result = False
             self.stop_tasks = None
             if action == "tell":
+                idle_tasks = {}
                 kinds = {task_id: kind for task_id, (kind, _) in running.items()}
-                await client.query(wait_message(kinds))
+                await client.query(
+                    wait_message(
+                        kinds,
+                        poll_shells=any(not agent for _, agent in running.values()),
+                    )
+                )
+            else:
+                idle_tasks = running
         if not self.interrupting:
             self.end_wait("failed")  # the stream ended or failed mid-wait
         if failed:
@@ -502,38 +526,27 @@ class Live:
             self.record.on_mcp_status(await client.get_mcp_status())
         return failed
 
-    def _after_result(
-        self, now: float
-    ) -> tuple[str, float | None, dict[str, tuple[str, bool]]]:
-        """At a result with the CLI idle: "end", "tell" (send the wait
-        message) or "read" on, with the time limit of reading on."""
+    def _after_result(self) -> tuple[str, dict[str, tuple[str, bool]]]:
+        """At an idle result, end, send a wait message, or keep reading."""
         running = self.running()
         if not running:
             self.end_wait("ok")
-            return "end", None, running
-        agents = any(agent for _, agent in running.values())
-        if not all(agent for _, agent in running.values()):
-            if self.shell_deadline is None:
-                self.shell_deadline = now + self.shell_wait
-            if not agents and now >= self.shell_deadline:
-                self.end_wait("timeout")
-                return "end", None, running
+            return "end", running
         new = set(running) - self.told
         if new and (self.waits >= MAX_WAITS or self.wrap_up.exists()):
             # the bound reached, or the wrap-up due: end as before
             self.end_wait("skipped")
-            return "end", None, running
-        limit = None if agents else self.shell_deadline
+            return "end", running
         if not new:
             # told already: the CLI brings each result in a turn of its own
             # when the task ends; read on
-            return "read", limit, running
+            return "read", running
         self.waits += 1
         self.told |= new
         if self.wait_started is None:
             self.wait_started = phases.now()
         _append_progress(self.paths.out, WAIT_STEP, tasks=str(len(running)))
-        return "tell", None, running
+        return "tell", running
 
     def _on_init(self, message: SystemMessage) -> None:
         known = self.record.session_id

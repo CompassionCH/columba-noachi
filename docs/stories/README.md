@@ -813,8 +813,11 @@ Shared rules for E7:
   with the CLI `idle` and no task of its own running (the Stop hook's
   `background_tasks`, else the stream's task messages); the agent is told
   to wait (`wait_message`) at most `MAX_WAITS` (3) times, never once the
-  wrap-up is due; subagents and workflows are waited for up to the
-  wrap-up, shells and monitors `SHELL_WAIT_SECONDS` (900) in all. A
+  wrap-up is due. If shells or monitors are still running, the message
+  asks the agent to resume polling in bounded calls every 3 to 4 minutes
+  until completion or wrap-up. Subagents and workflows may keep the
+  session open until wrap-up. `SHELL_WAIT_SECONDS` (900) applies to time
+  spent idle between turns while waiting for shells or monitors. A
   session that ends coherent before the wrap-up with declared required
   checks that `report.load` would not count as met gets `checks_message`,
   at most `MAX_CHECK_TURNS` (2) times; checks whose cases cite an earlier
@@ -901,7 +904,18 @@ Shared rules for E7:
   published_unfinished = 1 AND
   (rerun_comment_id IS NULL OR rerun_comment_id < :comment_id)`, the new
   id stored); the head's original spending approval and any older command
-  never count.
+  never count. When an eligible head has no local job, the controller
+  scans the App's reviews of that commit. It records the highest finished
+  rerun and its post ID together, or queues a full review with the next
+  rerun number if the head has only unfinished reviews. Sample publication
+  uses ` sample` in the comment and review markers, `~sample` in the check
+  `external_id`, and the local `samples/` directory. Regular publication
+  and adoption match the regular markers and check IDs.
+- **C15 Opening balance for monthly spend.** Migration 17 stores one
+  opening balance per UTC month in `month_openings`. `columba spend opening
+  --month YYYY-MM --usd AMOUNT [--note TEXT]` replaces that month's balance.
+  The ledger counts it toward admission and alerts alongside the month's
+  booked call costs. `spend`, `money` and the `stats` summary show it.
 
 Acceptance (in this order, on `anon` and `scratch` only; replays write
 `review.md` locally, the live run is the only GitHub write): replay #442

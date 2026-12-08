@@ -206,17 +206,21 @@ def make_app(cfg, fake, rsa_key, clock=None):
     )
 
 
-def publisher(setup, mode="live", *, clock=None, state=None):
+def publisher(setup, mode="live", *, clock=None, state=None, sample=False):
     cfg, app, _ = setup
     cfg = replace(cfg, mode=mode)
     clock = clock or Clock()
     return Publisher(
         cfg,
         app,
-        state or State(cfg.db_path),
+        state
+        or State(
+            cfg.state_dir / "samples" / cfg.db_path.name if sample else cfg.db_path
+        ),
         monotonic=clock,
         call_later=clock.later,
         now=lambda: datetime.fromtimestamp(clock.now, UTC),
+        sample=sample,
     )
 
 
@@ -841,7 +845,7 @@ def test_cli_sample_dry_run_runs_steps_and_writes_body_only(setup, fake, publish
     )
     assert publish_test("sample", mode="dry-run", steps="Indexing,Linting") == 0
     assert not publication_requests(fake)
-    directory = cfg.state_dir / "dry-run" / "site" / "1" / SHA
+    directory = cfg.state_dir / "samples" / "dry-run" / "site" / "1" / SHA
     payload = json.loads((directory / "review.json").read_text())
     assert payload["commit_id"] == SHA
     assert not payload.get("comments")
@@ -869,6 +873,22 @@ def test_cli_sample_live_run_is_idempotent(setup, fake, publish_test):
     before = publication_bodies(fake)
     assert publish_test("sample", steps="Different step") == 0
     assert publication_bodies(fake) == before
+
+
+def test_live_publication_ignores_sample_posts_and_local_state(setup, publish_test):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    assert publish_test("sample") == 0
+    assert remote.reviews[1][0]["body"].endswith(f"<!-- columba:head={SHA} sample -->")
+    assert remote.checks[0]["external_id"] == f"site#1@{SHA}~sample"
+    pub = publisher(setup)
+    assert not pub.publication_attempted("site", 1, SHA)
+    assert pub.review_status(head) is None
+    assert pub.start(head, 1) is None
+    assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.PUBLISHED
+    assert len(remote.reviews[1]) == len(remote.comments[1]) == len(remote.checks) == 2
+    assert remote.reviews[1][1]["body"].endswith(f"<!-- columba:head={SHA} -->")
+    assert remote.checks[1]["external_id"] == f"site#1@{SHA}"
 
 
 def test_installed_wheel_publish_test_can_load_the_sample(tmp_path):
@@ -1054,14 +1074,14 @@ def test_cli_confirms_neutral_if_target_changes_before_first_review_post(
     assert code == (3 if lookup_fails else 0)
     check = remote.checks[0]
     assert check["status"] == ("queued" if lookup_fails else "completed")
-    state = State(cfg.db_path)
+    state = State(cfg.state_dir / "samples" / cfg.db_path.name)
     with closing(state.db):
         assert state.get_post("site", 1, SHA, "review") is None
     assert remote.comments[1][0]["body"].startswith(comment)
     if lookup_fails:
         fake.on("GET", f"{CHECKS}/{check['id']}", check)
         head = PullHead.from_api("site", pr_data())
-        assert publisher(setup).finalize(head, None, reason) is None
+        assert publisher(setup, sample=True).finalize(head, None, reason) is None
     assert check["status"] == "completed"
     assert check["conclusion"] == "neutral"
     assert check["output"]["title"] == f"No verdict: {reason}"
@@ -1437,8 +1457,9 @@ def test_cli_rechecks_pending_before_overlapping_status_or_progress(
     setup, fake, publish_test, monkeypatch, interleave_before
 ):
     head = PullHead.from_api("site", pr_data())
-    cfg, app, _ = setup
-    other = Publisher(replace(cfg, mode="live"), app, State(cfg.db_path))
+    clock = Clock()
+    clock.now = datetime.now(UTC).timestamp()
+    other = publisher(setup, clock=clock, sample=True)
     original = getattr(Publisher, interleave_before)
     snapshots = []
 
@@ -1485,7 +1506,7 @@ def test_cli_edits_verified_comment_even_when_listing_omits_it(
 ):
     _, _, remote = setup
     head = PullHead.from_api("site", pr_data())
-    publisher(setup).start(head, 1)
+    publisher(setup, sample=True).start(head, 1)
     comment = remote.comments[1][0]
     path = f"/repos/acme/site/issues/comments/{comment['id']}"
     fake.on("GET", STARTED, [])
@@ -1507,7 +1528,7 @@ def test_cli_resumes_unconfirmed_final_comment_edit_without_reposting(
 ):
     _, _, remote = setup
     head = PullHead.from_api("site", pr_data())
-    publisher(setup).start(head, 1)
+    publisher(setup, sample=True).start(head, 1)
     comment = remote.comments[1][0]
     path = f"/repos/acme/site/issues/comments/{comment['id']}"
     edit = fake.routes["PATCH", path]
