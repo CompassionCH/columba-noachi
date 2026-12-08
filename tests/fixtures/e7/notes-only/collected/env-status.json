@@ -27,6 +27,7 @@
       "repo": "compassion-accounting",
       "number": 298,
       "head_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "github_state": "open",
       "eligibility": "run",
       "reason": null
     }

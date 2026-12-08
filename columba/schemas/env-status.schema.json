@@ -163,6 +163,15 @@
             }
           ]
         },
+        "github_state": {
+          "enum": [
+            "open",
+            "merged",
+            "closed",
+            null
+          ],
+          "description": "The pull request on GitHub at the review's time; absent in a status written before it was recorded."
+        },
         "eligibility": {
           "enum": [
             "run",

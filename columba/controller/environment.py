@@ -903,6 +903,7 @@ class Environment:
                     "repo": c["repo"],
                     "number": c["number"],
                     "head_sha": c["head_sha"],
+                    "github_state": c["github_state"],
                     "eligibility": c["eligibility"],
                     "reason": c["reason"],
                 }

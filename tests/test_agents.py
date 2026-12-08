@@ -127,3 +127,39 @@ def test_holds_never_stall_the_bring_up(orchestrator):
         text("e2e-tester")
     )
     assert "no database in this review" in orchestrator
+
+
+def test_acceptance_lessons(orchestrator):
+    """E7 acceptance: the companion's GitHub state, the two must-fix
+    hazards, coherent texts and the payment methods' coverage."""
+    assert "Never call a companion merged unless its `github_state` is `merged`" in (
+        orchestrator
+    )
+    assert "Two hazards are `must_fix` whatever the companion's `github_state`" in (
+        orchestrator
+    )
+    assert "Production's state unknown keeps the finding at `must_fix`" in (
+        orchestrator
+    )
+    assert "Before you lower such a finding, establish production's state" in (
+        orchestrator
+    )
+    assert "another flow that handles money or donor data" in orchestrator
+    assert "would fail on a column state production may hold" in orchestrator
+    assert "from the copy's schema when its `copy_state` is `behind`" in orchestrator
+    assert "is the expected result: record it as `pass`" in orchestrator
+    assert "Only a wrong order that upgrades and then breaks a flow is a `fail`" in (
+        orchestrator
+    )
+    assert "`null` means no trial merge was tried (see `reason`), never a" in (
+        orchestrator
+    )
+    assert 'never write "no blocking issue"' in orchestrator
+    assert "say which order fails and how" in orchestrator
+    assert "Run a case for each method the pull request touches" in orchestrator
+    assert "never raises or lowers a finding's level" in orchestrator
+    for name in ("code-reviewer", "second-opinion"):
+        assert "`github_state` says `merged`" in text(name)
+        assert "flow that handles money or donor data" in text(name)
+        assert "column state production may hold" in text(name)
+    assert "never switch to another method silently" in text("e2e-tester")

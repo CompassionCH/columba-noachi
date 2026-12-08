@@ -457,7 +457,8 @@ def test_full_review_job_block_carries_the_environment(job, env_file, tmp_path):
             "repo": "compassion-accounting",
             "number": 298,
             "head_sha": "b" * 40,
-            "merged": True,
+            "github_state": "open",
+            "trial_merge_ok": True,
             "eligibility": "run",
             "reason": None,
         }

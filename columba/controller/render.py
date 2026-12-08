@@ -927,6 +927,11 @@ COMPANION_REASON_WORDS = {
     "app_not_installed": "Columba cannot read its repository",
     "outside_stack": "its repository is not part of the Odoo stack",
 }
+GITHUB_STATE_WORDS = {
+    "open": "open on GitHub",
+    "merged": "merged on GitHub",
+    "closed": "closed on GitHub without a merge",
+}
 DEPLOY_ORDER_WORDS = {"pr": "this pull request first", "companions": "companions first"}
 CASE_KIND_WORDS = {
     "test": "module tests",
@@ -944,7 +949,7 @@ CAUSE_WORDS = {
 DERIVED_TEXT = "outcome from the test records"
 DROPPED_TEXT = "{n} references to test runs or cases that did not finish were dropped."
 NO_CASE_YET = "No end-to-end case ran yet."
-CHECK_STATE_WORDS = {"missing": "no result", "unresolved": "no clear result"}
+NO_RESULT_WORDS = "no result"
 PROGRESS_WORDS = {"done": "done", "partial": "partial", "started": "started"}
 NOTES_ONLY_SUMMARY = (
     "The review stopped before it wrote its findings: what it investigated"
@@ -1014,6 +1019,8 @@ def _companion_lines(report: Any, org: str) -> list[str]:
     lines = []
     for companion in (status or {}).get("companions", ()):
         name = f"{org}/{companion['repo']}#{companion['number']}"
+        if state := GITHUB_STATE_WORDS.get(companion.get("github_state")):
+            name += f" ({state})"
         match companion["eligibility"]:
             case "run":
                 line = f"Reviewed with {name}"
@@ -1055,12 +1062,27 @@ def _live_case_line(result: Any) -> str:
 
 
 def _checks_line(report: Any) -> list[str]:
-    open_checks = [
-        f"{check.name if check.declared else code_span(check.name)}"
-        f" ({CHECK_STATE_WORDS[check.state]})"
-        for check in report.checks()
-        if check.state != "met"
-    ]
+    """One mention per open check: a module's own check is left out when an
+    open declared `test` check already names that module, and only a check
+    with no result at all says so (the heading says the rest)."""
+    pending = [check for check in report.checks() if check.state != "met"]
+    covered = {
+        module
+        for check in pending
+        if check.declared and report.declared[check.name].get("kind") == "test"
+        for module in report.declared[check.name].get("modules") or ()
+    }
+    open_checks = []
+    for check in pending:
+        if check.declared:
+            text = check.name
+        elif check.name in covered:
+            continue
+        else:
+            text = f"the module tests of {code_span(check.name)}"
+        if check.state == "missing":
+            text += f" ({NO_RESULT_WORDS})"
+        open_checks.append(text)
     if not open_checks:
         return []
     return [f"Required checks without a clear result: {', '.join(open_checks)}."]

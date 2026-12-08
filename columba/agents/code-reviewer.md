@@ -77,6 +77,12 @@ out the PR title and its merge notes. Use one finding when one fix removes
 both the root cause and its symptoms. Give each finding a short title, file
 path from the repository root, line in the **head**, and level (`must_fix`
 blocks the merge, `should_fix`, `suggestion`, as the team's rules define them).
+A deploy order that silently breaks payments, contracts or another flow
+that handles money or donor data, and a migration that would fail on a
+column state production may hold (a default, a constraint, data it cannot
+convert) that nothing has ruled out, are `must_fix`; production's state
+unknown never lowers them. A companion is merged on GitHub only when its `github_state`
+says `merged`.
 
 - `what` explains the mechanism in one sentence.
 - `why` explains the concrete consequence in one or two sentences.
