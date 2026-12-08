@@ -25,17 +25,19 @@ from columba.controller import launcher, proxy, stats
 from columba.controller.jobs import REPLAY, Job, JobState, load_jobs
 from columba.controller.ledger import Ledger, TokenStore, Usage
 from columba.controller.loop import (
-    INVALID_FINDINGS as INVALID,
-)
-from columba.controller.loop import (
+    ADOPTED,
     NO_POLL,
     UNFINISHED,
     Controller,
     Poll,
     listed,
 )
+from columba.controller.loop import (
+    INVALID_FINDINGS as INVALID,
+)
 from columba.controller.publisher import Publisher
 from columba.controller.queue import Queue, Scheduler
+from columba.controller.render import review_marker
 from columba.controller.state import State
 from columba.controller.triage import triage
 from columba.session import stop_text
@@ -474,6 +476,121 @@ def test_after_go_live_a_draft_or_a_non_roster_push_gets_no_job(h, change):
     try:
         poll = c.poll()
         assert h.jobs() == [] and poll.creatable == frozenset()
+    finally:
+        c.close()
+
+
+# --- go-live: a head already reviewed on GitHub is adopted -----------------------
+
+
+def posted_review(n, body, sha=SHA, rid=900):
+    return {
+        "id": rid,
+        "user": BOT,
+        "state": "COMMENTED",
+        "commit_id": sha,
+        "body": body,
+        "html_url": URL.format(n=n, id=rid),
+    }
+
+
+FINISHED = (
+    f"**Columba review of `aaaaaaa`: No issues found**\n\nok\n\n{review_marker(SHA)}"
+)
+
+
+def test_a_head_reviewed_elsewhere_is_adopted_without_launch_spend_or_post(h, caplog):
+    caplog.set_level(logging.INFO)
+    h.world.add(1)
+    h.world.reviews[1].append(posted_review(1, FINISHED))
+    c = h.started()
+    try:
+        poll = cycle(c)
+        job = h.job(1)
+        assert (job.state, job.reason) == (JobState.DONE, ADOPTED)
+        assert job.review_id is None and job.estimate_usd == 0
+        assert poll.creatable == frozenset()
+        assert h.launches.calls == [] and h.world.writes() == []
+        assert ADOPTED in caplog.text
+        cycle(c)  # seen again: one row, still nothing posted
+        assert len(h.jobs()) == 1 and h.world.writes() == []
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "**Columba review of `aaaaaaa`: Unfinished review**\n\n"
+        f"**Unfinished review.** stopped\n\n{review_marker(SHA)}",
+        f"Columba is reviewing `aaaaaaa`.\n\n{review_marker(SHA)}~",
+        f"**Columba review of `aaaaaaa`: No issues found**\n\n{review_marker(NEW)}",
+        f"**Columba review of `aaaaaaa`: No issues found**\n\n{review_marker(SHA, 1)}",
+    ],
+    ids=["unfinished", "no-marker", "other-head", "rerun"],
+)
+def test_a_head_without_a_finished_review_of_it_is_not_adopted(h, body):
+    h.world.add(1)
+    h.world.reviews[1].append(posted_review(1, body))
+    c = h.started()
+    try:
+        poll = c.poll()
+        assert h.job(1).state == JobState.QUEUED
+        assert poll.creatable == {("site", 1, SHA)}
+    finally:
+        c.close()
+
+
+def test_a_review_by_someone_else_is_not_adopted(h):
+    h.world.add(1)
+    review = posted_review(1, FINISHED)
+    review["user"] = {"login": "person", "type": "User"}
+    h.world.reviews[1].append(review)
+    c = h.started()
+    try:
+        c.poll()
+        assert h.job(1).state == JobState.QUEUED
+    finally:
+        c.close()
+
+
+def test_a_failed_lookup_makes_no_job_until_the_next_poll(h, fake):
+    h.world.add(1)
+    fake.on("GET", f"{REPO}/pulls/1/reviews", 502)
+    c = h.started()
+    try:
+        poll = c.poll()
+        assert h.jobs() == [] and poll.creatable == frozenset()
+        fake.on("GET", f"{REPO}/pulls/1/reviews", lambda r: list(h.world.reviews[1]))
+        c.poll()
+        assert h.job(1).state == JobState.QUEUED
+    finally:
+        c.close()
+
+
+def test_a_head_with_a_job_is_not_looked_up_again(h, fake):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        h.world.reviews[1].append(posted_review(1, FINISHED))
+        c.poll()
+        assert h.job(1).state == JobState.QUEUED
+    finally:
+        c.close()
+
+
+def test_adoption_supersedes_older_work_of_the_pr(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        h.world.move(1, NEW)
+        body = FINISHED.replace(review_marker(SHA), review_marker(NEW))
+        h.world.reviews[1].append(posted_review(1, body, sha=NEW))
+        c.poll()
+        assert h.job(1).state == JobState.SUPERSEDED
+        assert (h.job(1, NEW).state, h.job(1, NEW).reason) == (JobState.DONE, ADOPTED)
     finally:
         c.close()
 

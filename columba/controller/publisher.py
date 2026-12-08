@@ -44,6 +44,7 @@ from columba.controller.render import (
     started_body,
     started_is_final,
     started_marker,
+    unfinished_review,
     verdict_title,
 )
 from columba.controller.report import STOP, Report
@@ -813,6 +814,21 @@ class Publisher:
         return isinstance(data, dict) and (
             data.get("stop") is not None or data.get("wrap_up") is not None
         )
+
+    def adoptable_review(self, head: PullHead) -> Payload | None:
+        """The App's finished review of this head (rerun 0, its marker)
+        already on GitHub, posted from another machine or before a loss of
+        the state: recorded as this head's review post, and returned. None
+        when there is none, or it is unfinished. Reads GitHub only (one
+        listing of the PR's reviews); a read error propagates."""
+        with self._locked():
+            item = self._remote_object(head, "review")
+            if item is None or unfinished_review(item.get("body") or ""):
+                return None
+            self._state.save_post(*_key(head), "review", item["id"], self._now())
+        if isinstance(url := item.get("html_url"), str):
+            self._review_urls[self._url_key(head)] = url
+        return item
 
     def held_record(self, head: PullHead) -> bool:
         """Whether the guard held a result for this head."""
