@@ -161,6 +161,16 @@ controller publishes whatever coherent result it last saved.
    `e2e-tester` subagent, in each relevant company context (FR26). It
    keeps its three files current. Progress steps go to
    `out/progress.jsonl`; the check shows only the controller's labels.
+   Ending its turn ends the review and stops whatever it left running, so
+   a result that comes while a subagent (an `e2e-tester`) or a background
+   task still runs is not the end: the runner keeps the same client open,
+   tells the reviewer to wait (at most three times, never once the wrap-up
+   is due) and reads on until the CLI reports itself idle with nothing of
+   its own running; background shells and monitors hold it 15 minutes at
+   most (the `wait_tasks` phase). A session that then ends coherent, with
+   time before the wrap-up and declared required checks the controller
+   would not count as met, is resumed with a message naming them, at most
+   twice.
 8. **Final turn** (story 7.5). The controller writes `env/wrap-up` at the
    deadline minus `review.final_turn_minutes`, or when the proxy refused a
    call that no longer fit the budget minus the final reserve (§5). The
@@ -197,12 +207,17 @@ controller publishes whatever coherent result it last saved.
 **The verdict** (FR8). "Changes requested" for a Must fix, or, in a
 finished review, a case that fails because of the PR. Otherwise no verdict
 when coverage is incomplete, the review is unfinished, no database reached
-`ready`, or a required check (the reviewer's declared ones, and the
-controller's own: a completed `pr` test run of each changed module's tests
-without failure, or a browser case covering it) is missing or unresolved.
-A failure the reviewer says is not the PR's counts only when the same
-failure shows on the base (same test method and normalized failure with
-`--code base` on the same database). Else "No blocking issues".
+`ready`, the stack was missing or half synced (`no_stack`, which keeps
+the changed modules' checks open), or a required check (the reviewer's
+declared ones, and the controller's own: a completed `pr` test run of
+each changed module's tests with at least one method passed and none
+failed, or a browser case covering it) is missing or unresolved. A test
+case passes only when the invocations it cites ran on the case's own
+database and code profile and at least one cited method passed; methods
+that were all skipped prove nothing. A failure the reviewer says is not
+the PR's counts only when the same failure shows on the base (same test
+method and normalized failure with `--code base` on the same database).
+Else "No blocking issues".
 
 **Stops and resumes** (FR10, FR35). A review stopped by time, budget, the
 month's funds, the runaway guard or a crashed session is published
@@ -216,9 +231,19 @@ or its last checkpoint is published unfinished (`interrupted`). A newer
 head supersedes the run and nothing is published for the old head.
 Columba never retries an unfinished head by itself; an approver's
 `/columba go <sha>` posted after the unfinished review buys one fresh full
-review of that head (story 7.6). The agents' read-only GitHub token (1
-hour) is a mounted file the controller renews every 40 minutes for the
+review of that head, never a delta (story 7.6). Whether a head was
+published unfinished is a flag on its job, not its reason's text. The
+agents' read-only GitHub token (1 hour) is a mounted file the controller renews every 40 minutes for the
 whole session.
+
+**Replays** (`columba review-local`). A replay reviews a past commit as it
+was: the controller builds a dated copy of the stack in the review's
+directory, each tree at its last commit on the stack's branch at or
+before the reviewed commit's committer date (a pinned Odoo stays at its
+pin), mounts it as `/stack` in place of the synced one, and seals the
+review's clones so no ref, reflog or later commit stays reachable. A
+companion's GitHub state is taken at that date too. The replay's
+`review.md` says the date on a "Stack as of" line.
 
 ## 3. The agents
 
@@ -240,7 +265,23 @@ pertinent (FR22, FR25); ask a business-rule question only when needed
 (FR20); flag "human needed" (FR13); state impact per instance — the pilot's
 addons run in Switzerland–Poland and in the Nordic instance (FR21); never
 copy a value read from a database into a result file (FR9); run Odoo only
-through `odoo-env`; never run a read-only companion's code.
+through `odoo-env`; never run a read-only companion's code; call a
+companion merged only when its `github_state` says `merged`
+(`trial_merge_ok` is only Columba's trial merge). The orchestrator waits
+for every tester and background task it started before it ends, and says
+what one did not reach when it cannot. A deploy order that silently
+breaks a flow handling money or donor data, and a migration that would
+fail on a column state production may hold that nothing has ruled out,
+are Must fix, whatever a companion's state and even when production's
+state is unknown; a failure caused by the fixtures or the environment
+neither raises nor lowers a finding. Checks are declared narrowly, one per
+risk; a failure blamed on the base needs the base comparison; a test
+case cites only runs on its own database and profile. The summary, the
+impact rows and the human-needed entries must agree with the final
+findings. Each payment method the PR touches gets its own browser case,
+and a tester never switches method silently; a companion script the PR
+depends on is run on `scratch` before testing; requirements the PR's
+description states are checked against what it ships.
 
 ## 4. Test environment
 
@@ -294,7 +335,13 @@ The proxy ([ADR 0002](adr/0002-claude-code-behind-a-metering-proxy.md))
 accepts only `/v1/messages` and token counting, with a per-review bearer token.
 Before forwarding a call it reserves the call's worst case from the review's
 budget: input tokens at the cache-write price, `max_tokens` of output,
-and the maximum web searches the call allows (it caps them). After the call it
+and the maximum web searches the call allows (it caps them). The ordinary
+session's output is capped at `review.max_output_tokens` (32000): the
+runner sets Claude Code's limit to it and the proxy clamps a larger
+`max_tokens` in the forwarded body (lowering an enabled thinking budget
+below it), so the call is priced as forwarded. Its input is priced at
+`/v1/messages/count_tokens`' count (free), or at its bytes when the count
+fails. After the call it
 settles the real usage; if usage is missing, the reservation stays held. A
 stream cut after its `message_start` is booked at the usage it showed, with a
 floor for the output it may have produced unseen. Prices come from the config
@@ -303,7 +350,9 @@ Anthropic workspace spend limit is set to the same cap (FR36).
 
 **The final reserve** (story 7.5). From a review's first call the proxy
 holds back `review.final_turn_calls` calls at the final bound: input up to
-the largest request the ledger recorded for the review plus
+the largest of the request the ledger recorded for the review, the calls
+in flight and the final floor (the largest ordinary call refused at the
+reserve, which the final turn resumes), plus
 `review.final_turn_input_margin_tokens`, output up to
 `review.final_turn_max_output_tokens`, no priced tool. An ordinary call is
 admitted only if its worst case fits the budget minus that reserve; the

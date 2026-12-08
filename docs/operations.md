@@ -96,6 +96,19 @@ orders and browser checks. It keeps `notes.json`, `findings.json` and
 coherent set as a checkpoint generation, and whatever stops the review, the
 controller publishes the last one.
 
+Ending its turn ends the review, so the session does not end while work
+the reviewer started is still running. When its turn ends with an
+`e2e-tester`, another subagent or a background command still running, the
+runner keeps the session open, tells the reviewer to wait (at most three
+times, never once the wrap-up is due) and reads on until the tasks have
+finished and their results are used; background shells and monitors hold
+it for 15 minutes at most in all. The wait is the `wait_tasks` phase.
+When the session then ends coherent, with time before the wrap-up and
+declared required checks that the controller's report would not count as
+met, the runner resumes it with a message naming them, at most twice; a
+check whose cases cite an earlier attempt's records is left to the
+controller.
+
 The session aims at `review.target_minutes` (60) and stops at
 `review.timeout_minutes` (120); a delta session at
 `review.delta_timeout_minutes` (60), with a target in the same proportion.
@@ -118,13 +131,24 @@ same session with `session.FINAL_TURN_MESSAGE`, the output capped and no
 web search, and allows up to two schema corrections.
 
 The final reserve is held back from the review's budget from its first
-call: `review.final_turn_calls` (3) calls, each of at most the largest
-request the ledger recorded for the review plus
+call: `review.final_turn_calls` (3) calls, each of at most the largest input
+seen for the review (the largest request the ledger recorded, the calls
+being admitted or in flight, and the largest ordinary call the proxy
+refused at the reserve, kept as the review's final floor) plus
 `review.final_turn_input_margin_tokens` (40000) of input and
 `review.final_turn_max_output_tokens` (8000) of output. Until it opens,
 an ordinary call is admitted only if its worst case fits the budget minus
-the reserve. After it opens, the proxy counts each call's input with the
-free token-counting endpoint and admits only calls within that bound.
+the reserve.
+
+The ordinary session's output is capped at `review.max_output_tokens`
+(32000): the runner sets Claude Code's output limit to it, and the proxy
+lowers a larger `max_tokens` in the body it forwards (and a thinking
+budget with it), so it reserves what it sends rather than what the client
+is assumed to obey. An ordinary call's worst case is priced at its input
+as the free token-counting endpoint counted it (its bytes when the count
+fails) and its `max_tokens` as forwarded. After the reserve opens, the
+proxy counts each call's input and admits only calls within the bound,
+their output clamped to the final turn's cap.
 A review that hits its budget this way is published unfinished with stop
 `budget` rather than paused.
 
@@ -168,7 +192,8 @@ delta session that reviews in full the areas the unfinished review did not
 reach, with the full review's limits and estimate. To review the same head
 again, an approver posts `/columba go <full head sha>` on the PR after the
 unfinished review was published. Each such comment reopens the job once
-for one fresh full review with a new review id and budget; it posts a new
+for one fresh full review (never a delta, even when the unfinished review
+was one) with a new review id and budget; it posts a new
 review beside the unfinished one (its markers carry `rerun=<n>`). An edited
 comment, an older one, or the comment that approved the head's spending
 does not count.
@@ -186,7 +211,7 @@ uv run columba stats --review <id>   # one review's phases
 `stats` lists the controller's phases (`queue`, `prepare`, `environment`,
 `review`, `check`, `publish`, `cleanup`, `resume`) and the container's
 (`bring_up`, `catch_up`, `rehearsal`, `upgrade`, `odoo_start`, `test`,
-`browser_case`, `final_turn`); phases recorded by older reviews are listed
+`browser_case`, `final_turn`, `wait_tasks`); phases recorded by older reviews are listed
 after them.
 
 `spend` shows settled and incomplete calls apart. An incomplete call's
@@ -246,7 +271,9 @@ the merge-base of the commit and the PR's base branch (for a PR merged with
 a merge commit, which that branch now holds, the base GitHub recorded for
 the PR), or against `--base-sha`. It is always a full review, never a delta.
 Its companion PRs are found as for a live review; a companion runs only at
-a commit that is one of its own PR's commits.
+a commit that is one of its own PR's commits, and its state on GitHub
+(`github_state`: open, merged or closed) is the one it had at the reviewed
+commit's date.
 
 A replay sees the stack as it was, not as `columba stack sync` left it:
 each tree of the stack (the parents, their submodules with the PR's own
@@ -436,7 +463,9 @@ records each tree's and submodule's SHA and `odoo_source` as `pinned` or
 `branch`. Sync before a test session, while no review is running. Sync
 changes the checked-out trees and invalidates `revisions.json` until the
 new stack is ready; a review launched meanwhile finds no stack and runs
-without end-to-end tests (`no_stack`).
+without end-to-end tests (`no_stack`). Its review says the stack was
+missing on Columba's side, keeps the changed modules' checks open and
+never says "No blocking issues".
 
 `columba odoo-run` runs Odoo in the review image, hardened as a review
 container, on a database of Columba's PostgreSQL without real data (a dev or

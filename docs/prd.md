@@ -378,6 +378,35 @@ from the code).
 
 ## Decisions Log
 
+- 2026-12-08 — (Build) **A replay sees the stack and its clones as of the
+  reviewed commit's date.** The acceptance replay of #419 saw fixes merged
+  after the reviewed commit, in the synced stack and in its clones' refs.
+  A replay now runs on its own copy of the stack, each tree at its last
+  commit on the stack's branch at or before the reviewed commit's date (a
+  pinned Odoo stays at its pin), and its clones keep nothing later than
+  the reviewed commit. Its review says the date on a "Stack as of" line,
+  and a companion's state on GitHub is the one it had at that date. Live
+  reviews are unchanged.
+- 2026-12-08 — (Build) **The ordinary session's output is capped at 32000
+  tokens and calls are priced as forwarded.** `review.max_output_tokens`
+  limits each ordinary call's output; the proxy lowers a larger request in
+  the body it forwards, so it reserves what it sends, and prices a call at
+  its counted input and that output. The final reserve also covers the
+  largest call it refused, since the final turn resumes that conversation.
+- 2026-12-08 — (Build) **The session waits for its running testers and is
+  resumed while declared required checks are unresolved.** The #442
+  acceptance replay ended with its browser tester on its first page. A
+  session no longer ends while subagents or background tasks it started
+  still run: it is told to wait (at most three times, background shells at
+  most 15 minutes) and reads on until their results are used. A session
+  that ends with time left and declared required checks still without a
+  clear result is resumed with those checks named, at most twice. Neither
+  happens once the wrap-up is due.
+- 2026-12-08 — (Build) **A `/columba go` rerun is a full review.** The
+  fresh review an approver asks for on an unfinished head is always a
+  full review, even when the unfinished one was a delta, and whether a
+  head was published unfinished is recorded as a flag on its job.
+
 - 2026-12-03 — (Build) **No full demo database; the anonymized copy stays the
   main database.** A review clones the anonymized copy, brings it to the
   PR's base and upgrades it with the PR: the only path that shows
