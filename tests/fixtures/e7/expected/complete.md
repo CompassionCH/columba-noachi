@@ -34,7 +34,7 @@ Adds a donation amount check to the checkout controller. One blocking problem: t
 With this PR's code (`0123456`).
 Databases: the anonymized copy: ready (26 days old); the scratch database: ready.
 Whether the test copy already holds `account_compassion`'s change is unknown.
-Reviewed with CompassionCH/compassion-accounting#298 at `bbbbbbb`.
+Reviewed with CompassionCH/compassion-accounting#298 (open on GitHub) at `bbbbbbb`.
 Deploy orders tried: this pull request first; companions first.
 Required checks without a clear result: `account_compassion` (no result).
 

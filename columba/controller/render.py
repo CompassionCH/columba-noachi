@@ -927,6 +927,11 @@ COMPANION_REASON_WORDS = {
     "app_not_installed": "Columba cannot read its repository",
     "outside_stack": "its repository is not part of the Odoo stack",
 }
+GITHUB_STATE_WORDS = {
+    "open": "open on GitHub",
+    "merged": "merged on GitHub",
+    "closed": "closed on GitHub without a merge",
+}
 DEPLOY_ORDER_WORDS = {"pr": "this pull request first", "companions": "companions first"}
 CASE_KIND_WORDS = {
     "test": "module tests",
@@ -1014,6 +1019,8 @@ def _companion_lines(report: Any, org: str) -> list[str]:
     lines = []
     for companion in (status or {}).get("companions", ()):
         name = f"{org}/{companion['repo']}#{companion['number']}"
+        if state := GITHUB_STATE_WORDS.get(companion.get("github_state")):
+            name += f" ({state})"
         match companion["eligibility"]:
             case "run":
                 line = f"Reviewed with {name}"
