@@ -66,9 +66,8 @@ and nothing derived from the anonymized data ever reaches GitHub.
 Columba reviews code, follows a pull request from push to push, and tests
 it end to end on the anonymized copy, with staging Connect, PayU's sandbox
 and both companies. A review aims to finish within an hour and stops at
-two. Until go-live it only reviews the test pull requests it is told to;
-going live on `compassion-website` comes next, after a replay of past pull
-requests the team reviewed by hand.
+two. Since 2026-12-08 it reviews every eligible pull request on
+`compassion-website`.
 
 ## For maintainers
 

@@ -265,8 +265,8 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 
 ## Non-functional requirements
 
-- **NFR1 — Spend.** Monthly Anthropic spend never exceeds the cap (200 USD
-  today, config). Alert at 75%, admission stops at 95%.
+- **NFR1 — Spend.** Monthly Anthropic spend never exceeds the cap (250 USD
+  since go-live, config). Alert at 75%, admission stops at 95%.
 - **NFR2 — Speed.** Started comment within 5 minutes of the trigger [H]
   (default). No deadline for the full review: it is useful until the PR is
   merged.
@@ -386,6 +386,10 @@ from the code).
   branch) gets a review on GitHub. The monthly cap is 250 USD. The money
   rules are unchanged: admission under the cap, the 75% alert, and
   `/columba go` for a review estimated above `gate_ratio` of the cap.
+  A head Columba first sees, with no job in its state, whose finished
+  Columba review is already on GitHub (another machine, or a lost state) is
+  recorded as done without a launch, a spend or a post; a started comment
+  or an unfinished review alone does not count.
 - 2026-12-08 — (Build) **A replay sees the stack and its clones as of the
   reviewed commit's date.** The acceptance replay of #419 saw fixes merged
   after the reviewed commit, in the synced stack and in its clones' refs.
