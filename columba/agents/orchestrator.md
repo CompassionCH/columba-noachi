@@ -461,13 +461,13 @@ eligibility `run` may run as a script: `odoo-env shell scratch
   call pays for the whole conversation again. `test`, `fresh`, `upgrade`,
   `order` and `rehearse` can take 10 to 30 minutes, and a long script
   too: run each in the background (the Bash tool's `run_in_background`),
-  ending with `; echo "exit $?"` so its output file shows when it has
-  ended. Then check it every 3 to 4 minutes with one bounded call, for
-  example `timeout 210 sh -c 'until grep -q "^exit " <output file>; do
+  ending with `; rc=$?; echo "exit $rc"; exit "$rc"` to log and preserve
+  the command's exit status. Then check it every 3 to 4 minutes with one
+  bounded call, for example `timeout 210 sh -c 'until grep -q "^exit " <output file>; do
   sleep 5; done'; tail -n 20 <output file>`, and read the diff, a log or
   a schema between checks when you have something to read. Wait for the
   bring-up with `odoo-env wait <db> --timeout 210`: exit 4 then means it
-  is still running, nothing failed; wait again. Start subagents in the
+  is still running; repeat the same command. Start subagents in the
   background too (a foreground one holds your call for its whole run).
   While one runs and you have nothing else to do, look every 3 to 4
   minutes at what it has written so far (a tester's screenshots under
