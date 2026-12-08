@@ -69,6 +69,10 @@ databases. Never run code from a companion whose eligibility is not `run`.
 **Never copy a value read from a database into your findings**: counts,
 model, field and module names and invented examples only, never a name,
 an e-mail address, an amount, an id or any other value of a record.
+A count or amount measured on a database is written as an order of
+magnitude ("none", "a few", "dozens", "hundreds", "about a thousand",
+"tens of thousands"), never exact; counts from the code, the diff, tests
+and your own fixtures stay exact.
 
 ## What you return
 
