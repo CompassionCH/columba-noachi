@@ -813,8 +813,11 @@ Shared rules for E7:
   with the CLI `idle` and no task of its own running (the Stop hook's
   `background_tasks`, else the stream's task messages); the agent is told
   to wait (`wait_message`) at most `MAX_WAITS` (3) times, never once the
-  wrap-up is due; subagents and workflows are waited for up to the
-  wrap-up, shells and monitors `SHELL_WAIT_SECONDS` (900) in all. A
+  wrap-up is due. If shells or monitors are still running, the message
+  asks the agent to resume polling in bounded calls every 3 to 4 minutes
+  until completion or wrap-up. Subagents and workflows may keep the
+  session open until wrap-up. `SHELL_WAIT_SECONDS` (900) applies to time
+  spent idle between turns while waiting for shells or monitors. A
   session that ends coherent before the wrap-up with declared required
   checks that `report.load` would not count as met gets `checks_message`,
   at most `MAX_CHECK_TURNS` (2) times; checks whose cases cite an earlier
