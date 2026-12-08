@@ -607,8 +607,9 @@ Shared rules for E7:
   company-dependent, and those its migrations touch: module, model, field,
   table, column, why), `profiles` (per profile, the tree and SHA of the PR repo and
   each companion repo), `companions` (repo, number, SHAs, `github_state`
-  open/merged/closed at the review's time, `trial_merge_ok` (the trial
-  merge into its own base had no conflict, not a GitHub merge),
+  open/merged/closed at the review's time (a replay's: at the reviewed
+  commit's date), `trial_merge_ok` (the trial merge into its own base had
+  no conflict, not a GitHub merge; null when none was tried),
   eligibility `run`/`read_only`/`not_readable`, reason, in the stack,
   found by), `wiring` (no secret: staging, payments, and in `public`
   the values `odoo-env isolate` writes: PayU's public sandbox values
@@ -704,7 +705,17 @@ Shared rules for E7:
   companions with eligibility `run`, a merged tree and a repo in the stack
   are passed. `stack.companion_tree(repo, tree)` gives
   `/review/companions/<repo>/{head,base,merged}`; a repo outside the stack
-  (`tools`) has `head` and `base` only.
+  (`tools`) has `head` and `base` only. In a replay,
+  `launcher.date_stack` builds the review's own `stack/` (each tree at its
+  last first-parent commit on `e2e.stack_branch` at or before the reviewed
+  commit's committer date, submodules at their parent's gitlink, a pinned
+  Odoo at its pin, no `.git`), which replaces `e2e.stack_dir` for every
+  path, profile and inventory of the review and is the container's
+  `/stack`; the date is `stack_as_of` in its `revisions.json` and `as_of`
+  in the review directory's `stack-as-of.json`, and `review.md` and
+  `verdict.json` carry it. A stack that cannot be dated is a launch error.
+  `launcher.seal_replay_trees` then drops every ref, reflog and pseudo-ref
+  of the replay's clones and prunes them. A live review is unchanged.
 - **C7 The agent's files**: `findings.schema.json` version 6 (each finding
   has `verified`: `state` `reproduced`/`read`/`not_reproduced`, `how` when
   reproduced, `cases` naming `E<n>` cases; no free-text evidence),
@@ -762,7 +773,8 @@ Shared rules for E7:
   incomplete, the review is unfinished, no database reached `ready`
   (`env_failed`), a required check is missing (`required_check_missing`)
   or blocked, interrupted or failed with `caused_by_pr: unknown`
-  (`required_check_unresolved`); a failure with `caused_by_pr: no` counts
+  (`required_check_unresolved`), or the stack was missing or half synced
+  (`render.Reason.E2E_NO_STACK`, milestone 2 V2); a failure with `caused_by_pr: no` counts
   only when the base comparison shows the same failure: for a test, the
   same method (module, class, method) in a completed invocation with
   profile `base` on the same database has the same outcome and the same
@@ -793,7 +805,19 @@ Shared rules for E7:
   subagents and background tasks it left running, outcome `ok`, `timeout`,
   `skipped` or `failed`) and the controller's new `environment`; `contexts.LIVE_CONTEXTS` with
   `ch_donor_on_pl_site` and `pl_donor_on_ch_site`;
-  `session.FINAL_TURN_MESSAGE` and `MAX_CORRECTIONS` (2).
+  `session.FINAL_TURN_MESSAGE` and `MAX_CORRECTIONS` (2). The session's
+  end (`columba/runner/live.py`): the CLI runs with
+  `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1` and a result is final only
+  with the CLI `idle` and no task of its own running (the Stop hook's
+  `background_tasks`, else the stream's task messages); the agent is told
+  to wait (`wait_message`) at most `MAX_WAITS` (3) times, never once the
+  wrap-up is due; subagents and workflows are waited for up to the
+  wrap-up, shells and monitors `SHELL_WAIT_SECONDS` (900) in all. A
+  session that ends coherent before the wrap-up with declared required
+  checks that `report.load` would not count as met gets `checks_message`,
+  at most `MAX_CHECK_TURNS` (2) times; checks whose cases cite an earlier
+  attempt are left to the controller. The progress steps `wait_tasks`
+  and `required_checks` stay in `progress.jsonl` (no check label).
 - **C11 The delta session (FR18).** Hard stop
   `review.delta_timeout_minutes` (60), target
   `review.delta_target_minutes` (30), a property derived from the full
@@ -815,18 +839,21 @@ Shared rules for E7:
   (in `config/columba.yaml` and the dataclass default, milestone 2 L1),
   `review.max_output_tokens` 32000 (milestone 2 M2: the runner sets
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to it for the ordinary session; the final
-  turn keeps its own cap). Migration 13 adds `final_due_at` and
+  turn keeps its own cap; `proxy.clamp_output` lowers a larger
+  `max_tokens` in the forwarded body to it, or to the final turn's cap
+  once `final_open`, and an enabled thinking budget below it). Migration 13 adds `final_due_at` and
   `final_open_at` to `proxy_tokens`; migration 15 adds `final_floor_tokens`
-  (M1: the largest input of an ordinary call refused at the reserve; it
-  only grows, and stays across a resume). The final bound: input tokens =
+  (M1: the largest input of an ordinary call refused at the reserve, and
+  of each later one refused while `final_due` is set that may pass it,
+  counted or estimated; it only grows, and stays across a resume). The final bound: input tokens =
   the largest of the request the ledger recorded for the review
   (`input_tokens + cache_write_5m_tokens + cache_write_1h_tokens +
   cache_read_tokens` of one call), the floor and the calls being admitted
   or in flight, plus the margin; output = the cap; no priced tool. The reserve =
   `final_turn_calls` x `worst_case_usd` of one call at that bound. Before
   `final_open`, a call is admitted only if its worst case (M2: its input
-  as count_tokens counted it, else its bytes, and at most
-  `max_output_tokens` of output) fits the budget minus the reserve sized
+  as count_tokens counted it, else its bytes, and its `max_tokens` as
+  forwarded, at most `max_output_tokens`) fits the budget minus the reserve sized
   with its input (M3: when its count fails, a third of its bytes, at least
   the recorded bound; a failed count never refuses it by itself); one that does not is refused
   without latching and sets `final_due_at`, and so is every later ordinary
@@ -857,8 +884,9 @@ Shared rules for E7:
   rerun)`, existing posts carried with `rerun` 0; `State.get_post`,
   `save_post` and `discard_pending_post` take `rerun=` (default 0, today's
   behaviour). `/columba go <sha>` by an approver on a head published
-  unfinished reopens its job once per command; its review posts with the
-  new `rerun`. Whether a head was published unfinished is the job's
+  unfinished reopens its job once per command for a full review, never a
+  delta (even when the unfinished one was); its review posts with the new
+  `rerun`. Whether a head was published unfinished is the job's
   `published_unfinished` flag (migration 16, milestone 2 V4), never its
   reason's text. For `rerun` n of 1 or more, the remote markers and ids carry
   it (review marker `<!-- columba:head=<sha> rerun=<n> -->`, started marker
