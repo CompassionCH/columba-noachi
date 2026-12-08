@@ -378,6 +378,14 @@ from the code).
 
 ## Decisions Log
 
+- 2026-12-08 — (Build) **Go-live on compassion-website: every eligible PR,
+  250 USD a month.** The maintainer lifted the listed-PRs rule. A repo's
+  `live_prs` is now `all` or a list of PR numbers (kept for a staged
+  rollout of another repo); compassion-website is `all`, so every PR that
+  passes eligibility (roster push proof, not a draft, a watched base
+  branch) gets a review on GitHub. The monthly cap is 250 USD. The money
+  rules are unchanged: admission under the cap, the 75% alert, and
+  `/columba go` for a review estimated above `gate_ratio` of the cap.
 - 2026-12-08 — (Build) **A replay sees the stack and its clones as of the
   reviewed commit's date.** The acceptance replay of #419 saw fixes merged
   after the reviewed commit, in the synced stack and in its clones' refs.

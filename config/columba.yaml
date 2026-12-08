@@ -2,8 +2,9 @@
 # Anthropic key are files in the secrets directory (COLUMBA_SECRETS_DIR,
 # default ~/.config/columba), never in git.
 
-# dry-run: writes nothing to GitHub (FR37). live: real writes, but until E6
-# only on the PRs listed in a repo's live_prs; every other PR stays a dry run.
+# dry-run: writes nothing to GitHub (FR37). live: real writes on the PRs a
+# repo's live_prs covers: `all` (every eligible PR) or a list of PR numbers
+# for a staged rollout; a PR outside the list gets no job.
 mode: live
 
 github:
@@ -24,7 +25,7 @@ github:
 repos:
   compassion-website:
     base_branches: ["18.0"]
-    live_prs: [456, 448, 444, 440, 433] # 456: E1 test PR; the others: preview on real PRs (PRD Decisions Log 2026-11-23)
+    live_prs: all # go-live 2026-12-08: every eligible PR (PRD Decisions Log)
 
 poll_interval_seconds: 120
 concurrency: 1
@@ -34,7 +35,7 @@ retention_days: 365
 state_dir: var
 
 spend:
-  monthly_cap_usd: 200 # 250 at go-live (Decisions Log 2026-12-02)
+  monthly_cap_usd: 250 # go-live 2026-12-08 (PRD Decisions Log)
   alert_ratio: 0.75 # FR33
   admit_ratio: 0.95 # admission stops here
   gate_ratio: 0.20 # a review estimated above this waits for /columba go (FR34)
