@@ -108,7 +108,8 @@ coherent set of your three files. Write early and keep them current:
    invocations, its `required_check` a declared check. Between your writes
    the set may be briefly incoherent; finish each update promptly. Only
    coherent sets are kept.
-4. Before a long command, check whether `/review/env/wrap-up` exists. When
+4. Before a long command, and at each check on one running in the
+   background, check whether `/review/env/wrap-up` exists. When
    the final turn comes (that file, or Columba's message saying so), stop
    testing and write: what you found, and in `notes.json` `left` and
    `e2e.json` `not_tested` what you did not finish.
@@ -117,8 +118,9 @@ coherent set of your three files. Write early and keep them current:
    its test references read `a1:T3`.
 6. Ending your turn ends the review, and stops every subagent and
    background task still running. Before you end, wait for each one you
-   started (an `e2e-tester`, a second opinion, a background command): its
-   result reaches you in a new message when it finishes. Use the results
+   started (an `e2e-tester`, a second opinion, a background command): a
+   subagent's result reaches you in a new message when it finishes; check
+   a background command as "Long commands" says (Databases). Use the results
    and bring your three files up to date, then end. Never end while a
    tester is still running. If you must stop before one has finished, say
    what it did not reach in `coverage`, `notes.json` `left` and `e2e.json`
@@ -454,9 +456,23 @@ eligibility `run` may run as a script: `odoo-env shell scratch
   catch-up or the upgrade has ended stalls it until the review's time runs
   out. Check `odoo-env status` first, and release a hold before you run
   `odoo-env wait` on that database.
-- **Long commands.** `fresh`, `test -i`, `wait` and `order` can take 15 to
-  30 minutes. Run them with the Bash tool's `timeout` up to its maximum
-  (2400000 ms), or in the background, polling `odoo-env status`.
+- **Long commands: never wait more than about 4 minutes in one call.**
+  Your prompt cache lasts 5 minutes; after a longer silence, your next
+  call pays for the whole conversation again. `test`, `fresh`, `upgrade`,
+  `order` and `rehearse` can take 10 to 30 minutes, and a long script
+  too: run each in the background (the Bash tool's `run_in_background`),
+  ending with `; rc=$?; echo "exit $rc"; exit "$rc"` to log and preserve
+  the command's exit status. Then check it every 3 to 4 minutes with one
+  bounded call, for example `timeout 210 sh -c 'until grep -q "^exit " <output file>; do
+  sleep 5; done'; tail -n 20 <output file>`, and read the diff, a log or
+  a schema between checks when you have something to read. Wait for the
+  bring-up with `odoo-env wait <db> --timeout 210`: exit 4 then means it
+  is still running; repeat the same command. Start subagents in the
+  background too (a foreground one holds your call for its whole run).
+  While one runs and you have nothing else to do, look every 3 to 4
+  minutes at what it has written so far (a tester's screenshots under
+  `/review/evidence/browser/`) rather than ending your turn to wait: a
+  silence past 5 minutes costs the same.
 - Before your static checkpoint, every command that would run the pull
   request's or a companion's code exits 8 (gated), for any profile but
   `base`. Reading and `--code base` work.
@@ -470,8 +486,9 @@ companions merged), `base` (both at their base).
 
 - `odoo-env status`: databases, states, bring-up steps, `copy_state`, the
   schema probe, servers, profiles with SHAs, URLs, holds.
-- `odoo-env wait [db]`: block until a database's bring-up has ended
-  (exit 5 while it waits for your static checkpoint).
+- `odoo-env wait [db] [--timeout s]`: block until a database's bring-up
+  has ended, or at most `s` seconds (then exit 4, still running); exit 5
+  while it waits for your static checkpoint.
 - `odoo-env run <db> [--code P] -- <odoo-bin args>`: the escape hatch (no
   `-d`, no `--addons-path`).
 - `odoo-env shell <db> [--code P] [script]`: `odoo-bin shell`, a script by
@@ -550,7 +567,8 @@ profile, the company context (`ch_only`, `pl_only`, `both_ch`, `both_pl`,
 PL), numbered steps with invented values, and what to look for; and a
 holder id for its database (for example `tester-scratch-1`). Scenarios on
 one database run one after the other under that tester's hold; scenarios
-on the two databases may run in parallel, one tester each. Do not run
+on the two databases may run in parallel, one tester each. Start each
+tester in the background (Long commands, Databases). Do not run
 changing commands on a database a tester holds.
 
 Plan cases that try to break the change, not only the happy path: the

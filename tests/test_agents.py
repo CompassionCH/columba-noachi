@@ -179,3 +179,21 @@ def test_acceptance_lessons(orchestrator):
         assert "flow that handles money or donor data" in text(name)
         assert "column state production may hold" in text(name)
     assert "never switch to another method silently" in text("e2e-tester")
+
+
+def test_no_agent_waits_past_the_prompt_cache():
+    """Cost analysis, lever 1: a Bash call blocking 9 to 11 minutes on an
+    Odoo test run let the 5-minute prompt cache expire, and the next call
+    wrote the whole conversation again. Long commands run in the
+    background, checked every 3 to 4 minutes."""
+    orchestrator = text("orchestrator")
+    assert "never wait more than about 4 minutes in one call" in orchestrator
+    assert "2400000" not in orchestrator  # the old "maximum timeout" advice
+    assert "`run_in_background`" in orchestrator
+    assert "every 3 to 4 minutes" in orchestrator
+    assert "`odoo-env wait <db> --timeout 210`" in orchestrator
+    assert "Start subagents in the background" in orchestrator
+    tester = text("e2e-tester")
+    assert "Never wait more than about 4 minutes in one call" in tester
+    assert "`run_in_background`" in tester
+    assert "every 3 to 4 minutes" in tester
