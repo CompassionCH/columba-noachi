@@ -505,4 +505,8 @@ def test_a_live_replay_writes_the_live_format(
     assert "### End-to-end tests" in body
     assert "Deploy orders tried:" in body
     assert (out / "notes.json").is_file() and (out / "stop.json").is_file()
+    # milestone 2 E3: the attempt records the verdict rests on go with it
+    for name in ("tests.jsonl", "db-history.jsonl", "env-setup.json"):
+        assert (out / "a1" / name).is_file(), name
+    assert (out / "e2e.json").is_file()
     no_github_write(github)
