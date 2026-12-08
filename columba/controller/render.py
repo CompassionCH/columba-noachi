@@ -242,6 +242,15 @@ def review_marker(sha: str, rerun: int = 0) -> str:
     return f"<!-- columba:head={sha}{_rerun_suffix(rerun)} -->"
 
 
+def unfinished_review(body: str) -> bool:
+    """Whether a posted review's headline (`render_review`) says it is
+    unfinished."""
+    headline = body.split("\n", 1)[0]
+    return headline.startswith("**Columba review of ") and (
+        f": {UNFINISHED_HEADING}" in headline
+    )
+
+
 def _model_name(model: str) -> str:
     match = _CLAUDE_MODEL.fullmatch(model)
     if match is None:

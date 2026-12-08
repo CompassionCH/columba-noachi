@@ -140,6 +140,38 @@ class Queue:
             assert job is not None
             return job
 
+    def adopt(self, head: PullHead, reason: str) -> Job:
+        """A head with no job whose finished review is already on GitHub: a
+        done job, no launch, no spend, no post (go-live, conductor's
+        decision 2026-12-08). It replaces the PR's unfinished older work."""
+        now = _stamp()
+        with _write(self.state):
+            job_id = self.state.db.execute(
+                "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
+                " reason, estimate_usd, changed_lines, triage_json, enqueued_at,"
+                " finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, '{}', ?, ?)",
+                (
+                    head.repo,
+                    head.number,
+                    head.head_sha,
+                    head.base_sha,
+                    head.author,
+                    JobState.DONE,
+                    reason,
+                    now,
+                    now,
+                ),
+            ).lastrowid
+            _log_transition(
+                job_id, head.repo, head.number, head.head_sha, JobState.DONE, reason
+            )
+            for other in self._unfinished(head.repo, head.number):
+                if other.id != job_id:
+                    self._stop(other, JobState.SUPERSEDED, head.head_sha)
+            job = load_job(self.state, job_id)
+            assert job is not None
+            return job
+
     def _enqueue_replay(
         self, job: Job, head: PullHead, triage: Triage | TriageIncomplete
     ) -> None:
