@@ -350,15 +350,18 @@ def test_the_e2e_tester_is_offered_with_its_own_effort(paths, tmp_path):
     for path in AGENTS_DIR.iterdir():
         (agents / path.name).write_text(path.read_text())
     tester = (agents / "e2e-tester.md").read_text()
+    lines = [line for line in tester.splitlines() if not line.startswith("effort:")]
+    without = "\n".join(lines) + "\n"
     (agents / "e2e-tester.md").write_text(
-        tester.replace("model: opus\n", "model: opus\neffort: medium\n", 1)
+        without.replace("model: opus\n", "model: opus\neffort: medium\n", 1)
     )
     job = load_job(paths.job)
     options = build_options(job, Paths(paths.review, agents), context7=False)
     assert options.agents["e2e-tester"].effort == "medium"
     assert options.agents["code-reviewer"].effort == "high"
-    # today's file, without an effort, takes the job's
-    options = build_options(job, paths, context7=False)
+    # a file without an effort takes the job's
+    (agents / "e2e-tester.md").write_text(without)
+    options = build_options(job, Paths(paths.review, agents), context7=False)
     assert options.agents["e2e-tester"].effort == "high"
 
 
