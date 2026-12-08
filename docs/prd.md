@@ -81,9 +81,9 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   GitHub. A hold on names and addresses is required before the repository
   goes public (ADR 0011).
 - **FR10** — If a review can't finish (time limit, budget, the month's
-  funds, runaway guard, crash, an interruption it cannot resume from, an
-  operator's stop), Columba publishes it as an unfinished review from its
-  last coherent checkpoint: the stop reason in the controller's words, every
+  funds, runaway guard, crash, an interruption it cannot resume from),
+  Columba publishes it as an unfinished review from its last coherent
+  checkpoint: the stop reason in the controller's words, every
   finding so far, what was investigated and what is left, and no verdict
   unless a Must fix. A review interrupted by a controller restart resumes
   from its checkpoint when its budget still holds one call and the final
