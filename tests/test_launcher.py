@@ -829,6 +829,71 @@ def test_a_replay_whose_stack_cannot_be_dated_stops(
         prepare(remote, cfg, replay=True)
 
 
+@pytest.fixture
+def dated_remote(tmp_path):
+    """A PR repo with dated history: base B (T1), the reviewed commit H
+    (T2), then 18.0's L and the PR's H2 (both T3)."""
+    from tests.stack_world import T1, T2, T3
+    from tests.stack_world import git as dated_git
+
+    work, bare = tmp_path / "site-work", tmp_path / "site-dated.git"
+    dated_git("init", "-q", str(work))
+
+    def commit(name, when):
+        (work / name).write_text(name)
+        dated_git("add", name, cwd=work)
+        dated_git("commit", "-q", "-m", name, cwd=work, when=when)
+        return dated_git("rev-parse", "HEAD", cwd=work)
+
+    base = commit("base", T1)
+    later = commit("later", T3)
+    dated_git("checkout", "-q", "-b", "feature", base, cwd=work)
+    head = commit("head", T2)
+    fix = commit("fix", T3)
+    dated_git("init", "-q", "--bare", str(bare))
+    dated_git("push", "-q", str(bare), f"{later}:refs/heads/18.0", cwd=work)
+    dated_git("push", "-q", str(bare), "feature:refs/pull/7/head", cwd=work)
+    return Remote(str(bare), base, head, later), fix
+
+
+def reachable_times(tree):
+    out = git(
+        "rev-list", "--all", "--reflog", "--format=%ct", "--no-commit-header", cwd=tree
+    )
+    return {int(line) for line in out.splitlines()}
+
+
+@pytest.mark.parametrize("replay", [True, False])
+def test_a_replays_clones_reach_nothing_after_the_reviewed_commit(
+    dated_remote, stack_world_cfg, replay
+):
+    from columba.controller import environment
+    from tests.stack_world import T2
+
+    _world, cfg = stack_world_cfg
+    remote, fix = dated_remote
+    if not replay:  # a live review reviews the PR's head
+        remote = dataclasses.replace(remote, head_sha=fix)
+    dirs = prepare(remote, cfg, replay=replay, e2e=environment.E2EStart("runs"))
+    # a companion's tree, laid out as companions.checkout does
+    companion = dirs.companions / "other" / "head"
+    mirror = cfg.state_dir.resolve() / "mirrors" / "site.git"
+    env = launcher._git_env(cfg.state_dir.resolve())
+    launcher._clone(mirror, companion, remote.head_sha, env)
+    launcher.seal_replay_trees(dirs, env)
+    stamp = int(T2.timestamp())
+    for tree in (dirs.base, dirs.head, dirs.pr, companion):
+        times = reachable_times(tree)
+        if replay:
+            assert max(times) <= stamp, tree.name
+            assert git("for-each-ref", cwd=tree) == ""
+        else:  # a live review keeps its clones as they were
+            assert max(times) > stamp
+    # the agents' diff still works inside head/
+    diff = git("diff", f"{remote.base_sha}...HEAD", cwd=dirs.head)
+    assert "head" in diff
+
+
 def test_linux_reaches_the_host_through_host_gateway(remote, config, monkeypatch):
     monkeypatch.setattr(launcher, "_is_linux", lambda: True)
     dirs = prepare(remote, config)

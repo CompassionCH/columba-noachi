@@ -405,6 +405,7 @@ def prepare(
         dirs = dataclasses.replace(dirs, companion_set=found)
         if found.depends_on and triage is not None:
             triage = {**triage, "depends_on": list(found.depends_on)}
+    seal_replay_trees(dirs, env)
     dirs.out.mkdir(parents=True)
     dirs.session.mkdir()
     dirs.github.mkdir(mode=0o700)
@@ -514,12 +515,53 @@ def date_stack(
 def stack_as_of(review_dir: Path) -> str | None:
     """The date a replay's stack was taken at (`date_stack`), None when the
     review had no dated stack."""
+    data = _stack_record(review_dir)
+    when = data.get("as_of")
+    return when if isinstance(when, str) else None
+
+
+def stack_odoo_pinned(review_dir: Path) -> bool:
+    """Whether a replay's dated stack kept Odoo at its pin (today's, not
+    dated)."""
+    revisions = _stack_record(review_dir).get("revisions")
+    return isinstance(revisions, dict) and revisions.get("odoo_source") == "pinned"
+
+
+def _stack_record(review_dir: Path) -> dict[str, Any]:
     try:
         data = json.loads((review_dir / STACK_AS_OF).read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
-        return None
-    when = data.get("as_of") if isinstance(data, dict) else None
-    return when if isinstance(when, str) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def seal_replay_trees(dirs: ReviewDirs, env: Mapping[str, str]) -> None:
+    """Replay fidelity: in a replay, the review's clones (`base/`, `head/`,
+    `pr/` and each companion's `head/`, `base/`, `merged/`) keep only what
+    their HEAD reaches: every ref, the reflogs and the pseudo-refs are
+    dropped and the rest pruned, so nothing later than the reviewed commit
+    (the base branch's tip today, the PR's later commits) can be read from
+    them. A live review is unchanged."""
+    if not dirs.replay:
+        return
+    trees = [dirs.base, dirs.head, dirs.pr]
+    if dirs.companions.is_dir():
+        trees += sorted(p.parent for p in dirs.companions.glob("*/*/.git"))
+    for tree in trees:
+        if (tree / ".git").is_dir():
+            _seal(tree, env)
+
+
+def _seal(tree: Path, env: Mapping[str, str]) -> None:
+    at = ["-C", str(tree)]
+    refs = _git([*at, "for-each-ref", "--format=%(refname)"], env=env)
+    for ref in filter(None, refs.splitlines()):
+        _git([*at, "update-ref", "-d", ref], env=env)
+    git_dir = tree / ".git"
+    for name in ("ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "AUTO_MERGE"):
+        (git_dir / name).unlink(missing_ok=True)
+    _git([*at, "reflog", "expire", "--expire=now", "--all"], env=env)
+    _git([*at, "gc", "--quiet", "--prune=now"], env=env)
 
 
 def companion_search(
@@ -802,6 +844,7 @@ def _reuse_live(
         )
         found.checkout(dirs.companions, git_env=_git_env(dirs.cfg.state_dir.resolve()))
         dirs = dataclasses.replace(dirs, companion_set=found)
+    seal_replay_trees(dirs, _git_env(dirs.cfg.state_dir.resolve()))
     dirs.out.mkdir(parents=True)
     for path in (dirs.env, dirs.evidence, dirs.odoo_data):
         path.mkdir(mode=0o700, exist_ok=True)

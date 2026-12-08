@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import yaml
@@ -458,11 +458,10 @@ def _readable(root: Path) -> None:
 
 # --- a replay's dated stack ---------------------------------------------------
 
-# How far back the first fetch of a tree's history reaches before the date,
-# and how many times it then deepens before it takes the whole history.
-_SINCE_MARGIN = timedelta(days=60)
-_DEEPEN = 500
-_DEEPEN_TRIES = 4
+# The depths a tree's history is fetched at, one after the other, until it
+# reaches the date; then the whole history. (`--shallow-since` is not used:
+# on a history with merges git cannot deepen it afterwards.)
+_DEPTHS = (200, 1000, 5000)
 
 
 def dated(
@@ -563,31 +562,33 @@ def _commit_time(git: Callable[..., str], gd: Path, rev: str) -> int:
 def _as_of(
     git: Callable[..., str], gd: Path, source: Path, branch: str, when: datetime
 ) -> str:
-    """The last commit of `branch` at or before `when`. When the stack's
-    own commit (the branch's tip at the sync) is not later, it is that one
-    and nothing is fetched."""
+    """The last commit of `branch` at or before `when`, on its first-parent
+    line: a side branch's commit dated before `when` but merged after it was
+    not yet on the branch. When the stack's own commit (the branch's tip
+    at the sync) is not later, it is that one and nothing is fetched."""
     stamp = int(when.timestamp())
     if (
         _source_git_dir(git, source) is not None
         and _commit_time(git, gd, "HEAD") <= stamp
     ):
         return git(["--git-dir", str(gd), "rev-parse", "HEAD^{commit}"])
+    # The history comes into `gd` alone, which stops borrowing the
+    # stack's shallow boundary first: git cannot deepen across it.
+    (gd / "objects" / "info" / "alternates").unlink(missing_ok=True)
+    (gd / "shallow").unlink(missing_ok=True)
+    git(["--git-dir", str(gd), "symbolic-ref", "HEAD", "refs/heads/unborn"])
     ref = f"refs/remotes/origin/{branch}"
     fetch = ["--git-dir", str(gd), "fetch", "--quiet", "--no-tags"]
-    since = int((when - _SINCE_MARGIN).timestamp())
-    git([*fetch, f"--shallow-since=@{since}", "origin", f"+refs/heads/{branch}:{ref}"])
-    before = ["--git-dir", str(gd), "rev-list", "-1", f"--before=@{stamp}", ref]
-    for attempt in range(_DEEPEN_TRIES + 1):
+    before = ["--git-dir", str(gd), "rev-list", "-1", "--first-parent"]
+    before += [f"--before=@{stamp}", ref]
+    for depth in (*(f"--depth={d}" for d in _DEPTHS), "--unshallow"):
+        git([*fetch, depth, "origin", f"+refs/heads/{branch}:{ref}"])
         sha = git(before)
         if sha:
             return sha
         shallow = git(["--git-dir", str(gd), "rev-parse", "--is-shallow-repository"])
         if shallow != "true":
             break
-        deepen = (
-            ["--unshallow"] if attempt == _DEEPEN_TRIES else [f"--deepen={_DEEPEN}"]
-        )
-        git([*fetch, *deepen, "origin", f"+refs/heads/{branch}:{ref}"])
     raise StackError(f"{source.name}: no commit of {branch} at or before {when}")
 
 

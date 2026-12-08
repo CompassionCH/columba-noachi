@@ -251,9 +251,12 @@ a commit that is one of its own PR's commits.
 A replay sees the stack as it was, not as `columba stack sync` left it:
 each tree of the stack (the parents, their submodules with the PR's own
 repo and its companions' among them, and the Nordic checkout) is taken at
-its last commit on the stack's branch at or before the reviewed commit's
-committer date, each submodule at its parent's gitlink. A pinned Odoo
-stays at its pin. The controller builds that stack in the review's own
+its last commit on the stack's branch (its first-parent line) at or
+before the reviewed commit's committer date, each submodule at its
+parent's gitlink. A pinned Odoo stays at its pin, and the "Stack as of"
+line says so. The replay's own clones (`base/`, `head/`, `pr/` and each
+companion's trees) keep only what their HEAD reaches: their refs and
+reflogs are dropped and the rest pruned. The controller builds that stack in the review's own
 directory (`stack/`), reading `e2e.stack_dir` without writing to it and
 fetching the older history it lacks with the reader's token; trees that
 did not move are hard-linked, and the dated trees hold no `.git`. It is

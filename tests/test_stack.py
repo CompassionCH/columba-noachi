@@ -440,6 +440,10 @@ def test_a_dated_stack_holds_each_tree_as_it_was_at_the_date(cfg, tmp_path, run_
     assert found[f"{base}/compassion-website"] == world.old
     assert (dest / base / "compassion-website/models.py").read_text() == "old\n"
     assert found[base] == world.p1
+    # The branch's own line: a side commit dated T1 but merged at T3 was
+    # not on it yet.
+    assert found[stack.NORDIC] == world.nordic_t0 != world.side
+    assert (dest / stack.NORDIC / "nordic.txt").read_text() == "nordic\n"
     assert (dest / base / "parent.txt").read_text() == "p1\n"
     # Trees older than the date are linked from the synced stack.
     for path in (f"{base}/web/web_x/__init__.py", "odoo/addons/base/x.py"):

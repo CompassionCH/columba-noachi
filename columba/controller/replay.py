@@ -205,6 +205,7 @@ def write(
     findings: dict[str, Any],
     decision: dict[str, Any],
     stack_as_of: str | None = None,
+    odoo_pinned: bool = False,
 ) -> None:
     """D5: the frozen files (E2E results among them) and each attempt's
     collected records (`a<n>/`: tests.jsonl, db-history.jsonl,
@@ -232,7 +233,7 @@ def write(
     if stack_as_of is not None:
         decision = {**decision, "stack_as_of": stack_as_of}
         if body is not None:
-            body = with_stack_line(body, stack_as_of)
+            body = with_stack_line(body, stack_as_of, odoo_pinned=odoo_pinned)
     if body is None:
         decision = {**decision, "held": True}
     (out / "verdict.json").write_text(json.dumps(decision) + "\n", encoding="utf-8")
@@ -240,12 +241,13 @@ def write(
         (out / "review.md").write_text(body + "\n", encoding="utf-8")
 
 
-def with_stack_line(body: str, stack_as_of: str) -> str:
+def with_stack_line(body: str, stack_as_of: str, *, odoo_pinned: bool = False) -> str:
     """The controller's line on the stack a replay saw, before the body's
-    `Done by` line (at its end without one)."""
+    `Done by` line (at its end without one). A pinned Odoo is not dated."""
+    pin = ", Odoo at its pin (today's, not dated)" if odoo_pinned else ""
     line = (
         f"Stack as of {stack_as_of}: each tree of the stack at its last commit"
-        " at or before the reviewed commit."
+        f" at or before the reviewed commit{pin}."
     )
     lines = body.split("\n")
     for i in range(len(lines) - 1, -1, -1):
