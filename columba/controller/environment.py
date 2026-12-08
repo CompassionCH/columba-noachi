@@ -29,6 +29,7 @@ enum, a module name, a number or a SHA (controller text).
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import logging
@@ -36,6 +37,7 @@ import os
 import secrets
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
@@ -616,6 +618,7 @@ class Environment:
                 pr_in_stack=stack.pr_in_stack(cfg, pr.name),
             )
             catch_up, missing = build.catch_up, build.missing_in_stack
+        columns = _cap_columns(columns, dirs.review_id)
         # Copy state per changed module.
         shapes: dict[tuple[str, str], Any] = {}
         if anon_known and columns:
@@ -862,14 +865,25 @@ class Environment:
                 schemas.validate_env_setup(setup)
         except (schemas.SchemaError, ValueError):
             setup = None
+        runtime = self.runtime_states()
         databases = {}
         for name in session.DATABASES:
             state, reason = launch.get(name, ("unavailable", None))
             entry = (setup or {}).get("databases", {}).get(name)
-            if isinstance(entry, dict):
-                state, reason = entry["state"], reason
+            entry = dict(entry) if isinstance(entry, dict) else None
+            last = runtime.get(name)
+            if last is not None:
+                # Milestone 2 E1: odoo-env's state file is the latest word
+                # (the bring-up writes it too, and the agent's commands
+                # write only there once they take a database over).
+                entry = entry or {"steps": []}
+                entry["state"] = last["state"]
+                entry["failed_step"] = last.get("failed_step")
+            if entry is not None:
+                state = entry["state"]
                 if state == "failed":
-                    reason = _failed_reason(name, entry)
+                    profile = last.get("profile") if last is not None else None
+                    reason = _failed_reason(name, entry, profile)
                 elif state == "ready":
                     reason = None
             databases[name] = {"state": state, "reason": reason}
@@ -899,6 +913,31 @@ class Environment:
         }
         schemas.validate_env_status(status)
         return status
+
+    def runtime_states(self) -> dict[str, dict]:
+        """Each database's last state as odoo-env recorded it
+        (`odoo-data/.odoo-env/databases/<db>.json`), read before cleanup.
+        Written inside the container, so untrusted: no link is followed,
+        the size is limited and anything off the enums is dropped."""
+        found = {}
+        for name in session.DATABASES:
+            raw = _read_confined(
+                self.dirs.odoo_data, (".odoo-env", "databases", f"{name}.json")
+            )
+            try:
+                data = json.loads(raw) if raw is not None else None
+            except (ValueError, RecursionError):
+                data = None
+            if not isinstance(data, dict) or data.get("state") not in _DB_STATES:
+                continue
+            failed = data.get("failed_step")
+            profile = data.get("profile")
+            found[name] = {
+                "state": data["state"],
+                "failed_step": failed if failed in _FAILED_STEPS else None,
+                "profile": profile if profile in session.PROFILES else None,
+            }
+        return found
 
     def cleanup(self) -> list[str]:
         """D8: both databases and the role dropped, `odoo-data/` and the
@@ -936,13 +975,87 @@ class Environment:
         return True
 
 
-def _failed_reason(name: str, entry: Mapping[str, Any]) -> str:
-    """C3: why a database failed, from the bring-up's failed step."""
+def _cap_columns(
+    columns: list[inventory.ProbeColumn], review_id: str
+) -> list[inventory.ProbeColumn]:
+    """Milestone 2 E4: env.json holds at most MAX_PROBE_COLUMNS in all,
+    the PR's first (its repo is probed first), then the companions'.
+    What is dropped is logged."""
+    limit = inventory.MAX_PROBE_COLUMNS
+    if len(columns) <= limit:
+        return columns
+    dropped = columns[limit:]
+    log.warning(
+        "review %s: %d probe columns over the %d kept, not probed (modules: %s)",
+        review_id,
+        len(dropped),
+        limit,
+        ", ".join(sorted({c.module for c in dropped})),
+    )
+    return columns[:limit]
+
+
+_DB_STATES = ("ready", "data_only", "empty", "failed", "unavailable")
+_FAILED_STEPS = (
+    "catch_up",
+    "install",
+    "upgrade",
+    "fixtures",
+    "probe",
+    "isolate",
+    "rehearsal",
+)
+_RUNTIME_STATE_BYTES = 64 * 1024
+
+
+def _read_confined(root: Path, parts: tuple[str, ...]) -> bytes | None:
+    """root/parts... opened one component at a time without following a
+    link or waiting on a FIFO; a regular file of at most
+    _RUNTIME_STATE_BYTES, else None."""
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        for part in parts[:-1]:
+            try:
+                nxt = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                )
+            except OSError:
+                return None
+            os.close(fd)
+            fd = nxt
+        try:
+            file_fd = os.open(
+                parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
+            )
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ELOOP):
+                log.debug("runtime state unreadable (%s)", type(error).__name__)
+            return None
+        try:
+            info = os.fstat(file_fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _RUNTIME_STATE_BYTES:
+                return None
+            data = os.read(file_fd, _RUNTIME_STATE_BYTES + 1)
+        finally:
+            os.close(file_fd)
+        return data if len(data) <= _RUNTIME_STATE_BYTES else None
+    finally:
+        os.close(fd)
+
+
+def _failed_reason(
+    name: str, entry: Mapping[str, Any], profile: str | None = None
+) -> str:
+    """C3: why a database failed, from the failed step and the profile it
+    ran with (odoo-env's record, else the bring-up's step)."""
     failed = entry.get("failed_step")
-    profile = None
-    for step in entry.get("steps", ()):
-        if step.get("step") == failed and step.get("result") != "ok":
-            profile = step.get("profile")
+    if profile is None:
+        for step in entry.get("steps", ()):
+            if step.get("step") == failed and step.get("result") != "ok":
+                profile = step.get("profile")
     if failed == "catch_up" or (profile == session.BASE and name == session.ANON):
         return "base_step_failed"
     if profile == session.BASE and failed in ("install", "fixtures"):

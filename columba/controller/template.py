@@ -440,7 +440,7 @@ def wire(pg: Postgres, db: str, port: int) -> dict[str, int]:
     )
     # Payment providers' API credentials: the providers are disabled, but a
     # review agent reads its own clone, and no credential for an outside
-    # service may be readable there. Phase B needs none of them. Every column
+    # service may be readable there. A review needs none of them. Every column
     # that holds one, not a fixed list (D3).
     payment_columns = payment_credential_columns(pg, db)
 
@@ -475,9 +475,9 @@ INSERT INTO ir_config_parameter (key, value)
             "DELETE FROM ir_config_parameter"
             " WHERE key IN ('recaptcha_public_key', 'recaptcha_private_key')",
         ),
-        # Review clones must be isolated from live services. Phase B gets
-        # dummies and the staging proxy's URLs at its hand-over (story 5.2),
-        # or connect_fake.
+        # Review clones must be isolated from live services. A review's anon
+        # gets dummies and the staging proxy's URLs when its environment is
+        # prepared (story 5.2), or connect_fake.
         counted(
             "connect_credentials_deleted",
             "DELETE FROM ir_config_parameter WHERE key IN ("
@@ -514,7 +514,7 @@ INSERT INTO ir_config_parameter (key, value)
             " AND url LIKE '/web/assets/%' AND res_model = 'ir.ui.view'"
             " AND res_id = 0 AND create_uid = 1",
         ),
-        # Tours log in as admin.
+        # Browser checks and tests log in as admin.
         counted(
             "admin_user",
             f"UPDATE res_users SET login = 'admin', active = true WHERE id = {admin}",
