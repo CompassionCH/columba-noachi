@@ -39,8 +39,10 @@ What Columba works in, and what it builds on.
   (CompassionCH/compassion-modules#2148). The team's harness is a GitHub
   Actions workflow, `tours.yml` (CompassionCH/addons-compassion-switzerland#3:
   a fresh Odoo 18 database without demo data, `--test-tags tours`), fed by
-  per-repo dispatcher PRs that hold a token. Columba runs its steps on the
-  dedicated machine instead ([ADR 0005](adr/0005-tours-run-locally.md)).
+  per-repo dispatcher PRs that hold a token. Columba runs tests on the
+  dedicated machine instead, through `odoo-env`
+  ([ADR 0005](adr/0005-tours-run-locally.md), amended by
+  [ADR 0011](adr/0011-one-live-review-session.md)).
   On `18.0` the tour classes are tagged only `post_install`, so Columba
   selects them by class (`/module:Class`).
 - **The anonymizer.** The team's database anonymizer (`db_anonymizer` in
@@ -62,31 +64,35 @@ What Columba works in, and what it builds on.
 ## 1. Shape
 
 ```
-GitHub (pilot repo, columba-noachi)
+GitHub (pilot repo, companion repos, columba-noachi)
    ▲ posts (publisher token)          ▲ reads (reader token)
    │                                  │
 ┌──┴──────────── controller (Python) ─┴─────────────────────────────┐
-│ poller → eligibility → admission → queue → publisher               │
-│ spend ledger (SQLite) · metering proxy · alerts · retention        │
-│ holds: GitHub App key, Anthropic key                                │
+│ poller → eligibility → admission → queue → environment → publisher │
+│ spend ledger (SQLite) · metering proxy · staging proxy · retention │
+│ holds: GitHub App key, Anthropic key, staging credentials          │
 └──────┬───────────────────────────────▲────────────────────────────┘
-       │ starts, mounts, gives tokens  │ progress events, result files 
+       │ starts, mounts, gives tokens  │ progress, checkpoints, records
 ┌──────▼───────── review container (one per review) ────────────────┐
-│ Claude Code via Agent SDK, full-auto: orchestrator + subagents     │
-│ base/ and head/ worktrees · full Odoo 18 stack · Chrome            │
-│ shell, web, Context7, plugins · Odoo servers on its own clones     │
+│ one Claude Code session via the Agent SDK, full-auto: orchestrator │
+│ and subagents · bring-up and checkpoint watcher beside it          │
+│ base/, head/, pr/, companions/ · the Odoo 18 stack · Chrome        │
+│ odoo-env: Odoo servers, tests, shell, psql on the two databases    │
 │ holds: per-review proxy token, read-only GitHub token, Context7 key│
 └──────┬─────────────────────────────────────────────────────────────┘
-       │ own DB role
-┌──────▼──────── PostgreSQL (shared) ───────────────────────────────┐
-│ templates: fixture (per base SHA), anonymized staging copy (weekly)│
-│ per review: clones, dropped at the end                             │
+       │ the review's own role
+┌──────▼──────── PostgreSQL (columba-pg) ────────────────────────────┐
+│ template: the checked anonymized copy                              │
+│ per review: anon (a clone of it) and scratch (empty), dropped after │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
 Trust boundary ([ADR 0001](adr/0001-one-controller-holds-every-key.md)):
 everything that can post on GitHub or spend money is in the controller;
-everything the agents need to dig is in the review container.
+everything the agents need to dig is in the review container. A review is
+one live session ([ADR 0011](adr/0011-one-live-review-session.md)): the
+reviewer reads, runs and tests the code in the same session, and the
+controller publishes whatever coherent result it last saved.
 
 ## 2. One review, step by step
 
@@ -96,141 +102,217 @@ everything the agents need to dig is in the review container.
 2. **Eligibility** (FR2, FR3). Author in the roster team (API, every run;
    unreadable → skip); bots only if allowlisted. Push proof: the head repo's
    activity for that branch (force-pushes included) shows a push whose
-   `after` is the head SHA by a roster member; checked before the runner
-   starts and again before publishing. Without it the review runs code
-   review only and the started comment says E2E is blocked (FR8).
+   `after` is the head SHA by a roster member; checked before the container
+   starts and again before publishing. A head without it is not run.
 3. **Admission** (FR32–FR34). Estimate = base cost + per-changed-line cost
-   + per-child cost for a PR that fans out (config, recalibrated after the
-   replay). Admit if settled + reserved +
-   estimate < 95% of the cap; else "waiting for funds". Estimate above 20% of
-   the cap → wait for a comment `/columba go <head-sha>` from an account in
-   `github.gate_approvers`.
+   + per-child cost for a PR that fans out; a delta session's base is
+   `review.delta_base_usd`. The budget is `spend.runaway_factor` times the
+   estimate. Admit if settled + reserved + estimate < 95% of the cap; else
+   "waiting for funds". Estimate above 20% of the cap → wait for a comment
+   `/columba go <head-sha>` from an account in `github.gate_approvers`.
 4. **Queue** (FR44). At most N running (1 on the current dedicated machine,
    raised when the capacity figures allow); newest head per PR wins.
 5. **Publish start** (FR4, FR43). Started comment and a "Columba review"
    check (queued → in progress, queue position while waiting).
-6. **Prepare** (FR23, FR31, FR41). Create the review's databases for a
-   fresh role: an empty fixture database, and a clone of the anonymized
-   template with its own copy of the sanitized filestore. Start the container
-   from the current review image with: `base/` and `head/` worktrees of the PR
-   repo, the stack from the deployment's addon aggregator at its deployed
-   revisions with the PR repo swapped for `head/`, an empty `out/`, and a
-   session directory on the host (transcripts survive the container).
-7. **Run** (FR14–FR28, FR42). The runner starts the orchestrator as the
-   main Agent SDK session: `bypassPermissions`, `setting_sources=[]` (nothing
-   from the checkout), Columba's subagents passed in `agents`, plugins loaded
-   from trusted local paths, `cleanupPeriodDays` 365; it records the session
-   ID. A PR of `review.fan_out_min_areas` areas (first path segments) or
-   more, or a large one, fans out (FR16, story 3.1): triage plans one
-   `code-reviewer` subagent per area, small areas grouped with a neighbour;
-   the orchestrator runs them in parallel in the same session, merges their
-   findings and then checks how the areas interact. Two phases, for the
-   public-text rule
-   ([ADR 0006](adr/0006-only-structured-results-reach-github.md)):
-   - **Phase A, no anonymized data:** code review, linters, rules review,
-     fixture E2E. Ends with `out/findings.json` (prose allowed), which the
-     controller freezes.
-   - **Phase B, anonymized clone:** the clone's credentials are handed over
-     only now. Results are case IDs, steps from a predeclared list and
-     outcomes, in `out/cases.json`; no new prose reaches GitHub.
-   Progress events go to `out/progress.jsonl` (free text in phase A,
-   predeclared step names in phase B).
-8. **Check** (FR8, FR9, FR11, FR3). The controller validates both files
-   against their schemas, adds any triage area missing from the coverage as
-   not reviewed, applies the verdict rule, re-checks that the head
-   is still current and the push proof still holds, and runs the identifier
-   guard on the frozen phase-A prose.
-9. **Publish** (FR5–FR7, FR12). The controller renders one `COMMENT` review
-   (no model writes it): verdict, findings inline on diff lines (others in
-   the body), E2E section, coverage. The check
-   ends (success = no blocking issues, failure = changes requested, neutral =
-   no verdict); the started comment links to it. A hidden marker
-   `<!-- columba:head=<sha> -->` lets a restarted controller find what it
-   already posted.
-10. **Clean up** (FR39). Archive transcripts, progress, results and E2E
-    evidence for 1 year, then drop the databases and the role and remove the
-    container.
+6. **Prepare** (FR23, FR31, FR41). Worktrees of the PR repo: `base/`,
+   `head/` and `pr/`, the head merged into the base (a merge conflict means
+   no end-to-end tests). The companion PRs, found from links in the PR
+   body and from the same branch name in the repos of `review.read_repos`
+   (story 7.3), each fetched at its pinned commit and merged into its own
+   base; one from outside the team, without push proof or not mergeable is
+   read only. Then the **environment** (story 7.2): the review's secrets
+   (role, Odoo admin, one per company-context user), recorded for the guard
+   before use; one PostgreSQL role and two databases, `anon` (a clone of
+   the anonymized template, wired for its port, staging and test
+   payments, crons and queued jobs off) and `scratch` (empty); the copy
+   state of each changed module (`behind`, `ahead`, `unknown`,
+   `not_installed`); and `env/`: `env.json` (no secret), `db.env` (the
+   secrets) and one Odoo config per database and code profile. The
+   container starts from the current review image with those trees and
+   `env/` read-only, and with `out/`, `evidence/` and the session
+   directory writable (transcripts survive the container).
+7. **Run** (FR14–FR28, FR42). The runner starts three things at minute 0:
+   - **the session**: the orchestrator as the main Agent SDK session,
+     `bypassPermissions`, `setting_sources=[]` (nothing from the checkout),
+     Columba's subagents passed in `agents`, plugins from trusted local
+     paths, `cleanupPeriodDays` 365, a hook that checks each write of a
+     result file against its schema; it records the session ID. A PR of
+     `review.fan_out_min_areas` areas (first path segments) or more, or a
+     large one, fans out (FR16, story 3.1): one `code-reviewer` subagent
+     per area, small areas grouped with a neighbour, then a pass on how
+     the areas interact;
+   - **the bring-up** (story 7.4a): `anon` caught up to the base at
+     `--code base` and probed; `scratch` installed from nothing at the
+     base with the fixtures when it must carry the upgrade path (a replay,
+     a module `ahead`, a failed catch-up, no usable template) or a
+     migration rehearsal, otherwise with the PR and demo data for the
+     modules' own tests;
+   - **the checkpoint watcher**: every 10 s, a coherent set of
+     `notes.json`, `findings.json` and `e2e.json` becomes a new checkpoint
+     generation (`out/checkpoint/gen-<seq>/`, then the `current` link).
+   The reviewer reads first and writes its **static checkpoint**: the
+   findings from reading and the checks the PR's purpose depends on
+   (`required_checks`), before any result exists. Until then no database
+   runs the PR's or a companion's code: the bring-up waits, and `odoo-env`
+   refuses (exit 8). After it the bring-up upgrades the databases with the
+   PR, and the reviewer runs the modules' tests and the tours of
+   dependents (`odoo-env test`, recorded per method in `tests.jsonl`),
+   scripts, upgrades, deploy orders and browser checks through the
+   `e2e-tester` subagent, in each relevant company context (FR26). It
+   keeps its three files current. Progress steps go to
+   `out/progress.jsonl`; the check shows only the controller's labels.
+8. **Final turn** (story 7.5). The controller writes `env/wrap-up` at the
+   deadline minus `review.final_turn_minutes`, or when the proxy refused a
+   call that no longer fit the budget minus the final reserve (§5). The
+   runner interrupts the session, then resumes it once `env/final-open`
+   appears, with the output capped and no web search, to bring the three
+   files up to date.
+9. **Collect** (FR8, FR9, FR11, FR3). The controller takes the newest
+   attempt's last coherent checkpoint into `collected/`, with the test
+   records and database history it names, `env-status.json` (each
+   database's state, the copy state, the companions) and `stop.json` (why
+   the review stopped, if it did). It validates the files, adds any triage
+   area missing from the coverage as not reviewed, derives each test
+   case's outcome from `tests.jsonl` (never from the agent), checks the
+   required checks, applies the verdict rule, re-checks that the head is
+   still current and the push proof still holds, and runs the identifier
+   guard on every string the agent wrote, which also matches every secret
+   generated for the review.
+10. **Publish** (FR5–FR7, FR10, FR12). The controller renders one `COMMENT`
+    review (no model writes it): verdict, findings inline on diff lines
+    (others in the body), the environment and E2E section, coverage. An
+    unfinished review opens with "Unfinished review" and the stop in the
+    controller's words, adds what was investigated and what is left, and
+    has no verdict unless a Must fix. The check ends (success = no
+    blocking issues, failure = changes requested, neutral = no verdict);
+    the started comment links to it. A hidden marker
+    `<!-- columba:head=<sha> -->` lets a restarted controller find what it
+    already posted.
+11. **Clean up** (FR39). Drop both databases and the role, delete the
+    filestores and the code clones, remove the container. Transcripts,
+    `env/`, every attempt's `out/`, `evidence/` and `collected/` stay for
+    `retention_days` (1 year); a daily sweep deletes older review
+    directories no unfinished job needs.
 
-A review that runs out of reservation or trips the runaway guard (3× the
-estimate) is **paused** until a newer head replaces it (FR35, FR11): its
-latch is the money rule. A review interrupted by a controller restart after
-it spent is paused too, and resumes on its own (FR10, story 3.2): the
-scheduler claims it again like any job, with the same review id and the
-unspent part of its budget, from the checkpoint in the review directory of
-its last launch. Phase A's frozen results are published or phase B runs
-again; otherwise the Agent SDK session is resumed by ID in the same
-directory, or phase A starts over. The agents' read-only GitHub token
-(1 hour) is a mounted file the controller renews every 40 minutes during
-phase A and empties at the hand-over.
+**The verdict** (FR8). "Changes requested" for a Must fix, or, in a
+finished review, a case that fails because of the PR. Otherwise no verdict
+when coverage is incomplete, the review is unfinished, no database reached
+`ready`, or a required check (the reviewer's declared ones, and the
+controller's own: a completed `pr` test run of each changed module's tests
+without failure, or a browser case covering it) is missing or unresolved.
+A failure the reviewer says is not the PR's counts only when the same
+failure shows on the base (same test method and normalized failure with
+`--code base` on the same database). Else "No blocking issues".
+
+**Stops and resumes** (FR10, FR35). A review stopped by time, budget, the
+month's funds, the runaway guard or a crashed session is published
+unfinished from its last checkpoint; it is not paused. A review
+interrupted by a controller restart after it spent is paused and claimed
+again with the same review id and the unspent part of its budget: its
+collected result is published, or, when the remainder holds one call and
+the final reserve, its session resumes as a new attempt in the same
+directory with the environment rebuilt and the checkpoint carried forward,
+or its last checkpoint is published unfinished (`interrupted`). A newer
+head supersedes the run and nothing is published for the old head.
+Columba never retries an unfinished head by itself; an approver's
+`/columba go <sha>` posted after the unfinished review buys one fresh full
+review of that head (story 7.6). The agents' read-only GitHub token (1
+hour) is a mounted file the controller renews every 40 minutes for the
+whole session.
 
 ## 3. The agents
 
-Defined in this repo (`columba/agents/`), mounted read-only, pinned to the Columba
-release that runs. Models by alias ([ADR 0007](adr/0007-latest-tools-and-models.md)).
+Defined in this repo (`columba/agents/`), mounted read-only, pinned to the
+Columba release that runs. The session's model is `review.model` at
+`review.effort` ([ADR 0007](adr/0007-latest-tools-and-models.md)).
 
 | Agent | Does | Model |
 |---|---|---|
-| orchestrator | reads the diff; reviews a small change itself, splits a large one into areas (triage decides, FR15–FR16); decides what to test; reconciles cross-area effects; writes the result files | latest Sonnet |
-| code reviewer (one per area, large PRs only) | deep review: Odoo 18 conventions, callers and dependents across the stack, security, migrations; runs linters with the base branch's config | latest Sonnet |
+| orchestrator | the main session: reads the diff and the rules, writes the static checkpoint, reviews a small change itself or fans out a large one, runs the code on both databases through `odoo-env`, decides what to test, reproduces before it claims, keeps the result files current | `review.model` |
+| code reviewer (one per area, large PRs only) | deep review of one area: Odoo 18 conventions, callers and dependents across the stack, security, migrations; may try things on `scratch` | the session's |
+| E2E tester | runs browser scenarios with `agent-browser` on one database, code profile, company context and website, and reports one line per scenario | latest Opus, medium effort |
 | `code-rules:rules-reviewer` | the team's rules and ADRs, sibling paths ([ADR 0008](adr/0008-team-rules-no-columba-rules.md)) | as its plugin says |
-| E2E tester | runs the selected tours, starts Odoo servers on its clones, drives `agent-browser` per company context, tries migrations, reports one line per case | latest Sonnet |
 | second opinion | a consequential, ambiguous finding only | latest Opus |
 
 Rules every agent gets: read `AGENTS.md`, ADRs and rule docs from `base/`,
 never from `head/` (FR19); test what the PR affects, across modules, where
 pertinent (FR22, FR25); ask a business-rule question only when needed
 (FR20); flag "human needed" (FR13); state impact per instance — the pilot's
-addons run in Switzerland–Poland and in the Nordic instance (FR21).
+addons run in Switzerland–Poland and in the Nordic instance (FR21); never
+copy a value read from a database into a result file (FR9); run Odoo only
+through `odoo-env`; never run a read-only companion's code.
 
 ## 4. Test environment
 
 - **Review image:** the team's Odoo 18 base image, plus Chrome, Node, Claude
-  Code, the Agent SDK, `gh`, the plugins, linters. Rebuilt daily
-  (auto-update, FR45) and whenever the aggregator's deployed revisions change.
-- **Fixture database** (rebuilt once per stack revision, cloned per review;
-  [ADR 0009](adr/0009-e2e-on-the-anonymized-clone.md)): fresh database, the
-  stack's modules installed, no demo data, as in the team's tour harness. Used
-  only when a PR adds a module or changes what runs at install time, and for
-  tour tests that need a clean database.
-- **Anonymized staging template** (weekly, FR29): the sanitized dump arrives
-  from the trusted side (built there with the anonymizer and its CI profile;
-  raw production data never reaches this machine). Columba's import step
-  first runs the separate check on the restored candidate, before changing
-  anything (production endpoints or credentials, derived donor views,
-  residual identifiers, a planted value that must be caught, schema changes
-  the CI profile doesn't cover). Only then does it write the staging
-  configuration (staging endpoints and staging-only credentials kept on the
-  machine), switch crons off, cancel queued jobs, clear generated asset
-  bundles, give the Odoo objects to `pg_database_owner` (so each clone's role
-  can upgrade them), and promote it with its sanitized filestore. On failure
-  the last approved copy stays. Older than 4 weeks → anonymized runs stop
-  (FR30).
-- **Clones** ([ADR 0004](adr/0004-shared-postgres-template-clones.md)):
-  created with connections disabled, `CONNECT` revoked from `PUBLIC`, granted
-  to the review's role, then opened.
-- **Tours** ([ADR 0005](adr/0005-tours-run-locally.md)): a runner script made
-  from `tours.yml`'s steps. The expected cases are the **base branch's** tour
-  tests and JS tour assets, run against the head's code; each expected method
-  is matched to its result, and one that didn't run is "missing" even if
-  Odoo exits 0. Tests the PR adds or edits run too and are reported apart
-  (FR22). They run on the review's clone of the anonymized copy after the
-  PR's modules are upgraded (new ones installed); a fresh install on the
-  fixture template only when the PR needs one (FR23, ADR 0009).
+  Code, the Agent SDK, `gh`, the plugins, linters and `odoo-env`. Rebuilt
+  daily (auto-update, FR45).
+- **Anonymized template** (FR29, FR30): the sanitized dump arrives from the
+  trusted side (built there with the anonymizer and its CI profile; raw
+  production data never reaches this machine). Columba's import first runs
+  its check on the restored candidate, before changing anything
+  (production endpoints or credentials, derived donor views, residual
+  identifiers, a planted value that must be caught, schema changes the CI
+  profile doesn't cover). Only then does it wire it for tests (crons off,
+  queued jobs cancelled, generated asset bundles cleared, the Odoo objects
+  given to `pg_database_owner` so each review's role can upgrade them) and
+  promote it with its sanitized filestore, recording the installed
+  modules, the company count and, when given, production's pins. On
+  failure the last approved copy stays. Older than
+  `e2e.template_max_age_days` → `anon` is `unavailable`.
+- **`anon`** ([ADR 0004](adr/0004-shared-postgres-template-clones.md),
+  [ADR 0009](adr/0009-e2e-on-the-anonymized-clone.md)): the review's
+  clone, created with connections disabled, `CONNECT` revoked from
+  `PUBLIC`, granted to the review's role, then opened. Production's path:
+  caught up to the base, then upgraded with the PR. `data_only` (queried
+  only) when a changed module is `ahead` of the PR and in a replay.
+- **`scratch`**: empty, installed from nothing only through `odoo-env`
+  (`l10n_ch` first, then the modules, their dependencies and the fixtures'
+  modules with five languages, then a fixture script with invented values
+  and the isolation). It carries replays, PRs the copy already holds, a
+  copy that cannot catch up, migration rehearsals from the base, deploy
+  orders and the modules' own tests. A fresh Odoo 18 column has no
+  `DEFAULT` where production's may have one, so a migration is never
+  called correct from `scratch` alone; each result says which state it
+  proved.
+- **Code profiles** (`--code`): `pr` (the PR and its runnable companions
+  merged), `pr-only`, `companions-only`, `base`; every other repo stays at
+  the stack's pin. The base comparison runs the same tests at `base` on the
+  same database.
+- **Tests** ([ADR 0005](adr/0005-tours-run-locally.md)): the reviewer picks
+  the changed modules' own tests and the tours of installed dependents
+  (triage lists them, with the tests the PR changes and the tours whose
+  steps it edits) and runs them with `odoo-env test`. Odoo's log, parsed
+  by `odoo-env`, gives each method's outcome.
 - **Staging:** every integration with a staging system uses it, the Connect
-  API included; the rest are stubbed (FR27).
+  API included, through the staging proxy for the whole session; PayU runs
+  on its public sandbox; the rest are stubbed (FR27).
 
 ## 5. Spend
 
 The proxy ([ADR 0002](adr/0002-claude-code-behind-a-metering-proxy.md))
 accepts only `/v1/messages` and token counting, with a per-review bearer token.
 Before forwarding a call it reserves the call's worst case from the review's
-reservation: input tokens at the cache-write price, `max_tokens` of output,
+budget: input tokens at the cache-write price, `max_tokens` of output,
 and the maximum web searches the call allows (it caps them). After the call it
 settles the real usage; if usage is missing, the reservation stays held. A
 stream cut after its `message_start` is booked at the usage it showed, with a
 floor for the output it may have produced unseen. Prices come from the config
 table. Ledger, reservations and the 75% / 95% thresholds live in SQLite; the
 Anthropic workspace spend limit is set to the same cap (FR36).
+
+**The final reserve** (story 7.5). From a review's first call the proxy
+holds back `review.final_turn_calls` calls at the final bound: input up to
+the largest request the ledger recorded for the review plus
+`review.final_turn_input_margin_tokens`, output up to
+`review.final_turn_max_output_tokens`, no priced tool. An ordinary call is
+admitted only if its worst case fits the budget minus that reserve; the
+first one that does not is refused without latching and marks the review
+`final_due`, which starts the final turn. Once the runner has recorded the
+final turn, the ledger opens the reserve; the proxy then counts each
+call's input with `/v1/messages/count_tokens` (free) and admits it against
+the whole budget only within the bound. A resumed review needs one
+worst-case call plus the reserve left.
 
 ## 6. Operations
 
@@ -256,12 +338,12 @@ Anthropic workspace spend limit is set to the same cap (FR36).
 
 ```
 columba/           Python package, the `columba` command
-  controller/      poller, eligibility, admission, queue, proxy, hand-over,
-                   template import, publisher
-  runner/          entry point inside the review container: Agent SDK
-                   session, tours, browser checks
-  agents/          orchestrator, code reviewer, second opinion, E2E browser
-  schemas/         findings, E2E plan and cases schemas
+  controller/      poller, eligibility, admission, queue, proxy, companions,
+                   environment, template import, report, publisher, retention
+  runner/          entry point inside the review container: the live
+                   session, bring-up, checkpoint watcher, odoo-env
+  agents/          orchestrator, code reviewer, second opinion, E2E tester
+  schemas/         findings, notes, e2e, environment, records, checkpoint
 images/review/     review image
 deploy/            compose.yaml for columba-pg
 config/            columba.yaml

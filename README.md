@@ -31,10 +31,13 @@ When a team member opens a pull request or pushes to one, Columba posts a
 short comment to say it has started. It reviews the change in an isolated
 container with Claude Code, the way a senior Odoo 18 developer would, and
 follows the team's own rules: each repository's agent docs, its ADRs and the
-team's code rules. Then Odoo runs the pull request's code on an anonymized
-copy of the database: the tour tests that matter run, and an agent drives a
-real browser through the flows the change touches, in each company where it
-matters.
+team's code rules. The reviewer gets the pull request merged into its base,
+the pull requests in other repositories it ships with, and two databases of
+its own: an anonymized copy of production and an empty one. It reads the
+code first and notes what it found, then runs it: it upgrades the copy, runs
+the modules' tests and the tours that matter, tries migrations and deploy
+orders, and has an agent drive a real browser through the flows the change
+touches, in each company where it matters.
 
 It publishes one review. A plain verdict comes first, then
 **Human review needed before merge** when a person must decide something,
@@ -43,7 +46,8 @@ they are about. The end-to-end section says what ran and what came out, and
 the last line says who did the work, what it cost and how long it took, for
 example `Done by: Claude Opus 5.5 · high effort · Claude Code 2.1.332 ·
 1.84 $ · 13 min`. A new push gets a shorter review of what changed since the
-last one.
+last one. If time or budget runs out, Columba still publishes what the
+reviewer had found, marked as an unfinished review with what is left.
 
 Columba never approves and never merges: people stay in charge.
 
@@ -61,9 +65,9 @@ and nothing derived from the anonymized data ever reaches GitHub.
 
 Columba reviews code, follows a pull request from push to push, and tests
 it end to end on the anonymized copy, with staging Connect, PayU's sandbox
-and both companies. A review costs about 2 $ and takes about 15 minutes.
-Until go-live it only reviews the test pull requests it is told to; going
-live on `compassion-website` comes next, after a replay of past pull
+and both companies. A review aims to finish within an hour and stops at
+two. Until go-live it only reviews the test pull requests it is told to;
+going live on `compassion-website` comes next, after a replay of past pull
 requests the team reviewed by hand.
 
 ## For maintainers
