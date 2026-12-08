@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import shutil
 import stat
@@ -96,6 +97,12 @@ AGENT_STREAM_TYPES = frozenset({"local_agent", "local_workflow"})  # task_type
 # any follow-up turn a finished task owed.
 STATE_EVENTS_ENV = {"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1"}
 STATE_CHANGED = "session_state_changed"
+# Turns that ask the agent to resolve its declared required checks left
+# without a clear result, when the session ends with time left (acceptance
+# of #443: a session ended at a third of its time with a check unresolved).
+MAX_CHECK_TURNS = 2
+CHECKS_STEP = "required_checks"  # its progress line
+CHECK_WHAT_CHARS = 200
 RESUME_MESSAGE = (
     "Columba was interrupted and resumes this review in a new attempt. The"
     " environment was rebuilt: both databases were made again (new role and"
@@ -135,6 +142,57 @@ def wait_message(running: Mapping[str, str]) -> str:
         " findings.json, notes.json and e2e.json up to date with them, and"
         " end only when none is running."
     )
+
+
+def checks_message(checks: Mapping[str, str]) -> str:
+    listed = "\n".join(f"- {cid}: {what}" for cid, what in checks.items())
+    return (
+        "You still have time, and these required checks you declared have no"
+        f" clear result yet:\n{listed}\n\n"
+        "Resolve each one: run what it needs; for a failure you attribute to"
+        " the base, run the same test or case at the base on the same"
+        " database, or it stays of unknown cause. If you cannot resolve one,"
+        " record why in notes.json and in its case. Then bring findings.json,"
+        " notes.json and e2e.json up to date and end."
+    )
+
+
+def open_checks(out: Path, attempt: int) -> dict[str, str]:
+    """The declared required checks of the current checkpoint without a
+    clear result (met), as the controller's report decides it: the
+    checkpoint laid out as `collected/` in a temporary directory, then
+    `report.load` and `Report.checks`. Empty when there is no checkpoint
+    or the report refuses it."""
+    import tempfile
+
+    from columba.controller import report
+
+    generation = cp.current(out)
+    if generation is None:
+        return {}
+    with tempfile.TemporaryDirectory() as tmp:
+        collected = Path(tmp) / "collected"
+        records = collected / f"a{attempt}"
+        records.mkdir(parents=True)
+        for name, data in generation.files.items():
+            (collected / name).write_text(json.dumps(data))
+        (collected / session.CHECKPOINT_META).write_text(json.dumps(generation.meta))
+        (collected / session.REQUIRED).write_text(
+            "".join(json.dumps(line) + "\n" for line in generation.required)
+        )
+        cp.copy_confined(out, session.TESTS, records / session.TESTS, 64 << 20)
+        stop = {"schema_version": 1, "stop": None, "wrap_up": None, "minutes": 0}
+        (collected / "stop.json").write_text(json.dumps(stop))
+        loaded = report.load(collected, None)
+        if isinstance(loaded, report.Refused):
+            return {}
+        return {
+            check.name: str(loaded.declared[check.name].get("what", ""))[
+                :CHECK_WHAT_CHARS
+            ]
+            for check in loaded.checks()
+            if check.declared and check.state != report.MET
+        }
 
 
 def stop_odoo_env(database: str) -> None:
@@ -221,6 +279,7 @@ class Live:
         self.waits = 0  # wait messages sent, every client of the run
         self.wait_started: str | None = None
         self.shell_deadline: float | None = None  # loop time, the run's whole
+        self.check_turns = 0  # turns asking for the open required checks
         self.interrupting = False
 
     # --- files --------------------------------------------------------------------
@@ -513,20 +572,37 @@ class Live:
             prompt = RESUME_MESSAGE
             self.record.resumed_session = self.record.session_id = self.session_id
         state = await self.turn(prompt)
-        if state == COMPLETE:
+        while state == COMPLETE:
             for _ in range(session.MAX_CORRECTIONS):
                 problems = self.problems()
                 if not problems:
-                    return
+                    break
                 self.record.corrections += 1
                 state = await self.turn(correction_message(problems))
                 if state != COMPLETE:
                     break
-            else:
+            if state != COMPLETE:
+                break
+            if self.problems():
+                return  # still incoherent: the last checkpoint stands
+            checks = self.open_checks()
+            if not checks:
                 return
-            if state == COMPLETE:
-                return
+            self.check_turns += 1
+            _append_progress(self.paths.out, CHECKS_STEP, checks=str(len(checks)))
+            state = await self.turn(checks_message(checks))
         await self.final_turn()
+
+    def open_checks(self) -> dict[str, str]:
+        """The open required checks worth one more turn: none past
+        MAX_CHECK_TURNS or once the wrap-up is due."""
+        if self.check_turns >= MAX_CHECK_TURNS or self.wrap_up.exists():
+            return {}
+        self.watcher.poll()  # the files just written, as a checkpoint
+        try:
+            return open_checks(self.paths.out, self.job.attempt)
+        except Exception:  # noqa: BLE001 - the session ends as before
+            return {}
 
     async def final_turn(self) -> None:
         """D4: the final turn, after the interrupt (or the session's end)."""
