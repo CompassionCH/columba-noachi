@@ -114,9 +114,13 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 - **FR16** — A PR too large for one pass fans out into child reviews per
   module or area. Before the verdict, Columba checks how the areas interact,
   and the review lists coverage per area.
-- **FR17** — The latest Sonnet runs the review and its children; the latest
-  Opus is called for a second opinion on a consequential, ambiguous finding.
-  Models are named by alias, so a new model is used as soon as it ships.
+- **FR17** — The model and effort set in the config (`review.model`,
+  `review.effort`) run the review and the code reviewers it starts; the
+  latest Opus, named by alias in its agent file, gives the second opinion on
+  a consequential, ambiguous finding and runs the browser checks; Claude
+  Code's background calls use `review.background_model`. A model named by
+  alias is used as soon as a new one ships; one named by id changes with
+  the config.
 - **FR18** — On a new head whose history extends the last reviewed head,
   Columba runs a shorter delta session (its own deadline and estimate) that
   reviews what changed since that head, re-runs the checks tied to the
