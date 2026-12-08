@@ -76,8 +76,9 @@ class SpendConfig:
     admit_ratio: float = 0.95
     gate_ratio: float = 0.20
     runaway_factor: float = 3
-    # Estimate = base + per changed line (FR15); recalibrated after the replay.
-    estimate_base_usd: float = 0.50
+    # Estimate = base + per changed line (FR15); E7 (C12): 5, so the 3x
+    # budget holds the final reserve; recalibrated after the replays.
+    estimate_base_usd: float = 5.0
     estimate_per_line_usd: float = 0.002
     # Output a cut stream may have produced after the proxy stopped seeing it
     # (story 3.7): a cut call is booked at no less output than this.
@@ -177,6 +178,10 @@ class ReviewConfig:
     final_turn_calls: int = 3
     final_turn_max_output_tokens: int = 8000
     final_turn_input_margin_tokens: int = 40000
+    # The ordinary session's output cap (milestone 2, M2): the runner sets
+    # CLAUDE_CODE_MAX_OUTPUT_TOKENS to it (the final turn keeps its lower
+    # cap) and the proxy prices an ordinary call's output at no more.
+    max_output_tokens: int = 32000
     # A delta review's hard stop (FR18); its target scales in proportion
     # (delta_target_minutes).
     delta_timeout_minutes: int = 60
@@ -547,6 +552,7 @@ _REVIEW_SESSION_INT = (
     "final_turn_calls",
     "final_turn_max_output_tokens",
     "final_turn_input_margin_tokens",
+    "max_output_tokens",
     "delta_timeout_minutes",
     "max_companions",
 )
@@ -566,6 +572,7 @@ def _check_session(review: ReviewConfig) -> None:
         "final_turn_minutes",
         "final_turn_calls",
         "final_turn_max_output_tokens",
+        "max_output_tokens",
         "delta_timeout_minutes",
     ):
         if getattr(review, key) < 1:

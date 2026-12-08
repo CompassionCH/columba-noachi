@@ -288,6 +288,7 @@ def test_environment_sends_every_model_call_through_the_proxy(job, paths):
         "BASH_DEFAULT_TIMEOUT_MS": "1800000",
         "BASH_MAX_TIMEOUT_MS": "2400000",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-5-5",
+        "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000",  # M2: as the proxy prices it
     }
     # The proxy URL and token come from the container's environment as given.
     assert "ANTHROPIC_BASE_URL" not in o.env
