@@ -811,6 +811,9 @@ class Ledger:
     def largest_request_tokens(self, review_id: str) -> int:
         return largest_request_tokens(self._db, review_id)
 
+    def final_floor_tokens(self, review_id: str) -> int:
+        return final_floor_tokens(self._db, review_id)
+
     def pending_ids(self, review_id: str) -> set[int]:
         rows = self._db.execute(
             "SELECT id FROM calls WHERE review_id = ? AND state = 'pending'",

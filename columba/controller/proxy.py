@@ -407,7 +407,13 @@ class BudgetHooks:
         reason = unbounded(body)
         if reason:
             return Refusal(400, "invalid_request_error", f"Columba: {reason}")
-        return Forward(body, rewritten=cap_web_search(body))
+        cap = (
+            self._review.final_turn_max_output_tokens
+            if self._tokens.final_open(review_id)
+            else self._review.max_output_tokens
+        )
+        clamped = clamp_output(body, cap)
+        return Forward(body, rewritten=cap_web_search(body) or clamped)
 
     def admit(
         self,
@@ -430,7 +436,7 @@ class BudgetHooks:
         if self._tokens.final_open(review_id):
             return self._admit_final(call_id, token, body)
         if self._tokens.final_due(review_id):
-            return FINAL_DUE
+            return self._refuse_due(call_id, token, body, wire_bytes)
         largest = self._ledger.largest_request_tokens(review_id)
         if (
             wire_bytes > largest
@@ -446,6 +452,20 @@ class BudgetHooks:
     async def _admit_counted(
         self, call_id: int, token: TokenInfo, body: dict[str, Any], wire_bytes: int
     ) -> Refusal | Wait | None:
+        size = await self._admit_counted_size(call_id, token, body, wire_bytes)
+        if self._tokens.exhausted(token.review_id):  # meanwhile
+            return SPENDING_LIMIT
+        if self._tokens.final_due(token.review_id):  # meanwhile: M1, its floor
+            self._sizes.pop(call_id, None)
+            self._counted.pop(call_id, None)
+            return self._final_due(token.review_id, size)
+        return self._admit_ordinary(call_id, token, body, wire_bytes)
+
+    async def _admit_counted_size(
+        self, call_id: int, token: TokenInfo, body: dict[str, Any], wire_bytes: int
+    ) -> int:
+        """The call's input as count_tokens counts it, else estimated (M3);
+        kept in `_sizes` (and `_counted` when counted)."""
         counted = None
         try:
             counted = await self._count_tokens(count_tokens_body(body))
@@ -474,11 +494,30 @@ class BudgetHooks:
         else:
             self._counted[call_id] = size
         self._sizes[call_id] = (token.review_id, size)
-        if self._tokens.exhausted(token.review_id):  # meanwhile
-            return SPENDING_LIMIT
-        if self._tokens.final_due(token.review_id):
+        return size
+
+    def _refuse_due(
+        self, call_id: int, token: TokenInfo, body: dict[str, Any], wire_bytes: int
+    ) -> Refusal | Awaitable[Refusal]:
+        """An ordinary call after final_due is refused; M1 (recheck): when
+        it may be larger than the bound covers, its size (counted, else
+        estimated) raises the floor, as the final turn may resume it."""
+        review_id = token.review_id
+        covered = max(
+            self._ledger.largest_request_tokens(review_id),
+            self._ledger.final_floor_tokens(review_id),
+        )
+        if wire_bytes <= covered or self._count_tokens is None:
             return FINAL_DUE
-        return self._admit_ordinary(call_id, token, body, wire_bytes)
+        return self._refuse_due_counted(call_id, token, body, wire_bytes)
+
+    async def _refuse_due_counted(
+        self, call_id: int, token: TokenInfo, body: dict[str, Any], wire_bytes: int
+    ) -> Refusal:
+        await self._admit_counted_size(call_id, token, body, wire_bytes)
+        known = self._sizes.pop(call_id, None)
+        self._counted.pop(call_id, None)
+        return self._final_due(token.review_id, known[1] if known else 0)
 
     def _size(self, call_id: int, review_id: str, wire_bytes: int) -> int:
         """At most this many input tokens: its count, else its bytes."""
@@ -513,11 +552,12 @@ class BudgetHooks:
         searches = _web_searches(body)
         model = body.get("model")
         # M2: priced at its counted input when there is one, else its
-        # bytes, and at no more output than the session's cap
+        # bytes, and at its max_tokens as sent (clamped to the session's
+        # cap by before_forward)
         worst = worst_case_usd(
             model if isinstance(model, str) else None,
             body_bytes=self._counted.get(call_id, wire_bytes),
-            max_tokens=min(body["max_tokens"], self._review.max_output_tokens),
+            max_tokens=body["max_tokens"],
             web_search_uses=sum(max(0, t["max_uses"]) for t in searches),
             prices=self._prices,
         ).quantize(MICRO, rounding=ROUND_CEILING)  # exactly what is reserved
@@ -593,6 +633,26 @@ class BudgetHooks:
     def after_call(self, call_id: int, row: dict[str, Any]) -> None:
         self._sizes.pop(call_id, None)  # recorded now: the ledger has it
         self._counted.pop(call_id, None)
+
+
+def clamp_output(body: dict[str, Any], cap: int) -> bool:
+    """Milestone 2 recheck: a /v1/messages body asks for at most `cap`
+    output tokens, whatever the client sent (the proxy reserves what it
+    forwards, never what the CLI is assumed to obey). An enabled thinking
+    budget is lowered below the new max_tokens, as the API requires. True
+    if the body changed."""
+    if not _is_int(body.get("max_tokens")) or body["max_tokens"] <= cap:
+        return False
+    body["max_tokens"] = cap
+    thinking = body.get("thinking")
+    if (
+        isinstance(thinking, dict)
+        and thinking.get("type") == "enabled"
+        and _is_int(thinking.get("budget_tokens"))
+        and thinking["budget_tokens"] >= cap
+    ):
+        thinking["budget_tokens"] = cap - 1
+    return True
 
 
 def count_tokens_body(body: dict[str, Any]) -> dict[str, Any]:
