@@ -1050,6 +1050,34 @@ def test_wait_keeps_waiting_once_the_gate_is_open(fake, capsys, monkeypatch):
     assert "anon: ready" in captured.out
 
 
+@pytest.mark.parametrize("database_args", [(SCRATCH,), ()])
+def test_wait_with_a_timeout_returns_while_the_bringup_still_runs(
+    fake, capsys, database_args
+):
+    """An agent waits at most about 4 minutes per call (its prompt cache
+    lasts 5): `wait --timeout` exits 4 (timeout) with the bring-up still
+    running, and nothing is stopped."""
+    running_bringup(fake, db=SCRATCH)
+    args = ("wait", *database_args, "--timeout", "1")
+    started = time.monotonic()
+    assert odoo(fake, *args) == odoo_env.EXIT_TIMEOUT
+    assert time.monotonic() - started < 5
+    command = " ".join(("odoo-env", *args))
+    assert f"still running after 1 s; run `{command}` again" in capsys.readouterr().err
+    data = json.loads((fake.out / session.ENV_SETUP).read_text())
+    assert data["databases"][SCRATCH]["steps"][0]["result"] == "running"
+
+
+def test_wait_with_a_timeout_returns_at_once_when_the_bringup_has_ended(fake, capsys):
+    running_bringup(fake)
+    data = json.loads((fake.out / session.ENV_SETUP).read_text())
+    data["databases"][ANON]["steps"][0].update(result="ok")
+    data["databases"][ANON]["state"] = "ready"
+    (fake.out / session.ENV_SETUP).write_text(json.dumps(data))
+    assert odoo(fake, "wait", ANON, "--timeout", "200") == 0
+    assert "anon: ready" in capsys.readouterr().out
+
+
 # --- signals -----------------------------------------------------------------
 
 

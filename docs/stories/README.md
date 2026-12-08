@@ -674,7 +674,9 @@ Shared rules for E7:
   code, and `main()` refuses (exit 8) the agent's commands that would run
   the PR's or a companion's code (`gated()`: `order` and `rehearse`
   always; `run`, `shell`, `upgrade`, `test`, `serve` and `fresh` unless
-  `--code base`); reading and `--code base` work stay open. Long commands:
+  `--code base`); reading and `--code base` work stay open. `wait
+  --timeout <s>` waits at most that long and exits 4 (timeout) while the
+  bring-up still runs, stopping nothing. Long commands:
   the runner sets `session.BASH_TIMEOUT_ENV` (Bash tool default 30
   minutes, the longest foreground command being an install from nothing
   with its fixtures after a busy wait, 28 minutes; maximum 40); on SIGTERM
