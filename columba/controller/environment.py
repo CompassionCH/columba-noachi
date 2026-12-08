@@ -618,6 +618,7 @@ class Environment:
                 pr_in_stack=stack.pr_in_stack(cfg, pr.name),
             )
             catch_up, missing = build.catch_up, build.missing_in_stack
+        columns = _cap_columns(columns, dirs.review_id)
         # Copy state per changed module.
         shapes: dict[tuple[str, str], Any] = {}
         if anon_known and columns:
@@ -972,6 +973,26 @@ class Environment:
             )
             return False
         return True
+
+
+def _cap_columns(
+    columns: list[inventory.ProbeColumn], review_id: str
+) -> list[inventory.ProbeColumn]:
+    """Milestone 2 E4: env.json holds at most MAX_PROBE_COLUMNS in all,
+    the PR's first (its repo is probed first), then the companions'.
+    What is dropped is logged."""
+    limit = inventory.MAX_PROBE_COLUMNS
+    if len(columns) <= limit:
+        return columns
+    dropped = columns[limit:]
+    log.warning(
+        "review %s: %d probe columns over the %d kept, not probed (modules: %s)",
+        review_id,
+        len(dropped),
+        limit,
+        ", ".join(sorted({c.module for c in dropped})),
+    )
+    return columns[:limit]
 
 
 _DB_STATES = ("ready", "data_only", "empty", "failed", "unavailable")
