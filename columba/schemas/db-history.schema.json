@@ -93,7 +93,16 @@
           "maxItems": 500,
           "items": {
             "$ref": "#/$defs/module"
-          }
+          },
+          "description": "The modules from `requested` in state installed on the database after the command. A failed command may have installed some modules. The list is empty if the database state could not be read. Records written before `requested` existed list the requested modules here."
+        },
+        "requested": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "$ref": "#/$defs/module"
+          },
+          "description": "The modules the command asked Odoo to install (`-i`)."
         },
         "upgraded": {
           "type": "array",

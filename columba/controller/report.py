@@ -20,10 +20,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from columba import schemas, session
 from columba.schemas import SchemaError
@@ -36,6 +37,10 @@ STOP = "stop.json"
 GENERATED_SECRETS = "generated-secrets.json"
 ATTEMPT_DIR = "a{n}"
 INVALID_FINDINGS = "invalid_findings"
+# A collected tests.jsonl is read streaming up to the collector's own bound
+# (launcher.RECORD_LIMITS); a larger one is a problem, never truncated.
+TESTS_MAX_BYTES = 64 * 1024 * 1024
+TESTS_OVERSIZED = f"{session.TESTS}.oversized"  # written by the collector
 # D12: an unreadable env-status.json or stop.json publishes as unfinished.
 FALLBACK_STOP = "session_failed"
 
@@ -453,7 +458,9 @@ def load(
         attempt = _attempt_number(directory.name)
         if attempt is None or not directory.is_dir():
             continue
-        records, bad = _jsonl(directory / session.TESTS, session.TESTS)
+        records, bad = _jsonl(
+            directory / session.TESTS, session.TESTS, limit=TESTS_MAX_BYTES
+        )
         problems += [f"a{attempt}/{p}" for p in bad]
         prefix = "" if attempt == newest else f"a{attempt}:"
         for record in records:
@@ -552,15 +559,45 @@ def _attempt_number(name: str) -> int | None:
     return int(digits) if name.startswith("a") and digits.isdigit() else None
 
 
-def _jsonl(path: Path, name: str) -> tuple[list[dict[str, Any]], list[str]]:
+def _jsonl(
+    path: Path, name: str, *, limit: int | None = None
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """A collected JSON Lines file's valid records and its problems. With
+    `limit`, the file is streamed line by line, with no line count bound,
+    and a file larger than `limit` bytes is a problem, never cut short."""
+    if limit is not None and path.with_name(TESTS_OVERSIZED).is_file():
+        return [], [f"{name}: larger than {limit >> 20} MiB"]
     try:
-        raw = path.read_bytes()
+        with path.open("rb") as handle:
+            if limit is None:
+                records, problems = schemas.read_jsonl(name, handle.read())
+            elif os.fstat(handle.fileno()).st_size > limit:
+                return [], [f"{name}: larger than {limit >> 20} MiB"]
+            else:
+                bounded = _Bounded(handle, limit)
+                records, problems = schemas.read_jsonl(name, bounded, max_lines=None)
+                if bounded.over:  # grew while read
+                    return [], [f"{name}: larger than {limit >> 20} MiB"]
     except FileNotFoundError:
         return [], []
     except OSError:
         return [], [f"{name}: unreadable"]
-    records, problems = schemas.read_jsonl(name, raw)
     return records, [f"{name}: {p}" for p in problems]
+
+
+class _Bounded:
+    """An open binary file's lines, until `limit` bytes have been read."""
+
+    def __init__(self, handle: IO[bytes], limit: int) -> None:
+        self.handle, self.left, self.over = handle, limit, False
+
+    def __iter__(self) -> Iterator[bytes]:
+        for line in self.handle:
+            self.left -= len(line)
+            if self.left < 0:
+                self.over = True
+                return
+            yield line
 
 
 def _stop(collected: Path, minutes: int) -> tuple[str | None, str | None, int]:

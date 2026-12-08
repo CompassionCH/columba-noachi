@@ -81,9 +81,9 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   GitHub. A hold on names and addresses is required before the repository
   goes public (ADR 0011).
 - **FR10** — If a review can't finish (time limit, budget, the month's
-  funds, runaway guard, crash, an interruption it cannot resume from, an
-  operator's stop), Columba publishes it as an unfinished review from its
-  last coherent checkpoint: the stop reason in the controller's words, every
+  funds, runaway guard, crash, an interruption it cannot resume from),
+  Columba publishes it as an unfinished review from its last coherent
+  checkpoint: the stop reason in the controller's words, every
   finding so far, what was investigated and what is left, and no verdict
   unless a Must fix. A review interrupted by a controller restart resumes
   from its checkpoint when its budget still holds one call and the final
@@ -114,9 +114,13 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 - **FR16** — A PR too large for one pass fans out into child reviews per
   module or area. Before the verdict, Columba checks how the areas interact,
   and the review lists coverage per area.
-- **FR17** — The latest Sonnet runs the review and its children; the latest
-  Opus is called for a second opinion on a consequential, ambiguous finding.
-  Models are named by alias, so a new model is used as soon as it ships.
+- **FR17** — The model and effort set in the config (`review.model`,
+  `review.effort`) run the review and the code reviewers it starts; the
+  latest Opus, named by alias in its agent file, gives the second opinion on
+  a consequential, ambiguous finding and runs the browser checks; Claude
+  Code's background calls use `review.background_model`. A model named by
+  alias is used as soon as a new one ships; one named by id changes with
+  the config.
 - **FR18** — On a new head whose history extends the last reviewed head,
   Columba runs a shorter delta session (its own deadline and estimate) that
   reviews what changed since that head, re-runs the checks tied to the

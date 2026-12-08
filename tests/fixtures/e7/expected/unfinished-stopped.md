@@ -1,6 +1,6 @@
 **Columba review of `0123456`: Unfinished review · Changes requested**
 
-**Unfinished review.** The review was stopped by an operator.
+**Unfinished review.** Columba stopped the review before it finished.
 
 **Human review needed before merge:**
 - Changes the public donation flow.
