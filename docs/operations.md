@@ -56,10 +56,13 @@ and publishes the result. Once a day it also deletes old review directories
 (see "Retention"). A second `columba run` (or a `review-local` while it
 runs) refuses to start.
 
-- **Listed PRs only until go-live.** Only PRs listed in their repo's
-  `live_prs` in the config get reviews, in every mode. Other eligible PRs are
-  polled and logged, never queued, so no money is spent on them.
-- **Where the results go.** In `live` mode a listed PR gets its started
+- **Which PRs get reviews.** A repo's `live_prs` in the config decides, in
+  every mode: `all` reviews every eligible PR (compassion-website since
+  go-live, 2026-12-08); a list of PR numbers, for a staged rollout, reviews
+  only those, and other eligible PRs are polled and logged, never queued, so
+  no money is spent on them. Eligibility and the money rules apply either
+  way.
+- **Where the results go.** In `live` mode a covered PR gets its started
   comment, its check and one `COMMENT` review on GitHub. In `dry-run` mode
   they are files under `<state_dir>/dry-run/<repo>/<pr>/<sha>/` instead.
 - **Alerts.** The 75% monthly spend alert is a file in
