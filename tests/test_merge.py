@@ -1,4 +1,4 @@
-"""Story 2.8: phase B tests the PR merged into its base (D1-D3).
+"""Story 2.8: the live session tests the PR merged into its base (D1-D3).
 
 Git runs for real against a local bare repo; Docker is a fake.
 """
@@ -7,18 +7,20 @@ import dataclasses
 import json
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from columba.controller import handover, launcher
+from columba.controller import environment, launcher
 from columba.controller.eligibility import PullHead
 from columba.controller.launcher import LaunchError
-from tests.test_handover import FakePg, deps, status
-from tests.test_launcher import Clock, FakeDocker, FakeTokens, app, mounts  # noqa: F401
 
-RUNS = handover.E2EStart(
-    enabled=True, runs=True, dataset="fixture", template_age_days=1.0, template_oid=7
+RUNS = environment.E2EStart(
+    environment.RUNS,
+    template_usable=True,
+    template_reason=None,
+    dataset="fixture",
+    template_age_days=1.0,
+    template_oid=7,
 )
 
 
@@ -107,14 +109,14 @@ def test_a_clean_merge_has_both_sides_and_leaves_base_and_head_alone(tmp_path, c
     who = "Columba <columba@users.noreply.github.com>"
     assert log == f"{who}|{who}|{stamp}|{stamp}"
     assert git("status", "--porcelain", cwd=dirs.pr) == ""
-    # Phase A's trees are unchanged: the base, and the head.
+    # The review's other trees are unchanged: the base, and the head.
     assert git("rev-parse", "HEAD", cwd=dirs.base) == head.base_sha
     assert git("rev-parse", "HEAD", cwd=dirs.head) == head.head_sha
     assert not (dirs.head / "theme/models.py").exists()
     assert not (dirs.base / "crm").exists()
     # The inventory's diff still works in the merged clone.
     assert git("diff", "--name-only", f"{head.base_sha}...{head.head_sha}", cwd=dirs.pr)
-    assert json.loads(dirs.job.read_text())["e2e"] is True
+    assert json.loads(dirs.job.read_text())["databases"] == ["anon", "scratch"]
 
 
 def test_the_same_merge_gives_the_same_commit(tmp_path, config):
@@ -130,22 +132,10 @@ def test_a_conflicting_pr_gets_merge_conflict_and_no_tree(tmp_path, config):
     url, head = make_remote(tmp_path, base=BASE, later=LATER, pr=CONFLICTING_PR)
     dirs = launcher.prepare(head, config, "t", remote_url=url, e2e=RUNS)
     assert not dirs.pr.exists()
-    assert dirs.e2e.enabled and not dirs.e2e.runs
-    assert dirs.e2e.not_applicable == "merge_conflict"
-    assert dirs.e2e.template_oid is None
-    assert not dirs.handover.exists() and not dirs.evidence.exists()
-    assert "e2e" not in json.loads(dirs.job.read_text())
-    # Phase A still gets its trees.
+    assert dirs.e2e.e2e == environment.MERGE_CONFLICT and not dirs.e2e.runs
+    assert json.loads(dirs.job.read_text())["databases"] == []
+    # The code review still gets its trees.
     assert git("rev-parse", "HEAD", cwd=dirs.head) == head.head_sha
-    assert handover.e2e_json(dirs.e2e, base_ref="18.0", base_sha=head.base_sha) == {
-        "enabled": True,
-        "dataset": "fixture",
-        "blocked": None,
-        "not_applicable": "merge_conflict",
-        "template_age_days": 1.0,
-        "base_ref": "18.0",
-        "base_sha": head.base_sha,
-    }
 
 
 def test_a_git_failure_that_is_no_conflict_stops_prepare(tmp_path, config, monkeypatch):
@@ -195,59 +185,3 @@ def test_the_driver_check_refuses_only_drivers(tmp_path):
     git("config", "filter.evil.smudge", "cat", cwd=repo)
     with pytest.raises(LaunchError, match="filter driver"):
         launcher._refuse_drivers(repo, env)
-
-
-def test_a_conflicting_pr_runs_its_code_review_and_records_the_outcome(
-    tmp_path,
-    config,
-    app,  # noqa: F811
-):
-    url, head = make_remote(tmp_path, base=BASE, later=LATER, pr=CONFLICTING_PR)
-    tokens = FakeTokens()
-    docker = FakeDocker()
-    sample = json.loads(
-        (
-            Path(launcher.__file__).parents[1] / "schemas/findings-sample.json"
-        ).read_text()
-    )
-
-    def start(cid, log=None):
-        out = Path(mounts(docker.args)["/review/out"][0])
-        findings = {**sample, "head_sha": head.head_sha}
-        docker.steps = [
-            lambda: (out / "findings.json").write_text(json.dumps(findings))
-        ]
-        return FakeDocker.start(docker, cid, log)
-
-    docker.start = start
-    pg = FakePg([])
-    result = launcher.launch(
-        head,
-        config,
-        app=app,
-        tokens=tokens,
-        reader_token="reader",
-        context7_key="c7",
-        on_progress=lambda s: None,
-        docker=docker,
-        remote_url=url,
-        clock=Clock(),
-        sleep=lambda s: None,
-        state=SimpleNamespace(db=None),
-        e2e_deps=deps(pg, status()),
-    )
-    assert result.outcome == "ok" and not result.handed_over
-    e2e = json.loads(result.frozen.files["e2e.json"].read_text())
-    assert e2e == {
-        "enabled": True,
-        "dataset": "anonymized",
-        "blocked": None,
-        "not_applicable": "merge_conflict",
-        "template_age_days": 3.2,
-        "base_ref": "18.0",
-        "base_sha": head.base_sha,
-    }
-    found = mounts(docker.args)
-    assert "/review/pr" not in found and "/review/handover" not in found
-    assert pg.created == []
-    assert tokens.issued[0][2] == (config.review.timeout_minutes + 15) * 60

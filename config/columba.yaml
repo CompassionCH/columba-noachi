@@ -67,9 +67,8 @@ proxy:
 # Review container (story 1.4b).
 review:
   image: columba-review:dev
-  memory: 8g
   cpus: 2
-  # The hard deadline (E7: the live session's; phase A's until story 7.5);
+  # The live session's hard deadline (E7);
   # the agents' read-only GitHub token is renewed every 40 min.
   timeout_minutes: 120
   # E7, the live session (ADR 0011): the target told to the agent, and the
@@ -144,8 +143,6 @@ e2e:
   stack_dir: var/stack
   stack_branch: "18.0"
   memory: 9g # two Odoo servers and a live session (spike 7.0)
-  timeout_minutes: 45 # phase B, on top of review.timeout_minutes; removed by story 7.8
-  http_port: 8069 # phase B and odoo-run; removed by story 7.8
   # E7: the port pool: anon's, scratch's, then a spare for `odoo-env test`
   # while both are served; at most max_servers Odoo servers at once (spike
   # 7.0: two fit; the CPUs are the limit).

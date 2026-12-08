@@ -35,15 +35,15 @@ def seed(db, review_id="r1", offset=0):
 
     phase("queue", 0, 5)
     phase("review", 5, 300)
-    phase("tours", 310, 400)
-    phase("tour", 312, 353, "pass", "T1.test_contact_us")
-    phase("browser", 400, 520)
-    phase("browser_case", 405, 500, "fail", "B1")
+    phase("bring_up", 310, 400)
+    phase("test", 312, 353, "pass", "T1")
+    phase("rehearsal", 400, 520)
+    phase("browser_case", 405, 500, "fail", "E1")
     phase("publish", 530, 535)
     call(10, 0.25)
     call(200, 0.10, "incomplete")
     call(250, 0.05, "pending")  # not spent yet: never counted
-    call(450, 0.20)  # inside browser and browser_case
+    call(450, 0.20)  # inside rehearsal and browser_case
     call(600, 9.0, "settled")  # after every phase: only the total
 
 
@@ -72,17 +72,17 @@ def test_a_review_report_has_each_phase_its_cases_and_cost_per_window():
     }
     assert "0.3500 $" in rows["review"]  # 0.25 settled + 0.10 incomplete
     assert "295.0 s" in rows["review"]
-    assert "0.2000 $" in rows["browser"]
-    assert "0.2000 $" in rows["browser_case B1"] and "fail" in rows["browser_case B1"]
-    assert "41.0 s" in rows["tour T1.test_contact_us"]
+    assert "0.2000 $" in rows["rehearsal"]
+    assert "0.2000 $" in rows["browser_case E1"] and "fail" in rows["browser_case E1"]
+    assert "41.0 s" in rows["test T1"]
     # cases sit right under their phase
     order = [line.split()[0] for line in lines[2:]]
     assert order == [
         "queue",
         "review",
-        "tours",
-        "tour",
-        "browser",
+        "bring_up",
+        "test",
+        "rehearsal",
         "browser_case",
         "publish",
         "total",
@@ -101,6 +101,21 @@ def test_the_summary_over_the_last_reviews():
     assert lines[1].split()[0] == "r3" and lines[2].split()[0] == "r2"
     review = next(line for line in lines if line.split()[:1] == ["review"])
     assert review.split()[1:] == ["2", "295.0", "s", "295.0", "s", "0.3500", "$"]
+
+
+def test_the_summary_keeps_phases_from_before_the_live_session():
+    state = State(":memory:")
+    seed(state.db, "r1")
+    state.db.execute(
+        "INSERT INTO phases (review_id, phase, case_id, started_at, finished_at,"
+        " outcome) VALUES ('r0', 'handover', NULL, ?, ?, 'ok')",
+        (at(100), at(150)),
+    )
+    state.db.commit()
+    lines = stats.summary(state.db, 5)
+    names = [line.split()[0] for line in lines if line.startswith("  ")]
+    assert "handover" in names
+    assert names.index("handover") > names.index("review")
 
 
 def test_the_cli_prints_stats(cfg, tmp_path, capsys, monkeypatch):

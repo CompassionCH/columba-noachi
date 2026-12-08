@@ -130,8 +130,7 @@ RUN /opt/odoo/bin/python -c "import psycopg2, lxml.etree, ldap, cups, cairo, \
 PIL, reportlab, gevent, pyzbar.pyzbar, websocket, googleapiclient"
 
 # Story 3.2 D6: the agents' read-only GitHub token is a file the controller
-# renews during phase A and empties at the hand-over (/review/github/token,
-# mounted read-only), never an environment variable. A gh wrapper ahead of
+# renews during the run (/review/github/token, mounted read-only), never an environment variable. A gh wrapper ahead of
 # /usr/bin/gh and git's credential helper for github.com read it on each use.
 RUN printf '%s\n' '#!/bin/sh' \
       'GH_TOKEN="$(cat /review/github/token 2>/dev/null)"' \

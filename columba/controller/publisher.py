@@ -25,7 +25,6 @@ import httpx
 from columba.config import Config, GuardConfig
 from columba.controller.delta import Since
 from columba.controller.diff import Diff
-from columba.controller.e2e import E2E
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
 from columba.controller.guard import scan
@@ -290,7 +289,7 @@ def guard_hits(
     the model's words. Also applied to a replay (story 6.1)."""
     fields = dict(_model_fields(findings))
     fields.pop("head_sha", None)
-    fields.update(prose or {})  # the E2E plan's words (story 2.6)
+    fields.update(prose or {})  # a live report's words (story 7.6 D8)
     fields = {path: raw for path, raw in fields.items() if raw not in published_titles}
     normalized = {}
     for path, raw in fields.items():
@@ -1277,7 +1276,6 @@ class Publisher:
         done_by: str | None,
         payload: Payload,
         mark_attempt: BeforeSend,
-        e2e: E2E | None = None,
         decision: Decision | None = None,
         fan_out: bool = False,
         since: Since | None = None,
@@ -1315,7 +1313,6 @@ class Publisher:
                     blockers=blockers,
                     inline=False,
                     done_by=done_by,
-                    e2e=e2e,
                     decision=decision,
                     fan_out=fan_out,
                     since=since,
@@ -1333,15 +1330,14 @@ class Publisher:
         *,
         report: Report | None,
         blockers: Collection[object],
-        e2e: E2E | None,
         **kw: Any,
     ) -> Payload:
-        """A live review (story 7.6) or today's two-phase one."""
+        """A live review (story 7.6), or the findings alone without one."""
         if report is not None:
             return render_live_review(
                 report, findings, diff, org=self.cfg.github.org, **kw
             )
-        return render_review(findings, diff, blockers=blockers, e2e=e2e, **kw)
+        return render_review(findings, diff, blockers=blockers, **kw)
 
     def publish_review(
         self,
@@ -1351,17 +1347,16 @@ class Publisher:
         secrets: Iterable[str],
         blockers: Collection[object] = (),
         done_by: str | None = None,
-        e2e: E2E | None = None,
         decision: Decision | None = None,
         fan_out: bool = False,
         since: Since | None = None,
         report: Report | None = None,
     ) -> Outcome:
-        """Publish the review of `findings` (and of `e2e`, story 2.6) with
-        `decision`, the stored verdict, when given; `fan_out` when the PR
-        was reviewed area by area (story 3.1); `since` the previous review
-        (story 3.3); `report` a live result (story 7.6), rendered in place
-        of `e2e`, its prose and generated secrets guarded too (D8)."""
+        """Publish the review of `findings` with `decision`, the stored
+        verdict, when given; `fan_out` when the PR was reviewed area by area
+        (story 3.1); `since` the previous review (story 3.3); `report` a
+        live result (story 7.6), its prose and generated secrets guarded
+        too (D8)."""
         key = self._url_key(head)
         if not valid_findings(head, findings):
             return Outcome.INVALID
@@ -1392,7 +1387,7 @@ class Publisher:
             titles = (
                 {item["title"] for item in archive["findings"]} if archive else set()
             )
-            prose = e2e.prose if e2e is not None else None
+            prose = None
             held = False
             if report is not None:
                 prose = report.prose()
@@ -1427,7 +1422,6 @@ class Publisher:
                 blockers=blockers,
                 inline=self._allow_inline,
                 done_by=done_by,
-                e2e=e2e,
                 decision=decision,
                 fan_out=fan_out,
                 since=since,
@@ -1454,7 +1448,6 @@ class Publisher:
                     done_by=done_by,
                     payload=payload,
                     mark_attempt=mark_attempt,
-                    e2e=e2e,
                     decision=decision,
                     fan_out=fan_out,
                     since=since,

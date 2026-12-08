@@ -205,7 +205,7 @@ def test_job_triage_uses_the_full_pr_diff_and_changed_modules(
             head,
             cfg,
             "reader-token",
-            launcher.Resume(launcher.SESSION, job.root, "test-session"),
+            launcher.Resume(job.root, "test-session"),
             review_id=job.review_id,
             remote_url=str(remote),
             triage=queued,

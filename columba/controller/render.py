@@ -20,7 +20,6 @@ from columba.controller.delta import (
     Since,
 )
 from columba.controller.diff import Diff
-from columba.controller.e2e import CASES_INCOMPLETE, E2E, Case
 from columba.controller.sanitize import code_span, sanitize
 from columba.controller.triage import ROOT_AREA
 from columba.session import E2E_REASON_TEXTS, UNFINISHED_HEADING, stop_text
@@ -60,50 +59,6 @@ class Reason(StrEnum):
     NOT_ELIGIBLE = "the PR is no longer eligible"  # draft, base or author
     REVIEW_FAILED = "review failed"
     PUBLICATION_FAILED = "publication failed"
-    # FR8, story 2.6: E2E enabled but it did not fully run.
-    E2E_TEMPLATE_MISSING = (
-        "the end-to-end tests did not run (no test database is ready)"
-    )
-    E2E_TEMPLATE_TOO_OLD = (
-        "the end-to-end tests did not run (the test database is too old)"
-    )
-    E2E_FINDINGS_INVALID = (
-        "the end-to-end tests did not run (the code review's result was invalid)"
-    )
-    E2E_PLAN_INVALID = "the end-to-end tests did not run (the test plan was invalid)"
-    E2E_HANDOVER_FAILED = (
-        "the end-to-end tests did not run (Columba could not prepare the test database)"
-    )
-    # Story 2.7 D5: the environment's failure, not the PR's.
-    E2E_CATCH_UP_FAILED = (
-        "the test copy could not be brought up to the 18.0 branch before testing"
-        " (not caused by this PR)"
-    )
-    E2E_UPGRADE_FAILED = (
-        "the end-to-end tests did not run (the PR's modules failed to upgrade)"
-    )
-    E2E_UPGRADE_TIMEOUT = (
-        "the end-to-end tests did not run (the upgrade of the PR's modules timed out)"
-    )
-    E2E_SERVER_FAILED = (
-        "the end-to-end tests did not run (the Odoo server did not start)"
-    )
-    # Story 2.8 D6, D7: the server for the browser checks, after the tours.
-    E2E_BROWSER_SERVER_FAILED = (
-        "the browser checks did not run (the Odoo server did not start)"
-    )
-    E2E_SERVER_ERROR = (
-        "the browser checks did not run (Odoo started but answered errors on"
-        " every page)"
-    )
-    E2E_PHASE_B_TIMEOUT = "the end-to-end tests did not finish (they ran out of time)"
-    E2E_PHASE_B_INTERRUPTED = (
-        "the end-to-end tests did not finish (they were interrupted)"
-    )
-    E2E_RESULTS_INVALID = (
-        "the end-to-end results were refused (they did not match the test plan)"
-    )
-    E2E_CASES_INCOMPLETE = "some end-to-end tests did not run"
     # E7 (story 7.6): the live session's reasons, session.E2E_REASON_TEXTS.
     UNFINISHED = "the review is unfinished"
     MODULES_UNKNOWN = "the modules this PR changes could not be read"
@@ -118,37 +73,13 @@ class Reason(StrEnum):
     )
 
 
-# Why E2E kept a review from a verdict (E2E.incomplete()), in plain words.
+# Why E2E keeps a live review from a verdict (C9, `Report.env_problem()`).
 E2E_REASONS = {
-    "template_missing": Reason.E2E_TEMPLATE_MISSING,
-    "template_too_old": Reason.E2E_TEMPLATE_TOO_OLD,
-    "findings_invalid": Reason.E2E_FINDINGS_INVALID,
-    "plan_invalid": Reason.E2E_PLAN_INVALID,
-    "handover_failed": Reason.E2E_HANDOVER_FAILED,
-    "catch_up_failed": Reason.E2E_CATCH_UP_FAILED,
-    "upgrade_failed": Reason.E2E_UPGRADE_FAILED,
-    "upgrade_timeout": Reason.E2E_UPGRADE_TIMEOUT,
-    "server_failed": Reason.E2E_SERVER_FAILED,
-    "server_error": Reason.E2E_SERVER_ERROR,
-    "phase_b_timeout": Reason.E2E_PHASE_B_TIMEOUT,
-    "phase_b_interrupted": Reason.E2E_PHASE_B_INTERRUPTED,
-    "results_invalid": Reason.E2E_RESULTS_INVALID,
-    CASES_INCOMPLETE: Reason.E2E_CASES_INCOMPLETE,
-    # E7 (story 7.6); the keys above go with the two-phase path (7.8).
     "env_failed": Reason.E2E_ENV_FAILED,
     "stack_failed": Reason.E2E_STACK_FAILED,
     "required_check_missing": Reason.E2E_REQUIRED_CHECK_MISSING,
     "required_check_unresolved": Reason.E2E_REQUIRED_CHECK_UNRESOLVED,
 }
-
-
-def e2e_reason(e2e: E2E, key: str) -> Reason:
-    """Why E2E did not fully run, in plain words. When the tours ran and
-    only the server for the browser checks failed, the browser checks did
-    not run, not the end-to-end tests (story 2.8 D7)."""
-    if key == "server_failed" and e2e.tours_ran:
-        return Reason.E2E_BROWSER_SERVER_FAILED
-    return E2E_REASONS[key]
 
 
 class PauseReason(StrEnum):
@@ -258,22 +189,13 @@ class Decision:
         return found if (found.verdict is None) != (found.reason is None) else None
 
 
-def decide(
-    findings: dict[str, Any], blockers: Collection[object] = (), e2e: E2E | None = None
-) -> Decision:
-    """FR8: changes requested on a must-fix finding or a failed case; no
-    verdict when the code review gives none or E2E did not fully run."""
-    if e2e is not None and e2e.failed:
-        return Decision(Verdict.CHANGES_REQUESTED)
+def decide(findings: dict[str, Any], blockers: Collection[object] = ()) -> Decision:
+    """FR8: changes requested on a must-fix finding; no verdict when the
+    code review gives none. A live review's verdict is `decide_live`'s."""
     found = verdict(findings, blockers)
-    if found == Verdict.CHANGES_REQUESTED:
-        return Decision(found)
-    reasons = [] if found is not None else [verdict_reason(blockers)]
-    if e2e is not None and (missing := e2e.incomplete()) is not None:
-        reasons.append(e2e_reason(e2e, missing))
-    if not reasons:
-        return Decision(found)
-    return Decision(None, reasons[0] if len(reasons) == 1 else tuple(reasons))
+    if found is None:
+        return Decision(None, verdict_reason(blockers))
+    return Decision(found)
 
 
 Reasons = Reason | tuple[Reason, ...]
@@ -787,13 +709,6 @@ OUTCOME_WORDS = {
     "skipped": "skipped",
     "not_run": "not run",
 }
-PR_TEST_WORDS = {"added": "added by this PR", "changed": "changed by this PR"}
-# Story 5.5 D3: why a case's company context did not run, controller text.
-CONTEXT_STATUS_WORDS = {
-    "company_not_found": "the company for this context was not found on the copy",
-    "failed": "the company contexts could not be set up on the copy",
-}
-NORDIC_UNTESTED = "Nordic: untested (no Nordic test database)."
 ISSUE_WORDS = {
     "crash": "server error",
     "wrong_result": "wrong result",
@@ -804,17 +719,9 @@ ISSUE_WORDS = {
     "slow": "too slow",
     "other": "other problem",
 }
-UPGRADE_NOT_DONE = {
-    "failed": "the upgrade failed",
-    "timeout": "the upgrade timed out",
-}
 E2E_CASES_LIMIT = 12_000
 NOT_APPLICABLE_TEXT = (
     "Not applicable: the change touches no Odoo module and needs no browser check."
-)
-NOT_INSTALLED_TEXT = (
-    "Not applicable: the modules this PR changes are not installed on this copy"
-    " of production, so not tested here"
 )
 # Story 7.2 gate A6: E2E is off in Columba's configuration.
 E2E_DISABLED_TEXT = "The end-to-end tests are turned off in Columba's configuration."
@@ -823,10 +730,6 @@ MERGE_CONFLICT_TEXT = (
     "The end-to-end tests did not run (this PR does not merge cleanly into {base};"
     " merge or rebase it and push)."
 )
-# The stack follows this branch (config `e2e.stack_branch`).
-STACK_BRANCH = "18.0"
-CATCH_UP_INLINE = 5  # more names than this go in a collapsed list
-CATCH_UP_LISTED = 100
 
 
 def _sentence(text: str) -> str:
@@ -840,137 +743,6 @@ def _age(days: float | None) -> str:
         return " (less than a day old)"
     whole = round(days)
     return f" ({whole} day{'s' if whole != 1 else ''} old)"
-
-
-def _data_line(e2e: E2E) -> str:
-    if e2e.dataset == "fixture":
-        line = "On a fixture database (fresh install, no production data)"
-    else:
-        line = f"On an anonymized copy of production{_age(e2e.age_days)}"
-    line += f", with this PR's code (`{e2e.head_sha[:7]}`)"
-    if e2e.base_ref and e2e.base_sha:  # story 2.8 D5: the merge was tested
-        line += f" merged into {code_span(e2e.base_ref)} at `{e2e.base_sha[:7]}`"
-    done = e2e.upgrade == "ok"
-    for label, modules in (
-        ("modules upgraded" if done else "modules to upgrade", e2e.upgraded),
-        ("modules installed" if done else "modules to install", e2e.installed),
-    ):
-        if modules:
-            line += f"; {label}: " + ", ".join(code_span(name) for name in modules)
-    if not done and (e2e.upgraded or e2e.installed):
-        line += f" ({UPGRADE_NOT_DONE.get(e2e.upgrade, 'the upgrade did not run')})"
-    if e2e.caught_up:
-        label = (
-            f"first brought up to the {STACK_BRANCH} branch"
-            if e2e.catch_up == "ok"
-            else f"to bring up to the {STACK_BRANCH} branch first"
-        )
-        line += f"; {label}: "
-        if len(e2e.caught_up) > CATCH_UP_INLINE:
-            line += f"{len(e2e.caught_up)} modules"
-        else:
-            line += ", ".join(code_span(name) for name in e2e.caught_up)
-    if e2e.not_installed:
-        line += "; not installed on this copy of production, not tested: "
-        line += ", ".join(code_span(name) for name in e2e.not_installed)
-    return line + "."
-
-
-def _caught_up_list(e2e: E2E) -> list[str]:
-    """The modules brought up to the stack, collapsed, when there are many."""
-    names = e2e.caught_up
-    if len(names) <= CATCH_UP_INLINE:
-        return []
-    shown = ", ".join(code_span(name) for name in names[:CATCH_UP_LISTED])
-    if len(names) > CATCH_UP_LISTED:
-        shown += f" and {len(names) - CATCH_UP_LISTED} more"
-    if e2e.catch_up == "ok":
-        title = f"Modules brought up to the {STACK_BRANCH} branch"
-    elif e2e.catch_up in ("failed", "timeout"):  # story 2.8 D7
-        title = f"Modules that could not be brought up to the {STACK_BRANCH} branch"
-    else:
-        title = f"Modules to bring up to the {STACK_BRANCH} branch first"
-    return [
-        "",
-        f"<details><summary>{title}</summary>",
-        "",
-        shown,
-        "",
-        "</details>",
-        "",
-    ]
-
-
-def _case_line(case: Case) -> str:
-    mark = OUTCOME_MARKS.get(case.outcome, "–")
-    tour = case.layer == "tour"
-    name = code_span(case.name) if tour else _fit(case.name, 120)
-    detail = OUTCOME_WORDS[case.outcome]
-    if case.not_found:
-        detail += " (the test class was not found)"
-    elif case.skipped_in_base:
-        detail += " (already skipped on the base branch)"
-    if case.failed_step is not None and case.step_text is not None:
-        detail += f" at step {case.failed_step}, {_fit(case.step_text, 120)}"
-    if case.issue in ISSUE_WORDS:
-        detail += f" ({ISSUE_WORDS[case.issue]})"
-    if case.context_status in CONTEXT_STATUS_WORDS:  # story 5.5 D3
-        detail += f" ({CONTEXT_STATUS_WORDS[case.context_status]})"
-    if case.duration_s is not None:
-        detail += f" · {duration_text(case.duration_s)}"
-    if case.pr_test in PR_TEST_WORDS:  # story 5.4 D5
-        detail += f" · {PR_TEST_WORDS[case.pr_test]}"
-    label = (
-        f" ({CONTEXT_LABELS[case.context]})" if case.context in CONTEXT_LABELS else ""
-    )
-    return f"- {mark} {case.plan_id}{label} {name}: {detail}"
-
-
-def _contexts_line(e2e: E2E) -> list[str]:
-    """Story 5.5 D6: the company contexts that ran, and Nordic untested."""
-    names = [CONTEXT_LABELS[c] for c in e2e.contexts if c in CONTEXT_LABELS]
-    if not names:
-        return []
-    return [f"Company contexts tested: {'; '.join(names)}. {NORDIC_UNTESTED}"]
-
-
-def e2e_section(e2e: E2E | None) -> list[str]:
-    """D3: what ran, on which data, and what came out; nothing when E2E is
-    off. Names come from the trusted inputs (columba.controller.e2e)."""
-    if e2e is None or not e2e.enabled:
-        return []
-    lines = ["", "### End-to-end tests", ""]
-    if e2e.not_applicable == "modules_not_installed":
-        names = ", ".join(code_span(name) for name in e2e.not_installed)
-        lines.append(NOT_INSTALLED_TEXT + (f": {names}." if names else "."))
-    elif e2e.not_applicable == "merge_conflict":
-        base = code_span(e2e.base_ref) if e2e.base_ref else "its base branch"
-        lines.append(MERGE_CONFLICT_TEXT.format(base=base))
-    elif e2e.not_applicable:
-        lines.append(NOT_APPLICABLE_TEXT)
-    else:
-        if e2e.ran or e2e.cases:
-            lines.append(_data_line(e2e))
-            lines.extend(_contexts_line(e2e))
-            lines.extend(_caught_up_list(e2e))
-        if e2e.blocked:
-            lines.append(_sentence(e2e_reason(e2e, e2e.blocked)))
-        if e2e.cases:
-            lines.append("")
-        remaining = E2E_CASES_LIMIT
-        for index, case in enumerate(e2e.cases):
-            line = _case_line(case)
-            remaining -= _wire_size(line)
-            if remaining < 0:
-                lines.append(f"- {len(e2e.cases) - index} more cases omitted.")
-                break
-            lines.append(line)
-    if e2e.not_tested:
-        lines.extend(("", "Still for a human tester:"))
-        lines.extend(
-            f"- {_fit(what, 200)} — {_fit(why, 300)}" for what, why in e2e.not_tested
-        )
-    return lines
 
 
 @dataclass(frozen=True)
@@ -1055,7 +827,6 @@ def render_review(
     blockers: Collection[object] = (),
     inline: bool = True,
     done_by: str | None = None,
-    e2e: E2E | None = None,
     decision: Decision | None = None,
     fan_out: bool = False,
     since: Since | None = None,
@@ -1065,7 +836,7 @@ def render_review(
     full review that says why (story 3.3)."""
     sha = findings["head_sha"]
     if decision is None:
-        decision = decide(findings, blockers, e2e)
+        decision = decide(findings, blockers)
     reason = decision.reason
     label = verdict_title(decision.verdict, reason)
     summary = _fit(findings["summary"], 3000, lambda value: sanitize(value, block=True))
@@ -1078,7 +849,6 @@ def render_review(
     optional = [
         *_impact(findings),
         *_coverage(findings, fan_out),
-        *e2e_section(e2e),
         "",
         *([done_by] if done_by else []),
         review_marker(sha),

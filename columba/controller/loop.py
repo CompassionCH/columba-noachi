@@ -32,8 +32,7 @@ import httpx
 from columba import phases
 from columba.config import REVIEW_EFFORTS, Config
 from columba.controller import delta as deltas
-from columba.controller import e2e as e2e_results
-from columba.controller import handover, image, launcher, money, retention, rules
+from columba.controller import image, launcher, money, retention, rules
 from columba.controller import report as reports
 from columba.controller import resume as resumes
 from columba.controller.diff import Diff
@@ -315,7 +314,7 @@ class Controller:
     def drop_orphan_clones(self) -> list[str]:
         """FR31, on start (story 2.3 D8), whenever Columba's PostgreSQL
         answers, E2E enabled or not: the clone of every review not running
-        is dropped (a resumed phase B gets a fresh clone, story 3.2)."""
+        is dropped (a resumed session gets fresh databases, story 7.5 D7)."""
         postgres = self.postgres_factory(self.cfg)
         if not postgres.reachable():
             return []
@@ -871,9 +870,6 @@ class _Worker:
                 on_session=self._record_session,
                 previous_findings=previous,
                 staging=self.c.staging,
-                # story 7.5: the live session, except a two-phase review
-                # resuming its phase B (until story 7.8)
-                live=claim.resume_from != resumes.PHASE_B,
                 companion_search=self.search,
             )
         finally:
@@ -961,20 +957,17 @@ class _Worker:
     # --- story 3.2: a resumed claim ----------------------------------------
 
     def _resume(self) -> launcher.Resume | None:
-        """How the launch resumes (D5.1 phase B again, D5.2 the session),
-        or None: a launch in a new directory (D5.3, and every first attempt)."""
+        """How the launch resumes (D5.2, story 7.5 D7: the session's next
+        attempt), or None: a launch in a new directory (D5.3, and every
+        first attempt)."""
         claim = self.claim
-        if claim.resume_from not in (resumes.PHASE_B, resumes.SESSION):
-            return None
-        if not claim.review_dir:
+        if claim.resume_from != resumes.SESSION or not claim.review_dir:
             return None
         root = Path(claim.review_dir)
         session = resumes.valid_session_id(claim.session_id)
-        if session is not None and resumes.transcript(root, session) is None:
-            session = None
-        if claim.resume_from == resumes.SESSION and session is None:
-            return None  # the transcript is gone: phase A again
-        return launcher.Resume(claim.resume_from, root, session)
+        if session is None or resumes.transcript(root, session) is None:
+            return None  # the transcript is gone: the review again
+        return launcher.Resume(root, session)
 
     def _record_review_dir(self, root: Path) -> None:
         Queue(self.state).record_checkpoint(self.claim, review_dir=str(root))
@@ -987,9 +980,10 @@ class _Worker:
         return self.publisher.published_findings(claim.repo, claim.pr, head_sha)
 
     def publish_checkpoint(self, head: PullHead) -> Ending:
-        """D5.1 without a model call: phase A's frozen result is published
-        (E2E `phase_b_interrupted` when phase B did not finish), after the
-        usual head and push re-checks of the publication."""
+        """Without a model call (story 7.5 D7, 7.6 D9): a live review's
+        collected result, or its last checkpoint collected with stop
+        `interrupted`, is published after the usual head and push re-checks
+        of the publication."""
         claim = self.claim
         collected = Path(claim.review_dir or "") / reports.COLLECTED
         if claim.review_dir and not reports.is_live(collected):
@@ -1012,25 +1006,8 @@ class _Worker:
             except Exception as error:  # never hold the slot
                 log.error("job %d: after the run: %s", claim.id, _describe(error))
                 return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
-        try:
-            dirs = launcher.resumed_dirs(
-                head,
-                self.cfg,
-                Path(claim.review_dir or ""),
-                self.review_id,
-                handover.DISABLED,
-            )
-            result = launcher.frozen_result(dirs, secrets=(self.c.context7_key,))
-        except (launcher.LaunchError, OSError, ValueError) as error:
-            log.warning(
-                "job %d: checkpoint not publishable (%s)", claim.id, _describe(error)
-            )
-            return Ending(JobState.FAILED, "checkpoint unusable")
-        try:
-            return self.after(head, result)
-        except Exception as error:  # never hold the slot as "cleanup unresolved"
-            log.error("job %d: after the run: %s", claim.id, _describe(error))
-            return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
+        log.warning("job %d: checkpoint not publishable", claim.id)
+        return Ending(JobState.FAILED, "checkpoint unusable")
 
     def _collect_interrupted(self, head: PullHead) -> None:
         try:
@@ -1040,7 +1017,6 @@ class _Worker:
                     self.cfg,
                     Path(self.claim.review_dir or ""),
                     self.review_id,
-                    handover.DISABLED,
                 )
             )
             if dirs.live:
@@ -1108,13 +1084,9 @@ class _Worker:
         return self.publish(head, result)
 
     def _pauses(self, result: launcher.RunResult) -> bool:
-        """The latch pauses the review, except after the hand-over: it then
-        ends phase B only, and phase A's frozen results publish with
-        phase_b_interrupted (story 2.3 D8). A live result publishes as
+        """The latch pauses the review. A live result publishes as
         unfinished instead (story 7.6 D9)."""
         if self.live is not None:
-            return False
-        if result.handed_over and result.outcome == "ok":
             return False
         return _latched(self.cfg, self.review_id)
 
@@ -1227,15 +1199,11 @@ class _Worker:
         return rules.add_human_needed(findings, triage, self.cfg.review.human_needed)
 
     def _check(self, head: PullHead, result: launcher.RunResult) -> Decision:
-        """D1 and D2 (story 2.6): check the E2E results against the trusted
-        inputs, decide the verdict once and store it with the frozen results
-        before anything is posted."""
+        """D2 (story 2.6): decide the verdict once and store it with the
+        frozen results before anything is posted."""
         frozen = result.frozen
         assert frozen is not None
-        self.e2e = e2e_results.load(
-            frozen.dir, head.head_sha, (self.claim.triage or {}).get("tests_changed")
-        )
-        decision = decide(self.findings, (), self.e2e)
+        decision = decide(self.findings, ())
         path = frozen.dir / "verdict.json"
         path.write_text(json.dumps(decision.to_json()) + "\n", encoding="utf-8")
         return decision
@@ -1243,9 +1211,9 @@ class _Worker:
     def checked(
         self, head: PullHead, result: launcher.RunResult
     ) -> dict[str, Any] | None:
-        """The findings as they publish, with the E2E results and the
-        verdict decided and stored (`self.e2e`, `self.decision`); None when
-        they are invalid. Shared with a replay (story 6.1)."""
+        """The findings as they publish, with the verdict decided and stored
+        (`self.decision`); None when they are invalid. Shared with a replay
+        (story 6.1)."""
         if self.live is not None:
             return self._checked_live(head, result)
         findings = self._frozen_findings(result)
@@ -1277,7 +1245,6 @@ class _Worker:
         verdict decided by C9's rule and stored in `collected/`."""
         report = self.live
         assert report is not None
-        self.e2e = None
         findings = report.findings
         if findings is None:
             findings = notes_only_findings(report, self.claim.triage)
@@ -1389,7 +1356,6 @@ class _Worker:
                 findings,
                 secrets=result.secrets,
                 done_by=self._done_by(result),
-                e2e=self.e2e,
                 decision=self.decision,
                 fan_out=self.claim.triage.get("fan_out") is True,
                 since=deltas.since(self.claim.triage),
@@ -1482,15 +1448,13 @@ def replay_review(
     findings = worker.checked(head, result)
     if findings is None:
         return None
-    prose = worker.e2e.prose if worker.e2e is not None else None
-    if guard_hits(cfg, findings, diff, result.secrets, prose):
+    if guard_hits(cfg, findings, diff, result.secrets):
         return Replayed(None, findings, worker.decision)
     payload = render_review(
         findings,
         diff,
         inline=False,  # nothing is commented on a line
         done_by=worker._done_by(result),
-        e2e=worker.e2e,
         decision=worker.decision,
         fan_out=claim.triage.get("fan_out") is True,
     )
