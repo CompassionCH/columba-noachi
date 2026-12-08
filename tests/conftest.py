@@ -22,7 +22,9 @@ BASE_CONFIG: dict[str, Any] = {
         "bot_allowlist": ["helper-bot[bot]"],
     },
     "repos": {"site": {"base_branches": ["18.0"]}},
-    "spend": {"monthly_cap_usd": 200},
+    # the tests' estimates were written at the old 0.50 base (the default
+    # is 5 since E7's milestone 2, L1)
+    "spend": {"monthly_cap_usd": 200, "estimate_base_usd": 0.5},
 }
 
 

@@ -471,8 +471,8 @@ class Controller:
         `/columba go <sha>` posted after that publication. A head whose
         review was complete, a command already consumed, the original
         approval and an older command change nothing."""
-        if job.state != JobState.DONE or job.reason != UNFINISHED:
-            return
+        if job.state != JobState.DONE or not job.published_unfinished:
+            return  # V4: the flag, whatever the reason's text
         post = self.state.get_post(
             job.repo, job.pr, job.head_sha, "review", rerun=job.reruns
         )
@@ -488,7 +488,6 @@ class Controller:
         if queue.rerun(
             job.id,
             command.comment_id,
-            reason=UNFINISHED,
             triage=full,
             base_sha=head.base_sha,
         ):
@@ -726,7 +725,7 @@ class Controller:
             )
             unfinished = publisher.archived_unfinished(head)  # story 7.6
             Queue(self.state).mark_published(
-                job.id, UNFINISHED if unfinished else "published"
+                job.id, UNFINISHED if unfinished else "published", unfinished=unfinished
             )
         elif outcome is None and publisher.held_record(head):
             # no review and no create in doubt: the hold is confirmed
@@ -1310,7 +1309,14 @@ class _Worker:
         if self.published or self.publisher.held_record(head):
             # the publication reconciliation finishes it, verdict or hold
             log.warning("job %d: finalization still pending", self.claim.id)
-            return Ending(JobState.DONE, "finalization pending", result)
+            return Ending(
+                JobState.DONE,
+                "finalization pending",
+                result,
+                unfinished=self.published
+                and self.live is not None
+                and self.live.unfinished,
+            )
         return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
 
     def _attempt(
@@ -1390,7 +1396,12 @@ class _Worker:
         if finished is not None:
             return None
         unfinished = self.live is not None and self.live.unfinished
-        return Ending(JobState.DONE, UNFINISHED if unfinished else None, result)
+        return Ending(
+            JobState.DONE,
+            UNFINISHED if unfinished else None,
+            result,
+            unfinished=unfinished,
+        )
 
     def _new_head(self, head: PullHead) -> str | None:
         path = f"/repos/{self.cfg.github.org}/{head.repo}/pulls/{head.number}"

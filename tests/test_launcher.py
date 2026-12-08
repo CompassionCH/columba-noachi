@@ -171,6 +171,7 @@ def test_job_json_is_written(remote, config):
         "target_minutes": config.review.target_minutes,
         "final_turn_minutes": config.review.final_turn_minutes,
         "final_turn_max_output_tokens": config.review.final_turn_max_output_tokens,
+        "max_output_tokens": config.review.max_output_tokens,
         "carried_invocations": [],
     }
     assert json.loads(prepare(remote, config).job.read_text())["model"] == "sonnet"
@@ -3452,9 +3453,10 @@ def test_a_live_job_json_carries_the_attempt_env_and_limits(remote, config, tmp_
     assert job["target_minutes"] == config.review.target_minutes
     assert job["final_turn_minutes"] == config.review.final_turn_minutes
     assert job["final_turn_max_output_tokens"] == 8000
+    assert job["max_output_tokens"] == 32000  # M2
     assert job["carried_invocations"] == []
     loaded = runner.load_job(dirs.job)
-    assert loaded.attempt == 1
+    assert loaded.attempt == 1 and loaded.max_output_tokens == 32000
     no_stack = prepare(remote, config, e2e=environment.E2EStart("no_stack"))
     assert json.loads(no_stack.job.read_text())["databases"] == []
 

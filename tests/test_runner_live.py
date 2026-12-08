@@ -104,7 +104,7 @@ class FakeClient:
     def __init__(self, sessions: Sessions, turn: Turn, options):
         self.s = sessions
         self.turn = turn
-        self.final = "CLAUDE_CODE_MAX_OUTPUT_TOKENS" in options.env
+        self.final = options.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "8000"
         self.interrupted = asyncio.Event()
 
     async def __aenter__(self):
@@ -248,7 +248,8 @@ def test_wrap_up_by_time_interrupts_then_runs_the_final_turn(paths, tmp_path):
     assert final.resume == first.session_id and final.session_id is None
     assert final.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "8000"
     assert "WebSearch" not in final.tools and final.disallowed_tools == ["WebSearch"]
-    assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS" not in first.env
+    # M2: the ordinary session's output has its own, higher cap
+    assert first.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "32000"
     assert "WebSearch" in first.tools
 
 

@@ -72,6 +72,9 @@ class Job:
     # `/columba go <sha>` comment that bought the current one.
     reruns: int = 0
     rerun_comment_id: int | None = None
+    # Milestone 2 (V4): its review was published unfinished (a rerun may
+    # reopen it), whatever its reason's text says.
+    published_unfinished: bool = False
 
     @classmethod
     def from_row(cls, row: Any) -> Job:
@@ -101,6 +104,7 @@ class Job:
             mode=row["mode"],
             reruns=int(row["reruns"]),
             rerun_comment_id=row["rerun_comment_id"],
+            published_unfinished=bool(row["published_unfinished"]),
         )
 
 

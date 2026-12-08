@@ -234,6 +234,21 @@ MIGRATIONS = [
     DROP TABLE posts;
     ALTER TABLE posts_14 RENAME TO posts;
     """,
+    # 15: the final bound's floor (milestone 2, M1): the largest input, in
+    # tokens, of an ordinary call refused at the final reserve. The final
+    # turn resumes that conversation, so its first call is at least as
+    # large; the bound covers it although no call of that size was
+    # recorded. NULL until such a refusal; it only grows.
+    "ALTER TABLE proxy_tokens ADD COLUMN final_floor_tokens INTEGER;",
+    # 16: rerun eligibility from a flag, not the reason's text (milestone 2,
+    # V4): 1 when the job's review was published unfinished; a rerun
+    # clears it. Jobs already done so are carried.
+    """
+    ALTER TABLE jobs ADD COLUMN published_unfinished INTEGER NOT NULL DEFAULT 0;
+    UPDATE jobs SET published_unfinished = 1
+        WHERE state = 'done' AND (reason = 'published unfinished'
+                                  OR reason LIKE 'published unfinished; %');
+    """,
 ]
 
 
