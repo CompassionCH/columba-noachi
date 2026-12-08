@@ -1163,3 +1163,47 @@ def test_cli_import_passes_the_revisions_file(cfg, tmp_path, monkeypatch):
     monkeypatch.setattr(template, "import_dump", fake)
     assert cli.main(["template", "import", "x.dump", "--revisions", str(path)]) == 0
     assert seen == {"revisions": {"addons-compassion-base/site": "b" * 40}}
+
+
+def test_status_takes_odoo_env_s_runtime_state_over_env_setup(world):
+    """Milestone 2 E1: the agent took scratch over and brought it up;
+    env-setup.json still says `empty`, odoo-env's state file says `ready`."""
+    env, _ = env_for(world)
+    env.prepare()
+    sample = json.loads(
+        (Path(schemas.__file__).parent / "env-setup-sample.json").read_text()
+    )
+    sample["databases"]["scratch"].update(state="empty", path="none")
+    sample["databases"]["scratch"].pop("failed_step", None)
+    sample["databases"]["scratch"].pop("probe", None)
+    assert env.status(sample)["databases"]["scratch"]["state"] == "empty"
+
+    states = world.dirs.odoo_data / ".odoo-env" / "databases"
+    states.mkdir(parents=True)
+    (states / "scratch.json").write_text(
+        json.dumps({"state": "ready", "installed": True, "profile": "pr"})
+    )
+    status = env.status(sample)
+    schemas.validate_env_status(status)
+    assert status["databases"]["scratch"] == {"state": "ready", "reason": None}
+
+    # with no env-setup.json at all (the bring-up never wrote it)
+    assert env.status(None)["databases"]["scratch"]["state"] == "ready"
+
+    # an agent's failed upgrade at the PR
+    (states / "scratch.json").write_text(
+        json.dumps({"state": "failed", "failed_step": "upgrade", "profile": "pr"})
+    )
+    assert env.status(sample)["databases"]["scratch"] == {
+        "state": "failed",
+        "reason": "pr_step_failed",
+    }
+
+    # untrusted: off-enum values and links are ignored
+    (states / "scratch.json").write_text(json.dumps({"state": "owned"}))
+    assert env.status(sample)["databases"]["scratch"]["state"] == "empty"
+    (states / "scratch.json").unlink()
+    target = world.dirs.root / "elsewhere.json"
+    target.write_text(json.dumps({"state": "ready"}))
+    (states / "scratch.json").symlink_to(target)
+    assert env.status(sample)["databases"]["scratch"]["state"] == "empty"
