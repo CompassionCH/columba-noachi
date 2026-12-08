@@ -170,12 +170,18 @@ class TokenStore:
             )
         return token
 
-    def rotate(self, review_id: str, *, ttl_seconds: float) -> str:
+    def rotate(
+        self, review_id: str, *, ttl_seconds: float, reset_final: bool = False
+    ) -> str:
         """A fresh credential for a review that already has its row (a
         resume, story 3.2 D3): one ledger account per review id. The row's
         budget, calls and runaway latch stay as they are; only the token
         hash, its issue and expiry times change and the revocation clears.
-        Never `issue` for this: its INSERT OR REPLACE clears the latch."""
+        Never `issue` for this: its INSERT OR REPLACE clears the latch.
+        `reset_final` (story 7.5, a resumed live session): the earlier
+        attempt's `final_due_at` and `final_open_at` are cleared in the same
+        statement, so the new attempt starts with ordinary calls against
+        the budget minus the reserve; spend and the latch stay."""
         if isinstance(ttl_seconds, bool) or not ttl_seconds > 0:
             raise ValueError("ttl_seconds must be positive")
         token = secrets.token_urlsafe(32)
@@ -183,7 +189,9 @@ class TokenStore:
         with _writing(self._db):
             cursor = self._db.execute(
                 "UPDATE proxy_tokens SET token_hash = ?, issued_at = ?,"
-                " expires_at = ?, revoked_at = NULL WHERE review_id = ?",
+                " expires_at = ?, revoked_at = NULL"
+                + (", final_due_at = NULL, final_open_at = NULL" if reset_final else "")
+                + " WHERE review_id = ?",
                 (
                     _hash(token),
                     _iso_precise(now),
@@ -619,10 +627,15 @@ def largest_request_tokens(db: Any, review_id: str) -> int:
     return int(row[0] or 0)
 
 
-def final_bound(db: Any, review_id: str, review: ReviewConfig) -> FinalBound:
+def final_bound(
+    db: Any, review_id: str, review: ReviewConfig, *, at_least: int = 0
+) -> FinalBound:
+    """The final bound; `at_least` (gate 7.5) is a request size, in tokens,
+    the bound must cover beside the recorded ones (a call being admitted,
+    the calls in flight: they will be recorded once settled)."""
     return FinalBound(
         min(
-            largest_request_tokens(db, review_id)
+            max(largest_request_tokens(db, review_id), at_least)
             + review.final_turn_input_margin_tokens,
             MAX_INPUT_TOKENS,
         ),
@@ -640,11 +653,16 @@ def review_models(db: Any, review_id: str, review: ReviewConfig) -> list[str | N
 
 
 def final_call_usd(
-    db: Any, review_id: str, review: ReviewConfig, prices: PricesConfig
+    db: Any,
+    review_id: str,
+    review: ReviewConfig,
+    prices: PricesConfig,
+    *,
+    at_least: int = 0,
 ) -> Decimal:
     """The worst case of one call at the final bound, at the dearest of
     the review's models, no web search."""
-    bound = final_bound(db, review_id, review)
+    bound = final_bound(db, review_id, review, at_least=at_least)
     return max(
         worst_case_usd(
             model,
@@ -658,11 +676,18 @@ def final_call_usd(
 
 
 def final_reserve_usd(
-    db: Any, review_id: str, review: ReviewConfig, prices: PricesConfig
+    db: Any,
+    review_id: str,
+    review: ReviewConfig,
+    prices: PricesConfig,
+    *,
+    at_least: int = 0,
 ) -> Decimal:
     """`review.final_turn_calls` calls at the final bound: what ordinary
     calls may never use."""
-    return review.final_turn_calls * final_call_usd(db, review_id, review, prices)
+    return review.final_turn_calls * final_call_usd(
+        db, review_id, review, prices, at_least=at_least
+    )
 
 
 # --- call rows ---------------------------------------------------------------
@@ -748,9 +773,24 @@ class Ledger:
         return final_call_usd(self._db, review_id, review, prices)
 
     def final_reserve_usd(
-        self, review_id: str, review: ReviewConfig, prices: PricesConfig
+        self,
+        review_id: str,
+        review: ReviewConfig,
+        prices: PricesConfig,
+        *,
+        at_least: int = 0,
     ) -> Decimal:
-        return final_reserve_usd(self._db, review_id, review, prices)
+        return final_reserve_usd(self._db, review_id, review, prices, at_least=at_least)
+
+    def largest_request_tokens(self, review_id: str) -> int:
+        return largest_request_tokens(self._db, review_id)
+
+    def pending_ids(self, review_id: str) -> set[int]:
+        rows = self._db.execute(
+            "SELECT id FROM calls WHERE review_id = ? AND state = 'pending'",
+            (review_id,),
+        )
+        return {int(row[0]) for row in rows}
 
     def reserved_in_flight(
         self, review_id: str, *, exclude_call_id: int | None = None

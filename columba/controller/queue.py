@@ -566,6 +566,13 @@ class ClaimTokens:
                 if rotate is None:
                     raise ClaimLost("this token store cannot rotate a credential")
                 try:
+                    if job.resume_from in (resumes.SESSION, resumes.START):
+                        # story 7.5: a new attempt of the session starts
+                        # before its final turn (the scheduler checked one
+                        # call and the reserve are left)
+                        return rotate(
+                            review_id, ttl_seconds=ttl_seconds, reset_final=True
+                        )
                     return rotate(review_id, ttl_seconds=ttl_seconds)
                 except KeyError:
                     raise ClaimLost("the resumed review has no proxy token") from None

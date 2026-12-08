@@ -39,6 +39,7 @@ from tests.test_proxy import (
 )
 
 OPUS, SONNET = "claude-opus-5-5", "claude-sonnet-5-5"
+MESSAGES_QS = proxy.MESSAGES + "?"
 COUNTED = 15_000  # what the fake count_tokens answers (within the bound)
 
 
@@ -82,6 +83,7 @@ async def env(tmp_path, upstream, aiohttp_server, aiohttp_client) -> Env:
         )
 
     env.upstream.respond = respond
+    env.upstream.count = None  # these tests answer and record the counts
     env.counted = COUNTED
     env.counts = counts
     return env
@@ -176,7 +178,12 @@ async def test_a_call_that_would_eat_into_the_reserve_is_refused_without_latch(e
     small = await env.post(token, msg(model=SONNET, max_tokens=10))
     assert small.status == 403 and await message(small) == FINAL_DUE
     assert not env.tokens.exhausted("r1")
-    assert [s.path_qs for s in env.upstream.seen] == []  # nothing forwarded
+    # nothing forwarded (only counted, for free)
+    assert [
+        s.path_qs
+        for s in env.upstream.seen
+        if not s.path_qs.startswith(proxy.COUNT_TOKENS)
+    ] == []
 
 
 async def test_a_small_call_within_the_room_is_admitted(env):
@@ -390,3 +397,73 @@ async def test_count_tokens_from_the_client_stays_free_and_unbounded(env):
     open_final(env)
     resp = await env.post(token, msg(), path="/v1/messages/count_tokens")
     assert resp.status == 200
+
+
+# --- gate 7.5 A1: an ordinary call is sized before it raises the bound ---------
+
+
+async def test_a_large_cheap_call_cannot_starve_the_final_turn(env):
+    """A Haiku call with a large context is cheap, but once recorded it
+    raises the final bound: the reserve it must leave is sized at its
+    counted input, so it is refused (final_due), and the orchestrator's
+    final call still fits; nothing latches."""
+    budget = reserve(env) + Decimal("0.10")
+    token = env.token(budget=float(budget))
+    env.counted = 150_000
+    big = msg(model="claude-haiku-5-5", max_tokens=1000, system="s" * 600_000)
+    resp = await env.post(token, big)
+    assert resp.status == 403 and await message(resp) == FINAL_DUE
+    assert not env.tokens.exhausted("r1")
+    assert env.counts  # it was counted, for free
+    assert env.tokens.open_final("r1")
+    env.counted = 15_000
+    final = await env.post(token, msg(model=OPUS, max_tokens=8000))
+    assert final.status == 200
+    await final.read()
+    assert not env.tokens.exhausted("r1")
+
+
+async def test_a_small_call_with_a_known_size_is_not_counted(env):
+    recorded(env, "r1", tokens=50_000)
+    token = env.token(budget=5.0)
+    resp = await env.post(token, msg(model=OPUS, max_tokens=100))  # ~100 bytes
+    assert resp.status == 200
+    await resp.read()
+    assert env.counts == []
+
+
+async def test_calls_in_flight_size_the_reserve_too(tmp_path):
+    """A second call leaves room for the bound the first, still in flight,
+    will raise once recorded."""
+    from columba.controller.ledger import Ledger, TokenStore
+
+    cfg = make_cfg(tmp_path, "https://api.example.invalid", final_reserve=True)
+    state = State(cfg.db_path)
+    tokens, book = TokenStore(state), Ledger(state)
+
+    async def count(body):
+        return 150_000 if body.get("system") else 10
+
+    hooks = proxy.BudgetHooks(book, cfg.prices, tokens, cfg.review, count)
+    first = msg(model="claude-haiku-5-5", max_tokens=1000, system="s" * 600_000)
+    second = msg(model="claude-haiku-5-5", max_tokens=1000)
+    sized = book.final_reserve_usd("r1", cfg.review, cfg.prices, at_least=150_000)
+    raw = len(json.dumps(first).encode())
+    worst_first = worst_case_usd(
+        "claude-haiku-5-5",
+        body_bytes=raw,
+        max_tokens=1000,
+        web_search_uses=0,
+        prices=cfg.prices,
+    ).quantize(MICRO)
+    budget = sized + worst_first + Decimal("0.001")
+    token = tokens.issue("r1", budget_usd=float(budget), ttl_seconds=60)
+    info = tokens.lookup(token)
+    a = book.start_call("r1", proxy.MESSAGES, model="claude-haiku-5-5")
+    assert await hooks.admit(a, info, proxy.MESSAGES, first, raw) is None
+    b = book.start_call("r1", proxy.MESSAGES, model="claude-haiku-5-5")
+    verdict = hooks.admit(b, info, proxy.MESSAGES, second, 2_000_000)
+    if not isinstance(verdict, proxy.Wait | proxy.Refusal | type(None)):
+        verdict = await verdict
+    # without the first call's size the reserve is far smaller and it fits
+    assert verdict is proxy.WAIT

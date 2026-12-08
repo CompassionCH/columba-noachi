@@ -172,18 +172,30 @@ async def default_respond(request: web.Request, body: dict) -> web.StreamRespons
     return web.json_response(json_message(), headers={"request-id": "req_up_1"})
 
 
+async def count_42(request: web.Request, body: dict) -> web.StreamResponse:
+    return web.json_response({"input_tokens": 42})
+
+
 @dataclass
 class Upstream:
     seen: list[Seen] = field(default_factory=list)
     respond: Responder = default_respond
     url: str = ""
+    # the proxy's own /v1/messages/count_tokens (story 7.5: it counts a
+    # large call's input; its body has no max_tokens, a client's here has),
+    # whatever `respond` does; None hands it to `respond`
+    count: Responder | None = count_42
+    counted: list[Seen] = field(default_factory=list)
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         raw = await request.read()
-        self.seen.append(
-            Seen(request.method, request.path_qs, CIMultiDict(request.headers), raw)
-        )
+        seen = Seen(request.method, request.path_qs, CIMultiDict(request.headers), raw)
         body = json.loads(raw) if raw else {}
+        own = request.path == proxy.COUNT_TOKENS and "max_tokens" not in body
+        if own and self.count is not None:
+            self.counted.append(seen)  # the proxy's own, apart from `seen`
+            return await self.count(request, body)
+        self.seen.append(seen)
         return await self.respond(request, body)
 
     def app(self) -> web.Application:
@@ -1849,6 +1861,7 @@ async def test_count_tokens_failures_are_free_with_their_status(
         return web.json_response({"input_tokens": 1})
 
     env.upstream.respond = slow
+    env.upstream.count = None  # the client's own count_tokens call
     resp = await env.post(env.token(), {"messages": []}, path=proxy.COUNT_TOKENS)
     assert resp.status == 504
     (row,) = env.rows()
@@ -2159,6 +2172,7 @@ async def test_count_tokens_cut_mid_body_records_the_relay_failure(
         return resp
 
     env.upstream.respond = hang
+    env.upstream.count = None  # the client's own count_tokens call
     resp = await env.post(env.token(), {"messages": []}, path=proxy.COUNT_TOKENS)
     assert resp.status == 200
     with pytest.raises(aiohttp.ClientPayloadError):

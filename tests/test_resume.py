@@ -613,7 +613,7 @@ def test_a_live_session_resumes_when_one_call_and_the_reserve_are_left(
 ):
     cfg = priced(cfg)
     # one Opus call (4.16) and the final reserve (3 calls at the final bound)
-    needed = resumes.one_call_usd(cfg) + Decimal("0.96")
+    needed = resumes.one_call_usd(cfg) + Decimal("1.44")
     job = paused(state, cfg, budget=1.0 + float(needed), spent=1.0)
     assert resumes.live_resume_usd(state.db, cfg, job) == needed
     (claim,) = schedulers(cfg=cfg, point=live_point()).tick().claimed
@@ -635,8 +635,8 @@ def test_a_live_session_that_cannot_resume_publishes_its_checkpoint(
 ):
     cfg = priced(cfg)
     cfg = replace(cfg, review=replace(cfg.review, max_resumes=2))
-    # 4.16 + 0.96 = 5.12 needed: 5.12 is left with spent 1.0 of 6.12
-    paused(state, cfg, budget=6.12, spent=spent, resumes=resumes_done)
+    # 4.16 + 1.44 = 5.60 needed: 5.60 is left with spent 1.0 of 6.60
+    paused(state, cfg, budget=6.60, spent=spent, resumes=resumes_done)
     (claim,) = schedulers(cfg=cfg, point=point).tick().claimed
     assert claim.resume_from == mode
 
@@ -652,3 +652,39 @@ def test_publish_only_recovery_of_a_live_review_says_interrupted(state, cfg):
     assert json.loads((root / "collected" / "notes.json").read_text())["head_sha"] == (
         job.head_sha
     )
+
+
+@pytest.mark.parametrize("mode", ["session", "publish"])
+def test_a_resumed_session_starts_before_its_final_turn(state, cfg, mode):
+    """Gate 7.5: the earlier attempt's final_due and final_open are cleared
+    with the rotation, spend and latch kept; an ordinary call is then
+    admitted against the budget minus the reserve."""
+    from columba.controller import proxy
+
+    cfg = priced(cfg)
+    job = paused(state, cfg)
+    tokens = TokenStore(state)
+    tokens.mark_final_due(REVIEW_ID)
+    tokens.open_final(REVIEW_ID)
+    with state.db:
+        state.db.execute(
+            "UPDATE jobs SET state = 'running', resume_from = ?, resumes = 1"
+            " WHERE id = ?",
+            (mode, job.id),
+        )
+    claim = load_job(state, job.id)
+    token = ClaimTokens(state, claim, tokens).issue(
+        REVIEW_ID, budget_usd=6.0, ttl_seconds=600
+    )
+    if mode == "publish":  # no session runs: nothing to reset
+        assert tokens.final_due(REVIEW_ID) and tokens.final_open(REVIEW_ID)
+        return
+    assert not tokens.final_due(REVIEW_ID) and not tokens.final_open(REVIEW_ID)
+    assert resumes.remainder_usd(state.db, claim) == Decimal(5)
+    hooks = proxy.BudgetHooks(Ledger(state), cfg.prices, tokens, cfg.review)
+    body = {"model": "claude-opus-5-5", "max_tokens": 32_000, "messages": []}
+    call = Ledger(state).start_call(REVIEW_ID, proxy.MESSAGES, model=body["model"])
+    assert hooks.admit(call, tokens.lookup(token), proxy.MESSAGES, body, 1000) is None
+    tokens.mark_exhausted(REVIEW_ID)
+    tokens.rotate(REVIEW_ID, ttl_seconds=60, reset_final=True)
+    assert tokens.exhausted(REVIEW_ID)  # the latch is never cleared

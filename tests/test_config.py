@@ -154,7 +154,7 @@ def test_live_session_keys_have_v4_defaults():
     assert review.final_turn_minutes == 15
     assert review.final_turn_calls == 3
     assert review.final_turn_max_output_tokens == 8000
-    assert review.final_turn_input_margin_tokens == 20000
+    assert review.final_turn_input_margin_tokens == 40000
     assert (review.delta_timeout_minutes, review.delta_target_minutes) == (60, 30)
     assert review.delta_base_usd == 3.5
     assert review.max_companions == 4

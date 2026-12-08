@@ -289,3 +289,21 @@ def test_a_watcher_never_raises(out, tmp_path, monkeypatch):
     shutil.rmtree(out / session.CHECKPOINT_DIR)
     (out / session.CHECKPOINT_DIR).write_text("not a directory")
     assert w.poll() is None
+
+
+def test_a_large_tests_jsonl_keeps_its_invocation_ids(out, tmp_path):
+    """Gate 7.5 A5: streamed, whatever its size; a bad line is skipped."""
+    lines = TESTS.splitlines(keepends=True)
+    method = next(line for line in lines if b'"method"' in line)
+    filler = method * (9 * 1024 * 1024 // len(method) + 1)  # over 8 MiB
+    (out / session.TESTS).write_bytes(
+        TESTS + b"not json\n" + b"x" * 10_000 + b"\n" + filler
+    )
+    assert (out / session.TESTS).stat().st_size > cp.JSONL_MAX_BYTES
+    assert cp.invocations_of(out) == {"T1"}
+    assert cp.invocations_of(out, 1) == {"a1:T1"}
+    w = watcher(out, tmp_path)
+    put(out, session.NOTES, NOTES)
+    put(out, session.FINDINGS, FINDINGS)
+    put(out, session.E2E, E2E)
+    assert w.poll() is not None  # its T1 reference resolves
