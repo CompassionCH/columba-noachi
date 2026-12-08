@@ -164,6 +164,9 @@ class Job:
     target_minutes: int | None = None
     final_turn_minutes: int | None = None
     final_turn_max_output_tokens: int = 8000
+    # Milestone 2, M2: the ordinary session's output cap (the proxy prices
+    # its calls' output at no more)
+    max_output_tokens: int = 32000
     # Earlier attempts' invocation ids the carried checkpoint may name
     # (`a1:T3`), from their tests.jsonl on the host.
     carried_invocations: tuple[str, ...] = ()
@@ -229,6 +232,7 @@ def _live_job(data: dict[str, Any], triage: dict[str, Any] | None) -> Job:
             final_turn_max_output_tokens=_int(
                 {"m": data.get("final_turn_max_output_tokens", 8000)}, "m"
             ),
+            max_output_tokens=_int({"m": data.get("max_output_tokens", 32000)}, "m"),
             carried_invocations=tuple(carried),
         )
     except (KeyError, TypeError) as e:
@@ -384,9 +388,12 @@ def build_options(
     hooks = {
         "PostToolUse": [HookMatcher(matcher="Write|Edit", hooks=[output_hook(paths)])]
     }
+    # M2: the ordinary session's output is capped, as the proxy prices it;
+    # D4: the final turn's calls stay within the proxy's final bound
+    env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(
+        job.final_turn_max_output_tokens if final else job.max_output_tokens
+    )
     if final:
-        # D4: the final turn's calls stay within the proxy's final bound
-        env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(job.final_turn_max_output_tokens)
         tools = [t for t in tools if t != WEB_SEARCH]
     return ClaudeAgentOptions(
         tools=tools,

@@ -237,11 +237,12 @@ class Report:
 
     def _module_state(self, module: str) -> str:
         """Met by a completed `pr` invocation that ran this module's methods
-        with none failing, or a settled browser case covering it. When its
-        methods failed, only a case citing that invocation with a known
-        cause meets it."""
+        with none failing and at least one passing, or a settled browser
+        case covering it. When its methods failed, only a case citing that
+        invocation with a known cause meets it. Methods that all skipped
+        prove nothing: unresolved (milestone 2, V3)."""
         failing: list[Invocation] = []
-        clean = False
+        clean = skipped = False
         for invocation in self.invocations.values():
             record = invocation.record
             if not invocation.completed or record["profile"] != session.PR:
@@ -251,8 +252,10 @@ class Report:
                 continue
             if any(m["outcome"] in ("fail", "error") for m in own):
                 failing.append(invocation)
-            else:
+            elif any(m["outcome"] == "pass" for m in own):
                 clean = True
+            else:
+                skipped = True
         failing_refs = {inv.ref for inv in failing}
         unknown = any(
             c.outcome == "fail"
@@ -282,7 +285,7 @@ class Report:
         ]
         if clean or any(c.settled for c in browser):
             return MET
-        return UNRESOLVED if browser else MISSING
+        return UNRESOLVED if browser or skipped else MISSING
 
     def database_states(self) -> dict[str, tuple[str, str | None]]:
         """Each database's state and reason, from env-status.json (C3)."""
@@ -493,15 +496,19 @@ def load(
     raw = json.loads(json.dumps(files))
     declared = schemas.declared_checks(required, files.get(session.NOTES))
     modules = required_modules(env_triage)
-    if env_status is not None and env_status["e2e"] != "runs":
-        # Story 7.2 gate A2: without E2E (merge_conflict, no_stack,
-        # disabled) no module can be tested: the controller's own module
-        # checks do not apply (merge_conflict keeps the verdict back).
+    e2e_state = env_status["e2e"] if env_status is not None else "runs"
+    if e2e_state in ("merge_conflict", "disabled"):
+        # Story 7.2 gate A2: without E2E no module can be tested: the
+        # controller's own module checks do not apply (merge_conflict keeps
+        # the verdict back).
         modules = ()
+    # Milestone 2 (V2): a missing or half-synced stack (`no_stack`) keeps
+    # the known module checks, unmet, and the verdict back; the agent could
+    # not declare checks it could not run, so coherence does not ask them.
     coherence = dict(
         invocations=invocations.keys(),
         declared=declared.keys(),
-        changes_modules=bool(modules),
+        changes_modules=bool(modules) and e2e_state != "no_stack",
     )
     found = schemas.checkpoint_problems(files, **coherence)
     dropped = 0
@@ -650,7 +657,10 @@ def _failing(case: dict[str, Any], invocations: dict[str, Invocation]):
 
 def derive_outcome(case: dict[str, Any], invocations: dict[str, Invocation]) -> str:
     """D3: a test case's outcome from tests.jsonl, never the agent's; a
-    browser case whose `reached` database is not its own is blocked."""
+    browser case whose `reached` database is not its own is blocked.
+    Milestone 2: a reference proves nothing (blocked) when its invocation
+    ran on another database or code profile than the case states (V1), or
+    when none of the methods it selects passed, all skipped (V3)."""
     if case["kind"] == "browser":
         reached = case.get("reached") or {}
         if reached.get("database") != case["database"]:
@@ -667,11 +677,19 @@ def derive_outcome(case: dict[str, Any], invocations: dict[str, Invocation]) -> 
             blocked = True
             continue
         invocation, cls, method = resolved
+        if (
+            invocation.record["database"] != case["database"]
+            or invocation.record["profile"] != case["code"]
+        ):
+            blocked = True  # V1: another database state than the case's
+            continue
         selected = invocation.selected(cls, method)
         if any(m["outcome"] in ("fail", "error") for m in selected):
             failed = True
-        if not invocation.completed or not selected:
-            blocked = True
+        if not invocation.completed or not any(
+            m["outcome"] == "pass" for m in selected
+        ):
+            blocked = True  # V3: nothing selected, or only skipped methods
     if failed:
         return "fail"
     return "blocked" if blocked else "pass"

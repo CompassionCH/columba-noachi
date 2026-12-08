@@ -318,6 +318,51 @@ def test_a_method_selector_reads_only_that_method(c):
     assert c.load().cases[0].outcome == "blocked"  # nothing it names ran
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"database": "anon"},  # recorded on scratch
+        {"code": "base"},  # recorded with the PR's code
+        {"database": "anon", "code": "base"},  # Astra A2's claim
+    ],
+)
+def test_a_reference_recorded_on_another_state_than_the_cases_proves_nothing(c, case):
+    """Milestone 2 (V1): an invocation on another database or code profile
+    than the case states is no pass, whatever its methods did."""
+    c.tests([invocation(), method()])
+    c.case("E1", **case)
+    (e1, _) = c.load().cases
+    assert (e1.outcome, e1.derived) == ("blocked", True)
+    c.tests([invocation(), method(outcome="fail")])
+    (e1, _) = c.load().cases
+    assert e1.outcome == "blocked"  # nor a failure of this case
+
+
+def test_a_case_whose_methods_all_skipped_is_not_a_pass(c):
+    """Milestone 2 (V3, Opus O3): C7's pass needs a method that passed."""
+    c.tests([invocation(), method(outcome="skipped")])
+    (e1, _) = c.load().cases
+    assert (e1.outcome, e1.derived) == ("blocked", True)
+    c.tests([invocation(), method(), method(name="test_skip", outcome="skipped")])
+    c.case("E1", test_refs=["T1/TestCheckout.test_skip"])
+    assert c.load().cases[0].outcome == "blocked"
+    c.case("E1", test_refs=["T1/TestCheckout"])
+    assert c.load().cases[0].outcome == "pass"
+
+
+def test_a_module_whose_methods_all_skipped_is_unresolved(c):
+    """Milestone 2 (V3): the controller's module check needs a passed
+    method of the module; all skipped is unresolved, no clean verdict."""
+    complete_verdict(c)
+    c.tests([invocation(), method(outcome="skipped")])
+    c.drop_case("E1")
+    c.case("E2", modules=["partner_compassion"])
+    report = c.load()
+    assert module_states(report) == {"website_compassion": "unresolved"}
+    assert decide(report).verdict is None
+    assert Reason.E2E_REQUIRED_CHECK_UNRESOLVED in reasons(decide(report))
+
+
 def test_a_browser_case_that_reached_another_database_is_blocked(c):
     c.case("E2", reached={"database": "scratch", "website": "CH"})
     (_, e2) = c.load().cases
@@ -810,10 +855,9 @@ def without_e2e(c, reason):
     c.edit("env-status.json", status)
 
 
-@pytest.mark.parametrize("reason", ["no_stack", "disabled"])
-def test_without_a_stack_the_verdict_comes_from_the_findings(c, reason):
+def test_with_e2e_disabled_the_verdict_comes_from_the_findings(c):
     complete_verdict(c)
-    without_e2e(c, reason)
+    without_e2e(c, "disabled")
     report = c.load()
     assert report.modules_known and report.modules == ()
     assert not [check for check in report.checks() if not check.declared]
@@ -821,8 +865,30 @@ def test_without_a_stack_the_verdict_comes_from_the_findings(c, reason):
     from columba.controller.render import live_e2e_section
 
     text = "\n".join(live_e2e_section(report))
-    if reason == "disabled":
-        assert "turned off in Columba's configuration" in text
+    assert "turned off in Columba's configuration" in text
+
+
+def test_a_missing_stack_keeps_the_module_checks_and_the_verdict_back(c, tmp_path):
+    """Milestone 2 (V2, Astra A3): a missing or half-synced stack is
+    Columba's problem: the known module checks stay (unmet), the review
+    says the stack is missing, never that no Odoo module changed, and
+    "No blocking issues" is withheld; a must fix still requests changes."""
+    complete_verdict(c)
+    without_e2e(c, "no_stack")
+    report = c.load()
+    states = module_states(report)
+    assert set(states) == {"other_module", "website_compassion"}
+    assert states["other_module"] == "missing"
+    decision = decide(report)
+    assert decision.verdict is None
+    assert Reason.E2E_NO_STACK in reasons(decision)
+    from columba.controller.render import NO_STACK_TEXT, live_e2e_section
+
+    text = "\n".join(live_e2e_section(report))
+    assert NO_STACK_TEXT in text and "touches no Odoo module" not in text
+    blocking = Collected(tmp_path / "b")
+    without_e2e(blocking, "no_stack")
+    assert decide(blocking.load()).verdict == Verdict.CHANGES_REQUESTED
 
 
 def test_a_merge_conflict_withholds_no_blocking_issues_but_not_a_must_fix(c, tmp_path):
@@ -864,3 +930,13 @@ def test_a_schema_invalid_file_at_a_stop_is_refused_not_a_crash(tmp_path):
     loaded = reports.load(collected, None)
     assert isinstance(loaded, reports.Refused)
     assert any(p.startswith("e2e.json") for p in loaded.problems)
+
+
+def test_the_orchestrator_is_told_a_case_cites_only_its_own_state():
+    """Milestone 2 recheck: the prompt matches V1's rule."""
+    prompt = (
+        Path(__file__).parents[1] / "columba" / "agents" / "orchestrator.md"
+    ).read_text()
+    text = " ".join(prompt.split())
+    assert "name only invocations run on the case's own database" in text
+    assert "never as a reference of the PR's case" in text

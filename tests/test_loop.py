@@ -2448,6 +2448,7 @@ def test_a_stopped_live_result_publishes_unfinished(h, stop):
     try:
         cycle(c)
         assert (h.job(1).state, h.job(1).reason) == (JobState.DONE, UNFINISHED)
+        assert h.job(1).published_unfinished  # milestone 2, V4
         (review,) = h.world.reviews[1]
         assert "Unfinished review" in review["body"]
     finally:
@@ -2598,7 +2599,7 @@ def test_a_go_command_reviews_an_unfinished_head_afresh_once(h):
     h.world.add(1)
     assert h.controller().run(once=True) == 0
     assert len(h.world.reviews[1]) == 1
-    set_job(h, 1, reason=UNFINISHED)  # its review was published unfinished
+    set_job(h, 1, reason=UNFINISHED, published_unfinished=1)  # published unfinished
     # a command older than the publication does nothing
     h.world.comments[1].append(_go(5, "2026-01-01T00:00:00Z"))
     assert h.controller().run(once=True) == 0
@@ -2616,7 +2617,7 @@ def test_a_go_command_reviews_an_unfinished_head_afresh_once(h):
         f"site#1@{SHA}~r1",
     ]
     # the same comment polled again, and a restart: no further review
-    set_job(h, 1, reason=UNFINISHED)
+    set_job(h, 1, reason=UNFINISHED, published_unfinished=1)
     for _ in range(2):
         assert h.controller().run(once=True) == 0
     assert len(h.world.reviews[1]) == 2
@@ -2624,6 +2625,27 @@ def test_a_go_command_reviews_an_unfinished_head_afresh_once(h):
     h.world.comments[1].append(_go(901, "2027-03-01T00:00:00Z"))
     assert h.controller().run(once=True) == 0
     assert len(h.world.reviews[1]) == 3 and h.job(1).reruns == 2
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "published unfinished; github token expires on its own",
+        "finalization pending",
+    ],
+)
+def test_a_rerun_reads_the_flag_not_the_reasons_text(h, reason):
+    """Milestone 2 (V4, Opus O4): a review published unfinished whose
+    job's reason carries a cleanup warning, or ended with its finalization
+    pending, is still reopened by an approver's command."""
+    h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("approver",)))
+    _graphql(h)
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    set_job(h, 1, reason=reason, published_unfinished=1)
+    h.world.comments[1].append(_go(900, AFTER))
+    assert h.controller().run(once=True) == 0
+    assert h.job(1).reruns == 1 and len(h.world.reviews[1]) == 2
 
 
 def test_a_go_command_on_a_complete_head_does_nothing(h):
@@ -2658,7 +2680,14 @@ def test_a_rerun_is_a_full_review_never_a_delta(h):
             "previously_incomplete": [],
         },
     }
-    set_job(h, 1, reason=UNFINISHED, triage_json=json.dumps(delta), estimate_usd=0.01)
+    set_job(
+        h,
+        1,
+        reason=UNFINISHED,
+        published_unfinished=1,
+        triage_json=json.dumps(delta),
+        estimate_usd=0.01,
+    )
     h.world.comments[1].append(_go(900, AFTER))
     assert h.controller().run(once=True) == 0
     job = h.job(1)

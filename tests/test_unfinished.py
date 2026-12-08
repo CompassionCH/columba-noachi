@@ -209,7 +209,9 @@ def test_the_merge_conflict_and_no_stack_texts(c):
     c.edit("env-status.json", lambda s: s.update(e2e="merge_conflict"))
     assert "does not merge cleanly" in section(c)
     c.edit("env-status.json", lambda s: s.update(e2e="no_stack"))
-    assert "Not applicable" in section(c)
+    text = section(c)  # milestone 2 (V2): the missing stack, Columba's problem
+    assert "Odoo stack is missing or incomplete" in text
+    assert "Not applicable" not in text
 
 
 def test_the_stored_decision_is_used(c):

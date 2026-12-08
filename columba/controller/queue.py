@@ -224,15 +224,15 @@ class Queue:
         job_id: int,
         comment_id: int,
         *,
-        reason: str,
         triage: dict[str, Any] | None = None,
         base_sha: str | None = None,
     ) -> bool:
-        """Story 7.6 D11: reopen a head published unfinished (`reason`, the
-        job's reason then) for one fresh review bought by `comment_id`.
+        """Story 7.6 D11: reopen a head published unfinished (the job's
+        `published_unfinished` flag, milestone 2 V4, whatever its reason
+        says) for one fresh review bought by `comment_id`.
         One statement consumes the command with the requeue: a new claim
         gets a new review id and budget, no resume is carried. False, and
-        nothing changed, when the job is not done with `reason` or the
+        nothing changed, when the job is not done and flagged or the
         command is not newer than the one that bought its current rerun.
         `triage`: the full review's triage (`triage.full_review`), stored
         with its estimate in the same statement; `base_sha` the current base
@@ -249,17 +249,16 @@ class Queue:
                 " budget_usd = NULL, started_at = NULL, finished_at = NULL,"
                 " review_dir = NULL, session_id = NULL, resumes = 0,"
                 " resume_from = NULL, stop_reason = NULL, superseded_by = NULL,"
-                " enqueued_at = :stamp,"
+                " published_unfinished = 0, enqueued_at = :stamp,"
                 " triage_json = COALESCE(:triage, triage_json),"
                 " estimate_usd = COALESCE(:estimate, estimate_usd),"
                 " base_sha = COALESCE(:base, base_sha)"
-                " WHERE id = :job AND state = 'done' AND reason = :reason"
+                " WHERE id = :job AND state = 'done' AND published_unfinished = 1"
                 " AND (rerun_comment_id IS NULL OR rerun_comment_id < :comment)",
                 {
                     "comment": comment_id,
                     "stamp": _next_enqueue_stamp(job),
                     "job": job_id,
-                    "reason": reason,
                     "triage": None if triage is None else json.dumps(triage),
                     "estimate": None if triage is None else triage["estimate_usd"],
                     "base": base_sha,
@@ -323,15 +322,27 @@ class Queue:
                 ):
                     self._stop(job, JobState.SUPERSEDED, head_sha)
 
-    def mark_published(self, job_id: int, reason: str = "published") -> bool:
+    def mark_published(
+        self, job_id: int, reason: str = "published", *, unfinished: bool = False
+    ) -> bool:
         """Publication reconciliation: the App's review (or a held result)
         exists for this ended or paused job's head, so the job is done. A
-        live claim is left to its worker."""
+        live claim is left to its worker. `unfinished`: the review was
+        published unfinished (V4), flagged also on a job already done (one
+        ended with its finalization pending)."""
         with _write(self.state):
             job = load_job(self.state, job_id)
-            if job is None or job.state in (JobState.DONE, *OPEN_STATES):
+            if job is None:
                 return False
-            self._set_state(job, JobState.DONE, reason)
+            if job.state == JobState.DONE and unfinished:
+                self.state.db.execute(
+                    "UPDATE jobs SET published_unfinished = 1 WHERE id = ?", (job.id,)
+                )
+            if job.state in (JobState.DONE, *OPEN_STATES):
+                return False
+            self._set_state(
+                job, JobState.DONE, reason, published_unfinished=int(unfinished)
+            )
             return True
 
     def record_checkpoint(
@@ -619,6 +630,8 @@ class Ending:
     reason: str | None = None
     result: launcher.RunResult | None = None
     superseded_by: str | None = None
+    # Milestone 2 (V4): a DONE ending whose review was published unfinished
+    unfinished: bool = False
 
 
 @dataclass(frozen=True)
@@ -1072,7 +1085,10 @@ class Scheduler:
             elif ending is not None and ending.state == JobState.DONE:
                 # published or held: what the PR shows, whatever came since
                 queue._set_state(
-                    job, JobState.DONE, _with_warning(ending.reason, warning)
+                    job,
+                    JobState.DONE,
+                    _with_warning(ending.reason, warning),
+                    published_unfinished=int(ending.unfinished),
                 )
             elif queue._finish_stop(job, warning):
                 return

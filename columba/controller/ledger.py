@@ -268,9 +268,19 @@ class TokenStore:
         ).fetchone()
         return row is not None and row[0] is not None
 
-    def mark_final_due(self, review_id: str) -> bool:
+    def mark_final_due(self, review_id: str, *, floor_tokens: int = 0) -> bool:
         """The review reached its final reserve: ordinary calls are refused
-        from now on (without latching). Set once; True if this call set it."""
+        from now on (without latching). Set once; True if this call set it.
+        `floor_tokens` (M1): the refused call's input size, kept as the
+        final bound's floor (the largest such size wins, also across a
+        resume: the resumed session continues the same conversation)."""
+        if floor_tokens > 0:
+            with _writing(self._db):
+                self._db.execute(
+                    "UPDATE proxy_tokens SET final_floor_tokens"
+                    " = MAX(COALESCE(final_floor_tokens, 0), ?) WHERE review_id = ?",
+                    (int(floor_tokens), review_id),
+                )
         return self._stamp_once("final_due_at", review_id)
 
     def final_due(self, review_id: str) -> bool:
@@ -627,15 +637,31 @@ def largest_request_tokens(db: Any, review_id: str) -> int:
     return int(row[0] or 0)
 
 
+def final_floor_tokens(db: Any, review_id: str) -> int:
+    """M1: the largest input of an ordinary call refused at the final
+    reserve (0 when none was)."""
+    row = db.execute(
+        "SELECT final_floor_tokens FROM proxy_tokens WHERE review_id = ?",
+        (review_id,),
+    ).fetchone()
+    return int(row[0] or 0) if row is not None else 0
+
+
 def final_bound(
     db: Any, review_id: str, review: ReviewConfig, *, at_least: int = 0
 ) -> FinalBound:
     """The final bound; `at_least` (gate 7.5) is a request size, in tokens,
     the bound must cover beside the recorded ones (a call being admitted,
-    the calls in flight: they will be recorded once settled)."""
+    the calls in flight: they will be recorded once settled). The floor
+    (M1) is the size of an ordinary call refused at the reserve: the final
+    turn's first call resumes that conversation."""
     return FinalBound(
         min(
-            max(largest_request_tokens(db, review_id), at_least)
+            max(
+                largest_request_tokens(db, review_id),
+                final_floor_tokens(db, review_id),
+                at_least,
+            )
             + review.final_turn_input_margin_tokens,
             MAX_INPUT_TOKENS,
         ),
@@ -784,6 +810,9 @@ class Ledger:
 
     def largest_request_tokens(self, review_id: str) -> int:
         return largest_request_tokens(self._db, review_id)
+
+    def final_floor_tokens(self, review_id: str) -> int:
+        return final_floor_tokens(self._db, review_id)
 
     def pending_ids(self, review_id: str) -> set[int]:
         rows = self._db.execute(

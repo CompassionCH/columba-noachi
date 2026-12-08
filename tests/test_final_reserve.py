@@ -219,7 +219,9 @@ async def test_nothing_uses_the_full_budget_before_final_open(env):
     env.tokens.mark_final_due("r1")  # final_due, but not open yet
     resp = await env.post(token, msg(model=OPUS, max_tokens=100))
     assert resp.status == 403 and await message(resp) == FINAL_DUE
-    assert env.upstream.seen == []
+    assert [  # only counted, for free (M1: its size may raise the floor)
+        s for s in env.upstream.seen if not s.path_qs.startswith(proxy.COUNT_TOKENS)
+    ] == []
     assert not env.tokens.exhausted("r1")
 
 
@@ -314,7 +316,6 @@ async def test_the_count_tokens_body_holds_only_the_listed_fields(env):
 @pytest.mark.parametrize(
     "change",
     [
-        {"max_tokens": 8001},  # above the output cap
         {
             "tools": [
                 {"type": "web_search_20250305", "name": "web_search", "max_uses": 1}
@@ -442,16 +443,16 @@ async def test_calls_in_flight_size_the_reserve_too(tmp_path):
     tokens, book = TokenStore(state), Ledger(state)
 
     async def count(body):
-        return 150_000 if body.get("system") else 10
+        return 150_000 if body.get("system") else 10_000  # 0.0025 at Haiku
 
     hooks = proxy.BudgetHooks(book, cfg.prices, tokens, cfg.review, count)
     first = msg(model="claude-haiku-5-5", max_tokens=1000, system="s" * 600_000)
     second = msg(model="claude-haiku-5-5", max_tokens=1000)
     sized = book.final_reserve_usd("r1", cfg.review, cfg.prices, at_least=150_000)
     raw = len(json.dumps(first).encode())
-    worst_first = worst_case_usd(
+    worst_first = worst_case_usd(  # M2: priced at its count
         "claude-haiku-5-5",
-        body_bytes=raw,
+        body_bytes=150_000,
         max_tokens=1000,
         web_search_uses=0,
         prices=cfg.prices,
@@ -469,9 +470,8 @@ async def test_calls_in_flight_size_the_reserve_too(tmp_path):
     assert verdict is proxy.WAIT
 
 
-async def test_a_failed_count_of_an_ordinary_call_keeps_the_recorded_bound(env):
-    """Gate 7.5 recheck: a 529 on count_tokens neither refuses a large call
-    with most of the budget left nor sets final_due."""
+def overloaded_count(env) -> None:
+    """count_tokens answers 529; messages answer as usual."""
 
     async def overloaded(request, body):
         if request.path == proxy.COUNT_TOKENS:
@@ -489,10 +489,256 @@ async def test_a_failed_count_of_an_ordinary_call_keeps_the_recorded_bound(env):
         )
 
     env.upstream.respond = overloaded
-    token = env.token(budget=float(reserve(env) + Decimal("2.0")))
-    # sized by its 300 kB, the reserve alone would pass the budget
+
+
+async def test_a_failed_count_is_no_refusal_and_sizes_the_reserve_by_bytes(env):
+    """Gate 7.5 recheck and milestone 2 M3: a 529 on count_tokens neither
+    refuses a large call that fits nor sets final_due; the reserve it must
+    leave is sized at a third of its bytes, its worst case at its bytes."""
+    overloaded_count(env)
     big = msg(model=SONNET, max_tokens=1000, system="s" * 300_000)
+    estimate = -(-len(json.dumps(big).encode()) // 3)
+    sized = final_reserve_usd(
+        env.state.db, "r1", env.cfg.review, env.cfg.prices, at_least=estimate
+    )
+    token = env.token(budget=float(sized + call_worst(env, big) + Decimal("0.01")))
     resp = await env.post(token, big)
     assert resp.status == 200
     await resp.read()
     assert not env.tokens.final_due("r1") and not env.tokens.exhausted("r1")
+
+
+async def test_a_failed_count_cannot_hide_a_large_call_behind_the_recorded_bound(
+    env,
+):
+    """Milestone 2 M3 (A1): sized at the recorded bound, this call would fit
+    and leave too little for the final turn; sized at its estimate it is
+    refused (final_due, never latched)."""
+    overloaded_count(env)
+    big = msg(model=SONNET, max_tokens=1000, system="s" * 300_000)
+    token = env.token(
+        budget=float(reserve(env) + call_worst(env, big) + Decimal("0.5"))
+    )
+    resp = await env.post(token, big)
+    assert resp.status == 403 and await message(resp) == FINAL_DUE
+    assert env.tokens.final_due("r1") and not env.tokens.exhausted("r1")
+
+
+# --- milestone 2 M1: the call refused at the reserve sets the bound's floor ---
+
+
+async def test_the_final_turn_fits_the_large_call_that_reached_the_reserve(env):
+    """Opus O1: 100k recorded, a 150k ordinary call is refused (final_due);
+    the final turn resumes that conversation, so its first call (152k) must
+    be within the bound, and the reserve was sized for it."""
+    recorded(env, "r1", tokens=100_000)
+    sized = final_reserve_usd(
+        env.state.db, "r1", env.cfg.review, env.cfg.prices, at_least=150_000
+    )
+    token = env.token(budget=float(Decimal("0.01") + sized + Decimal("0.05")))
+    env.counted = 150_000
+    big = msg(model=OPUS, max_tokens=32_000, system="s" * 600_000)
+    resp = await env.post(token, big)
+    assert resp.status == 403 and await message(resp) == FINAL_DUE
+    margin = env.cfg.review.final_turn_input_margin_tokens
+    assert final_bound(env.state.db, "r1", env.cfg.review).input_tokens == (
+        150_000 + margin
+    )
+    assert reserve(env) == sized  # the floor keeps the reserve it left
+    open_final(env)
+    for counted in (152_000, 155_000, 160_000):
+        env.counted = counted
+        final = await env.post(token, msg(model=OPUS, max_tokens=8000))
+        assert final.status == 200, await final.text()
+        await final.read()
+    assert not env.tokens.exhausted("r1")
+
+
+def test_the_floor_only_grows(tmp_path):
+    cfg = make_cfg(tmp_path, "https://api.example.invalid", final_reserve=True)
+    state = State(cfg.db_path)
+    tokens = TokenStore(state)
+    tokens.issue("r1", budget_usd=15.0, ttl_seconds=60)
+    margin = cfg.review.final_turn_input_margin_tokens
+    assert tokens.mark_final_due("r1", floor_tokens=120_000)
+    assert not tokens.mark_final_due("r1", floor_tokens=90_000)
+    assert final_bound(state.db, "r1", cfg.review).input_tokens == 120_000 + margin
+    tokens.mark_final_due("r1", floor_tokens=130_000)
+    assert final_bound(state.db, "r1", cfg.review).input_tokens == 130_000 + margin
+    # a resumed attempt continues the same conversation: the floor stays
+    tokens.rotate("r1", ttl_seconds=60, reset_final=True)
+    assert not tokens.final_due("r1")
+    assert final_bound(state.db, "r1", cfg.review).input_tokens == 130_000 + margin
+
+
+# --- milestone 2 M2: an ordinary call priced at its count and the output cap ---
+
+
+async def test_a_replay_sized_session_spends_most_of_its_budget_before_final_due(
+    tmp_path,
+):
+    """Opus O2: an Opus session whose context grows from 110k to 150k
+    tokens, Claude Code asking 128k output on each call, on the 15 USD
+    budget (3 x the 5 USD base). Priced at its bytes and its whole
+    max_tokens, it reached final_due after 3 to 5 USD of real spend; priced
+    at its count and the 32k output cap it spends above 8 USD (the room is
+    15 - the reserve at 150k + 40k - one call's worst case, 8.1 USD)."""
+    cfg = make_cfg(tmp_path, "https://api.example.invalid", final_reserve=True)
+    assert cfg.review.max_output_tokens == 32_000
+    state = State(cfg.db_path)
+    tokens, book = TokenStore(state), Ledger(state)
+
+    async def count(body):
+        return len(body["system"]) * 2 // 7  # Claude Code's ~3.5 bytes a token
+
+    hooks = proxy.BudgetHooks(book, cfg.prices, tokens, cfg.review, count)
+    info = tokens.lookup(tokens.issue("r1", budget_usd=15.0, ttl_seconds=60))
+    spent = Decimal(0)
+    for i in range(1000):
+        context = min(150_000, 110_000 + 500 * i)
+        body = msg(model=OPUS, max_tokens=128_000, system="s" * (context * 7 // 2))
+        call = book.start_call("r1", proxy.MESSAGES, model=OPUS)
+        sent = hooks.before_forward(call, "r1", proxy.MESSAGES, body)
+        assert sent.rewritten and body["max_tokens"] == 32_000  # clamped
+        verdict = hooks.admit(
+            call, info, proxy.MESSAGES, body, len(json.dumps(body).encode())
+        )
+        if not isinstance(verdict, proxy.Wait | proxy.Refusal | type(None)):
+            verdict = await verdict
+        if verdict is not None:
+            assert verdict.message == FINAL_DUE
+            break
+        # a turn of Claude Code's: most of the context read from the cache
+        usage = Usage(
+            input_tokens=1000,
+            cache_write_5m_tokens=4000,
+            cache_read_tokens=context - 5000,
+            output_tokens=2000,
+        )
+        cost = (
+            Decimal(1000 * 4 + 4000 * 5 + 2000 * 20) + Decimal(context - 5000) / 5
+        ) / Decimal(1_000_000)
+        book.settle(
+            call,
+            state="settled",
+            http_status=200,
+            model=OPUS,
+            request_id=None,
+            usage=usage,
+            cost_usd=cost,
+        )
+        hooks.after_call(call, {})
+        spent += cost
+    else:
+        pytest.fail("never reached final_due")
+    assert tokens.final_due("r1") and not tokens.exhausted("r1")
+    assert spent >= Decimal(8), spent
+
+
+# --- milestone 2 recheck: clamp the output, never trust the CLI ---------------
+
+
+async def test_an_ordinary_call_is_clamped_to_the_cap_and_reserved_as_sent(env):
+    gate = asyncio.Event()
+    respond = env.upstream.respond
+
+    async def held(request, body):
+        if request.path == proxy.MESSAGES:
+            await gate.wait()
+        return await respond(request, body)
+
+    env.upstream.respond = held
+    token = env.token(budget=15.0)
+    body = msg(
+        model=OPUS,
+        max_tokens=128_000,
+        thinking={"type": "enabled", "budget_tokens": 100_000},
+    )
+    task = asyncio.create_task(env.post(token, body))
+    await until(
+        lambda: any(s.path_qs.startswith(MESSAGES_QS) for s in env.upstream.seen)
+    )
+    (sent,) = [s for s in env.upstream.seen if s.path_qs.startswith(MESSAGES_QS)]
+    forwarded = json.loads(sent.body)
+    assert forwarded["max_tokens"] == 32_000
+    assert forwarded["thinking"] == {"type": "enabled", "budget_tokens": 31_999}
+    (row,) = [r for r in env.rows() if r["endpoint"] == proxy.MESSAGES]
+    expected = worst_case_usd(
+        OPUS,
+        body_bytes=len(sent.body),  # a count above its bytes is not used
+        max_tokens=32_000,
+        web_search_uses=0,
+        prices=env.cfg.prices,
+    ).quantize(MICRO)
+    assert Decimal(str(row["reserved_usd"])) == expected
+    gate.set()
+    await (await task).read()
+
+
+def test_clamp_output_leaves_a_body_within_the_cap_alone():
+    body = msg(max_tokens=1000, thinking={"type": "enabled", "budget_tokens": 900})
+    assert not proxy.clamp_output(body, 32_000)
+    assert body["max_tokens"] == 1000 and body["thinking"]["budget_tokens"] == 900
+    adaptive = msg(max_tokens=64_000, thinking={"type": "adaptive"})
+    assert proxy.clamp_output(adaptive, 32_000)
+    assert adaptive["max_tokens"] == 32_000
+    assert adaptive["thinking"] == {"type": "adaptive"}
+    low = msg(max_tokens=64_000, thinking={"type": "enabled", "budget_tokens": 2000})
+    assert proxy.clamp_output(low, 32_000)
+    assert low["thinking"]["budget_tokens"] == 2000
+
+
+async def test_a_final_call_above_its_cap_is_clamped_not_refused(env):
+    token = env.token(budget=5.0)
+    open_final(env)
+    resp = await env.post(token, msg(model=OPUS, max_tokens=128_000))
+    assert resp.status == 200
+    await resp.read()
+    (sent,) = [s for s in env.upstream.seen if s.path_qs.startswith(MESSAGES_QS)]
+    assert json.loads(sent.body)["max_tokens"] == 8000
+    assert not env.tokens.exhausted("r1")
+
+
+# --- milestone 2 recheck: every refusal after final_due records its size -----
+
+
+async def test_a_larger_call_refused_after_final_due_raises_the_floor(env):
+    token = env.token(budget=15.0)
+    env.tokens.mark_final_due("r1", floor_tokens=100_000)
+    env.counted = 140_000
+    big = msg(model=OPUS, max_tokens=1000, system="s" * 600_000)
+    resp = await env.post(token, big)
+    assert resp.status == 403 and await message(resp) == FINAL_DUE
+    margin = env.cfg.review.final_turn_input_margin_tokens
+    assert final_bound(env.state.db, "r1", env.cfg.review).input_tokens == (
+        140_000 + margin
+    )
+    # a small call is refused without a count, the floor unchanged
+    env.counts.clear()
+    small = await env.post(token, msg(model=OPUS, max_tokens=100))
+    assert small.status == 403 and env.counts == []
+    assert final_bound(env.state.db, "r1", env.cfg.review).input_tokens == (
+        140_000 + margin
+    )
+
+
+async def test_a_call_counted_while_final_due_is_set_raises_the_floor(tmp_path):
+    """The `meanwhile` path: final_due is set while the call is counted."""
+    cfg = make_cfg(tmp_path, "https://api.example.invalid", final_reserve=True)
+    state = State(cfg.db_path)
+    tokens, book = TokenStore(state), Ledger(state)
+
+    async def count(body):
+        tokens.mark_final_due("r1")  # another call reached the reserve
+        return 150_000
+
+    hooks = proxy.BudgetHooks(book, cfg.prices, tokens, cfg.review, count)
+    info = tokens.lookup(tokens.issue("r1", budget_usd=15.0, ttl_seconds=60))
+    body = msg(model=OPUS, max_tokens=1000, system="s" * 600_000)
+    call = book.start_call("r1", proxy.MESSAGES, model=OPUS)
+    verdict = await hooks.admit(
+        call, info, proxy.MESSAGES, body, len(json.dumps(body).encode())
+    )
+    assert verdict.message == FINAL_DUE
+    margin = cfg.review.final_turn_input_margin_tokens
+    assert final_bound(state.db, "r1", cfg.review).input_tokens == 150_000 + margin
