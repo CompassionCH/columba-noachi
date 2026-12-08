@@ -108,10 +108,13 @@ class MonthPosition:
     grants: Decimal  # unused budgets of running reviews
     room: Decimal  # admit_ratio x cap - exposure
     month: str = ""
+    opening: Decimal = ZERO
 
     @property
     def exposure(self) -> Decimal:
-        return self.settled + self.incomplete + self.pending + self.grants
+        return (
+            self.opening + self.settled + self.incomplete + self.pending + self.grants
+        )
 
     def reserve(self, amount: Decimal | float) -> MonthPosition:
         """The position after granting `amount` to a review just claimed."""
@@ -135,21 +138,27 @@ UNION ALL
 SELECT 'job', j.review_id, NULL, NULL, j.budget_usd,
     (SELECT t.budget_usd FROM proxy_tokens AS t WHERE t.review_id = j.review_id)
 FROM jobs AS j WHERE j.state = 'running'
+UNION ALL
+SELECT 'opening', NULL, NULL, NULL, usd, NULL FROM month_openings WHERE month = ?3
 """
 
 
 def month_position(
     conn: sqlite3.Connection, cfg: Config, now: datetime
 ) -> MonthPosition:
-    """Settled and incomplete by the call's start month (UTC), pending
+    """Opening balance and booked calls for the UTC month, pending
     reservations of any month, and running jobs' unused grants."""
     start, end = month_bounds(now)
-    settled = incomplete = pending = ZERO
+    month = start[:7]
+    opening = settled = incomplete = pending = ZERO
     held: dict[str, Decimal] = defaultdict(Decimal)
     budgets: list[tuple[str | None, Decimal]] = []
     for kind, review_id, state, this_month, first, second in conn.execute(
-        _POSITION, (start, end)
+        _POSITION, (start, end, month)
     ):
+        if kind == "opening":
+            opening = usd(first)
+            continue
         if kind == "job":
             budget = first if first is not None else second
             budgets.append((review_id, usd(budget if budget is not None else 0)))
@@ -172,16 +181,17 @@ def month_position(
         ZERO,
     )
     cap = usd(cfg.spend.monthly_cap_usd)
-    exposure = settled + incomplete + pending + grants
-    return MonthPosition(
+    position = MonthPosition(
         cap=cap,
         settled=settled,
         incomplete=incomplete,
         pending=pending,
         grants=grants,
-        room=usd(cfg.spend.admit_ratio) * cap - exposure,
-        month=start[:7],
+        room=ZERO,
+        month=month,
+        opening=opening,
     )
+    return replace(position, room=usd(cfg.spend.admit_ratio) * cap - position.exposure)
 
 
 # --- the decision ------------------------------------------------------------
@@ -496,25 +506,35 @@ class MonthSpend:
     settled: Decimal
     incomplete: Decimal
     reviews: int
+    opening: Decimal
+
+    @property
+    def total(self) -> Decimal:
+        return self.opening + self.settled + self.incomplete
 
 
 def month_spend(conn: sqlite3.Connection, now: datetime) -> MonthSpend:
-    """Settled and incomplete cost of the calls started in `now`'s UTC month,
-    and how many reviews made them."""
+    """Spend carried into the UTC month, the costs booked there, and how
+    many local reviews made those calls."""
     start, end = month_bounds(now)
-    settled = incomplete = ZERO
+    month = start[:7]
+    opening = settled = incomplete = ZERO
     reviews: set[str] = set()
     for review_id, state, cost in conn.execute(
         "SELECT review_id, state, cost_usd FROM calls"
-        " WHERE started_at >= ? AND started_at < ?",
-        (start, end),
+        " WHERE started_at >= ? AND started_at < ?"
+        " UNION ALL SELECT NULL, 'opening', usd FROM month_openings WHERE month = ?",
+        (start, end, month),
     ):
+        if state == "opening":
+            opening = usd(cost)
+            continue
         reviews.add(review_id)
         if state == "settled":
             settled += usd(cost)
         elif state == "incomplete":
             incomplete += usd(cost)
-    return MonthSpend(start[:7], settled, incomplete, len(reviews))
+    return MonthSpend(month, settled, incomplete, len(reviews), opening)
 
 
 def spend_alert_text(cfg: Config, spent: MonthSpend) -> Alert:
@@ -528,10 +548,11 @@ def spend_alert_text(cfg: Config, spent: MonthSpend) -> Alert:
             " its monthly cap.",
             "",
             f"- Monthly cap: {_show(usd(cfg.spend.monthly_cap_usd))} USD",
+            f"- Opening balance: {_show(spent.opening)} USD",
             f"- Settled: {_show(spent.settled)} USD",
             f"- Incomplete (usage unknown, counted as spent):"
             f" {_show(spent.incomplete)} USD",
-            f"- {reviews} made model calls this month.",
+            f"- {reviews} made model calls in this ledger this month.",
             "",
             "New reviews wait for funds once this month's exposure would reach"
             f" {_percent(cfg.spend.admit_ratio)}% of the cap.",
@@ -550,7 +571,7 @@ def spend_alert_text(cfg: Config, spent: MonthSpend) -> Alert:
 def spend_alert(
     state: State, cfg: Config, *, now: datetime, sink: AlertSink
 ) -> list[tuple[str, AlertOutcome]]:
-    """FR33: once settled + incomplete spend of a month reached alert_ratio x
+    """FR33: once booked spend plus the opening balance reaches alert_ratio x
     cap, raise its alert once. Checks the previous month too, so a crossing
     just before midnight is not missed. Returns what each delivery did."""
     current = _month_start(now)
@@ -561,7 +582,7 @@ def spend_alert(
         if sink.delivered(SPEND, period):
             continue
         spent = month_spend(state.db, start)
-        if spent.settled + spent.incomplete < threshold:
+        if spent.total < threshold:
             continue
         results.append((period, sink.deliver(spend_alert_text(cfg, spent))))
     return results
@@ -791,6 +812,7 @@ def _describe(conn: sqlite3.Connection, cfg: Config, now: datetime) -> list[str]
     lines = [
         f"Money in {position.month} (UTC), USD",
         f"  {'monthly cap':<24} {_show(position.cap):>10}",
+        f"  {'opening balance':<24} {_show_exact(position.opening):>10}",
         f"  {'settled':<24} {_show(position.settled):>10}",
         f"  {'incomplete':<24} {_show(position.incomplete):>10}"
         "  usage unknown, counted as spent",
@@ -850,9 +872,7 @@ def _alert_state(conn: sqlite3.Connection, cfg: Config, now: datetime) -> str:
     spent = month_spend(conn, now)
     threshold = usd(cfg.spend.alert_ratio) * usd(cfg.spend.monthly_cap_usd)
     label = f"{_percent(cfg.spend.alert_ratio)}% alert for {spent.month}:"
-    figures = (
-        f"{_show(spent.settled + spent.incomplete)} of {_show(threshold)} USD spent"
-    )
+    figures = f"{_show(spent.total)} of {_show(threshold)} USD spent"
     issue = _alert_row(conn, SPEND, spent.month)
     local = _alert_row(conn, SPEND + LOCAL_SUFFIX, spent.month)
     if issue is not None and issue["state"] == "done":
@@ -864,6 +884,6 @@ def _alert_state(conn: sqlite3.Connection, cfg: Config, now: datetime) -> str:
         )
     if local is not None and local["state"] == "done":
         return f"{label} raised {local['created_at']} (local file)"
-    if spent.settled + spent.incomplete >= threshold:
+    if spent.total >= threshold:
         return f"{label} reached, not raised yet ({figures})"
     return f"{label} not raised ({figures})"

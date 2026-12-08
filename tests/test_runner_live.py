@@ -440,10 +440,19 @@ class Round:
     session state after the result (None: it reports none)."""
 
     def __init__(
-        self, *, started=(), ended=(), stop=None, write=None, on=None, state=None
+        self,
+        *,
+        started=(),
+        ended=(),
+        stop=None,
+        write=None,
+        on=None,
+        state=None,
+        active_for=0,
     ):
         self.started, self.ended = started, ended
         self.stop, self.write, self.on, self.state = stop, write, on, state
+        self.active_for = active_for
 
 
 class Scripted:
@@ -495,6 +504,8 @@ class ScriptedClient:
     async def play(self, turn: Round):
         if turn.state:  # a CLI that reports its state: the turn under way
             yield self.state("running")
+        if turn.active_for:
+            await asyncio.sleep(turn.active_for)
         for task_id, kind in turn.started:
             yield TaskStartedMessage(
                 subtype="task_started",
@@ -704,6 +715,26 @@ def test_a_shell_that_never_ends_holds_the_session_only_so_long(paths, tmp_path)
     (event,) = wait_events(paths)
     assert event["outcome"] == "timeout"
     assert "interrupt" not in script.log
+
+
+def test_recovery_resumes_polling_and_active_time_does_not_use_the_idle_limit(
+    paths, tmp_path
+):
+    script = Scripted(
+        paths,
+        [
+            Round(stop=[("s1", "running")], state="idle", write=write_files),
+            Round(stop=[("s1", "running")], state="idle", active_for=0.3),
+            Round(ended=["s1"], stop=[], state="idle", write=write_files),
+        ],
+    )
+    code, record, *_ = run(paths, script, tmp_path, shell_wait=0.2)
+    assert "every 3 to 4 minutes" in script.prompts[1]
+    assert "wrap-up" in script.prompts[1]
+    assert code == 0 and record["outcome"] == "ok"
+    assert not script.rounds
+    (event,) = wait_events(paths)
+    assert event["outcome"] == "ok"
 
 
 def test_a_shell_beside_a_running_tester_does_not_cut_the_tester(paths, tmp_path):

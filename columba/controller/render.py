@@ -234,12 +234,14 @@ def _rerun_suffix(rerun: int) -> str:
     return f" rerun={rerun}" if rerun else ""
 
 
-def started_marker(sha: str, rerun: int = 0) -> str:
-    return f"<!-- columba:started head={sha}{_rerun_suffix(rerun)} -->"
+def started_marker(sha: str, rerun: int = 0, *, sample: bool = False) -> str:
+    suffix = " sample" if sample else _rerun_suffix(rerun)
+    return f"<!-- columba:started head={sha}{suffix} -->"
 
 
-def review_marker(sha: str, rerun: int = 0) -> str:
-    return f"<!-- columba:head={sha}{_rerun_suffix(rerun)} -->"
+def review_marker(sha: str, rerun: int = 0, *, sample: bool = False) -> str:
+    suffix = " sample" if sample else _rerun_suffix(rerun)
+    return f"<!-- columba:head={sha}{suffix} -->"
 
 
 def unfinished_review(body: str) -> bool:
@@ -314,6 +316,7 @@ def started_body(
     runaway_factor: float | None = None,
     attempt: int | None = None,
     rerun: int = 0,
+    sample: bool = False,
 ) -> str:
     short = f"`{sha[:7]}`"
     match Status(status):
@@ -390,7 +393,7 @@ def started_body(
                 body += f" The review: {review_url}"
         case Status.FAILED:
             body = f"Columba could not finish reviewing {short}."
-    return f"{body}\n\n{started_marker(sha, rerun)}"
+    return f"{body}\n\n{started_marker(sha, rerun, sample=sample)}"
 
 
 def _wire_size(value: Any) -> int:

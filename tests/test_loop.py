@@ -22,6 +22,7 @@ import pytest
 from columba import cli
 from columba.config import ProxyConfig, RepoConfig
 from columba.controller import launcher, proxy, stats
+from columba.controller.eligibility import PullHead
 from columba.controller.jobs import REPLAY, Job, JobState, load_jobs
 from columba.controller.ledger import Ledger, TokenStore, Usage
 from columba.controller.loop import (
@@ -509,6 +510,8 @@ def test_a_head_reviewed_elsewhere_is_adopted_without_launch_spend_or_post(h, ca
         job = h.job(1)
         assert (job.state, job.reason) == (JobState.DONE, ADOPTED)
         assert job.review_id is None and job.estimate_usd == 0
+        assert job.reruns == 0
+        assert c.state.get_post("site", 1, SHA, "review")["github_id"] == 900
         assert poll.creatable == frozenset()
         assert h.launches.calls == [] and h.world.writes() == []
         assert ADOPTED in caplog.text
@@ -521,13 +524,12 @@ def test_a_head_reviewed_elsewhere_is_adopted_without_launch_spend_or_post(h, ca
 @pytest.mark.parametrize(
     "body",
     [
-        "**Columba review of `aaaaaaa`: Unfinished review**\n\n"
-        f"**Unfinished review.** stopped\n\n{review_marker(SHA)}",
         f"Columba is reviewing `aaaaaaa`.\n\n{review_marker(SHA)}~",
         f"**Columba review of `aaaaaaa`: No issues found**\n\n{review_marker(NEW)}",
-        f"**Columba review of `aaaaaaa`: No issues found**\n\n{review_marker(SHA, 1)}",
+        f"**Columba review of `aaaaaaa`: No issues found**\n\n"
+        f"<!-- columba:head={SHA} sample -->",
     ],
-    ids=["unfinished", "no-marker", "other-head", "rerun"],
+    ids=["no-marker", "other-head", "sample"],
 )
 def test_a_head_without_a_finished_review_of_it_is_not_adopted(h, body):
     h.world.add(1)
@@ -537,6 +539,57 @@ def test_a_head_without_a_finished_review_of_it_is_not_adopted(h, body):
         poll = c.poll()
         assert h.job(1).state == JobState.QUEUED
         assert poll.creatable == {("site", 1, SHA)}
+    finally:
+        c.close()
+
+
+def test_an_unfinished_review_queues_a_rerun_that_publishes_under_a_new_marker(h):
+    h.world.add(1)
+    unfinished = FINISHED.replace("No issues found", "Unfinished review")
+    h.world.reviews[1].append(posted_review(1, unfinished))
+    c = h.started()
+    try:
+        assert c.poll().creatable == {("site", 1, SHA)}
+        job = h.job(1)
+        assert (job.state, job.reruns) == (JobState.QUEUED, 1)
+        cycle(c)
+        assert h.world.reviews[1][-1]["body"].endswith(review_marker(SHA, 1))
+        assert len(h.world.reviews[1]) == 2
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("finished", [(1,), (1, 2)])
+def test_fresh_state_adopts_the_highest_finished_rerun(h, fake, finished):
+    h.world.add(1)
+    for rerun in (3, 1, 0, 2):
+        body = FINISHED.replace(review_marker(SHA), review_marker(SHA, rerun))
+        if rerun not in finished:
+            body = body.replace("No issues found", "Unfinished review")
+        h.world.reviews[1].append(posted_review(1, body, rid=900 + rerun))
+    path = f"{REPO}/pulls/1/reviews"
+    fake.on(
+        "GET",
+        path,
+        lambda request: httpx.Response(
+            200,
+            json=h.world.reviews[1][:1],
+            headers={"Link": '<https://api.github.com/review-page-2>; rel="next"'},
+        ),
+    )
+    fake.on("GET", "/review-page-2", h.world.reviews[1][1:])
+    rerun = max(finished)
+    c = h.started()
+    try:
+        assert c.poll().creatable == frozenset()
+        job = h.job(1)
+        assert (job.state, job.reruns) == (JobState.DONE, rerun)
+        post = c.state.get_post("site", 1, SHA, "review", rerun=rerun)
+        assert post["github_id"] == 900 + rerun
+        assert c.state.get_post("site", 1, SHA, "review") is None
+        head = PullHead.from_api("site", h.world.prs[1])
+        assert c.publisher.published_review_url(head) == URL.format(n=1, id=900 + rerun)
+        assert h.world.writes() == []
     finally:
         c.close()
 
