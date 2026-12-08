@@ -249,6 +249,15 @@ MIGRATIONS = [
         WHERE state = 'done' AND (reason = 'published unfinished'
                                   OR reason LIKE 'published unfinished; %');
     """,
+    # 17: spend carried from a controller whose call ledger was not moved.
+    """
+    CREATE TABLE month_openings (
+        month   TEXT PRIMARY KEY NOT NULL,
+        usd     REAL NOT NULL CHECK (usd >= 0),
+        set_at  TEXT NOT NULL,
+        note    TEXT
+    );
+    """,
 ]
 
 
