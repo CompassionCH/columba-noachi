@@ -93,6 +93,22 @@ def test_the_orchestrator_sizes_findings_as_a_magnitude(orchestrator):
     assert "the count's order of magnitude in the finding" in orchestrator
 
 
+def test_only_attributed_failures_support_findings(orchestrator):
+    assert (
+        "Make a test or case failure a finding or use it to verify one only when "
+        "you trace the failure to a line of the diff or a deploy order of the pull "
+        "request."
+    ) in orchestrator
+    assert (
+        "For an unattributed failure, record what you observed in `human_needed`, "
+        "including any intermittency or suspected environment issue"
+    ) in orchestrator
+    assert "When time allows, rerun it on a clean database" in orchestrator
+    assert (
+        "A required check with an unattributed failure stays unresolved."
+    ) in orchestrator
+
+
 @pytest.mark.parametrize("name", ["orchestrator", "code-reviewer", "second-opinion"])
 def test_reading_agents_read_rules_from_the_base(name):
     assert "never from `/review/head/`" in text(name)

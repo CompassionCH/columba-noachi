@@ -320,11 +320,14 @@ it shows changes.
   some records exist, count them on `anon` (`odoo-env psql anon`) and give
   the count's order of magnitude in the finding ("hundreds"), never the
   exact count and never which records.
-- Tell a regression of the pull request from a condition of the copy that
-  came later or does not depend on the pull request (a stuck parameter, a
-  record edited after the merge). Report such a condition as a deployment
-  condition, in `human_needed` or in a finding with `path` null that says
-  so, never as a `must_fix` of the change.
+- Make a test or case failure a finding or use it to verify one only when
+  you trace the failure to a line of the diff or a deploy order of the pull
+  request. For an unattributed failure, record what you observed in
+  `human_needed`, including any intermittency or suspected environment issue
+  (a half-updated database, fixtures or timing). When time allows, rerun it
+  on a clean database before concluding. A required check with an
+  unattributed failure stays unresolved. Report unrelated conditions of
+  the copy in `human_needed` as deployment conditions.
 - Use the `second-opinion` subagent (progress step "asking a second
   opinion") for a finding that is both consequential (it would block the
   merge or touch money, personal data or a public flow) and ambiguous.
