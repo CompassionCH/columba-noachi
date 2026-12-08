@@ -67,9 +67,7 @@ def archive_dir(
     (`Publisher._findings_directory_of`): live PRs under `findings/`, the
     others under `dry-run/`, in `<sha>~r<n>` for the head's rerun n (story
     7.6 D11; gate O3)."""
-    live = cfg.mode == "live" and any(
-        watched.name == repo and pr in watched.live_prs for watched in cfg.repos
-    )
+    live = cfg.mode == "live" and cfg.live_pr(repo, pr)
     root = cfg.state_dir / ("findings" if live else "dry-run")
     rerun = rerun_of(state, repo, pr, sha)
     return root / repo / str(pr) / (f"{sha}~r{rerun}" if rerun else sha)

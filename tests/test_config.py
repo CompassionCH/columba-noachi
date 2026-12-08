@@ -9,13 +9,13 @@ from tests.conftest import BASE_CONFIG
 
 def test_repo_config_loads():
     cfg = config.load(Path(__file__).parent.parent / "config" / "columba.yaml")
-    # live, but GitHub writes only on the listed PRs: the E1 test PR and the
-    # preview PRs (PRD Decisions Log 2026-11-23)
+    # live on every eligible PR since go-live (PRD Decisions Log 2026-12-08)
     assert cfg.mode == "live"
     assert cfg.repo("compassion-website").base_branches == ("18.0",)
-    assert 456 in cfg.repo("compassion-website").live_prs
+    assert cfg.repo("compassion-website").live_prs is None
+    assert cfg.live_pr("compassion-website", 999)
     assert cfg.github.roster_team == "compassion-odoo-contributors"
-    assert cfg.spend.monthly_cap_usd == 200
+    assert cfg.spend.monthly_cap_usd == 250
     assert cfg.review.effort == "high"
 
 
@@ -23,6 +23,26 @@ def test_unknown_key_is_an_error():
     data = copy.deepcopy(BASE_CONFIG)
     data["github"]["rooster_team"] = "typo"
     with pytest.raises(config.ConfigError, match="rooster_team"):
+        config.parse(data)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("all", None), ([3, 1], (3, 1)), (None, ()), ([], ())]
+)
+def test_live_prs_is_all_or_a_list_of_numbers(value, expected):
+    data = copy.deepcopy(BASE_CONFIG)
+    data["repos"]["site"]["live_prs"] = value
+    cfg = config.parse(data)
+    assert cfg.repo("site").live_prs == expected
+    assert cfg.live_pr("site", 3) == (expected is None or 3 in expected)
+    assert not cfg.live_pr("elsewhere", 3)
+
+
+@pytest.mark.parametrize("value", ["All", "456", 456, [0], ["1"], [True]])
+def test_live_prs_rejects_anything_else(value):
+    data = copy.deepcopy(BASE_CONFIG)
+    data["repos"]["site"]["live_prs"] = value
+    with pytest.raises(config.ConfigError, match="live_prs"):
         config.parse(data)
 
 

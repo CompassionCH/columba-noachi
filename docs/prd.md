@@ -265,8 +265,8 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 
 ## Non-functional requirements
 
-- **NFR1 — Spend.** Monthly Anthropic spend never exceeds the cap (200 USD
-  today, config). Alert at 75%, admission stops at 95%.
+- **NFR1 — Spend.** Monthly Anthropic spend never exceeds the cap (250 USD
+  since go-live, config). Alert at 75%, admission stops at 95%.
 - **NFR2 — Speed.** Started comment within 5 minutes of the trigger [H]
   (default). No deadline for the full review: it is useful until the PR is
   merged.
@@ -377,6 +377,19 @@ from the code).
   maintainer).
 
 ## Decisions Log
+
+- 2026-12-08 — (Build) **Go-live on compassion-website: every eligible PR,
+  250 USD a month.** The maintainer lifted the listed-PRs rule. A repo's
+  `live_prs` is now `all` or a list of PR numbers (kept for a staged
+  rollout of another repo); compassion-website is `all`, so every PR that
+  passes eligibility (roster push proof, not a draft, a watched base
+  branch) gets a review on GitHub. The monthly cap is 250 USD. The money
+  rules are unchanged: admission under the cap, the 75% alert, and
+  `/columba go` for a review estimated above `gate_ratio` of the cap.
+  A head Columba first sees, with no job in its state, whose finished
+  Columba review is already on GitHub (another machine, or a lost state) is
+  recorded as done without a launch, a spend or a post; a started comment
+  or an unfinished review alone does not count.
 
 - 2026-12-08 — (Build) **Counts measured on the anonymized copy are
   published as orders of magnitude.** Compassion publishes its volumes,
