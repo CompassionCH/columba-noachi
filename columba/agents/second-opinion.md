@@ -51,6 +51,12 @@ run, and on which database state (the copy's or a fresh install's).
   The addons run in two instances (Switzerland–Poland and Nordic); for shared
   code, say which instance an effect hits, or that it is unknown.
 - Do not look for other problems: answer about this finding only.
+- A deploy order that silently breaks payments or another flow, and a
+  migration whose behaviour on production's real column is unproven and
+  would stop the deploy, stay `must_fix`; production's state unknown never
+  refutes them. A failure caused by the fixtures neither confirms nor
+  refutes a finding. A companion is merged on GitHub only when its
+  `github_state` says `merged`.
 - Never copy a value read from a database into your answer: counts, model,
   field and module names and invented examples only, never a name, an
   e-mail address, an amount, an id or any other value of a record.
