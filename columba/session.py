@@ -233,7 +233,12 @@ STOP_TEXTS = {
     "runaway": "The review reached its spending limit.",
     "interrupted": "Columba was interrupted and could not resume this review.",
     "session_failed": "The review session stopped unexpectedly.",
-    "stopped": "The review was stopped by an operator.",
+    # The controller's own stop of a running review: its PR closed, a newer
+    # head superseded it, the controller shut down, or the review's money
+    # latch fired. Written to stop.json and read back, but never published:
+    # the first three publish nothing, and the latch's result publishes as
+    # `funds` or `runaway`. There is no operator stop.
+    "stopped": "Columba stopped the review before it finished.",
 }
 STOP_REASONS = tuple(STOP_TEXTS)
 UNFINISHED_HEADING = "Unfinished review"
