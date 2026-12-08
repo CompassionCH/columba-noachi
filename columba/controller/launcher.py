@@ -42,7 +42,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -52,7 +52,8 @@ from typing import Any, Protocol
 
 import httpx
 
-from columba import contexts, phases, session
+from columba import checkpoint as cp
+from columba import contexts, phases, schemas, session
 from columba.config import Config
 from columba.controller import handover as handovers
 from columba.controller import rules
@@ -126,16 +127,15 @@ _MAX_REVIEW_ID = 100
 _REVIEW_ID = re.compile(rf"[A-Za-z0-9._-]{{1,{_MAX_REVIEW_ID}}}")
 
 # What the controller may show of an agent's progress step: a fixed label,
-# never the agent's own words (they may quote the PR or a secret).
-PROGRESS_LABELS = (
-    "reading the rules",
-    "reading the diff",
-    "running linters",
-    "reviewing",
-    "checking how the areas interact",  # the cross-area pass (story 3.1)
-    "asking a second opinion",
-    "writing findings",
-)
+# never the agent's own words (they may quote the PR or a secret). The step
+# `reviewing <area>` shows the area only when it is one of the job's triage
+# areas (story 7.7 D5).
+PROGRESS_LABELS = session.PROGRESS_LABELS
+REVIEWING = "reviewing "
+ANY_AREA = "reviewing an area"
+# A triage area shown in a label: a module name or `(root)`, nothing that
+# could read as a mention, a link or markup.
+_SHOWN_AREA = re.compile(r"^[A-Za-z0-9_.()-]{1,100}$")
 CROSS_AREA_STEP = "cross_area"  # the cross-area pass's step id, shown as above
 
 
@@ -282,6 +282,39 @@ class RunResult:
     # Phase A's results were frozen at the hand-over: they stand whatever
     # phase B did (a stop after it still publishes them, story 2.3 D8).
     handed_over: bool = False
+    # Story 7.5 (C9): why a live review is unfinished (session.STOP_REASONS),
+    # None when it finished; also in collected/stop.json.
+    stop: str | None = None
+
+
+class FinalSignals:
+    """Story 7.5 D3: the proxy's final reserve and runaway latch of a
+    review, read and set in the ledger, each on a connection of its own
+    (the supervisor's rounds and the proxy's thread share the database)."""
+
+    def __init__(self, db_path: Path):
+        self.db_path = db_path
+
+    def _call(self, name: str, review_id: str) -> bool:
+        from contextlib import closing
+
+        from columba.controller.ledger import TokenStore
+
+        state = State(self.db_path)
+        with closing(state.db):
+            return bool(getattr(TokenStore(state), name)(review_id))
+
+    def final_due(self, review_id: str) -> bool:
+        return self._call("final_due", review_id)
+
+    def open_final(self, review_id: str) -> bool:
+        return self._call("open_final", review_id)
+
+    def final_open(self, review_id: str) -> bool:
+        return self._call("final_open", review_id)
+
+    def exhausted(self, review_id: str) -> bool:
+        return self._call("exhausted", review_id)
 
 
 class TokenIssuer(Protocol):
@@ -371,25 +404,8 @@ def prepare(
         replay=replay,
     )
 
-    url = remote_url or f"https://github.com/{cfg.github.org}/{head.repo}.git"
-    mirror = state_dir / "mirrors" / f"{head.repo}.git"
+    dirs, replay_date = _checkout(dirs, reader_token, remote_url)
     env = _git_env(state_dir)
-    with _mirror_lock(mirror):
-        _fetch(mirror, url, head, env, reader_token)
-        _verify(mirror, head, env, replay=replay)
-        _clone(mirror, dirs.base, head.base_sha, env)
-        _clone(mirror, dirs.head, head.head_sha, env)
-        if e2e.runs:
-            _clone(mirror, dirs.pr, head.base_sha, env)
-            if not _merge(dirs.pr, head.head_sha, env):
-                log.info(
-                    "review %s: the PR does not merge cleanly into %s; no E2E",
-                    review_id,
-                    head.base,
-                )
-                e2e = _merge_conflict(e2e)
-                dirs = dataclasses.replace(dirs, e2e=e2e)
-        replay_date = _commit_date(mirror, head.head_sha, env) if replay else None
     if companion_search is not None:
         from columba.controller import companions
 
@@ -413,7 +429,7 @@ def prepare(
         # D7: the attempt's out/, env/, evidence/, odoo-data/, companions/
         for path in (dirs.env, dirs.evidence, dirs.odoo_data, dirs.companions):
             path.mkdir(mode=0o700, exist_ok=True)
-    elif e2e.runs:
+    elif dirs.e2e.runs:
         for path in (dirs.handover, dirs.evidence, dirs.odoo_data):
             path.mkdir(mode=0o700)
     if previous_findings is not None:
@@ -437,6 +453,52 @@ def prepare(
     _write_job(dirs, model=model, triage=triage, state=state)
     _grant_reviewer(dirs)
     return dirs
+
+
+def _checkout(
+    dirs: ReviewDirs, reader_token: str, remote_url: str | None
+) -> tuple[ReviewDirs, datetime | None]:
+    """The base and the head cloned from the mirror, and with E2E the PR
+    merged into its base (`pr/`); a PR that does not merge gets no E2E.
+    Returns the dirs (their E2E decision updated) and, for a replay, the
+    reviewed commit's date."""
+    cfg, head = dirs.cfg, dirs.pull
+    state_dir = cfg.state_dir.resolve()
+    url = remote_url or f"https://github.com/{cfg.github.org}/{head.repo}.git"
+    mirror = state_dir / "mirrors" / f"{head.repo}.git"
+    env = _git_env(state_dir)
+    with _mirror_lock(mirror):
+        _fetch(mirror, url, head, env, reader_token)
+        _verify(mirror, head, env, replay=dirs.replay)
+        _clone(mirror, dirs.base, head.base_sha, env)
+        _clone(mirror, dirs.head, head.head_sha, env)
+        if dirs.e2e.runs:
+            _clone(mirror, dirs.pr, head.base_sha, env)
+            if not _merge(dirs.pr, head.head_sha, env):
+                log.info(
+                    "review %s: the PR does not merge cleanly into %s; no E2E",
+                    dirs.review_id,
+                    head.base,
+                )
+                dirs = dataclasses.replace(dirs, e2e=_merge_conflict(dirs.e2e))
+        replay_date = _commit_date(mirror, head.head_sha, env) if dirs.replay else None
+    return dirs, replay_date
+
+
+def companion_search(
+    reader: Any, cfg: Config, head: PullHead, roster: frozenset[str] | None = None
+) -> Any:
+    """Story 7.3's `companions.Search` for a launch: the reader's client,
+    the PR's body read now and the roster (read again unless given).
+    Raises on a GitHub failure: the launch waits."""
+    from columba.controller import companions
+    from columba.controller.eligibility import read_roster
+
+    pr = reader.get(f"/repos/{cfg.github.org}/{head.repo}/pulls/{head.number}")
+    body = pr.get("body") if isinstance(pr, dict) else None
+    if roster is None:
+        roster = read_roster(reader, cfg.github.org, cfg.github.roster_team)
+    return companions.Search(reader, body if isinstance(body, str) else "", roster)
 
 
 def _merge_conflict(e2e: Any) -> Any:
@@ -474,9 +536,13 @@ def _write_job(
     state: State | None,
     phase: str = "A",
     resume_session: str | None = None,
+    carried_invocations: tuple[str, ...] = (),
 ) -> None:
     """`job.json`: what the runner reads (controller-written, mounted
-    read-only). A resume adds its session or runs phase B only (3.2)."""
+    read-only). A resume adds its session or runs phase B only (3.2). The
+    live session's (story 7.5 D1) has no phase and no dataset, but env.json's
+    path, the databases, the attempt, its limits and the invocation ids of
+    the earlier attempts its carried checkpoint may name."""
     cfg, head, e2e = dirs.cfg, dirs.pull, dirs.e2e
     plugin_dirs = [f"/columba/plugins/{i}" for i in range(len(cfg.review.plugin_dirs))]
     job = {
@@ -506,7 +572,21 @@ def _write_job(
             "agent_docs": _agent_docs(dirs, triage, env),
             **impact.context(cfg, state, head, mirror, env, triage),
         }
-    if e2e.runs:
+    if dirs.live:
+        del job["phase"]
+        timeout, target = session_limits(cfg, triage)
+        job |= {
+            "env": f"{session.ENV_DIR}/{session.ENV_JSON}",
+            "databases": list(session.DATABASES) if e2e.runs else [],
+            "attempt": dirs.attempt,
+            "replay": dirs.replay,
+            "timeout_minutes": timeout,
+            "target_minutes": target,
+            "final_turn_minutes": cfg.review.final_turn_minutes,
+            "final_turn_max_output_tokens": cfg.review.final_turn_max_output_tokens,
+            "carried_invocations": sorted(carried_invocations),
+        }
+    elif e2e.runs:
         job["e2e"] = True
         job["dataset"] = e2e.dataset
     # pinned once (story 7.3 D2): a rewrite of job.json keeps them
@@ -524,6 +604,20 @@ def _write_job(
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(json.dumps(job, indent=2) + "\n")
+
+
+def session_limits(cfg: Config, triage: dict[str, Any] | None) -> tuple[int, int]:
+    """D3, C11: the session's hard deadline and target, in minutes. A delta
+    review gets `review.delta_timeout_minutes` and its target, unless the
+    review it follows was unfinished (`triage.previous.unfinished`): then
+    the full review's."""
+    review = cfg.review
+    previous = (triage or {}).get("previous")
+    if previous_review_head(triage) is not None and not (
+        isinstance(previous, dict) and previous.get("unfinished") is True
+    ):
+        return review.delta_timeout_minutes, review.delta_target_minutes
+    return review.timeout_minutes, review.target_minutes
 
 
 def job_triage(dirs: ReviewDirs) -> dict[str, Any] | None:
@@ -604,8 +698,10 @@ def reuse(
     model: str | None = None,
     remote_url: str | None = None,
     triage: dict[str, Any] | None = None,
-    e2e: E2EStart = DISABLED,
+    e2e: Any = DISABLED,
     state: State | None = None,
+    live: bool = False,
+    companion_search: Any = None,
 ) -> ReviewDirs:
     """Lay out the last launch's directory again for a resumed attempt (D4,
     D5): no new directory and no new clone of the base or the head. What
@@ -617,6 +713,17 @@ def reuse(
     if _REVIEW_ID.fullmatch(review_id) is None:
         raise LaunchError("invalid review id")
     dirs = resumed_dirs(head, cfg, resume.review_dir, review_id, e2e)
+    if live:
+        return _reuse_live(
+            dirs,
+            reader_token,
+            resume,
+            model=model,
+            remote_url=remote_url,
+            triage=triage,
+            state=state,
+            companion_search=companion_search,
+        )
     state_dir = cfg.state_dir.resolve()
     url = remote_url or f"https://github.com/{cfg.github.org}/{head.repo}.git"
     mirror = state_dir / "mirrors" / f"{head.repo}.git"
@@ -662,6 +769,88 @@ def reuse(
         )
     else:
         raise LaunchError("unknown resume")
+    _grant_reviewer(dirs)
+    return dirs
+
+
+def _reuse_live(
+    dirs: ReviewDirs,
+    reader_token: str,
+    resume: Resume,
+    *,
+    model: str | None,
+    remote_url: str | None,
+    triage: dict[str, Any] | None,
+    state: State | None,
+    companion_search: Any,
+) -> ReviewDirs:
+    """Story 7.5 D7: the next attempt of a live session. Its own
+    `attempts/<n>/out/`, seeded with the earlier attempt's last checkpoint
+    (references qualified, `carried_from` set); the clones made again (the
+    environment's cleanup removed them) and the companions fetched again at
+    the SHAs the first attempt pinned; the databases are made again by the
+    environment at launch. The session is resumed."""
+    if resume.mode != SESSION or resume.session_id is None:
+        raise LaunchError("a live session resumes its session only")
+    previous = live_dirs(dirs)
+    if not previous.live:
+        raise LaunchError("the review directory is not a live session's")
+    dirs = dataclasses.replace(previous, attempt=previous.attempt + 1)
+    if dirs.out.exists():
+        raise LaunchError("the next attempt's directory exists already")
+    pinned = job_companions(previous)
+    # an earlier attempt's collection is not this attempt's result
+    for path in (
+        dirs.base,
+        dirs.head,
+        dirs.pr,
+        dirs.companions,
+        dirs.odoo_data,
+        dirs.collected,
+    ):
+        _remove(path)
+    dirs, replay_date = _checkout(dirs, reader_token, remote_url)
+    dirs.companions.mkdir(mode=0o700)
+    if pinned:
+        if companion_search is None:
+            raise LaunchError("the pinned companions need the reader to fetch them")
+        from columba.controller import companions
+
+        found = companions.find(
+            companion_search.gh,
+            dirs.cfg,
+            dirs.pull,
+            companion_search.body,
+            replay_date=replay_date,
+            roster=companion_search.roster,
+            pinned=pinned,
+            token=reader_token,
+        )
+        found.checkout(dirs.companions, git_env=_git_env(dirs.cfg.state_dir.resolve()))
+        dirs = dataclasses.replace(dirs, companion_set=found)
+    dirs.out.mkdir(parents=True)
+    for path in (dirs.env, dirs.evidence, dirs.odoo_data):
+        path.mkdir(mode=0o700, exist_ok=True)
+    dirs.github.mkdir(mode=0o700, exist_ok=True)
+    dirs.session.mkdir(exist_ok=True)
+    # gate 7.5 A3: what collection would take from the attempt (its live
+    # files when coherent and newer), not only the watcher's last generation
+    generation = choose_checkpoint(previous)
+    if generation is not None:
+        cp.seed(
+            dirs.out,
+            generation,
+            from_attempt=previous.attempt,
+            attempt=dirs.attempt,
+        )
+    _write_job(
+        dirs,
+        model=model,
+        triage=triage,
+        state=state,
+        resume_session=resume.session_id,
+        carried_invocations=tuple(carried_invocations(dirs.root, dirs.attempt)),
+    )
     _grant_reviewer(dirs)
     return dirs
 
@@ -1102,15 +1291,22 @@ def check_agents() -> None:
             raise LaunchError(f"the agent prompts are missing: {path}")
 
 
-def progress_label(step: str) -> str | None:
-    """The fixed label for an agent's progress step, or None if unknown."""
-    text = " ".join(step.lower().split())
+def progress_label(step: str, areas: Collection[str] = ()) -> str | None:
+    """The fixed label for an agent's progress step, or None if unknown.
+
+    `reviewing <area>` keeps the area's name when it is exactly one of
+    `areas` (the job's triage areas), else reads "reviewing an area"."""
+    words = " ".join(step.split())
+    text = words.lower()
     if text in PROGRESS_LABELS:
         return text
     if text == CROSS_AREA_STEP:
         return "checking how the areas interact"
-    if text.startswith("reviewing "):
-        return "reviewing an area"
+    if text.startswith(REVIEWING):
+        area = words[len(REVIEWING) :]
+        if area in areas and _SHOWN_AREA.fullmatch(area):
+            return REVIEWING + area
+        return ANY_AREA
     return None
 
 
@@ -1590,12 +1786,108 @@ class _Live:
     and start, the staging window open from right before `docker start`
     to the end of the run, the environment cleaned up after it."""
 
-    def __init__(self, dirs: ReviewDirs, environment: Any, docker: Any, staging: Any):
+    def __init__(
+        self,
+        dirs: ReviewDirs,
+        environment: Any,
+        docker: Any,
+        staging: Any,
+        signals: Any = None,
+    ):
         self.dirs = dirs
         self.environment = environment
         self.docker = docker
         self.staging = staging
         self.opened = False
+        # Story 7.5 D3: the proxy's final reserve (`FinalSignals`), the
+        # wrap-up signal that came first, the runner's final turn seen and
+        # the final reserve opened for it.
+        self.signals = signals
+        self.minutes, self.target = session_limits(dirs.cfg, job_triage(dirs))
+        self.wrap_up: str | None = None
+        self.final_turn = False
+        self.final_open = False
+
+    def deadline_seconds(self) -> float:
+        return self.minutes * 60
+
+    def round(self, elapsed: float) -> None:
+        """One supervision round (D3): the wrap-up at the deadline minus
+        `review.final_turn_minutes`, or once the proxy marked the review
+        `final_due`; after the runner recorded its `final_turn` phase, the
+        final reserve opened and `env/final-open` written."""
+        review_id = self.dirs.review_id
+        if self.wrap_up is None:
+            final_minutes = self.dirs.cfg.review.final_turn_minutes
+            if elapsed >= (self.minutes - final_minutes) * 60:
+                self.signal("time")
+            elif self._ask("final_due", review_id):
+                self.signal("final_due")
+        if not self.final_turn and self._final_turn_recorded():
+            self.final_turn = True
+        if self.final_turn and not self.final_open:
+            self._ask("open_final", review_id)
+            if self._ask("final_open", review_id):
+                self._write_env(session.FINAL_OPEN)
+                self.final_open = True
+
+    def signal(self, kind: str) -> None:
+        self.wrap_up = kind
+        self._write_env(session.WRAP_UP)
+        log.info("review %s: wrap-up (%s)", self.dirs.review_id, kind)
+
+    def _ask(self, what: str, review_id: str) -> bool:
+        if self.signals is None:
+            return False
+        try:
+            return bool(getattr(self.signals, what)(review_id))
+        except Exception as error:  # noqa: BLE001 - asked again next round
+            log.warning(
+                "review %s: %s unknown (%s)", review_id, what, type(error).__name__
+            )
+            return False
+
+    def _write_env(self, name: str) -> None:
+        path = self.dirs.env / name
+        try:
+            if path.is_symlink() or path.exists():
+                return
+            fd = os.open(
+                path,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                handover_file_mode(),
+            )
+            os.close(fd)
+        except OSError as error:
+            log.warning(
+                "review %s: %s not written (%s)",
+                self.dirs.review_id,
+                name,
+                type(error).__name__,
+            )
+
+    def _final_turn_recorded(self) -> bool:
+        try:
+            dir_fd = _open_out(self.dirs.out)
+        except OSError:
+            return False
+        try:
+            raw, _ = _read_limited(dir_fd, phases.EVENTS_FILE, LIMITS["phases.jsonl"])
+        finally:
+            os.close(dir_fd)
+        if raw is None:
+            return False
+        events, _ = phases.read_events(raw)
+        return any(event.phase == "final_turn" for event in events)
+
+    def ended_signals(self) -> tuple[str | None, bool]:
+        """At the end: the wrap-up signal (a final_due the supervisor had
+        not seen yet counts) and whether the runaway latch fired."""
+        review_id = self.dirs.review_id
+        wrap_up = self.wrap_up
+        if wrap_up is None and self._ask("final_due", review_id):
+            wrap_up = "final_due"
+        return wrap_up, self._ask("exhausted", review_id)
 
     def after_create(self, container_id: str) -> None:
         if self.dirs.e2e.runs:
@@ -1720,7 +2012,7 @@ def _run(
         "CONTEXT7_API_KEY": context7_key or "",
     }
 
-    def result(outcome, error, code=None, frozen=None, cleanup=()):
+    def result(outcome, error, code=None, frozen=None, cleanup=(), stop=None):
         # every token of the attempt, renewed ones too (D6)
         issued = (proxy_token, *github.tokens, context7_key)
         if live is not None:  # D6: every generated secret, every attempt
@@ -1737,6 +2029,7 @@ def _run(
             cleanup,
             tuple(secret for secret in issued if secret),
             handed_over=handover is not None and handover.frozen is not None,
+            stop=stop,
         )
 
     containers = _Containers()
@@ -1789,6 +2082,8 @@ def _run(
     if ended.kind == "start_failed":
         return result("error", "docker_start_failed", cleanup=problems)
     # The container is confirmed gone: nothing writes.
+    if live is not None:
+        return _live_result(dirs, ended, live, result, problems)
     if handover is not None and handover.frozen is not None:
         # Phase A was frozen at the hand-over: those copies stand, whatever
         # phase B did; a stop or timeout after it only ends phase B.
@@ -1826,6 +2121,61 @@ def _run(
     if code == UNKNOWN_EXIT:
         return result("error", "runner_exit_unknown", None, frozen, problems)
     return result("error", f"runner_exit_{code}", code, frozen, problems)
+
+
+def _live_result(
+    dirs: ReviewDirs,
+    ended: _Ended,
+    live: _Live,
+    result: Callable[..., RunResult],
+    problems: tuple[str, ...],
+) -> RunResult:
+    """D6, D8: the newest attempt's last coherent checkpoint collected with
+    the records it names, and why the review stopped (C9)."""
+    wrap_up, latched = live.ended_signals()
+    chosen = choose_checkpoint(dirs)
+    stop = stop_reason(ended, wrap_up, latched, live.final_turn, chosen)
+    code = ended.code if ended.kind == "exited" else None
+    if chosen is None:
+        if ended.kind == "stopped":
+            return result("stopped", ended.reason, cleanup=problems, stop=stop)
+        error = "timeout" if ended.kind == "timeout" else "no_checkpoint"
+        return result("error", error, code, cleanup=problems, stop=stop)
+    frozen = write_collected(
+        dirs, chosen, stop=stop, wrap_up=wrap_up, minutes=live.minutes
+    )
+    return result("ok", None, code, frozen, problems, stop=stop)
+
+
+def stop_reason(
+    ended: _Ended,
+    wrap_up: str | None,
+    latched: bool,
+    final_turn: bool,
+    chosen: Chosen | None,
+) -> str | None:
+    """D6: `stopped` for an operator's stop, `runaway` when the latch
+    fired, `time_limit` by time (the wrap-up or the hard deadline), `budget`
+    when the final reserve was reached (the loop says `funds` when the
+    month's room cut the grant), else `session_failed` unless the session
+    ended by itself with coherent final files (None)."""
+    if ended.kind == "stopped":
+        return "stopped"
+    if latched:
+        return "runaway"
+    if ended.kind == "timeout" or wrap_up == "time":
+        return "time_limit"
+    if wrap_up == "final_due":
+        return "budget"
+    finished = (
+        ended.kind == "exited"
+        and ended.code == 0
+        and not final_turn  # a final turn without a signal: the session failed
+        and chosen is not None
+        and chosen.live
+        and chosen.meta["kind"] != "notes"
+    )
+    return None if finished else "session_failed"
 
 
 class _ReviewPhase:
@@ -1964,6 +2314,8 @@ def _supervise(
     reported: str | None = None
     started = clock()
     deadline = started + dirs.cfg.review.timeout_minutes * 60
+    if live is not None:  # story 7.5 D3: the session's own deadline
+        deadline = started + live.deadline_seconds()
     if handover is not None:
         handover.begin()
     if review is not None:
@@ -1974,6 +2326,8 @@ def _supervise(
             return ended
         if github is not None:
             github.renew(checked_at)
+        if live is not None:
+            live.round(checked_at - started)
         code = containers.process.poll()
         steps = reader.read_new()
         if reader.session_id not in (None, reported):
@@ -2154,6 +2508,8 @@ def launch(
     staging: Staging | None = None,
     replay: bool = False,
     live: bool = False,
+    companion_search: Any = None,
+    final_signals: Any = None,
     **run_kwargs: Any,
 ) -> RunResult:
     """Prepare, issue this review's credentials, run, and end them all: the
@@ -2164,8 +2520,12 @@ def launch(
     gets the directory each launch lays out, `on_session` the Agent SDK
     session the runner reports. `staging`: the controller's staging proxy,
     when it runs (story 5.2). `replay`: a past commit of the PR (story
-    6.1). `live` (story 7.2, made the default by 7.5): the E7 path, its
-    environment prepared before `docker create` and cleaned up after."""
+    6.1). `live` (story 7.2; the controller's and `review-local`'s path
+    since 7.5): the E7 path, its environment prepared before `docker
+    create` and cleaned up after; `companion_search` (a `companions.Search`)
+    finds and checks out the companion PRs, or fetches them again at their
+    pinned SHAs on a resume; `final_signals` (default: the ledger at
+    `cfg.db_path`) the proxy's final reserve the supervisor watches."""
     db = state.db if state is not None else None
     try:
         check_agents()
@@ -2173,8 +2533,8 @@ def launch(
             e2e_deps = default_e2e_deps(cfg)
         if live:
             e2e = decide_live(cfg, state, e2e_deps)
-            if resume is not None:
-                raise LaunchError("a live session's resume is story 7.5's")
+            if resume is not None and resume.mode != SESSION:
+                raise LaunchError("a live session resumes its session only")
         else:
             e2e = decide_e2e(cfg, state, e2e_deps)
         if resume is not None and review_id is None:
@@ -2212,6 +2572,7 @@ def launch(
                     state=state,
                     replay=replay,
                     live=live,
+                    companion_search=companion_search,
                 )
             else:
                 assert review_id is not None
@@ -2226,6 +2587,8 @@ def launch(
                     triage=triage,
                     e2e=e2e,
                     state=state,
+                    live=live,
+                    companion_search=companion_search,
                 )
         except (LaunchError, OSError) as error:
             if not isinstance(error, LaunchError):
@@ -2260,6 +2623,11 @@ def launch(
             resume=resume,
             on_session=on_session,
             staging=staging,
+            final_signals=(
+                final_signals
+                if final_signals is not None or not live
+                else FinalSignals(cfg.db_path)
+            ),
         )
 
 
@@ -2306,6 +2674,7 @@ def _launch_prepared(
     resume: Resume | None = None,
     on_session: Callable[[str], None] | None = None,
     staging: Staging | None = None,
+    final_signals: Any = None,
 ) -> RunResult:
     cfg = dirs.cfg
     sleep = run_kwargs.get("sleep", time.sleep)
@@ -2386,7 +2755,7 @@ def _launch_prepared(
                     file_mode=handover_file_mode(),
                     db=db,
                 )
-                live = _Live(dirs, env, stop.docker, staging)
+                live = _Live(dirs, env, stop.docker, staging, final_signals)
                 # D7: before `docker create`; from here to the run's own
                 # cleanup, a failure cleans the environment up (gate A7)
                 env.prepare()
@@ -2688,6 +3057,202 @@ def collect(dirs: ReviewDirs) -> Frozen:
     if "findings.json" in refused:
         problems = (f"findings.json refused: {refused['findings.json']}",)
     return Frozen(dirs.frozen, files, refused, problems)
+
+
+# --- the live session's collection (story 7.5 D8, C8) ------------------------
+
+STOP_FILE = "stop.json"
+ENV_STATUS_FILE = "env-status.json"
+ATTEMPT_RECORDS = (session.TESTS, session.DB_HISTORY, session.ENV_SETUP)
+RECORD_LIMITS = {
+    session.TESTS: 64 * 1024 * 1024,  # streamed (gate 7.5 A5)
+    session.DB_HISTORY: cp.JSONL_MAX_BYTES,
+    session.ENV_SETUP: 256 * 1024,
+}
+
+
+@dataclass(frozen=True)
+class Chosen:
+    """The checkpoint a collection publishes: the files, their record and
+    the declared checks; `live` when it is the session's own last set."""
+
+    files: dict[str, Any]
+    meta: dict[str, Any]
+    required: list[dict[str, Any]]
+    live: bool
+
+
+def attempt_out(root: Path, attempt: int) -> Path:
+    return root / "attempts" / str(attempt) / "out"
+
+
+def carried_invocations(root: Path, attempt: int) -> set[str]:
+    """The invocation ids of every attempt before `attempt`, qualified."""
+    found: set[str] = set()
+    for earlier in range(1, attempt):
+        found |= cp.invocations_of(attempt_out(root, earlier), earlier)
+    return found
+
+
+def _env_data(dirs: ReviewDirs) -> dict[str, Any] | None:
+    raw, _ = cp.read_bytes(dirs.env, session.ENV_JSON, cp.MAX_BYTES)
+    try:
+        data = json.loads(raw) if raw is not None else None
+        if data is not None:
+            schemas.validate_env(data)
+    except (ValueError, RecursionError):
+        return None
+    return data
+
+
+def choose_checkpoint(dirs: ReviewDirs) -> Chosen | None:
+    """The newest attempt's last coherent set (C8): its live files when
+    they are coherent and differ from its current generation, else that
+    generation, rechecked here (the watcher is never trusted)."""
+    out = dirs.out
+    generation = cp.current(out)
+    invocations = cp.invocations_of(out) | carried_invocations(dirs.root, dirs.attempt)
+    changes = cp.changes_modules(_env_data(dirs))
+    files = cp.read_set(out)
+    if (
+        files
+        and session.NOTES in files
+        and not schemas.error_paths("notes", files[session.NOTES])
+        and (generation is None or files != generation.files)
+    ):
+        required = cp.declared(
+            generation.required if generation is not None else [],
+            files[session.NOTES],
+            attempt=dirs.attempt,
+            seq=(generation.seq + 1) if generation is not None else 1,
+        )
+        if not cp.problems(
+            files, invocations=invocations, required=required, changes=changes
+        ):
+            meta = {
+                "seq": (generation.seq + 1) if generation is not None else 1,
+                "attempt": dirs.attempt,
+                "taken_at": cp.now(),
+                "kind": schemas.checkpoint_kind(files),
+                "files": [n for n in session.CHECKPOINT_FILES if n in files],
+                "carried_from": (
+                    generation.meta.get("carried_from")
+                    if generation is not None
+                    else None
+                ),
+            }
+            return Chosen(files, meta, required, live=True)
+    if generation is None or cp.problems(
+        generation.files,
+        invocations=invocations,
+        required=generation.required,
+        changes=changes,
+    ):
+        return None
+    return Chosen(
+        generation.files,
+        generation.meta,
+        generation.required,
+        files == generation.files,
+    )
+
+
+def write_collected(
+    dirs: ReviewDirs,
+    chosen: Chosen,
+    *,
+    stop: str | None,
+    wrap_up: str | None,
+    minutes: int,
+) -> Frozen:
+    """`collected/` (C8): the chosen set, its `checkpoint.json` and
+    `required.jsonl`, `a<n>/` records of the newest attempt and of each
+    attempt its references name, and `stop.json`. `env-status.json`, the
+    environment's, is kept. Committed whole (gate 7.5 A4): built in a
+    temporary directory beside it, then renamed into place, so a crash
+    never leaves a partial `collected/` (at worst none, and recovery
+    collects again from the attempt)."""
+    root, collected = dirs.root, dirs.collected
+    for stale in root.glob(".collected-*"):
+        _remove(stale)
+    building = root / f".collected-{secrets.token_hex(6)}"
+    building.mkdir(mode=0o700)
+
+    def put(path: Path, text: str) -> None:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+
+    status, _ = cp.read_bytes(collected, ENV_STATUS_FILE, cp.MAX_BYTES)
+    if status is not None:
+        put(building / ENV_STATUS_FILE, status.decode("utf-8", "replace"))
+    names = list(chosen.files)
+    for name, data in chosen.files.items():
+        put(building / name, json.dumps(data, indent=2) + "\n")
+    put(building / session.CHECKPOINT_META, json.dumps(chosen.meta, indent=2) + "\n")
+    put(
+        building / session.REQUIRED,
+        "".join(json.dumps(line) + "\n" for line in chosen.required),
+    )
+    for attempt in sorted({dirs.attempt, *cp.referenced_attempts(chosen.files)}):
+        if not 1 <= attempt <= dirs.attempt:
+            continue
+        target = building / f"a{attempt}"
+        target.mkdir(mode=0o700)
+        source = attempt_out(root, attempt)
+        for name in ATTEMPT_RECORDS:
+            cp.copy_confined(source, name, target / name, RECORD_LIMITS[name])
+    data = {"schema_version": 1, "stop": stop, "wrap_up": wrap_up, "minutes": minutes}
+    schemas.validate_stop(data)
+    put(building / STOP_FILE, json.dumps(data, indent=2) + "\n")
+    old = None
+    if collected.exists() or collected.is_symlink():
+        old = root / f".collected-old-{secrets.token_hex(6)}"
+        os.rename(collected, old)
+    os.rename(building, collected)
+    cp._sync_dir(root)
+    if old is not None:
+        _remove(old)
+    files = {name: collected / name for name in names}
+    files[STOP_FILE] = collected / STOP_FILE
+    return Frozen(collected, files, {}, ())
+
+
+def collect_interrupted(dirs: ReviewDirs) -> Frozen | None:
+    """D7: publish-only recovery of a live review that cannot resume: the
+    newest attempt's last checkpoint, collected with stop `interrupted`.
+    None when there is no coherent checkpoint."""
+    chosen = choose_checkpoint(dirs)
+    if chosen is None:
+        return None
+    minutes, _ = session_limits(dirs.cfg, job_triage(dirs))
+    return write_collected(
+        dirs, chosen, stop="interrupted", wrap_up=None, minutes=minutes
+    )
+
+
+def live_checkpoint(cfg: Config, root: Path, review_id: str) -> Chosen | None:
+    """Gate 7.5 A3: what a collection would take from a live review
+    directory's newest attempt (job.json's), or None."""
+    dirs = live_dirs(ReviewDirs(review_id, root, None, cfg))  # type: ignore[arg-type]
+    return choose_checkpoint(dirs) if dirs.live else None
+
+
+def live_dirs(dirs: ReviewDirs) -> ReviewDirs:
+    """A review directory's live layout at its newest attempt (job.json's
+    `attempt`), or `dirs` unchanged when it is not a live one."""
+    try:
+        recorded = json.loads(dirs.job.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return dirs
+    attempt = recorded.get("attempt") if isinstance(recorded, dict) else None
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
+        return dirs
+    return dataclasses.replace(
+        dirs, live=True, attempt=attempt, replay=recorded.get("replay") is True
+    )
 
 
 def freeze_phase_a(dirs: ReviewDirs) -> PhaseAFrozen:

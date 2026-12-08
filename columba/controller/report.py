@@ -486,6 +486,10 @@ def load(
     # gate A7: the notes' shape before anything is read from them
     if bad := schemas.error_paths("notes", files[session.NOTES]):
         return Refused(tuple(f"{session.NOTES}: {p}" for p in bad))
+    # story 7.5: the other files' shape too, before references are dropped
+    for name, schema in ((session.FINDINGS, "findings"), (session.E2E, "e2e")):
+        if name in files and (bad := schemas.error_paths(schema, files[name])):
+            return Refused(tuple(f"{name}: {p}" for p in bad))
     raw = json.loads(json.dumps(files))
     declared = schemas.declared_checks(required, files.get(session.NOTES))
     modules = required_modules(env_triage)

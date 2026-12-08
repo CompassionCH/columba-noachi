@@ -771,6 +771,16 @@ def _with_collected(result: launcher.RunResult, collected: Path) -> launcher.Run
     return replace(result, frozen=launcher.Frozen(collected, files, {}, ()))
 
 
+def _areas(triage: dict[str, Any] | None) -> tuple[str, ...]:
+    """The triage areas a progress label may name (story 7.7 D5)."""
+    areas = (triage or {}).get("areas") or ()
+    return tuple(
+        area["name"]
+        for area in areas
+        if isinstance(area, dict) and isinstance(area.get("name"), str)
+    )
+
+
 def _latched(cfg: Config, review_id: str) -> bool:
     """Read on its own connection: the stop monitor's thread calls it too."""
     state = State(cfg.db_path)
@@ -798,6 +808,7 @@ class _Worker:
         assert claim.review_id is not None
         self.review_id = claim.review_id
         self.live: reports.Report | None = None  # story 7.6: a live result
+        self.search: Any = None  # story 7.5: the companion search
 
     def stop(self) -> str | None:
         """The scheduler's stop, or the review's latch (FR35)."""
@@ -828,8 +839,10 @@ class _Worker:
 
         # 3. The run. A launch error propagates: the scheduler frees the
         # slot only when nothing was issued (AC7).
+        areas = _areas(claim.triage)
+
         def on_progress(step: str) -> None:
-            label = launcher.progress_label(step)
+            label = launcher.progress_label(step, areas=areas)
             if label is None:
                 return
             try:
@@ -858,6 +871,10 @@ class _Worker:
                 on_session=self._record_session,
                 previous_findings=previous,
                 staging=self.c.staging,
+                # story 7.5: the live session, except a two-phase review
+                # resuming its phase B (until story 7.8)
+                live=claim.resume_from != resumes.PHASE_B,
+                companion_search=self.search,
             )
         finally:
             try:
@@ -931,6 +948,9 @@ class _Worker:
                 head, status=Status.RUNNING, **attempt
             ) or self.publisher.set_status(head, Status.RUNNING, **attempt)
             reader_token = self.c.app.token(Role.READER)
+            # story 7.5: the companion PRs found (or fetched again at their
+            # pinned SHAs on a resume) with the reader's client
+            self.search = launcher.companion_search(self.c.reader, self.cfg, head)
         except Exception as error:
             log.warning("job %d: not started (%s)", claim.id, _describe(error))
             return Ending(JobState.QUEUED, "GitHub unavailable before launch")
@@ -972,6 +992,10 @@ class _Worker:
         usual head and push re-checks of the publication."""
         claim = self.claim
         collected = Path(claim.review_dir or "") / reports.COLLECTED
+        if claim.review_dir and not reports.is_live(collected):
+            # story 7.5 D7: a live review that cannot resume publishes its
+            # last checkpoint with stop `interrupted`
+            self._collect_interrupted(head)
         if claim.review_dir and reports.is_live(collected):
             # story 7.6 D9: the collected live result, without a model call
             result = launcher.RunResult(
@@ -1007,6 +1031,26 @@ class _Worker:
         except Exception as error:  # never hold the slot as "cleanup unresolved"
             log.error("job %d: after the run: %s", claim.id, _describe(error))
             return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
+
+    def _collect_interrupted(self, head: PullHead) -> None:
+        try:
+            dirs = launcher.live_dirs(
+                launcher.resumed_dirs(
+                    head,
+                    self.cfg,
+                    Path(self.claim.review_dir or ""),
+                    self.review_id,
+                    handover.DISABLED,
+                )
+            )
+            if dirs.live:
+                launcher.collect_interrupted(dirs)
+        except (launcher.LaunchError, OSError, ValueError) as error:
+            log.warning(
+                "job %d: checkpoint not collected (%s)",
+                self.claim.id,
+                _describe(error),
+            )
 
     def after(self, head: PullHead, result: launcher.RunResult) -> Ending:
         if _UNRESOLVED.intersection(result.cleanup):
@@ -1055,6 +1099,11 @@ class _Worker:
         if latched and loaded.stop not in ("funds", "runaway"):
             pause = money.pause_reason(self.claim, self.cfg)
             loaded.with_stop(LATCH_STOPS.get(pause, "runaway"))
+        elif loaded.stop == "budget":
+            # story 7.5 D6: the final reserve reached in a grant the month's
+            # room had cut
+            pause = money.pause_reason(self.claim, self.cfg)
+            loaded.with_stop(LATCH_STOPS.get(pause, "budget"))
         self.live = loaded
         return self.publish(head, result)
 
