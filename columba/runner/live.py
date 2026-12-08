@@ -170,6 +170,13 @@ def open_checks(out: Path, attempt: int) -> dict[str, str]:
     generation = cp.current(out)
     if generation is None:
         return {}
+    # A check whose cases cite an earlier attempt's records (`a1:T3`) is
+    # the controller's to resolve at collection: those records are not here.
+    earlier = {
+        case.get("required_check")
+        for case in (generation.files.get(session.E2E) or {}).get("cases", ())
+        if cp.referenced_attempts({session.E2E: {"cases": [case]}})
+    }
     with tempfile.TemporaryDirectory() as tmp:
         collected = Path(tmp) / "collected"
         records = collected / f"a{attempt}"
@@ -191,7 +198,9 @@ def open_checks(out: Path, attempt: int) -> dict[str, str]:
                 :CHECK_WHAT_CHARS
             ]
             for check in loaded.checks()
-            if check.declared and check.state != report.MET
+            if check.declared
+            and check.state != report.MET
+            and check.name not in earlier
         }
 
 
