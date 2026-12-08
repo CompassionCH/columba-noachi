@@ -44,6 +44,7 @@ LIVE_CONTAINER_PHASES = (
     "test",  # one `odoo-env test` invocation (case_id T<n>)
     "browser_case",  # one case of e2e.json (case_id E<n>)
     "final_turn",  # recorded once the interrupt has returned (story 7.5)
+    "wait_tasks",  # the session held open for the tasks it left running
 )
 CONTROLLER_PHASES = LIVE_CONTROLLER_PHASES
 CONTAINER_PHASES = LIVE_CONTAINER_PHASES

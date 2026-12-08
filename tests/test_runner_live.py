@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 import pytest
-from claude_agent_sdk import HookMatcher
+from claude_agent_sdk import HookMatcher, TaskNotificationMessage, TaskStartedMessage
 
 from columba import session
 from columba.controller.launcher import AGENTS_DIR
@@ -417,3 +417,202 @@ def test_the_hook_answers_schema_errors_by_path_never_value(paths):
     assert hook(paths, "/review/head/notes.json") == {}
     (out / session.E2E).write_text("{")
     assert "not valid JSON" in hook(paths, "out/e2e.json")["reason"]
+
+
+# --- subagents and background tasks still running at the result -------------------
+
+
+class Round:
+    """One `receive_response` of a scripted client: the tasks the stream
+    reports, the Stop hook's list (None: the hook gives none), the files."""
+
+    def __init__(self, *, started=(), ended=(), stop=None, write=None, on=None):
+        self.started, self.ended = started, ended
+        self.stop, self.write, self.on = stop, write, on
+
+
+class Scripted:
+    """A fake ClaudeSDKClient factory: one client reading its rounds in
+    order, one round per result, whoever started the turn."""
+
+    def __init__(self, paths: Paths, rounds: list[Round]):
+        self.paths = paths
+        self.rounds = list(rounds)
+        self.clients = 0
+        self.prompts: list[str] = []
+
+    def __call__(self, options):
+        self.clients += 1
+        return ScriptedClient(self, options)
+
+
+class ScriptedClient:
+    def __init__(self, script: Scripted, options):
+        self.script = script
+        self.options = options
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    async def query(self, prompt):
+        self.script.prompts.append(prompt)
+
+    async def receive_response(self):
+        turn = self.script.rounds.pop(0)
+        yield init_message()
+        for task_id, kind in turn.started:
+            yield TaskStartedMessage(
+                subtype="task_started",
+                data={},
+                task_id=task_id,
+                description="a description",
+                uuid="u",
+                session_id=SESSION,
+                task_type=kind,
+            )
+        for task_id in turn.ended:
+            yield TaskNotificationMessage(
+                subtype="task_notification",
+                data={},
+                task_id=task_id,
+                status="completed",
+                output_file="/tmp/x",
+                summary="done",
+                uuid="u",
+                session_id=SESSION,
+            )
+        if turn.write:
+            turn.write(self.script.paths.out)
+        if turn.on:
+            turn.on()
+        if turn.stop is not None:
+            data = {
+                "hook_event_name": "Stop",
+                "stop_hook_active": False,
+                "background_tasks": [
+                    {"id": i, "type": "subagent", "status": s, "description": "d"}
+                    | ({"agent_type": "e2e-tester"} if i.startswith("a") else {})
+                    for i, s in turn.stop
+                ],
+            }
+            for matcher in self.options.hooks["Stop"]:
+                for hook in matcher.hooks:
+                    await hook(data, None, None)
+        yield result_message()
+
+    async def interrupt(self):
+        pass
+
+    async def get_mcp_status(self):
+        return {}
+
+
+def progress_steps(paths: Paths) -> list[dict]:
+    path = paths.out / "progress.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def wait_events(paths: Paths) -> list[dict]:
+    path = paths.out / "phases.jsonl"
+    if not path.exists():
+        return []
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    return [e for e in events if e["phase"] == "wait_tasks"]
+
+
+def test_a_result_with_a_running_tester_holds_the_session_and_waits(paths, tmp_path):
+    script = Scripted(
+        paths,
+        [
+            # the orchestrator starts the tester in the background and ends
+            Round(started=[("a1", "local_agent")], stop=[("a1", "running")]),
+            # its answer to the wait message: one line, the tester still runs
+            Round(stop=[("a1", "running")]),
+            # the CLI's own turn once the tester ended: results used
+            Round(ended=["a1"], stop=[], write=write_files),
+        ],
+    )
+    code, record, *_ = run(paths, script, tmp_path)
+    assert code == 0 and record["outcome"] == "ok"
+    assert script.clients == 1  # the same client: the tester lives in its CLI
+    assert len(script.prompts) == 2  # told once, never again for the same task
+    assert script.prompts[1] == live.wait_message({"a1": "e2e-tester"})
+    assert "1 subagent or background task" in script.prompts[1]
+    assert "(e2e-tester)" in script.prompts[1]
+    assert not script.rounds
+    (event,) = wait_events(paths)
+    assert event["outcome"] == "ok"
+    assert {"step": "wait_tasks", "tasks": "1"}.items() <= progress_steps(paths)[
+        -1
+    ].items()
+
+
+def test_no_running_task_no_wait(paths, tmp_path):
+    script = Scripted(paths, [Round(stop=[("a1", "completed")], write=write_files)])
+    code, record, *_ = run(paths, script, tmp_path)
+    assert code == 0 and record["outcome"] == "ok"
+    assert len(script.prompts) == 1
+    assert wait_events(paths) == []
+
+
+def test_the_waits_are_bounded(paths, tmp_path):
+    """Each result leaves a new task running: at most MAX_WAITS messages,
+    then the session ends as before."""
+    rounds = [
+        Round(stop=[(f"a{n}", "running")], write=write_files)
+        for n in range(live.MAX_WAITS + 1)
+    ]
+    script = Scripted(paths, rounds)
+    code, record, *_ = run(paths, script, tmp_path)
+    assert code == 0
+    assert len(script.prompts) == 1 + live.MAX_WAITS
+    assert not script.rounds
+    (event,) = wait_events(paths)
+    assert event["outcome"] == "skipped"
+
+
+def test_no_wait_once_the_wrap_up_is_due(paths, tmp_path):
+    def wrap_up():
+        (paths.env / session.WRAP_UP).write_text("")
+
+    script = Scripted(
+        paths, [Round(stop=[("a1", "running")], write=write_files, on=wrap_up)]
+    )
+    code, record, *_ = run(paths, script, tmp_path)
+    assert code == 0 and record["final_turn"] is None
+    assert len(script.prompts) == 1
+
+
+def test_without_the_stop_hook_list_the_stream_decides(paths, tmp_path):
+    script = Scripted(
+        paths,
+        [
+            Round(started=[("b1", "local_bash")]),
+            Round(ended=["b1"], write=write_files),
+        ],
+    )
+    code, *_ = run(paths, script, tmp_path)
+    assert code == 0
+    assert len(script.prompts) == 2 and "(local_bash)" in script.prompts[1]
+
+
+def test_the_stop_hook_list_wins_over_the_stream(paths, tmp_path):
+    """A task the stream never saw end, which the CLI no longer lists as
+    running (a foreground subagent), holds nothing."""
+    script = Scripted(
+        paths, [Round(started=[("a1", "local_agent")], stop=[], write=write_files)]
+    )
+    run(paths, script, tmp_path)
+    assert len(script.prompts) == 1
+
+
+def test_the_options_carry_the_stop_hook(paths):
+    runner = live.Live(
+        load_job(paths.job), paths, client_factory=None, environ=PROXY_ENV
+    )
+    options = runner.options()
+    assert [m.hooks for m in options.hooks["Stop"]] == [[runner.on_stop]]
+    assert "PostToolUse" in options.hooks
