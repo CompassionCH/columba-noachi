@@ -216,10 +216,16 @@ def cmd_proxy(cfg: Config) -> int:
 
 def cmd_spend(cfg: Config) -> int:
     """Model spend of the current UTC month: settled and incomplete apart."""
+    from contextlib import closing
+
     from columba.controller.ledger import Ledger
 
-    totals = Ledger(State(cfg.db_path)).month_totals()
+    state = State(cfg.db_path)
+    with closing(state.db):
+        totals = Ledger(state).month_totals()
     print(f"Model spend in {totals.month} (UTC), USD; incomplete = cut or unread")
+    print(f"  Opening balance: {totals.opening_usd:.6f}")
+    print(f"  Total booked:    {totals.booked_usd:.6f}")
     if not totals.reviews:
         print("  no calls")
         return 0
@@ -234,6 +240,22 @@ def cmd_spend(cfg: Config) -> int:
         f"  {'total':<40} {calls:>5}"
         f" {totals.settled_usd:>10.4f} {totals.incomplete_usd:>10.4f}"
     )
+    return 0
+
+
+def cmd_spend_opening(cfg: Config, month: str, amount: str, note: str | None) -> int:
+    from contextlib import closing
+
+    from columba.controller.ledger import Ledger
+
+    state = State(cfg.db_path)
+    with closing(state.db):
+        try:
+            stored = Ledger(state).set_month_opening(month, amount, note)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 2
+    print(f"Opening balance for {month} (UTC) set to {stored:.6f} USD.")
     return 0
 
 
@@ -754,8 +776,10 @@ def cmd_stats(cfg: Config, review: str | None, last: int) -> int:
     """Where reviews spend time and money, per phase (story 2.6). Reads only."""
     import sqlite3
     from contextlib import closing
+    from datetime import UTC, datetime
 
     from columba.controller import stats
+    from columba.controller.ledger import month_opening
 
     if not cfg.db_path.is_file():
         print("No phases recorded yet.")
@@ -767,6 +791,9 @@ def cmd_stats(cfg: Config, review: str | None, last: int) -> int:
                 lines = stats.review_report(conn, review)
             else:
                 lines = stats.summary(conn, last)
+                month = datetime.now(UTC).date().isoformat()[:7]
+                opening = month_opening(conn, month)
+                lines.append(f"Opening balance for {month} (UTC): {opening:.6f} USD")
         except sqlite3.OperationalError:
             print("The state database is older than this Columba: run it once first.")
             return 1
@@ -884,7 +911,12 @@ def main(argv: list[str] | None = None) -> int:
     poll.add_argument("--once", action="store_true", help="poll once and exit")
     sub.add_parser("check-setup", help="check the App, secrets and roster")
     sub.add_parser("proxy", help="serve the metering proxy to the review agents")
-    sub.add_parser("spend", help="model spend of the current UTC month")
+    spend = sub.add_parser("spend", help="model spend of the current UTC month")
+    spend_sub = spend.add_subparsers(dest="spend_command")
+    opening = spend_sub.add_parser("opening", help="set spend carried into a month")
+    opening.add_argument("--month", required=True, metavar="YYYY-MM")
+    opening.add_argument("--usd", required=True, metavar="AMOUNT")
+    opening.add_argument("--note", help="why the opening balance was set")
     sub.add_parser("money", help="the month's room, the alert and each job's decision")
     publish = sub.add_parser(
         "publish-test", help="exercise publication on a watched PR"
@@ -970,6 +1002,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "proxy":
         return cmd_proxy(cfg)
     if args.command == "spend":
+        if args.spend_command == "opening":
+            return cmd_spend_opening(cfg, args.month, args.usd, args.note)
         return cmd_spend(cfg)
     if args.command == "money":
         return cmd_money(cfg)

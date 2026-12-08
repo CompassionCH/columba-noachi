@@ -902,6 +902,11 @@ Shared rules for E7:
   (rerun_comment_id IS NULL OR rerun_comment_id < :comment_id)`, the new
   id stored); the head's original spending approval and any older command
   never count.
+- **C15 Opening balance for monthly spend.** Migration 17 stores one
+  opening balance per UTC month in `month_openings`. `columba spend opening
+  --month YYYY-MM --usd AMOUNT [--note TEXT]` replaces that month's balance.
+  The ledger counts it toward admission and alerts alongside the month's
+  booked call costs. `spend`, `money` and the `stats` summary show it.
 
 Acceptance (in this order, on `anon` and `scratch` only; replays write
 `review.md` locally, the live run is the only GitHub write): replay #442

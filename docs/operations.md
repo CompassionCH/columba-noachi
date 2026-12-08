@@ -79,6 +79,21 @@ runs) refuses to start.
   at once, and the next start recovers what was running (see "When a
   review stops").
 
+When moving the controller mid-month, carry its SQLite ledger over after
+stopping the old controller. If the new controller starts with fresh state,
+record the old ledger's current UTC month spend before the first paid run.
+Use the `Total booked` figure from `columba spend` on the old controller.
+It includes the opening balance and all settled and incomplete spend.
+
+```sh
+uv run columba spend opening --month 2026-12 --usd 200.00 --note "Spend before move"
+uv run columba money
+```
+
+Setting a month again replaces its balance. The balance counts alongside
+locally recorded spend toward the monthly admission limit and spend alert.
+Set it only for spend missing from the new ledger.
+
 A review held by the large-review gate waits for a comment
 `/columba go <full head sha>` on the PR from an account in
 `github.gate_approvers`. The same comment, posted after a review of that

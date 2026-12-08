@@ -25,7 +25,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from columba.config import LongContextPrice, ModelPrice, PricesConfig, ReviewConfig
@@ -731,6 +731,7 @@ class ReviewSpend:
 class MonthTotals:
     month: str
     reviews: list[ReviewSpend]
+    opening_usd: Decimal
 
     @property
     def settled_usd(self) -> float:
@@ -739,6 +740,17 @@ class MonthTotals:
     @property
     def incomplete_usd(self) -> float:
         return sum(r.incomplete_usd for r in self.reviews)
+
+    @property
+    def booked_usd(self) -> Decimal:
+        return self.opening_usd + usd(self.settled_usd) + usd(self.incomplete_usd)
+
+
+def month_opening(db: Any, month: str) -> Decimal:
+    row = db.execute(
+        "SELECT usd FROM month_openings WHERE month = ?", (month,)
+    ).fetchone()
+    return usd(row[0]) if row is not None else Decimal(0)
 
 
 def _well_formed_id(value: str | None) -> str | None:
@@ -935,6 +947,28 @@ class Ledger:
         self._db.commit()
         return latched
 
+    def set_month_opening(self, month: str, amount: str, note: str | None) -> Decimal:
+        """Replace the spend carried into a UTC month from another ledger."""
+        if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month) or month[:4] == "0000":
+            raise ValueError("Use a UTC month in YYYY-MM format.")
+        try:
+            value = Decimal(amount)
+            if not value.is_finite() or value < 0:
+                raise InvalidOperation
+            stored = _real(value, ROUND_CEILING)
+            if usd(stored) < value:
+                raise InvalidOperation
+        except InvalidOperation as error:
+            raise ValueError("Use a finite, non-negative USD amount.") from error
+        with self._db:
+            self._db.execute(
+                "INSERT INTO month_openings (month, usd, set_at, note)"
+                " VALUES (?, ?, ?, ?) ON CONFLICT(month) DO UPDATE SET"
+                " usd = excluded.usd, set_at = excluded.set_at, note = excluded.note",
+                (month, stored, _iso(self._clock()), note),
+            )
+        return usd(stored)
+
     def month_totals(self) -> MonthTotals:
         """Spend of the current UTC calendar month, per review."""
         now = datetime.fromtimestamp(self._clock(), UTC)
@@ -948,7 +982,9 @@ class Ledger:
             " GROUP BY review_id ORDER BY MIN(started_at)",
             (start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")),
         ).fetchall()
+        month = start.strftime("%Y-%m")
         return MonthTotals(
-            month=start.strftime("%Y-%m"),
+            month=month,
             reviews=[ReviewSpend(r[0], r[1], r[2], r[3]) for r in rows],
+            opening_usd=month_opening(self._db, month),
         )

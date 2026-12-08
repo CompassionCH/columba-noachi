@@ -134,6 +134,80 @@ def test_an_empty_month_has_the_whole_room(state, cfg):
     )
 
 
+def test_opening_spend_survives_reopen_and_counts_toward_month_limits(
+    state, cfg, monkeypatch, capsys
+):
+    from contextlib import closing
+
+    from columba import cli
+
+    monkeypatch.setattr(cli.config_mod, "load", lambda path: cfg)
+
+    def opening(amount):
+        return cli.main(
+            [
+                "spend",
+                "opening",
+                "--month",
+                "2026-11",
+                "--usd",
+                amount,
+                "--note",
+                "Previous controller",
+            ]
+        )
+
+    assert opening("140") == 0
+    assert opening("149.50") == 0
+    settled(Ledger(state, clock=at(NOW)), "local", 0.50)
+    with closing(State(cfg.db_path).db) as conn:
+        position = month_position(conn, cfg, NOW)
+        assert position.opening == D("149.50")
+        assert position.exposure == D("150") and position.room == D("40")
+        assert month_position(conn, cfg, NOW + timedelta(days=30)).opening == 0
+        assert decide(job_of(45), position, cfg, approved=False).kind == (
+            DecisionKind.WAIT_OK
+        )
+        assert decide(job_of(45), position, cfg, approved=True).kind == (
+            DecisionKind.WAIT_FUNDS
+        )
+        assert "opening balance" in "\n".join(money.describe(conn, cfg, NOW))
+    results = spend_alert(state, cfg, now=NOW, sink=LocalAlertSink(cfg, state))
+    assert results == [("2026-11", AlertOutcome.RAISED)]
+    assert "149.50" in capsys.readouterr().out
+
+
+def test_opening_spend_is_shown_in_current_month_reports(state, cfg, capsys):
+    from columba import cli
+
+    month = datetime.now(UTC).date().isoformat()[:7]
+    assert cli.cmd_spend_opening(cfg, month, "123.45", None) == 0
+    for command in (
+        cli.cmd_spend,
+        cli.cmd_money,
+        lambda cfg: cli.cmd_stats(cfg, None, 5),
+    ):
+        assert command(cfg) == 0
+    assert capsys.readouterr().out.lower().count("opening balance") == 4
+
+
+@pytest.mark.parametrize(
+    ("month", "amount"),
+    [
+        ("2026-13", "1"),
+        ("2026-1", "1"),
+        ("2026-11", "-1"),
+        ("2026-11", "NaN"),
+        ("2026-11", "Infinity"),
+        ("2026-11", "not money"),
+    ],
+)
+def test_invalid_openings_do_not_change_the_ledger(state, month, amount):
+    with pytest.raises(ValueError):
+        Ledger(state).set_month_opening(month, amount, None)
+    assert state.db.execute("SELECT * FROM month_openings").fetchall() == []
+
+
 def test_a_pending_call_that_settles(state, cfg):
     book = Ledger(state, clock=at(NOW))
     call = pending(book, "r1", 2.5)
