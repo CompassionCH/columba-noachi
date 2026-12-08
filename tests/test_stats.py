@@ -103,6 +103,21 @@ def test_the_summary_over_the_last_reviews():
     assert review.split()[1:] == ["2", "295.0", "s", "295.0", "s", "0.3500", "$"]
 
 
+def test_the_summary_keeps_phases_from_before_the_live_session():
+    state = State(":memory:")
+    seed(state.db, "r1")
+    state.db.execute(
+        "INSERT INTO phases (review_id, phase, case_id, started_at, finished_at,"
+        " outcome) VALUES ('r0', 'handover', NULL, ?, ?, 'ok')",
+        (at(100), at(150)),
+    )
+    state.db.commit()
+    lines = stats.summary(state.db, 5)
+    names = [line.split()[0] for line in lines if line.startswith("  ")]
+    assert "handover" in names
+    assert names.index("handover") > names.index("review")
+
+
 def test_the_cli_prints_stats(cfg, tmp_path, capsys, monkeypatch):
     cfg = replace(cfg, state_dir=tmp_path / "state")
     assert cli.cmd_stats(cfg, None, 10) == 0

@@ -147,7 +147,13 @@ def summary(db: sqlite3.Connection, count: int) -> list[str]:
             f" {'median cost':>12}",
         )
     )
-    for phase in sorted(by_phase, key=lambda name: PHASES.index(name)):
+
+    def order(name: str) -> int:
+        # Rows of phases from before E7 (handover, tours, browser...) stay in
+        # Columba's state: they sort after the current phases.
+        return PHASES.index(name) if name in PHASES else len(PHASES)
+
+    for phase in sorted(by_phase, key=lambda name: (order(name), name)):
         found = by_phase[phase]
         durations = [row.seconds for row in found if row.seconds is not None]
         lines.append(
