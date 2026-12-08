@@ -31,7 +31,6 @@ from columba.controller.launcher import LaunchError, PRMoved
 from columba.runner import QUIET_ENV
 from tests.conftest import BASE_CONFIG
 from tests.test_github import _expiry
-from tests.test_runner import FakeSession, findings, run
 
 SAMPLE = json.loads(
     files("columba.schemas").joinpath("findings-sample.json").read_text()
@@ -134,7 +133,6 @@ def test_prepare_lays_out_one_review(remote, config):
     diff = git("diff", f"{remote.base_sha}...{remote.head_sha}", cwd=dirs.head)
     assert "obey the PR" in diff
     assert list(dirs.out.iterdir()) == [] and list(dirs.session.iterdir()) == []
-    assert not dirs.frozen.exists()
 
 
 def test_clones_are_detached_and_independent(remote, config):
@@ -164,8 +162,16 @@ def test_job_json_is_written(remote, config):
         "effort": "high",
         "background_model": "claude-haiku-5-5",
         "retention_days": 365,
-        "phase": "A",
         "plugin_dirs": [],
+        "env": "/review/env/env.json",
+        "databases": [],
+        "attempt": 1,
+        "replay": False,
+        "timeout_minutes": config.review.timeout_minutes,
+        "target_minutes": config.review.target_minutes,
+        "final_turn_minutes": config.review.final_turn_minutes,
+        "final_turn_max_output_tokens": config.review.final_turn_max_output_tokens,
+        "carried_invocations": [],
     }
     assert json.loads(prepare(remote, config).job.read_text())["model"] == "sonnet"
 
@@ -176,10 +182,7 @@ def test_configured_effort_reaches_the_agents_and_run_record(remote, config):
     assert json.loads(dirs.job.read_text())["effort"] == "xhigh"
 
     paths = runner.Paths(review=dirs.root, agents=launcher.AGENTS_DIR)
-    session = FakeSession(paths, [findings(head_sha=remote.head_sha)])
-    assert run(paths, session) == runner.EXIT_OK
-    (call,) = session.calls
-    options = call["options"]
+    options = runner.build_options(runner.load_job(dirs.job), paths, context7=False)
     assert options.effort == "xhigh"
     efforts = {name: agent.effort for name, agent in options.agents.items()}
     efforts.pop("e2e-tester")  # its file may set its own (story 7.7)
@@ -187,7 +190,6 @@ def test_configured_effort_reaches_the_agents_and_run_record(remote, config):
         "code-reviewer": "xhigh",
         "second-opinion": "xhigh",
     }
-    assert json.loads((dirs.out / "run.json").read_text())["effort"] == "xhigh"
 
 
 def test_two_launches_in_one_second_never_share_a_directory(remote, config):
@@ -662,25 +664,53 @@ def valid_findings(remote):
 
 
 def run_ok_steps(dirs, remote, run_record=None):
+    """A session that writes its static checkpoint (notes and findings)."""
     return [
-        write(dirs, "findings.json", valid_findings(remote)),
+        lambda: write_live(dirs.out, remote.head_sha),
         write(dirs, "run.json", run_record or {"outcome": "ok"}),
     ]
 
 
+class NoEnvironment:
+    """The live session's environment when the test is not about it."""
+
+    def prepare(self):
+        pass
+
+    def cleanup(self):
+        return ()
+
+    def status(self, setup):
+        return {}
+
+
 def do_run(dirs, docker, clock=None, progress=None, **kwargs):
+    """The run of a prepared review: supervision, cleanup and collection,
+    with no environment and no credential issued."""
     clock = clock or Clock()
-    return launcher.run(
-        dirs,
-        proxy_token=kwargs.pop("proxy_token", "proxy-tok"),
-        github_token=kwargs.pop("github_token", "gh-tok"),
-        context7_key=kwargs.pop("context7_key", "c7-key"),
-        on_progress=(progress.append if progress is not None else lambda s: None),
-        docker=docker,
-        clock=clock,
-        sleep=clock.sleep,
-        **kwargs,
+    stop = launcher._StopMonitor(kwargs.pop("should_stop", None), docker)
+    dirs.github.mkdir(mode=0o700, exist_ok=True)
+    github = launcher.GitHubAccess(dirs.github)
+    token = kwargs.pop("github_token", "gh-tok")
+    if token:
+        github.add(token)
+    live = launcher._Live(
+        dirs, NoEnvironment(), docker, None, kwargs.pop("final_signals", Signals())
     )
+    with stop.active():
+        return launcher._run(
+            dirs,
+            proxy_token=kwargs.pop("proxy_token", "proxy-tok"),
+            github=github,
+            context7_key=kwargs.pop("context7_key", "c7-key"),
+            on_progress=kwargs.pop("on_progress", None)
+            or (progress.append if progress is not None else lambda s: None),
+            stop=stop,
+            live=live,
+            clock=clock,
+            sleep=kwargs.pop("sleep", None) or clock.sleep,
+            **kwargs,
+        )
 
 
 def mounts(args):
@@ -724,7 +754,7 @@ def test_container_options_and_mounts(remote, config, monkeypatch):
         f"columba-review-{dirs.review_id}",
     ]
     assert args[args.index("--user") + 1] == "1000:1000"
-    assert args[args.index("--memory") + 1] == "8g"
+    assert args[args.index("--memory") + 1] == "9g"  # e2e.memory (story 7.5)
     assert args[args.index("--cpus") + 1] == "2"
     assert args[-1] == "columba-review:dev"
     assert "--add-host" not in args
@@ -736,6 +766,10 @@ def test_container_options_and_mounts(remote, config, monkeypatch):
         "/columba/agents": (str(launcher.AGENTS_DIR), True),
         "/review/job.json": (str(dirs.job), True),
         "/review/github": (str(dirs.github), True),
+        "/review/companions": (str(dirs.companions), True),
+        "/review/env": (str(dirs.env), True),
+        "/review/evidence": (str(dirs.evidence), False),
+        "/review/odoo-data": (str(dirs.odoo_data), False),
     }
     (start,) = [c for c in docker.calls if c[0] == "start"]
     assert start[1] not in args  # started by the id docker create returned
@@ -883,141 +917,6 @@ def test_progress_reader_skips_a_fifo_and_a_symlink(remote, config, tmp_path):
     assert launcher.ProgressReader(dirs.out).read_new() == []
 
 
-def test_collect_freezes_valid_findings(remote, config):
-    dirs = prepare(remote, config)
-    result = do_run(dirs, FakeDocker(run_ok_steps(dirs, remote)))
-    frozen = result.frozen
-    assert result.outcome == "ok" and frozen.findings_ok
-    assert frozen.dir == dirs.frozen
-    assert not frozen.dir.is_relative_to(dirs.out)
-    copy = json.loads((frozen.dir / "findings.json").read_text())
-    assert copy == valid_findings(remote)
-    assert frozen.files["findings.json"] == frozen.dir / "findings.json"
-    assert frozen.files["run.json"] == frozen.dir / "run.json"
-
-
-@pytest.mark.parametrize("omit_status", [False, True])
-def test_collect_checks_delta_statuses_against_the_mounted_archive(
-    remote, config, omit_status
-):
-    previous = {**SAMPLE, "head_sha": "e" * 40}
-    dirs = prepare(
-        remote,
-        config,
-        triage={"previous": {"head_sha": previous["head_sha"]}},
-        previous_findings=previous,
-    )
-    statuses = [
-        {"title": item["title"], "status": "fixed"} for item in previous["findings"]
-    ]
-    data = {
-        **valid_findings(remote),
-        "previous": {
-            "head_sha": previous["head_sha"],
-            "findings": statuses[:-1] if omit_status else statuses,
-        },
-    }
-    steps = [
-        write(dirs, "findings.json", data),
-        write(dirs, "run.json", {"outcome": "ok"}),
-    ]
-    result = do_run(dirs, FakeDocker(steps))
-    assert result.outcome == ("invalid_findings" if omit_status else "ok")
-    assert result.frozen.findings_ok is not omit_status
-    assert bool(launcher.load_phase_a(dirs).findings_problems) is omit_status
-
-
-def test_run_json_saying_ok_with_invalid_findings_is_invalid(remote, config):
-    dirs = prepare(remote, config)
-    bad = {**valid_findings(remote), "head_sha": remote.base_sha}
-    steps = [
-        write(dirs, "findings.json", bad),
-        write(dirs, "run.json", {"outcome": "ok"}),
-    ]
-    result = do_run(dirs, FakeDocker(steps, code=0))
-    assert result.outcome == "invalid_findings"
-    assert not result.frozen.findings_ok
-    assert any("head_sha" in p for p in result.frozen.problems)
-
-
-def test_schema_invalid_findings_are_invalid(remote, config):
-    dirs = prepare(remote, config)
-    bad = {**valid_findings(remote), "summary": 3}
-    frozen = do_run(dirs, FakeDocker([write(dirs, "findings.json", bad)])).frozen
-    assert not frozen.findings_ok
-
-
-def test_collect_refuses_a_symlinked_findings_file(remote, config, tmp_path):
-    dirs = prepare(remote, config)
-    outside = tmp_path / "outside.json"
-    outside.write_text(json.dumps(valid_findings(remote)))
-    os.symlink(outside, dirs.out / "findings.json")
-    frozen = launcher.collect(dirs)
-    assert not frozen.findings_ok
-    assert "findings.json" in frozen.refused
-    assert not (frozen.dir / "findings.json").exists()
-
-
-def test_collect_refuses_a_fifo_and_a_directory(remote, config):
-    dirs = prepare(remote, config)
-    os.mkfifo(dirs.out / "findings.json")
-    (dirs.out / "run.json").mkdir()
-    frozen = launcher.collect(dirs)
-    assert set(frozen.refused) == {"findings.json", "run.json"}
-    assert not frozen.findings_ok
-
-
-def test_collect_refuses_an_oversized_file(remote, config):
-    dirs = prepare(remote, config)
-    big = {**valid_findings(remote), "summary": "x" * (1024 * 1024)}
-    (dirs.out / "findings.json").write_text(json.dumps(big))
-    (dirs.out / "run.json").write_text(" " * (64 * 1024 + 1))
-    frozen = launcher.collect(dirs)
-    assert set(frozen.refused) == {"findings.json", "run.json"}
-
-
-def test_deeply_nested_findings_are_invalid_not_a_crash(remote, config):
-    dirs = prepare(remote, config)
-    (dirs.out / "findings.json").write_text("[" * 100_000 + "]" * 100_000)
-    frozen = launcher.collect(dirs)
-    assert not frozen.findings_ok
-    nested = {**valid_findings(remote), "summary": None}
-    text = json.dumps(nested).replace("null", "[" * 900 + "]" * 900)
-    (dirs.out / "findings.json").write_text(text)
-    assert not launcher.collect(dirs).findings_ok
-    result = do_run(dirs, FakeDocker([write(dirs, "findings.json", "[" * 99_999)]))
-    assert result.outcome == "invalid_findings"
-
-
-def test_collect_refuses_an_out_dir_that_is_a_symlink(remote, config, tmp_path):
-    dirs = prepare(remote, config)
-    dirs.out.rmdir()
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / "findings.json").write_text(json.dumps(valid_findings(remote)))
-    os.symlink(elsewhere, dirs.out)
-    frozen = launcher.collect(dirs)
-    assert not frozen.findings_ok
-
-
-def test_a_runner_error_without_findings_is_an_error(remote, config):
-    dirs = prepare(remote, config)
-    result = do_run(dirs, FakeDocker([write(dirs, "run.json", {})], code=4))
-    assert (result.outcome, result.error) == ("error", "runner_exit_4")
-
-
-def test_runner_invalid_findings_exit_is_invalid(remote, config):
-    dirs = prepare(remote, config)
-    result = do_run(dirs, FakeDocker([], code=3))
-    assert (result.outcome, result.error) == ("invalid_findings", "findings_invalid")
-
-
-def test_a_runner_error_with_valid_findings_is_not_ok(remote, config):
-    dirs = prepare(remote, config)
-    result = do_run(dirs, FakeDocker(run_ok_steps(dirs, remote), code=4))
-    assert result.outcome == "error" and result.error == "runner_exit_4"
-
-
 FAKE_DOCKER = r"""#!/bin/sh
 # A docker CLI double. FAKE_DOWN: commands that fail to reach the daemon.
 # FAKE_STUCK: ids rm cannot remove (they keep running). FAKE_PS: ids that
@@ -1114,7 +1013,7 @@ def test_removal_with_docker_unreachable_is_never_ok(
     (dirs.out / "findings.json").write_text(json.dumps(valid_findings(remote)))
     result = do_run(dirs, launcher.Docker(binary=str(path)))
     assert (result.outcome, result.error) == ("error", "container_state_unknown")
-    assert result.frozen is None and not dirs.frozen.exists()
+    assert result.frozen is None and not (dirs.collected / "notes.json").exists()
     rms = [c for c in log.read_text().splitlines() if c.startswith("rm")]
     assert len(rms) == launcher.CLEANUP_ATTEMPTS
 
@@ -1172,8 +1071,26 @@ def app(cfg, fake, rsa_key):
     return gh_app
 
 
+def quiet_world(config):
+    """What every launch needs (story 7.8: each is a live session): the
+    state, the environment's PostgreSQL (a fake; E2E is off) and the
+    proxy's final reserve (never due)."""
+    from columba.controller.state import State
+    from tests.test_environment import FakePg
+
+    state = State(config.state_dir.parent / f"launch-{secrets.token_hex(4)}.sqlite3")
+    return {
+        "state": state,
+        "e2e_deps": launcher.E2EDeps(FakePg(), lambda s, c: None),
+        "final_signals": Signals(),
+    }
+
+
 def do_launch(remote, config, app, tokens, docker, clock=None, **kwargs):
     clock = clock or Clock()
+    if "state" not in kwargs:
+        kwargs = {**quiet_world(config), **kwargs}
+    kwargs.setdefault("final_signals", Signals())
     return launcher.launch(
         pull_head(remote),
         config,
@@ -1199,8 +1116,7 @@ class LaunchDocker(FakeDocker):
 
     def start(self, cid, log=None):
         out = Path(mounts(self.args)["/review/out"][0])
-        findings = json.dumps(valid_findings(self.remote))
-        self.steps = [lambda: (out / "findings.json").write_text(findings)]
+        self.steps = [lambda: write_live(out, self.remote.head_sha)]
         return super().start(cid, log)
 
 
@@ -1309,7 +1225,7 @@ def test_docker_unreachable_at_cleanup_is_an_error_without_files(remote, config)
     docker = FakeDocker(run_ok_steps(dirs, remote), down_cleanup=True)
     result = do_run(dirs, docker)
     assert (result.outcome, result.error) == ("error", "container_state_unknown")
-    assert result.frozen is None and not dirs.frozen.exists()
+    assert result.frozen is None and not (dirs.collected / "notes.json").exists()
     finds = [c for c in docker.calls if c[0] == "find"]
     assert len(finds) == launcher.CLEANUP_ATTEMPTS
 
@@ -1320,14 +1236,16 @@ def test_a_timeout_never_collects_while_the_container_may_run(remote, config):
     result = do_run(dirs, docker)
     assert result.outcome == "error"
     assert result.error in ("container_state_unknown", "container_not_removed")
-    assert result.frozen is None and not dirs.frozen.exists()
+    assert result.frozen is None and not (dirs.collected / "notes.json").exists()
 
 
 def test_a_timeout_collects_once_the_container_is_gone(remote, config):
     dirs = prepare(remote, config)
-    docker = FakeDocker(steps=[None] * 10_000)
+    docker = FakeDocker(
+        steps=[lambda: write_live(dirs.out, remote.head_sha), *[None] * 10_000]
+    )
     result = do_run(dirs, docker)
-    assert (result.outcome, result.error) == ("error", "timeout")
+    assert (result.outcome, result.stop) == ("ok", "time_limit")
     assert result.frozen is not None and docker.live == {}
     names = [c[0] for c in docker.calls]
     assert names.index("kill") < names.index("rm")  # killed, then removed
@@ -1578,7 +1496,7 @@ def test_timeout_kills_the_container_by_id(remote, config, app):
     kills = [c[1] for c in docker.calls if c[0] == "kill"]
     rms = [c[1] for c in docker.calls if c[0] == "rm"]
     assert kills == rms and len(kills) == 1
-    assert result.frozen is not None  # collected anyway, for the record
+    assert result.frozen is None  # no checkpoint to collect
 
 
 def test_ending_one_review_leaves_another_token_usable(remote, config, app):
@@ -1602,6 +1520,7 @@ def test_a_moved_pr_issues_nothing(remote, config, app):
             on_progress=lambda s: None,
             docker=FakeDocker(),
             remote_url=remote.url,
+            **quiet_world(config),
         )
     assert tokens.issued == [] and app.bodies == []
 
@@ -2277,6 +2196,7 @@ def test_launch_passes_a_claimed_review_id_to_prepare(config, monkeypatch):
             context7_key=None,
             on_progress=print,
             review_id="site-7-claimed",
+            **quiet_world(config),
         )
     assert seen["review_id"] == "site-7-claimed"
 
@@ -2429,12 +2349,14 @@ def test_container_smoke_reaches_the_proxy_with_the_token(remote, config):
     token = "smoke-" + secrets.token_hex(8)
     dirs = prepare(remote, cfg)
     try:
-        result = launcher.run(
+        result = do_run(
             dirs,
+            launcher.Docker(),
+            clock=time.monotonic,
+            sleep=time.sleep,
             proxy_token=token,
             github_token="ghs_not_a_real_token",
             context7_key="",
-            on_progress=lambda s: None,
         )
     finally:
         stop()
@@ -2442,14 +2364,14 @@ def test_container_smoke_reaches_the_proxy_with_the_token(remote, config):
     assert messages, f"no request reached the fake proxy: {result}"
     assert all(r["authorization"] == f"Bearer {token}" for r in messages)
     assert not any(r["x_api_key"] for r in seen)
-    record = json.loads((result.frozen.dir / "run.json").read_text())
+    record = json.loads((dirs.out / "run.json").read_text())
     assert record["outcome"] == "error"
     assert record["error"] == "api_status_400"
     assert record["session_id"]
     assert record["claude_code_version"]
     # Background calls use the configured background model, also via the proxy.
     assert {r["model"] for r in messages} <= {"claude-sonnet-5-5", "claude-haiku-5-5"}
-    assert (result.outcome, result.error) == ("error", "runner_exit_4")
+    assert (result.outcome, result.error) == ("error", "no_checkpoint")
     left = subprocess.run(
         [
             "docker",
@@ -2513,7 +2435,7 @@ def test_stop_is_polled_every_second_during_silence_and_freezes_output(remote, c
     assert tests_at[-1] == 2
     assert all(b - a <= 1 for a, b in zip(tests_at, tests_at[1:], strict=False))
     assert (result.outcome, result.error, result.cleanup) == ("stopped", reason, ())
-    assert result.frozen.files["run.json"].is_file()
+    assert (dirs.out / "run.json").is_file()
     assert [call[0] for call in docker.calls if call[0] in {"kill", "rm"}] == [
         "kill",
         "rm",
@@ -2804,13 +2726,16 @@ def test_stop_is_checked_and_the_container_is_ended_during_a_blocking_call(
     docker = SlowDocker(
         steps=[write(dirs, "progress.jsonl", json.dumps(progress_line) + "\n")]
     )
-    result = launcher.run(
+    result = do_run(
         dirs,
+        docker,
+        clock=time.monotonic,
+        sleep=time.sleep,
+        poll_seconds=1.0,
         proxy_token="pt",
         github_token="gh",
         context7_key=None,
         on_progress=lambda _: hold() if blocked_at == "progress" else None,
-        docker=docker,
         should_stop=should_stop,
     )
     assert (result.outcome, result.error, result.cleanup) == ("stopped", reason, ())
@@ -2904,13 +2829,15 @@ def test_latched_stop_wins_when_docker_wait_reports_killed_exit(remote, config):
             removed.set()
 
     docker = CancelledDocker()
-    result = launcher.run(
+    result = do_run(
         dirs,
+        docker,
+        clock=time.monotonic,
+        sleep=time.sleep,
+        poll_seconds=1.0,
         proxy_token="pt",
         github_token="gh",
         context7_key=None,
-        on_progress=lambda _: None,
-        docker=docker,
         should_stop=lambda: reason if polling.is_set() else None,
     )
     assert removed.is_set() and not docker.live
@@ -3031,6 +2958,7 @@ def test_errors_before_issuance_are_marked_so(
             on_progress=lambda s: None,
             docker=FakeDocker(),
             remote_url=remote.url,
+            **quiet_world(config),
         )
     assert moved.value.before_issuance
     monkeypatch.setattr(launcher, "AGENTS_DIR", tmp_path / "no-agents")
@@ -3079,83 +3007,7 @@ def test_review_local_takes_the_lease_before_its_enqueue(config, app, github, ca
 
 # --- story 3.2: resume, the session, the GitHub token file ------------------
 
-from tests.test_runner import PROXY_ENV, SESSION  # noqa: E402
-from tests.test_runner import FakeSession as RunnerSession  # noqa: E402
-
-
-class RunnerDocker(FakeDocker):
-    """Runs the real runner in-process on the mounted review directory, with
-    the fake Agent SDK `session`: what the container would do."""
-
-    def __init__(self, session_for, **kwargs):
-        super().__init__(**kwargs)
-        self.session_for = session_for
-        self.token_seen = []
-
-    def start(self, cid, log=None):
-        root = Path(mounts(self.args)["/review/out"][0]).parent
-        paths = runner.Paths(review=root, agents=launcher.AGENTS_DIR)
-
-        def play():
-            github = Path(mounts(self.args)["/review/github"][0]) / "token"
-            self.token_seen.append(github.read_text())
-            job = runner.load_job(paths.job)
-            session = self.session_for(paths)
-            self.session = session
-            import asyncio
-
-            self.proc.code = asyncio.run(
-                runner.run_review(job, paths, client_factory=session, environ=PROXY_ENV)
-            )
-
-        self.steps = [play]
-        return super().start(cid, log)
-
-
-def test_a_run_that_spent_then_stopped_resumes_its_session(remote, config, app):
-    """Integration with the fake SDK: the first attempt reports its session
-    and dies; the resumed one runs in the same directory with `resume=` and
-    the controller's message, and its findings are valid."""
-    tokens = FakeTokens()
-    dirs_seen, sessions = [], []
-    first = RunnerDocker(lambda paths: RunnerSession(paths, [RuntimeError("killed")]))
-    result = do_launch(
-        remote,
-        config,
-        app,
-        tokens,
-        first,
-        review_id="claim-1",
-        on_review_dir=dirs_seen.append,
-        on_session=sessions.append,
-    )
-    assert (result.outcome, result.error) == ("error", "runner_exit_4")
-    (root,) = dirs_seen
-    assert sessions == [SESSION]
-    (root / "head" / "notes.txt").write_text("the agent's work so far")
-    findings_now = valid_findings(remote)
-    second = RunnerDocker(lambda paths: RunnerSession(paths, [findings_now]))
-    resumed = do_launch(
-        remote,
-        config,
-        app,
-        tokens,
-        second,
-        review_id="claim-1",
-        resume=launcher.Resume("session", root, SESSION),
-        on_review_dir=dirs_seen.append,
-        on_session=sessions.append,
-    )
-    assert (resumed.outcome, resumed.error) == ("ok", None)
-    assert dirs_seen == [root, root]  # no new directory, no new clone
-    assert (root / "head" / "notes.txt").read_text() == "the agent's work so far"
-    (call,) = second.session.calls
-    assert call["options"].resume == SESSION
-    assert call["prompt"] == runner.RESUME_MESSAGE
-    assert json.loads((root / "job.json").read_text())["resume_session"] == SESSION
-    assert second.token_seen[0].startswith("ghs_")  # a fresh GitHub token
-    assert (root / "github" / "token").read_text() == ""  # emptied at the end
-    assert tokens.revoked == ["claim-1", "claim-1"]
+from tests.test_runner import SESSION  # noqa: E402
 
 
 def test_a_resume_refuses_a_directory_of_another_head(remote, config, app):
@@ -3182,7 +3034,7 @@ def test_a_resume_refuses_a_directory_of_another_head(remote, config, app):
             tokens,
             LaunchDocker(remote),
             review_id="claim-1",
-            resume=launcher.Resume("session", root, SESSION),
+            resume=launcher.Resume(root, SESSION),
         )
     assert raised.value.before_issuance
     assert len(tokens.issued) == issued
@@ -3240,7 +3092,7 @@ class Minting:
 def test_the_github_token_is_renewed_every_40_minutes_and_all_are_revoked(
     remote, config
 ):
-    """Story 3.2 D6, E1: a long phase A keeps a valid token; every token
+    """Story 3.2 D6: a long session keeps a valid token; every token
     minted is a secret of the run and is revoked at the end."""
     long = dataclasses.replace(
         config, review=dataclasses.replace(config.review, timeout_minutes=90)
@@ -3272,6 +3124,7 @@ def test_the_github_token_is_renewed_every_40_minutes_and_all_are_revoked(
         remote_url=remote.url,
         clock=clock,
         sleep=clock.sleep,
+        **quiet_world(long),
     )
     assert result.outcome == "ok"
     assert minter.minted == ["ghs_1", "ghs_2", "ghs_3"]
@@ -3286,7 +3139,7 @@ def test_the_github_token_is_renewed_every_40_minutes_and_all_are_revoked(
     assert (root / "github" / "token").read_text() == ""
 
 
-# -- story 7.2: the E7 path (live=True), until 7.5 makes it the default -------
+# -- story 7.2: the E7 path ---------------------------------------------------------
 
 
 def test_a_live_prepare_lays_out_the_attempt_and_the_previous_review(remote, config):
@@ -3302,7 +3155,6 @@ def test_a_live_prepare_lays_out_the_attempt_and_the_previous_review(remote, con
         config,
         triage=triage,
         previous_findings=previous,
-        live=True,
         e2e=environment.E2EStart(environment.NO_STACK),
     )
     assert dirs.live and dirs.attempt == 1
@@ -3383,7 +3235,7 @@ def _live_world(config, tmp_path):
     class Status:
         usable, reason, dataset, age_days, oid = True, None, "anonymized", 2.0, 42
 
-    deps = launcher.E2EDeps(pg, lambda s, c: Status(), stack.addons_path)
+    deps = launcher.E2EDeps(pg, lambda s, c: Status())
 
     class FakeStaging:
         window = Window()
@@ -3412,7 +3264,6 @@ def test_a_live_launch_prepares_the_environment_and_cleans_it_up(
         app,
         tokens,
         docker,
-        live=True,
         state=state,
         e2e_deps=deps,
         staging=staging,
@@ -3471,7 +3322,6 @@ def test_a_failure_after_the_environment_still_drops_it(
             app,
             tokens,
             LiveDocker(remote, staging.window),
-            live=True,
             state=state,
             e2e_deps=deps,
             staging=staging,
@@ -3569,7 +3419,6 @@ def live_launch(remote, config, app, tmp_path, steps, *, code=0, **kwargs):
         app,
         FakeTokens(),
         docker,
-        live=True,
         state=state,
         e2e_deps=deps,
         staging=staging,
@@ -3594,7 +3443,7 @@ def test_a_live_job_json_carries_the_attempt_env_and_limits(remote, config, tmp_
     from columba.controller import environment
 
     config = _live_world(config, tmp_path)[0]
-    dirs = prepare(remote, config, live=True, e2e=environment.E2EStart("runs"))
+    dirs = prepare(remote, config, e2e=environment.E2EStart("runs"))
     job = json.loads(dirs.job.read_text())
     assert "phase" not in job and "dataset" not in job and "e2e" not in job
     assert job["env"] == "/review/env/env.json"
@@ -3605,8 +3454,8 @@ def test_a_live_job_json_carries_the_attempt_env_and_limits(remote, config, tmp_
     assert job["final_turn_max_output_tokens"] == 8000
     assert job["carried_invocations"] == []
     loaded = runner.load_job(dirs.job)
-    assert loaded.live and loaded.attempt == 1
-    no_stack = prepare(remote, config, live=True, e2e=environment.E2EStart("no_stack"))
+    assert loaded.attempt == 1
+    no_stack = prepare(remote, config, e2e=environment.E2EStart("no_stack"))
     assert json.loads(no_stack.job.read_text())["databases"] == []
 
 
@@ -3802,7 +3651,7 @@ def test_no_checkpoint_is_an_error_without_collection(remote, config, app, tmp_p
 def live_review(remote, config, attempt=1):
     from columba.controller import environment
 
-    dirs = prepare(remote, config, live=True, e2e=environment.E2EStart("no_stack"))
+    dirs = prepare(remote, config, e2e=environment.E2EStart("no_stack"))
     return dataclasses.replace(dirs, attempt=attempt)
 
 
@@ -3930,7 +3779,7 @@ def test_a_resumed_attempt_is_seeded_with_the_last_checkpoint(remote, config):
     from columba.controller import environment
 
     e2e = environment.E2EStart("no_stack")
-    first = prepare(remote, config, live=True, e2e=e2e)
+    first = prepare(remote, config, e2e=e2e)
     tests = Path("columba/schemas/test-records-sample.jsonl").read_bytes()
     (first.out / "tests.jsonl").write_bytes(tests)
     files = full_files(remote.head_sha)
@@ -3940,7 +3789,7 @@ def test_a_resumed_attempt_is_seeded_with_the_last_checkpoint(remote, config):
         attempt=1,
         required=cp.declared([], files["notes.json"], attempt=1, seq=1),
     )
-    resume = launcher.Resume(launcher.SESSION, first.root, "sess-1")
+    resume = launcher.Resume(first.root, "sess-1")
     dirs = launcher.reuse(
         pull_head(remote),
         config,
@@ -3949,7 +3798,6 @@ def test_a_resumed_attempt_is_seeded_with_the_last_checkpoint(remote, config):
         review_id=first.review_id,
         remote_url=remote.url,
         e2e=e2e,
-        live=True,
     )
     assert dirs.attempt == 2 and dirs.out == first.root / "attempts" / "2" / "out"
     job = json.loads(dirs.job.read_text())
@@ -3970,12 +3818,12 @@ def test_a_resume_with_pinned_companions_needs_the_reader(remote, config):
     from columba.controller import environment
 
     e2e = environment.E2EStart("no_stack")
-    first = prepare(remote, config, live=True, e2e=e2e)
+    first = prepare(remote, config, e2e=e2e)
     job = json.loads(first.job.read_text())
     job["companions"] = [{"repo": "tools", "number": 3}]
     first.job.unlink()
     first.job.write_text(json.dumps(job))
-    resume = launcher.Resume(launcher.SESSION, first.root, "sess-1")
+    resume = launcher.Resume(first.root, "sess-1")
     with pytest.raises(LaunchError, match="companions"):
         launcher.reuse(
             pull_head(remote),
@@ -3985,7 +3833,6 @@ def test_a_resume_with_pinned_companions_needs_the_reader(remote, config):
             review_id=first.review_id,
             remote_url=remote.url,
             e2e=e2e,
-            live=True,
         )
 
 
@@ -3997,10 +3844,10 @@ def test_recovery_takes_coherent_live_files_the_watcher_had_not_polled(remote, c
     from columba.controller import environment
 
     e2e = environment.E2EStart("no_stack")
-    first = prepare(remote, config, live=True, e2e=e2e)
+    first = prepare(remote, config, e2e=e2e)
     write_live(first.out, remote.head_sha)
     assert launcher.live_checkpoint(config, first.root, first.review_id) is not None
-    resume = launcher.Resume(launcher.SESSION, first.root, "sess-1")
+    resume = launcher.Resume(first.root, "sess-1")
     dirs = launcher.reuse(
         pull_head(remote),
         config,
@@ -4009,7 +3856,6 @@ def test_recovery_takes_coherent_live_files_the_watcher_had_not_polled(remote, c
         review_id=first.review_id,
         remote_url=remote.url,
         e2e=e2e,
-        live=True,
     )
     seeded = json.loads((dirs.out / "findings.json").read_text())
     assert seeded["head_sha"] == remote.head_sha

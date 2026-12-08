@@ -146,7 +146,7 @@ class Launches:
         (frozen / "findings.json").write_text(
             json.dumps(dict(SAMPLE, head_sha=head.head_sha, **self.findings))
         )
-        (frozen / "e2e-plan.json").write_text("{}")
+        (frozen / "extra.json").write_text("{}")
         return launcher.RunResult(
             review_id="x",
             outcome=self.outcome,
@@ -222,7 +222,7 @@ def test_a_merged_pr_replays_at_one_of_its_commits(
     assert findings["head_sha"] == history.first_sha
     # story 3.1 D4: the coverage completed as a publication's
     assert "(root)" in {entry["area"] for entry in findings["coverage"]}
-    assert (out / "e2e-plan.json").read_text() == "{}"
+    assert (out / "extra.json").read_text() == "{}"
     no_github_write(github)
 
 

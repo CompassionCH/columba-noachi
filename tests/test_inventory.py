@@ -1,5 +1,5 @@
-"""The trusted inventory (story 2.3 D4): modules and expected tour methods,
-from the code only."""
+"""The trusted inventory (story 2.3 D4, 2.7): the modules the PR changes and
+the catch-up, from the code only."""
 
 import os
 import subprocess
@@ -29,16 +29,8 @@ def git(*args, cwd):
     ).stdout.strip()
 
 
-def plan(*tours, browser=()):
-    return {
-        "schema_version": 1,
-        "head_sha": HEAD,
-        "tours": [
-            {"id": f"T{i}", "test": t, "why": "x"} for i, t in enumerate(tours, 1)
-        ],
-        "browser": list(browser),
-        "not_tested": [],
-    }
+def plan():
+    return {"head_sha": HEAD}
 
 
 MANIFEST = {"__manifest__.py": "{'name': 'x'}\n"}
@@ -99,7 +91,6 @@ def test_modules_added_changed_removed_nested_and_not_a_module(tmp_path):
     inv = inventory.build(plan(), changed, base=base, head=head, stack=None)
     assert inv.upgrade == ["changed"]
     assert inv.install == ["added"]
-    assert inv.has_modules
 
 
 def test_a_symlinked_module_is_not_a_module(tmp_path):
@@ -111,199 +102,7 @@ def test_a_symlinked_module_is_not_a_module(tmp_path):
     inv = inventory.build(
         plan(), ["linked/__manifest__.py"], base=base, head=head, stack=None
     )
-    assert not inv.has_modules
-
-
-TOUR = """
-import unittest
-from odoo.tests import HttpCase, tagged
-
-
-class Common(HttpCase):
-    def test_inherited(self):
-        pass
-
-    def helper(self):
-        pass
-
-
-@tagged("post_install", "-at_install")
-class TestFlow(Common):
-    def test_one(self):
-        self.start_tour("/", "one")
-
-    @unittest.skip("flaky")
-    def test_skipped(self):
-        pass
-
-    @unittest.skipIf(True, "never")
-    def test_skip_if(self):
-        pass
-
-    @unittest.skipIf(SOME_FLAG, "maybe")
-    def test_maybe(self):
-        pass
-
-
-@unittest.skip("whole class")
-class TestOff(HttpCase):
-    def test_a(self):
-        pass
-"""
-
-
-def cases(inv):
-    return {c["id"]: c["status"] for c in inv.cases}
-
-
-def test_tour_class_in_the_base_with_inherited_and_skipped_methods(tmp_path):
-    base, head = tmp_path / "base", tmp_path / "head"
-    write(base, module("web_x", {"tests/test_tour.py": TOUR}))
-    # The PR un-skips a method: the base still decides.
-    write(
-        head,
-        module(
-            "web_x", {"tests/test_tour.py": TOUR.replace('@unittest.skip("flaky")', "")}
-        ),
-    )
-    inv = inventory.build(
-        plan("/web_x:TestFlow", "/web_x:TestOff"),
-        [],
-        base=base,
-        head=head,
-        stack=None,
-    )
-    assert cases(inv) == {
-        "T1.test_one": "expected",
-        "T1.test_skipped": "skipped_in_base",
-        "T1.test_skip_if": "skipped_in_base",
-        "T1.test_maybe": "expected",
-        "T1.test_inherited": "expected",
-        "T2.test_a": "skipped_in_base",
-    }
-    assert inv.tours[0] == {
-        "plan_id": "T1",
-        "test": "/web_x:TestFlow",
-        "module": "web_x",
-        "class": "TestFlow",
-        "method": None,
-        "source": "base",
-        "file": "web_x/tests/test_tour.py",
-        "js_files": [],
-    }
-
-
-def test_one_named_method(tmp_path):
-    base, head = tmp_path / "base", tmp_path / "head"
-    write(base, module("web_x", {"tests/test_tour.py": TOUR}))
-    write(head, module("web_x", {"tests/test_tour.py": TOUR}))
-    inv = inventory.build(
-        plan("/web_x:TestFlow.test_skipped", "/web_x:TestFlow.test_new"),
-        [],
-        base=base,
-        head=head,
-        stack=None,
-    )
-    assert cases(inv) == {
-        "T1.test_skipped": "skipped_in_base",
-        "T2.test_new": "expected",  # not in the class: the run reports it missing
-    }
-
-
-def test_a_new_tour_class_is_read_from_the_head(tmp_path):
-    base, head = tmp_path / "base", tmp_path / "head"
-    write(base, module("web_x"))
-    new = "class TestNew(HttpCase):\n    @skip('x')\n    def test_new(self): pass\n"
-    write(head, module("web_x", {"tests/sub/test_new.py": new}))
-    inv = inventory.build(plan("/web_x:TestNew"), [], base=base, head=head, stack=None)
-    # A skip only the head adds is not a skip in the base.
-    assert cases(inv) == {"T1.test_new": "expected"}
-    assert inv.tours[0]["source"] == "head"
-
-
-def test_a_module_outside_the_pr_repo_is_read_from_the_stack(tmp_path):
-    base, head, stack = tmp_path / "base", tmp_path / "head", tmp_path / "stack"
-    base.mkdir()
-    head.mkdir()
-    write(
-        stack / "addons-compassion-switzerland" / "website-compassion",
-        module("my_compassion", {"tests/test_contact.py": TOUR}),
-    )
-    write(stack / "odoo" / "addons", module("web", {"tests/test_js.py": TOUR}))
-    inv = inventory.build(
-        plan("/my_compassion:TestOff", "/web:TestOff"),
-        [],
-        base=base,
-        head=head,
-        stack=stack,
-    )
-    assert cases(inv) == {
-        "T1.test_a": "skipped_in_base",
-        "T2.test_a": "skipped_in_base",
-    }
-    assert [t["source"] for t in inv.tours] == ["stack", "stack"]
-
-
-def test_class_not_found_is_the_plan_case_alone(tmp_path):
-    base, head = tmp_path / "base", tmp_path / "head"
-    write(base, module("web_x", {"tests/test_tour.py": TOUR, "tests/bad.py": "def ("}))
-    write(head, module("web_x"))
-    inv = inventory.build(
-        plan("/web_x:TestMissing", "/nowhere:TestFlow"),
-        [],
-        base=base,
-        head=head,
-        stack=tmp_path / "no-stack",
-    )
-    assert cases(inv) == {"T1": "not_found", "T2": "not_found"}
-    assert inv.cases[0] == {
-        "id": "T1",
-        "plan_id": "T1",
-        "method": None,
-        "status": "not_found",
-    }
-    assert inv.tours[1]["source"] is None
-
-
-def test_expected_json_has_the_readme_shape(tmp_path):
-    base, head = tmp_path / "base", tmp_path / "head"
-    write(base, module("web_x", {"tests/test_tour.py": TOUR}))
-    write(head, module("web_x", {"tests/test_tour.py": TOUR}))
-    inv = inventory.build(
-        plan("/web_x:TestOff", "/web_x:TestMissing"),
-        ["web_x/models.py"],
-        base=base,
-        head=head,
-        stack=None,
-    )
-    assert inv.to_json() == {
-        "schema_version": 2,
-        "head_sha": HEAD,
-        "upgrade": ["web_x"],
-        "install": [],
-        "catch_up": [],
-        "not_installed": [],
-        "missing_in_stack": [],
-        "tours": {"T1": {"test_a": "skipped_in_base"}, "T2": {}},
-        "tour_files": {
-            "T1": {"file": "web_x/tests/test_tour.py", "js_files": [], "source": "base"}
-        },
-    }
-
-
-def test_expected_json_with_nothing_planned(tmp_path):
-    inv = inventory.build(plan(), [], base=tmp_path, head=tmp_path, stack=None)
-    assert inv.to_json() == {
-        "schema_version": 2,
-        "head_sha": HEAD,
-        "upgrade": [],
-        "install": [],
-        "catch_up": [],
-        "not_installed": [],
-        "missing_in_stack": [],
-        "tours": {},
-        "tour_files": {},
-    }
+    assert inv.upgrade == inv.install == []
 
 
 # Story 2.7 D1, D2: the catch-up list
@@ -390,7 +189,6 @@ def test_a_module_production_has_not_installed(tree):
     assert inv.upgrade == ["site_pr"]
     assert inv.not_installed == ["site_off"]
     assert inv.install == ["site_new"]  # new in the PR: still installed
-    assert inv.to_json()["not_installed"] == ["site_off"]
     assert "site_off" not in inv.catch_up
 
 
@@ -413,114 +211,3 @@ def test_versions_compare_the_way_odoo_does(low, high):
 
 def test_trailing_zeros_do_not_count():
     assert inventory.parse_version("18.0.1.0") == inventory.parse_version("18.0.1")
-
-
-# Story 5.4 D4: each tour's files
-
-TOUR_TEST = """
-from odoo.tests import HttpCase
-
-
-class Common(HttpCase):
-    def _go(self):
-        self.start_tour("/", tour_name="shared_steps", login="admin")
-
-
-class TestFlow(Common):
-    def test_flow(self):
-        self.start_tour("/shop", "flow", login="admin")
-        self.start_tour("/", name)  # not a literal: ignored
-
-    def test_unregistered(self):
-        self.start_tour("/", "nobody_registers_me")
-"""
-
-FLOW_JS = """
-import {registry} from "@web/core/registry";
-registry
-    .category("web_tour.tours")
-    .add("flow", {steps: () => []});
-"""
-SHARED_JS = "registry.category('web_tour.tours').add(`shared_steps`, {});\n"
-OTHER_JS = 'registry.category("web_tour.tours").add("flow_other", {});\n'
-NOT_A_TOUR = 'registry.category("actions").add("flow", {});\n'
-
-
-def test_tour_files_per_source_with_the_js_that_registers_its_tours(tmp_path):
-    base, head, stack = tmp_path / "base", tmp_path / "head", tmp_path / "stack"
-    in_base = module(
-        "web_x",
-        {
-            "tests/test_flow.py": TOUR_TEST,
-            "static/tests/tours/flow.js": FLOW_JS,
-            "static/src/js/tours/shared.js": SHARED_JS,
-            "static/tests/tours/other.js": OTHER_JS,
-            "static/src/js/action.js": NOT_A_TOUR,
-        },
-    )
-    write(base, in_base)
-    new_test = TOUR_TEST.replace("TestFlow", "TestNew")
-    write(head, {**in_base, "web_x/tests/test_new.py": new_test})
-    write(
-        stack,
-        {
-            f"odoo/addons/{k}": v
-            for k, v in module("web_y", {"tests/test_flow.py": TOUR_TEST}).items()
-        },
-    )
-    inv = inventory.build(
-        plan("/web_x:TestFlow", "/web_x:TestNew.test_flow", "/web_y:TestFlow", "/x:N"),
-        [],
-        base=base,
-        head=head,
-        stack=stack,
-    )
-    assert inv.to_json()["tour_files"] == {
-        "T1": {
-            "file": "web_x/tests/test_flow.py",
-            "js_files": [
-                "web_x/static/src/js/tours/shared.js",
-                "web_x/static/tests/tours/flow.js",
-            ],
-            "source": "base",
-        },
-        "T2": {
-            "file": "web_x/tests/test_new.py",
-            "js_files": [
-                "web_x/static/src/js/tours/shared.js",
-                "web_x/static/tests/tours/flow.js",
-            ],
-            "source": "pr",
-        },
-        "T3": {"file": None, "js_files": [], "source": "stack"},
-    }
-
-
-def test_a_tour_no_js_file_registers_gives_no_js_file(tmp_path):
-    test = (
-        "class TestOnly(HttpCase):\n"
-        "    def test_a(self):\n"
-        '        self.start_tour("/", "ghost")\n'
-    )
-    write(tmp_path, module("web_x", {"tests/test_a.py": test, "static/a.js": FLOW_JS}))
-    inv = inventory.build(
-        plan("/web_x:TestOnly"), [], base=tmp_path, head=tmp_path, stack=None
-    )
-    assert inv.to_json()["tour_files"] == {
-        "T1": {"file": "web_x/tests/test_a.py", "js_files": [], "source": "base"}
-    }
-
-
-def test_a_linked_static_directory_is_not_read(tmp_path):
-    outside = tmp_path / "outside"
-    write(outside, {"tours/flow.js": FLOW_JS})
-    test = (
-        "class TestOnly(HttpCase):\n"
-        "    def test_a(self):\n"
-        '        self.start_tour("/", "flow")\n'
-    )
-    root = tmp_path / "repo"
-    write(root, module("web_x", {"tests/test_a.py": test}))
-    (root / "web_x" / "static").symlink_to(outside)
-    inv = inventory.build(plan("/web_x:TestOnly"), [], base=root, head=root, stack=None)
-    assert inv.to_json()["tour_files"]["T1"]["js_files"] == []

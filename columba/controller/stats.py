@@ -15,9 +15,6 @@ from statistics import median
 
 from columba.phases import PHASES
 
-# Per-case phases, shown under the phase that runs them.
-CASE_PARENT = {"tour": "tours", "browser_case": "browser"}
-
 
 @dataclass(frozen=True)
 class Row:
@@ -83,26 +80,6 @@ def _usd(value: float) -> str:
     return f"{value:.4f} $"
 
 
-def _ordered(found: list[Row]) -> list[Row]:
-    """Each case row right under the last row of its parent phase."""
-    ordered: list[Row] = []
-    cases = [row for row in found if row.phase in CASE_PARENT]
-    for row in found:
-        if row.phase in CASE_PARENT:
-            continue
-        ordered.append(row)
-        ordered.extend(
-            case
-            for case in cases
-            if CASE_PARENT[case.phase] == row.phase
-            and case.started >= row.started
-            and (row.finished is None or case.started <= row.finished)
-        )
-    shown = {id(row) for row in ordered}
-    ordered.extend(row for row in cases if id(row) not in shown)  # no parent row
-    return ordered
-
-
 def review_report(db: sqlite3.Connection, review_id: str) -> list[str]:
     found = rows(db, review_id)
     if not found:
@@ -116,7 +93,7 @@ def review_report(db: sqlite3.Connection, review_id: str) -> list[str]:
         title,
         f"  {'phase':<30} {'start':<8} {'duration':>10} {'outcome':<8} {'cost':>10}",
     ]
-    for row in _ordered(found):
+    for row in found:  # in time order, a case where it ran
         name = row.phase if row.case_id is None else f"  {row.phase} {row.case_id}"
         lines.append(
             f"  {name:<30} {row.started:%H:%M:%S} {_seconds(row.seconds):>10}"

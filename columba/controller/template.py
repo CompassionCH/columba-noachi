@@ -875,7 +875,7 @@ SELECT oid FROM pg_database WHERE datname = {literal(candidate)};
             pg.drop_database(candidate)
             return refuse(report, created_at, sha)
         with timer("wire"):
-            report["wiring"] = wire(pg, candidate, cfg.e2e.http_port)
+            report["wiring"] = wire(pg, candidate, cfg.e2e.http_ports[0])
         # Story 5.1 D4: every credential column the wiring matched is verified
         # empty on the candidate before it is promoted. The check above runs
         # as it always did and first: a dump whose credentials only Columba
@@ -953,7 +953,7 @@ def promote_fixture(
             passed, report["check"] = check(pg, db, (SANITY,), matviews=False)
         if passed:
             with timer("wire"):
-                report["wiring"] = wire(pg, db, cfg.e2e.http_port)
+                report["wiring"] = wire(pg, db, cfg.e2e.http_ports[0])
             with timer("inventory"):
                 inventory = _inventory(pg, db)
             with timer("promote"):

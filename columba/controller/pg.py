@@ -67,18 +67,6 @@ def clone_name(review_id: str, prefix: str = "cr_") -> str:
 
 
 @dataclass(frozen=True)
-class ReviewDb:
-    dbname: str  # e.g. "cr_<16 hex of sha256(review_id)>"
-    user: str  # the review's role, LOGIN, no other rights
-    password: str  # random; never logged, never in an exception message
-    host: str  # cfg.e2e.postgres_host
-    port: int  # cfg.e2e.postgres_port
-
-    def __repr__(self) -> str:
-        return f"ReviewDb(dbname={self.dbname!r}, user={self.user!r}, password=***)"
-
-
-@dataclass(frozen=True)
 class ReviewDbs:
     """Story 7.2 D1: one review's role and its two databases (E7)."""
 
@@ -332,38 +320,9 @@ END$$;
 
     # -- review clones (2.3) ----------------------------------------------
 
-    def create_review_db(self, review_id: str) -> ReviewDb:
-        """The review's own role and its clone of the template."""
-        self.ensure_server()
-        name = clone_name(review_id, self.clone_prefix)
-        n, tpl = ident(name), ident(self.cfg.e2e.template)
-        password = secrets.token_hex(24)
-        try:
-            self.psql(
-                f"""
-CREATE ROLE {n} LOGIN PASSWORD {literal(password)};
-CREATE DATABASE {n} TEMPLATE {tpl} OWNER {n} STRATEGY FILE_COPY
-  ALLOW_CONNECTIONS false;
-REVOKE CONNECT ON DATABASE {n} FROM PUBLIC;
-GRANT CONNECT ON DATABASE {n} TO {n};
-ALTER DATABASE {n} ALLOW_CONNECTIONS true;
-""",
-                what="create the review database",
-            )
-        except PgError:
-            with suppress(PgError):
-                self.drop_clone(name)
-            raise
-        return ReviewDb(
-            dbname=name,
-            user=name,
-            password=password,
-            host=self.cfg.e2e.postgres_host,
-            port=self.cfg.e2e.postgres_port,
-        )
-
     def drop_review_db(self, review_id: str) -> None:
-        """Idempotent: ends the clone's sessions, drops it and its role."""
+        """Idempotent: ends the review's sessions, drops its databases and
+        its role."""
         self.drop_clone(clone_name(review_id, self.clone_prefix))
 
     def drop_clone(self, name: str) -> None:

@@ -4,7 +4,6 @@ password or value reaches argv, an error message or the templates row."""
 from __future__ import annotations
 
 import json
-import re
 import stat
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -198,46 +197,6 @@ def test_ensure_server_makes_roles_and_revokes_public_connect(cfg):
     password = password_file.read_text().strip()
     assert f"PASSWORD '{password}'" in script
     assert password not in fake.argv_text()
-
-
-def test_create_review_db_clones_the_template_for_a_new_role(cfg):
-    fake = FakeDocker()
-    pg = Postgres(cfg, run=fake)
-
-    db = pg.create_review_db("site#456@abc")
-
-    name = clone_name("site#456@abc")
-    assert re.fullmatch(r"cr_[0-9a-f]{16}", name)
-    assert (db.dbname, db.user, db.host, db.port) == (name, name, "columba-pg", 5432)
-    assert db.password not in repr(db)
-    script = fake.scripts[-1]
-    statements = [s.strip() for s in script.split(";") if s.strip()]
-    assert statements == [
-        f"CREATE ROLE \"{name}\" LOGIN PASSWORD '{db.password}'",
-        f'CREATE DATABASE "{name}" TEMPLATE "columba_template" OWNER "{name}"'
-        " STRATEGY FILE_COPY\n  ALLOW_CONNECTIONS false",
-        f'REVOKE CONNECT ON DATABASE "{name}" FROM PUBLIC',
-        f'GRANT CONNECT ON DATABASE "{name}" TO "{name}"',
-        f'ALTER DATABASE "{name}" ALLOW_CONNECTIONS true',
-    ]
-    assert db.password not in fake.argv_text()
-
-
-def test_a_failed_clone_is_cleaned_up_and_the_error_holds_no_password(cfg):
-    def answer(argv, stdin):
-        if "CREATE ROLE" in stdin and "LOGIN PASSWORD" in stdin:
-            return 3, "", f"ERROR:  3D000\nLINE 1: {stdin}"
-        return None
-
-    fake = FakeDocker(answer)
-    pg = Postgres(cfg, run=fake)
-
-    with pytest.raises(PgError) as error:
-        pg.create_review_db("r1")
-
-    assert "PASSWORD" not in str(error.value)
-    assert str(error.value).endswith("(SQLSTATE 3D000)")
-    assert "DROP ROLE IF EXISTS" in fake.scripts[-1]
 
 
 def test_drop_review_db_ends_sessions_and_drops_both(cfg):
@@ -600,7 +559,7 @@ def test_every_script_holds_the_server_lock(cfg):
     fake = FakeDocker()  # asserts the lock wraps each psql script
     pg = Postgres(cfg, run=fake)
 
-    pg.create_review_db("r1")
+    pg.create_review_dbs("r1", 1)
     pg.drop_review_db("r1")
     template.promote(pg, "cand", "tpl", "columba_import")
 

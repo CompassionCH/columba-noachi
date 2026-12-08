@@ -561,7 +561,6 @@ def _review_local(
                 should_stop=should_stop,
                 state=worker,
                 staging=staging,
-                live=True,
                 companion_search=search,
                 **({"replay": True} if replay else {}),
             )

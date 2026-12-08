@@ -221,7 +221,7 @@ class Launches:
         self.outcome = outcome
         self.findings = findings
         self.run_record = None
-        self.extra: dict[str, object] = {}  # more frozen files, e.g. E2E (2.6)
+        self.extra: dict[str, object] = {}  # more frozen files
         self.cleanup = cleanup
         self.calls: list[dict] = []
         self.entered = threading.Event()
@@ -229,7 +229,6 @@ class Launches:
         self.during = None  # called inside the run, with the claim's kwargs
         self.spend = False
         self.latch = False
-        self.handed_over = False
         self.lock = threading.Lock()
         self.running = 0
         self.most = 0
@@ -279,8 +278,8 @@ class Launches:
             kw["tokens"].revoke(review_id)
             stopped = kw["should_stop"]()
             outcome = self.outcome
-            if stopped and outcome == "ok" and not self.handed_over:
-                outcome = "stopped"  # after a hand-over, phase A's result stands
+            if stopped and outcome == "ok":
+                outcome = "stopped"
             return launcher.RunResult(
                 review_id,
                 outcome,
@@ -290,7 +289,6 @@ class Launches:
                 self.tmp_path / "session",
                 self.cleanup,
                 secrets=("sekret-proxy-token",),
-                handed_over=self.handed_over,
             )
         finally:
             with self.lock:
@@ -889,21 +887,6 @@ def test_a_latched_review_with_outcome_ok_pauses_and_publishes_nothing(h):
         assert "its next model call could have taken it past 3×" in h.world.body(1)
         cycle(c)  # no second budget
         assert len(h.launches.calls) == 1 and h.job(1).state == JobState.PAUSED
-    finally:
-        c.close()
-
-
-def test_a_latch_after_the_hand_over_publishes_phase_a(h):
-    """Story 2.3 D8: phase A was frozen at the hand-over; a latch in phase B
-    ends phase B only, and the review publishes."""
-    h.world.add(1)
-    h.launches.latch = True
-    h.launches.handed_over = True
-    c = h.started()
-    try:
-        cycle(c)
-        assert h.job(1).state == JobState.DONE
-        assert len(h.world.reviews[1]) == 1
     finally:
         c.close()
 
@@ -1527,76 +1510,24 @@ def test_killed_during_the_run_after_a_call_resumes_the_same_review(h):
         c.close()
 
 
-def checkpointed(h, kw, head, *, e2e=True, session=None):
-    """What a real launch leaves when the controller dies after the
-    hand-over: its review directory, recorded through `on_review_dir`, with
-    phase A frozen and its job.json."""
+def checkpointed(h, kw, head, *, session=None):
+    """What a real launch leaves when the controller dies mid-session: its
+    live review directory (story 7.5), recorded through `on_review_dir`,
+    with its job.json."""
     root = h.cfg.state_dir.resolve() / "reviews" / f"{kw['review_id']}-x"
-    (root / "frozen").mkdir(parents=True)
+    (root / "attempts" / "1" / "out").mkdir(parents=True)
     (root / "session").mkdir()
     recorded = {
         "review_id": kw["review_id"],
         "base_sha": head.base_sha,
         "head_sha": head.head_sha,
-        "phase": "A",
+        "attempt": 1,
     }
-    if e2e:
-        recorded |= {"e2e": True, "dataset": "fixture"}
     (root / "job.json").write_text(json.dumps(recorded))
-    data = {**result(finding()), "head_sha": head.head_sha}
-    (root / "frozen" / "findings.json").write_text(json.dumps(data))
-    plan = json.loads(
-        (
-            Path(launcher.__file__).parents[1] / "schemas" / "e2e-plan-sample.json"
-        ).read_text()
-    )
-    (root / "frozen" / "e2e-plan.json").write_text(
-        json.dumps({**plan, "head_sha": head.head_sha})
-    )
     kw["on_review_dir"](root)
     if session is not None:
         kw["on_session"](session)
     return root
-
-
-@kills
-def test_killed_after_the_hand_over_publishes_phase_a_once(h):
-    """Story 3.2 D5.1: phase A is never redone; with phase B not runnable
-    again (E2E off now), the frozen result is published with no launch,
-    E2E saying phase B was interrupted."""
-    h.world.add(1)
-    h.launches.spend = True
-
-    def die_after_the_hand_over(kw):
-        checkpointed(h, kw, h.launches.calls[-1]["head"])
-        raise Killed
-
-    h.launches.during = die_after_the_hand_over
-    c = h.started()
-    cycle(c)
-    first = h.job(1)
-    assert first.review_dir is not None
-    c = restart(h, c)
-    try:
-        assert h.job(1).state == JobState.PAUSED
-        h.launches.during = None
-        cycle(c)
-        assert len(h.launches.calls) == 1  # published without a new run
-        job = h.job(1)
-        assert (job.state, job.resume_from, job.review_id) == (
-            JobState.DONE,
-            "publish",
-            first.review_id,
-        )
-        (review,) = h.world.reviews[1]
-        assert (
-            "The end-to-end tests did not finish (they were interrupted)."
-            in review["body"]
-        )
-        cycle(c)
-        assert objects(h) == (1, 1, 1)
-    finally:
-        c.close()
 
 
 @kills
@@ -1607,8 +1538,7 @@ def test_a_recorded_session_is_resumed_with_its_directory(h):
 
     def die_mid_review(kw):
         head = h.launches.calls[-1]["head"]
-        root = checkpointed(h, kw, head, e2e=False, session=session)
-        (root / "frozen" / "findings.json").unlink()  # phase A not frozen
+        root = checkpointed(h, kw, head, session=session)
         transcripts = root / "session" / "claude" / "projects" / "-review"
         transcripts.mkdir(parents=True)
         (transcripts / f"{session}.jsonl").write_text("{}\n")
@@ -1624,9 +1554,7 @@ def test_a_recorded_session_is_resumed_with_its_directory(h):
         h.launches.during = None
         cycle(c)
         second = h.launches.calls[1]
-        assert second["resume"] == launcher.Resume(
-            "session", Path(first.review_dir), session
-        )
+        assert second["resume"] == launcher.Resume(Path(first.review_dir), session)
         assert h.job(1).state == JobState.DONE
         assert len(h.world.reviews[1]) == 1
     finally:
@@ -2107,56 +2035,7 @@ def test_gate_r2_a_transient_proof_read_fails_the_poll_and_changes_nothing(h):
         c.close()
 
 
-# --- story 2.6: the stored verdict, the E2E section and the phase timing ----------
-
-
-def e2e_files(**status):
-    from tests.test_e2e_section import EXPECTED, STATUS, cases, plan
-
-    return {
-        "e2e.json": {**STATUS, **status},
-        "e2e-plan.json": plan(),
-        "expected.json": EXPECTED,
-        "cases.json": cases(),  # B1 fails
-    }
-
-
-def test_an_e2e_review_publishes_its_section_and_stores_its_verdict(h):
-    h.world.add(1)
-    h.launches.findings = result()  # no finding: only the failed case decides
-    h.launches.extra = e2e_files()
-    assert h.controller().run(once=True) == 0
-    (review,) = h.world.reviews[1]
-    assert review["body"].startswith(
-        "**Columba review of `aaaaaaa`: Changes requested**"
-    )
-    assert "- ✗ B1 A visitor cannot choose" in review["body"]
-    assert h.world.check()["conclusion"] == "failure"
-    review_id = h.job(1).review_id
-    stored = h.tmp_path / "frozen" / review_id / "verdict.json"
-    assert json.loads(stored.read_text()) == {
-        "verdict": "changes_requested",
-        "reason": None,
-    }
-    archived = h.cfg.state_dir / "findings" / "site" / "1" / SHA / "verdict.json"
-    assert json.loads(archived.read_text()) == json.loads(stored.read_text())
-
-
-def test_an_e2e_review_that_did_not_run_says_why_everywhere(h):
-    h.world.add(1)
-    # the PR's only triage area is the root (a.py): covered, so E2E alone
-    # keeps the verdict
-    h.launches.findings = result(coverage=[{"area": "(root)", "status": "reviewed"}])
-    h.launches.extra = {**e2e_files(blocked="upgrade_failed")}
-    del h.launches.extra["cases.json"]
-    assert h.controller().run(once=True) == 0
-    why = "the end-to-end tests did not run (the PR's modules failed to upgrade)"
-    (review,) = h.world.reviews[1]
-    assert f"Columba could not reach a verdict: {why}" in review["body"]
-    check = h.world.check()
-    assert check["conclusion"] == "neutral"
-    assert check["output"]["summary"] == f"No verdict: {why}"
-    assert why in h.world.body(1)
+# --- story 2.6: the phase timing ---------------------------------------------------
 
 
 def test_phase_rows_and_the_wall_time(h):
@@ -2184,8 +2063,7 @@ def test_phase_rows_and_the_wall_time(h):
 def test_a_restart_finalizes_with_the_stored_verdict(h, monkeypatch):
     h.world.add(1)
     h.launches.spend = True
-    h.launches.findings = result()  # recomputed from findings: no blocking issues
-    h.launches.extra = e2e_files()  # stored: changes requested (B1 failed)
+    h.launches.findings = result(finding())  # stored: changes requested
     real = Scheduler._finish
 
     def killed(self, queue, claim, result=None, **kw):
@@ -2660,7 +2538,9 @@ def test_publish_only_recovery_publishes_the_collected_result(h):
             budget_usd=1.5,
             review_dir=str(root),
         )
-        c.scheduler.checkpoint = lambda job: resumes.Checkpoint(resumes.FROZEN)
+        c.scheduler.checkpoint = lambda job: resumes.Checkpoint(
+            resumes.LIVE, collected=True
+        )
         cycle(c)
         assert h.launches.calls == []
         job = h.job(1)

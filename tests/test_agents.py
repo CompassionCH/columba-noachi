@@ -96,7 +96,7 @@ def test_the_tester_holds_serves_and_releases_with_its_own_holder():
         assert f"`{issue}`" in tester
 
 
-def test_the_tester_keeps_the_browser_rules_of_phase_b():
+def test_the_tester_keeps_the_browser_rules():
     tester = text("e2e-tester")
     assert "session cookie belongs to one host" in tester
     assert "Queued jobs do not run" in tester
