@@ -94,7 +94,7 @@
           "items": {
             "$ref": "#/$defs/module"
           },
-          "description": "The requested modules Odoo actually installed: those of `requested` in state installed on the database after the command (none when the command failed or the state could not be read). Records written before `requested` existed list the requested modules here."
+          "description": "The modules from `requested` in state installed on the database after the command. A failed command may have installed some modules. The list is empty if the database state could not be read. Records written before `requested` existed list the requested modules here."
         },
         "requested": {
           "type": "array",

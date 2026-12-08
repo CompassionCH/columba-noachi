@@ -2905,7 +2905,9 @@ def write_collected(
         target.mkdir(mode=0o700)
         source = attempt_out(root, attempt)
         for name in ATTEMPT_RECORDS:
-            cp.copy_confined(source, name, target / name, RECORD_LIMITS[name])
+            skipped = cp.copy_confined(source, name, target / name, RECORD_LIMITS[name])
+            if name == session.TESTS and skipped == cp.COPY_OVERSIZED:
+                put(target / report.TESTS_OVERSIZED, "")
     data = {"schema_version": 1, "stop": stop, "wrap_up": wrap_up, "minutes": minutes}
     schemas.validate_stop(data)
     put(building / STOP_FILE, json.dumps(data, indent=2) + "\n")

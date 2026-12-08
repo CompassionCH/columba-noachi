@@ -506,6 +506,17 @@ def test_fresh_asks_the_bringup_install_to_stop(fake):
     assert fake.runtime().bringup_install_cancelled()
 
 
+def test_a_first_install_failure_only_records_localization(fake):
+    fake.rule("-i l10n_ch", fail_module="l10n_ch")
+    code = odoo(fake, "fresh", SCRATCH, "-i", "my_compassion", "--code", "base")
+    assert code == odoo_env.EXIT_STACK_FAILED
+    assert [flag(call, "-i") for call in fake.calls()] == ["l10n_ch"]
+    record = fake.history()[-1]
+    assert record["step"] == "install"
+    assert record["requested"] == ["l10n_ch"]
+    assert record["installed"] == []
+
+
 def test_a_stack_failure_on_scratch_exits_7_and_marks_it_failed(fake, capsys):
     fake.rule("-i my_compassion", fail_module="partner_compassion")
     code = odoo(fake, "fresh", SCRATCH, "-i", "my_compassion", "--code", "base")
@@ -513,7 +524,10 @@ def test_a_stack_failure_on_scratch_exits_7_and_marks_it_failed(fake, capsys):
     assert "partner_compassion" in capsys.readouterr().err
     state = fake.runtime().state(SCRATCH)
     assert (state["state"], state["failed_step"]) == ("failed", "install")
-    assert fake.history()[-1]["result"] == "stack_failed"
+    record = fake.history()[-1]
+    assert record["result"] == "stack_failed"
+    assert record["requested"] == ["l10n_ch", *odoo_env.FIXTURE_MODULES]
+    assert record["installed"] == ["l10n_ch"]
 
 
 def test_a_failure_in_a_changed_module_is_a_plain_failure(fake):
@@ -835,6 +849,7 @@ def test_a_cancelled_install_is_isolated(fake):
     rt.cancel()
     outcome = rt.install_scratch("base", ["my_compassion"], demo=False, command="t")
     assert outcome.result == "cancelled"
+    assert outcome.installed == []  # Odoo was cancelled before any install started
     assert "ir_cron" in fake.calls("psql")[-1]["script"]
 
 
