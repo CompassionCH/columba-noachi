@@ -427,54 +427,37 @@ class Controller:
                     reason = found.proof.reason if found.proof else "not checked"
                     log.info("%s: no push proof (%s): no job", where, reason)
                     queue.supersede_pr(head.repo, head.number, head.head_sha)
-                elif self._adopted(queue, head):
-                    continue
-                else:
-                    self._enqueue(queue, head)
+                elif self._enqueue(queue, head):
                     creatable.add((head.repo, head.number, head.head_sha))
             queue.cancel_closed(open_prs, repo.name)
         return Poll(True, heads, frozenset(creatable))
 
-    def _adopted(self, queue: Queue, head: PullHead) -> bool:
-        """A head first seen, with no job in the state: when the App's
-        finished review of it is already on GitHub (another machine, or a
-        lost state), the head is done without a launch, a spend or a post.
-        A lookup error leaves the head without a job until the next poll,
-        so no review is paid for one that may exist."""
-        if (
-            self._publisher is None
-            or self.state.db.execute(
-                "SELECT 1 FROM jobs WHERE repo = ? AND pr = ? AND head_sha = ?",
-                (head.repo, head.number, head.head_sha),
-            ).fetchone()
-        ):
-            return False
-        where = f"{head.repo}#{head.number} {head.head_sha[:7]}"
-        try:
-            review = self._publisher.adoptable_review(head)
-        except Exception as error:
-            log.warning(
-                "%s: its review on GitHub could not be looked up (%s): no job "
-                "until the next poll",
-                where,
-                _describe(error),
-            )
-            # The PR's older heads are obsolete whatever the lookup says:
-            # never start a paid review of one of them in this iteration.
-            queue.supersede_pr(head.repo, head.number, head.head_sha)
-            return True
-        if review is None:
-            return False
-        job = queue.adopt(head, ADOPTED)
-        log.info("job %d %s: %s", job.id, where, ADOPTED)
-        return True
-
-    def _enqueue(self, queue: Queue, head: PullHead) -> None:
+    def _enqueue(self, queue: Queue, head: PullHead) -> bool:
+        """Bring the head into the queue, returning whether it may start."""
         row = self.state.db.execute(
             "SELECT * FROM jobs WHERE repo = ? AND pr = ? AND head_sha = ?",
             (head.repo, head.number, head.head_sha),
         ).fetchone()
         job = Job.from_row(row) if row is not None else None
+        rerun = job.reruns if job is not None else 0
+        if job is None and self._publisher is not None:
+            where = f"{head.repo}#{head.number} {head.head_sha[:7]}"
+            try:
+                rerun, github_id = self._publisher.review_history(head)
+            except Exception as error:
+                log.warning(
+                    "%s: its review on GitHub could not be looked up (%s): no job "
+                    "until the next poll",
+                    where,
+                    _describe(error),
+                )
+                # A newer head still replaces older work while discovery retries.
+                queue.supersede_pr(head.repo, head.number, head.head_sha)
+                return False
+            if github_id is not None:
+                job = queue.adopt(head, ADOPTED, rerun=rerun, github_id=github_id)
+                log.info("job %d %s: %s", job.id, where, ADOPTED)
+                return False
         if job is not None and (
             job.state in (JobState.DONE, JobState.FAILED)
             or (
@@ -487,19 +470,20 @@ class Controller:
             # nothing an enqueue would change: spare the triage reads
             queue.supersede_pr(head.repo, head.number, head.head_sha)
             self._rerun(queue, job, head)
-            return
+            return True
         # story 3.3 D1: the PR's last published review, for a delta review;
         # never for a rerun, a fresh full review (story 7.6, gate O1)
         previous = (
             deltas.previous_review(self.state, self._publisher, head)
-            if self._publisher is not None and not (job is not None and job.reruns)
+            if self._publisher is not None and not rerun
             else None
         )
         try:
             found: Any = fetch_triage(self.reader, self.cfg, head, previous)
         except TriageIncomplete as incomplete:
             found = incomplete
-        queue.enqueue(head, found)
+        queue.enqueue(head, found, rerun=rerun)
+        return True
 
     def _rerun(self, queue: Queue, job: Job, head: PullHead) -> None:
         """Story 7.6 D11: a head published unfinished, still the PR's

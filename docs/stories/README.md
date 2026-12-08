@@ -901,7 +901,13 @@ Shared rules for E7:
   published_unfinished = 1 AND
   (rerun_comment_id IS NULL OR rerun_comment_id < :comment_id)`, the new
   id stored); the head's original spending approval and any older command
-  never count.
+  never count. When an eligible head has no local job, the controller
+  scans the App's reviews of that commit. It records the highest finished
+  rerun and its post ID together, or queues a full review with the next
+  rerun number if the head has only unfinished reviews. Sample publication
+  uses ` sample` in the comment and review markers, `~sample` in the check
+  `external_id`, and the local `samples/` directory. Regular publication
+  and adoption match the regular markers and check IDs.
 - **C15 Opening balance for monthly spend.** Migration 17 stores one
   opening balance per UTC month in `month_openings`. `columba spend opening
   --month YYYY-MM --usd AMOUNT [--note TEXT]` replaces that month's balance.
