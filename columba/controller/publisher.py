@@ -174,14 +174,13 @@ def _query_reader(state: State) -> Query:
     return read
 
 
-def _with_review_marker(payload: Payload, sha: str, rerun: int) -> Payload:
-    """Story 7.6 D11: a rerun's review ends with its own marker, so it is a
-    new post and never matches the head's earlier review."""
+def _with_review_marker(payload: Payload, sha: str, marker: str) -> Payload:
+    """Replace the renderer's default marker for samples and reruns."""
     body = payload.get("body")
     old = review_marker(sha)
-    if not rerun or not isinstance(body, str) or not body.endswith(old):
+    if marker == old or not isinstance(body, str) or not body.endswith(old):
         return payload
-    return {**payload, "body": body[: -len(old)] + review_marker(sha, rerun)}
+    return {**payload, "body": body[: -len(old)] + marker}
 
 
 def _write_file(path: Path, contents: str) -> None:
@@ -325,8 +324,11 @@ class Publisher:
         monotonic: Callable[[], float] = time.monotonic,
         call_later: CallLater = _call_later,
         allow_inline: bool = True,
+        sample: bool = False,
     ):
         self.cfg = cfg
+        self._sample = sample
+        self._artifact_dir = cfg.state_dir / "samples" if sample else cfg.state_dir
         self._app = app
         self._reader = app.client(Role.READER)
         self._writer = app.client(
@@ -358,7 +360,7 @@ class Publisher:
 
     def _dry_directory_of(self, key: HeadKey) -> Path:
         repo, pr, _ = key
-        return self.cfg.state_dir / "dry-run" / repo / str(pr) / self._head_dir(key)
+        return self._artifact_dir / "dry-run" / repo / str(pr) / self._head_dir(key)
 
     # --- story 7.6 D11: the head's current rerun ---------------------------
 
@@ -416,7 +418,7 @@ class Publisher:
 
     def _external_id(self, head: PullHead) -> str:
         rerun = self._rerun(head)
-        suffix = f"~r{rerun}" if rerun else ""
+        suffix = "~sample" if self._sample else f"~r{rerun}" if rerun else ""
         return f"{head.repo}#{head.number}@{head.head_sha}{suffix}"
 
     @cached_property
@@ -424,9 +426,20 @@ class Publisher:
         info = self._app.app_info()
         return info["id"], f"{info['slug']}[bot]"
 
+    def _is_app_post(self, item: Payload) -> bool:
+        _, login = self._identity
+        user = item.get("user") or {}
+        return user.get("type") == "Bot" and user.get("login") == login
+
+    @staticmethod
+    def _is_head_review(head: PullHead, item: Payload) -> bool:
+        return (
+            item.get("commit_id") == head.head_sha and item.get("state") == "COMMENTED"
+        )
+
     def _matches(self, head: PullHead, kind: Kind, item: Payload) -> bool:
-        app_id, login = self._identity
         if kind == "check":
+            app_id, _ = self._identity
             return (
                 item.get("name") == CHECK_NAME
                 and (item.get("app") or {}).get("id") == app_id
@@ -434,25 +447,19 @@ class Publisher:
             )
         rerun = self._rerun(head)
         marker = (
-            started_marker(head.head_sha, rerun)
+            started_marker(head.head_sha, rerun, sample=self._sample)
             if kind == "started"
-            else review_marker(head.head_sha, rerun)
+            else review_marker(head.head_sha, rerun, sample=self._sample)
         )
-        user = item.get("user") or {}
         return (
-            user.get("type") == "Bot"
-            and user.get("login") == login
+            self._is_app_post(item)
             and (item.get("body") or "").endswith(marker)
-            and (
-                kind == "started"
-                or (
-                    item.get("commit_id") == head.head_sha
-                    and item.get("state") == "COMMENTED"
-                )
-            )
+            and (kind == "started" or self._is_head_review(head, item))
         )
 
-    def _remote_object(self, head: PullHead, kind: Kind) -> Payload | None:
+    def _remote_object(
+        self, head: PullHead, kind: Kind, *, github_id: int | None = None
+    ) -> Payload | None:
         if kind == "check":
             app_id, _ = self._identity
             items = self._writer.paginate(
@@ -462,7 +469,15 @@ class Publisher:
             )
         else:
             items = self._reader.paginate(self._remote_path(head, kind))
-        return next((item for item in items if self._matches(head, kind, item)), None)
+        return next(
+            (
+                item
+                for item in items
+                if (github_id is None or item.get("id") == github_id)
+                and self._matches(head, kind, item)
+            ),
+            None,
+        )
 
     def _object_path(self, head: PullHead, kind: Kind, github_id: int) -> str:
         if kind == "started":
@@ -492,7 +507,12 @@ class Publisher:
             self._state.save_post(*key, kind, None, self._now(), rerun=rerun)
 
         try:
-            existing = self._remote_object(head, kind)
+            github_id = (
+                row["github_id"]
+                if kind == "review" and row is not None and row["state"] == "done"
+                else None
+            )
+            existing = self._remote_object(head, kind, github_id=github_id)
         except (GitHubError, httpx.HTTPError):
             if row is None:
                 raise
@@ -657,6 +677,7 @@ class Publisher:
             gate_ratio=self.cfg.spend.gate_ratio,
             runaway_factor=self.cfg.spend.runaway_factor,
             rerun=self._rerun(head),
+            sample=self._sample,
             **details,
         )
 
@@ -717,7 +738,7 @@ class Publisher:
         repo, pr, _ = key
         if self.may_write(repo, pr):
             name = self._head_dir(key)
-            directory = self.cfg.state_dir / "publication" / repo / str(pr) / name
+            directory = self._artifact_dir / "publication" / repo / str(pr) / name
         else:
             directory = self._dry_directory_of(key)
         return directory / ".check-state.json"
@@ -750,7 +771,7 @@ class Publisher:
         repo, pr, _ = key
         if self.may_write(repo, pr):
             name = self._head_dir(key)
-            return self.cfg.state_dir / "findings" / repo / str(pr) / name
+            return self._artifact_dir / "findings" / repo / str(pr) / name
         return self._dry_directory_of(key)
 
     def publication_attempted(self, repo: str, pr: int, sha: str) -> bool:
@@ -815,20 +836,29 @@ class Publisher:
             data.get("stop") is not None or data.get("wrap_up") is not None
         )
 
-    def adoptable_review(self, head: PullHead) -> Payload | None:
-        """The App's finished review of this head (rerun 0, its marker)
-        already on GitHub, posted from another machine or before a loss of
-        the state: recorded as this head's review post, and returned. None
-        when there is none, or it is unfinished. Reads GitHub only (one
-        listing of the PR's reviews); a read error propagates."""
+    def review_history(self, head: PullHead) -> tuple[int, int | None]:
+        """Return the highest finished rerun and its post ID. Without a
+        finished review, return the next unused rerun and no post ID."""
+        marker = re.compile(
+            rf"<!-- columba:head={re.escape(head.head_sha)}"
+            r"(?: rerun=([1-9][0-9]*))? -->\Z"
+        )
+        highest = -1
+        finished: tuple[int, int] | None = None
         with self._locked():
-            item = self._remote_object(head, "review")
-            if item is None or unfinished_review(item.get("body") or ""):
-                return None
-            self._state.save_post(*_key(head), "review", item["id"], self._now())
-        if isinstance(url := item.get("html_url"), str):
-            self._review_urls[self._url_key(head)] = url
-        return item
+            for item in self._reader.paginate(self._remote_path(head, "review")):
+                if not self._is_head_review(head, item) or not self._is_app_post(item):
+                    continue
+                body = item.get("body") or ""
+                if match := marker.search(body):
+                    rerun = int(match[1] or 0)
+                    highest = max(highest, rerun)
+                    if not unfinished_review(body):
+                        candidate = (rerun, item["id"])
+                        finished = (
+                            candidate if finished is None else max(finished, candidate)
+                        )
+        return finished if finished is not None else (highest + 1, None)
 
     def held_record(self, head: PullHead) -> bool:
         """Whether the guard held a result for this head."""
@@ -1221,7 +1251,7 @@ class Publisher:
         if live:
             repo, pr, _ = key = _key(head)
             name = self._head_dir(key)
-            directory = self.cfg.state_dir / "findings" / repo / str(pr) / name
+            directory = self._artifact_dir / "findings" / repo / str(pr) / name
         else:
             directory = self._dry_directory(head)
         if held:
@@ -1312,32 +1342,29 @@ class Publisher:
             before_send=before_send,
         )
 
-        rerun = self._rerun(head)
         try:
-            return post(_with_review_marker(payload, head.head_sha, rerun))
+            return post(payload)
         except GitHubError as error:
             if error.status != 422:
                 raise
         return post(
-            _with_review_marker(
-                self._render(
-                    findings,
-                    diff,
-                    blockers=blockers,
-                    inline=False,
-                    done_by=done_by,
-                    decision=decision,
-                    fan_out=fan_out,
-                    since=since,
-                    report=report,
-                ),
-                head.head_sha,
-                rerun,
+            self._render(
+                head,
+                findings,
+                diff,
+                blockers=blockers,
+                inline=False,
+                done_by=done_by,
+                decision=decision,
+                fan_out=fan_out,
+                since=since,
+                report=report,
             )
         )
 
     def _render(
         self,
+        head: PullHead,
         findings: Payload,
         diff: Diff,
         *,
@@ -1347,10 +1374,13 @@ class Publisher:
     ) -> Payload:
         """A live review (story 7.6), or the findings alone without one."""
         if report is not None:
-            return render_live_review(
+            payload = render_live_review(
                 report, findings, diff, org=self.cfg.github.org, **kw
             )
-        return render_review(findings, diff, blockers=blockers, **kw)
+        else:
+            payload = render_review(findings, diff, blockers=blockers, **kw)
+        marker = review_marker(head.head_sha, self._rerun(head), sample=self._sample)
+        return _with_review_marker(payload, head.head_sha, marker)
 
     def publish_review(
         self,
@@ -1430,6 +1460,7 @@ class Publisher:
                 )
 
             payload = self._render(
+                head,
                 findings,
                 diff,
                 blockers=blockers,

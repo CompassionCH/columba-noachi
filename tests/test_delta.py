@@ -406,6 +406,7 @@ def test_a_rerun_s_archive_is_read_for_previous_and_unfinished(tmp_path):
     assert archive.name == f"{PREVIOUS}~r1"
     publisher = Publisher.__new__(Publisher)
     publisher.cfg, publisher._state = cfg, state
+    publisher._artifact_dir = cfg.state_dir
     publisher._query = lambda sql, args: state.db.execute(sql, args).fetchone()
     assert publisher._findings_directory_of(("site", 12, PREVIOUS)) == archive
     rerun0 = delta.archive_dir(cfg, "site", 12, PREVIOUS)

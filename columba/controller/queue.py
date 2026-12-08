@@ -82,11 +82,13 @@ class Queue:
         triage: Triage | TriageIncomplete,
         *,
         mode: str | None = None,
+        rerun: int = 0,
     ) -> Job:
         """`mode`: REPLAY for `review-local --sha` (story 6.1), recorded on
         a new row. A replay leaves every other job alone: it supersedes
         none, and a row of this head that is not a replay is returned as
-        it is. A replay done or failed is asked again: requeued."""
+        it is. A replay done or failed is asked again: requeued. A new live
+        row uses the rerun number allocated from GitHub's review history."""
         incomplete = isinstance(triage, TriageIncomplete)
         now = _stamp()
         with _write(self.state):
@@ -98,8 +100,8 @@ class Queue:
                 job_id = self.state.db.execute(
                     "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
                     " reason, estimate_usd, changed_lines, triage_json, enqueued_at,"
-                    " finished_at, mode)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " finished_at, mode, reruns)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         head.repo,
                         head.number,
@@ -114,6 +116,7 @@ class Queue:
                         now,
                         now if incomplete else None,
                         mode,
+                        rerun,
                     ),
                 ).lastrowid
                 _log_transition(
@@ -140,16 +143,18 @@ class Queue:
             assert job is not None
             return job
 
-    def adopt(self, head: PullHead, reason: str) -> Job:
+    def adopt(self, head: PullHead, reason: str, *, rerun: int, github_id: int) -> Job:
         """A head with no job whose finished review is already on GitHub: a
         done job, no launch, no spend, no post (go-live, conductor's
         decision 2026-12-08). It replaces the PR's unfinished older work."""
-        now = _stamp()
+        now = datetime.now(UTC)
+        stamp = _stamp(now)
         with _write(self.state):
             job_id = self.state.db.execute(
                 "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
                 " reason, estimate_usd, changed_lines, triage_json, enqueued_at,"
-                " finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, '{}', ?, ?)",
+                " finished_at, reruns)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, '{}', ?, ?, ?)",
                 (
                     head.repo,
                     head.number,
@@ -158,10 +163,20 @@ class Queue:
                     head.author,
                     JobState.DONE,
                     reason,
-                    now,
-                    now,
+                    stamp,
+                    stamp,
+                    rerun,
                 ),
             ).lastrowid
+            self.state.save_post(
+                head.repo,
+                head.number,
+                head.head_sha,
+                "review",
+                github_id,
+                now,
+                rerun=rerun,
+            )
             _log_transition(
                 job_id, head.repo, head.number, head.head_sha, JobState.DONE, reason
             )

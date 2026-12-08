@@ -345,8 +345,12 @@ def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
             if sample and isinstance(data, dict):
                 data["head_sha"] = head.head_sha
 
-            state = State(cfg.db_path)
-            publisher = Publisher(cfg, app, state, allow_inline=not sample)
+            state = State(
+                cfg.state_dir / "samples" / cfg.db_path.name if sample else cfg.db_path
+            )
+            publisher = Publisher(
+                cfg, app, state, allow_inline=not sample, sample=sample
+            )
             try:
                 if not valid_findings(head, data):
                     if (

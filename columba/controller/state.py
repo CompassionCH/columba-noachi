@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -357,7 +357,8 @@ class State:
     ) -> None:
         status = "pending" if github_id is None else "done"
         timestamp = when.isoformat()
-        with self.db:
+        # Adoption records the job and its post in the queue's transaction.
+        with nullcontext() if self.db.in_transaction else self.db:
             self.db.execute(
                 "INSERT INTO posts (repo, pr, head_sha, kind, state, github_id,"
                 " created_at, updated_at, rerun) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"

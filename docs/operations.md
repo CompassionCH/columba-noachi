@@ -64,14 +64,16 @@ runs) refuses to start.
   way.
 - **A head already reviewed is adopted.** When the controller first sees an
   eligible head with no job in its state, it looks on GitHub for the App's
-  finished review of that head. If there is one (posted from another
-  machine, or before a loss of the state), the head is recorded as done,
-  logged "adopted the review already on GitHub", and nothing is launched,
-  spent or posted. A started comment or an unfinished review is not
-  adopted.
+  reviews of that commit. If any finished, it records the highest finished
+  rerun as done and logs "adopted the review already on GitHub". If all
+  were unfinished, it queues a full review with the next rerun number.
 - **Where the results go.** In `live` mode a covered PR gets its started
   comment, its check and one `COMMENT` review on GitHub. In `dry-run` mode
   they are files under `<state_dir>/dry-run/<repo>/<pr>/<sha>/` instead.
+  `publish-test --findings sample` uses its own GitHub markers and check
+  `external_id`, and keeps its local records under `<state_dir>/samples/`.
+  Samples posted before this change used regular review markers and can
+  still be picked up by adoption.
 - **Alerts.** The 75% monthly spend alert is a file in
   `<state_dir>/alerts/`.
 - **Stopping.** Ctrl-C or `SIGTERM` once: no new polls or reviews; the
