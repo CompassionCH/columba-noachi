@@ -45,6 +45,8 @@ def test_profile_defaults_to_pr_and_databases_are_fixed():
         ("order", "scratch", "--first", "both"),
         ("test", "anon"),
         ("login", "anon", "nordic"),
+        ("wait", "--timeout", "0"),
+        ("wait", "--timeout", "soon"),
         ("nope",),
     ],
 )
@@ -66,6 +68,8 @@ def test_fresh_order_test_and_login_arguments():
     )
     assert parse("run", "anon", "--", "-u", "x").odoo_args == ["-u", "x"]
     assert parse("wait").database is None
+    assert parse("wait").timeout is None
+    assert parse("wait", "anon", "--timeout", "200").timeout == 200
 
 
 def test_exit_codes_are_distinct():
