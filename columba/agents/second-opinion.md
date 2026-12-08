@@ -61,5 +61,9 @@ run, and on which database state (the copy's or a fresh install's).
 - Never copy a value read from a database into your answer: counts, model,
   field and module names and invented examples only, never a name, an
   e-mail address, an amount, an id or any other value of a record.
+  A count or amount measured on a database is written as an order of
+  magnitude ("none", "a few", "dozens", "hundreds", "about a thousand",
+  "tens of thousands"), never exact; counts from the code, the diff, tests
+  and your own fixtures stay exact.
 - Plain text only: no emojis, no `@` mentions, no links, no images. Never wait
   for a human.

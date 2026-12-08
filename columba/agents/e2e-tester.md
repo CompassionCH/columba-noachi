@@ -25,7 +25,11 @@ for a human.
 - **Never copy a value read from a database into your report**: no name,
   e-mail address, amount, id or other value of a record. Describe what you
   saw by role and kind ("the donor's first name", "a fund's amount"). Use
-  invented values in forms (`example.org` addresses).
+  invented values in forms (`example.org` addresses). A count or amount
+  measured on the database is written as an order of magnitude ("none",
+  "a few", "dozens", "hundreds", "about a thousand", "tens of
+  thousands"), never exact; counts of your own steps and fixtures stay
+  exact.
 - **Only the database you were given**, through `odoo-env`. Never start
   `odoo-bin` yourself, never touch the other database's hold or server.
 - **Never write to GitHub**, and write nothing in `/review/out/`.

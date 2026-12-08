@@ -77,6 +77,22 @@ def test_every_agent_keeps_the_data_rule(name):
     assert DATA_RULE.lower() in text(name).lower()
 
 
+@pytest.mark.parametrize(
+    "name", ["orchestrator", "code-reviewer", "second-opinion", "e2e-tester"]
+)
+def test_every_agent_gives_counts_from_a_database_as_magnitudes(name):
+    # Maintainer's decision 2026-12-08: exact counts or amounts measured on
+    # the anonymized copy never reach the review; code and fixtures stay exact.
+    body = text(name)
+    assert "order of magnitude" in body
+    assert '"hundreds"' in body and "never exact" in body
+
+
+def test_the_orchestrator_sizes_findings_as_a_magnitude(orchestrator):
+    assert "give the count in the finding" not in orchestrator
+    assert "the count's order of magnitude in the finding" in orchestrator
+
+
 @pytest.mark.parametrize("name", ["orchestrator", "code-reviewer", "second-opinion"])
 def test_reading_agents_read_rules_from_the_base(name):
     assert "never from `/review/head/`" in text(name)
