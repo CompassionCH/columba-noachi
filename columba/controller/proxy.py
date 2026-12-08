@@ -81,6 +81,9 @@ WEB_SEARCH_MAX_USES = 5
 # Story 7.5: a final-turn call's count_tokens request (free) and the
 # request whose headers it carries (the handler's task's own value).
 COUNT_TIMEOUT = aiohttp.ClientTimeout(total=60, connect=10)
+# M3: an uncounted call's input, for the reserve, is estimated at one token
+# per this many bytes (cautious: Claude Code's requests run about 3.5)
+BYTES_PER_TOKEN_ESTIMATE = 3
 _REQUEST: contextvars.ContextVar[tuple[Mapping[str, str], bool]] = (
     contextvars.ContextVar("columba_proxy_request")
 )
@@ -373,6 +376,9 @@ class BudgetHooks:
         # gate 7.5 A1: per call admitted or waiting, its review and the
         # most input tokens it can have (counted, else its bytes)
         self._sizes: dict[int, tuple[str, int]] = {}
+        # M2: the calls whose input count_tokens counted (their worst case
+        # is priced at that count, not at their bytes)
+        self._counted: dict[int, int] = {}
 
     def _committed(self, call_id: int, token: TokenInfo) -> Decimal:
         return self._ledger.committed_usd(token.review_id, exclude_call_id=call_id)
@@ -381,8 +387,10 @@ class BudgetHooks:
         if self._tokens.mark_exhausted(review_id):
             log.warning("review=%s reached its spending limit", review_id)
 
-    def _final_due(self, review_id: str) -> Refusal:
-        if self._tokens.mark_final_due(review_id):
+    def _final_due(self, review_id: str, floor_tokens: int = 0) -> Refusal:
+        """`floor_tokens` (M1): the refused call's input size; the final
+        bound covers it, as the final turn resumes that conversation."""
+        if self._tokens.mark_final_due(review_id, floor_tokens=floor_tokens):
             log.warning("review=%s reached its final reserve", review_id)
         return FINAL_DUE
 
@@ -449,10 +457,22 @@ class BudgetHooks:
             )
         size = counted if _is_int(counted) and 0 <= counted <= wire_bytes else None
         if size is None:
-            # a failed count (429, 529, timeout) never refuses the call nor
-            # sets final_due: the reserve keeps the recorded bound
-            log.warning("review=%s call not counted: recorded bound", token.review_id)
-            size = self._ledger.largest_request_tokens(token.review_id)
+            # M3: a failed count (429, 529, timeout) is no reason to refuse
+            # the call nor to set final_due; the reserve is sized at a
+            # cautious estimate of its input, a third of its bytes (between
+            # the recorded bound and the raw bytes), and its worst case
+            # stays priced at its bytes
+            size = max(
+                self._ledger.largest_request_tokens(token.review_id),
+                min(wire_bytes, -(-wire_bytes // BYTES_PER_TOKEN_ESTIMATE)),
+            )
+            log.warning(
+                "review=%s call not counted: reserve at %d tokens estimated",
+                token.review_id,
+                size,
+            )
+        else:
+            self._counted[call_id] = size
         self._sizes[call_id] = (token.review_id, size)
         if self._tokens.exhausted(token.review_id):  # meanwhile
             return SPENDING_LIMIT
@@ -481,6 +501,7 @@ class BudgetHooks:
                 continue
             if other not in pending:
                 del self._sizes[other]  # settled or discarded
+                self._counted.pop(other, None)
             else:
                 largest = max(largest, size)
         return largest
@@ -491,19 +512,19 @@ class BudgetHooks:
         review_id = token.review_id
         searches = _web_searches(body)
         model = body.get("model")
+        # M2: priced at its counted input when there is one, else its
+        # bytes, and at no more output than the session's cap
         worst = worst_case_usd(
             model if isinstance(model, str) else None,
-            body_bytes=wire_bytes,
-            max_tokens=body["max_tokens"],
+            body_bytes=self._counted.get(call_id, wire_bytes),
+            max_tokens=min(body["max_tokens"], self._review.max_output_tokens),
             web_search_uses=sum(max(0, t["max_uses"]) for t in searches),
             prices=self._prices,
         ).quantize(MICRO, rounding=ROUND_CEILING)  # exactly what is reserved
         # gate 7.5 A1: the reserve as it will be once this call and the
         # calls in flight are recorded
-        at_least = max(
-            self._size(call_id, review_id, wire_bytes),
-            self._in_flight_size(review_id, call_id),
-        )
+        size = self._size(call_id, review_id, wire_bytes)
+        at_least = max(size, self._in_flight_size(review_id, call_id))
         room = usd(token.budget_usd) - self.reserve_usd(review_id, at_least=at_least)
         if self._committed(call_id, token) + worst <= room:
             self._ledger.reserve(call_id, worst)
@@ -511,7 +532,8 @@ class BudgetHooks:
         if self._ledger.reserved_in_flight(review_id, exclude_call_id=call_id):
             return WAIT
         self._sizes.pop(call_id, None)
-        return self._final_due(review_id)
+        self._counted.pop(call_id, None)
+        return self._final_due(review_id, size)
 
     async def _admit_final(
         self, call_id: int, token: TokenInfo, body: dict[str, Any]
@@ -564,10 +586,13 @@ class BudgetHooks:
         if self._tokens.final_open(token.review_id):
             self._latch(token.review_id)
             return SPENDING_LIMIT
-        return self._final_due(token.review_id)
+        known = self._sizes.pop(call_id, None)
+        self._counted.pop(call_id, None)
+        return self._final_due(token.review_id, known[1] if known else 0)
 
     def after_call(self, call_id: int, row: dict[str, Any]) -> None:
         self._sizes.pop(call_id, None)  # recorded now: the ledger has it
+        self._counted.pop(call_id, None)
 
 
 def count_tokens_body(body: dict[str, Any]) -> dict[str, Any]:

@@ -802,14 +802,23 @@ Shared rules for E7:
   `final_turn_max_output_tokens` 8000, `final_turn_input_margin_tokens`
   40000 (raised from 20000 at 7.5's gate), `final_turn_minutes` 15,
   `target_minutes` 60, `timeout_minutes` 120, `spend.estimate_base_usd` 5
-  (in `config/columba.yaml`; the dataclass default stays 0.50). Migration 13 adds `final_due_at` and
-  `final_open_at` to `proxy_tokens`. The final bound: input tokens = the
-  largest request the ledger recorded for the review (`input_tokens +
-  cache_write_5m_tokens + cache_write_1h_tokens + cache_read_tokens` of one
-  call) plus the margin; output = the cap; no priced tool. The reserve =
+  (in `config/columba.yaml` and the dataclass default, milestone 2 L1),
+  `review.max_output_tokens` 32000 (milestone 2 M2: the runner sets
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` to it for the ordinary session; the final
+  turn keeps its own cap). Migration 13 adds `final_due_at` and
+  `final_open_at` to `proxy_tokens`; migration 15 adds `final_floor_tokens`
+  (M1: the largest input of an ordinary call refused at the reserve; it
+  only grows, and stays across a resume). The final bound: input tokens =
+  the largest of the request the ledger recorded for the review
+  (`input_tokens + cache_write_5m_tokens + cache_write_1h_tokens +
+  cache_read_tokens` of one call), the floor and the calls being admitted
+  or in flight, plus the margin; output = the cap; no priced tool. The reserve =
   `final_turn_calls` x `worst_case_usd` of one call at that bound. Before
-  `final_open`, a call is admitted only if its worst case (by bytes, as
-  today) fits the budget minus the reserve; one that does not is refused
+  `final_open`, a call is admitted only if its worst case (M2: its input
+  as count_tokens counted it, else its bytes, and at most
+  `max_output_tokens` of output) fits the budget minus the reserve sized
+  with its input (M3: when its count fails, a third of its bytes, at least
+  the recorded bound; a failed count never refuses it by itself); one that does not is refused
   without latching and sets `final_due_at`, and so is every later ordinary
   call and every expired WAIT. The runner records the `final_turn` phase;
   the supervisor then sets `final_open_at` and writes `env/final-open`

@@ -234,6 +234,12 @@ MIGRATIONS = [
     DROP TABLE posts;
     ALTER TABLE posts_14 RENAME TO posts;
     """,
+    # 15: the final bound's floor (milestone 2, M1): the largest input, in
+    # tokens, of an ordinary call refused at the final reserve. The final
+    # turn resumes that conversation, so its first call is at least as
+    # large; the bound covers it although no call of that size was
+    # recorded. NULL until such a refusal; it only grows.
+    "ALTER TABLE proxy_tokens ADD COLUMN final_floor_tokens INTEGER;",
 ]
 
 

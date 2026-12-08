@@ -158,6 +158,16 @@ def test_live_session_keys_have_v4_defaults():
     assert (review.delta_timeout_minutes, review.delta_target_minutes) == (60, 30)
     assert review.delta_base_usd == 3.5
     assert review.max_companions == 4
+    assert review.max_output_tokens == 32000  # milestone 2, M2
+
+
+def test_the_estimate_base_defaults_to_the_e7_value():
+    """Milestone 2, L1: the dataclass default is C12's 5, as the YAML."""
+    data = copy.deepcopy(BASE_CONFIG)
+    data["spend"] = {"monthly_cap_usd": 200}
+    assert config.parse(data).spend.estimate_base_usd == 5
+    repo = config.load(Path(__file__).parent.parent / "config" / "columba.yaml")
+    assert repo.review.max_output_tokens == 32000
     e2e = config.parse(BASE_CONFIG).e2e
     assert (e2e.http_ports, e2e.max_servers) == ((8069, 8070, 8071), 2)
     assert (
@@ -195,6 +205,7 @@ def test_delta_target_scales_with_the_deadlines():
         ({"final_turn_minutes": 60}, "final_turn_minutes"),
         ({"final_turn_calls": 0}, "final_turn_calls"),
         ({"final_turn_max_output_tokens": 0}, "final_turn_max_output_tokens"),
+        ({"max_output_tokens": 0}, "max_output_tokens"),
         ({"final_turn_input_margin_tokens": -1}, "final_turn_input_margin_tokens"),
         ({"max_companions": -1}, "max_companions"),
         ({"target_minutes": 1.5}, "target_minutes"),

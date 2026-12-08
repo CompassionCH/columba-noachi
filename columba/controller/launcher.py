@@ -549,6 +549,7 @@ def _write_job(
         "target_minutes": target,
         "final_turn_minutes": cfg.review.final_turn_minutes,
         "final_turn_max_output_tokens": cfg.review.final_turn_max_output_tokens,
+        "max_output_tokens": cfg.review.max_output_tokens,
         "carried_invocations": sorted(carried_invocations),
     }
     # pinned once (story 7.3 D2): a rewrite of job.json keeps them

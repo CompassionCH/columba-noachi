@@ -176,6 +176,13 @@ async def count_42(request: web.Request, body: dict) -> web.StreamResponse:
     return web.json_response({"input_tokens": 42})
 
 
+async def count_unavailable(request: web.Request, body: dict) -> web.StreamResponse:
+    """The proxy's own count_tokens fails: these tests' calls are priced
+    at their bytes (M2 prices a counted call at its count;
+    test_final_reserve.py covers that)."""
+    return web.json_response({"type": "error"}, status=529)
+
+
 @dataclass
 class Upstream:
     seen: list[Seen] = field(default_factory=list)
@@ -184,7 +191,7 @@ class Upstream:
     # the proxy's own /v1/messages/count_tokens (story 7.5: it counts a
     # large call's input; its body has no max_tokens, a client's here has),
     # whatever `respond` does; None hands it to `respond`
-    count: Responder | None = count_42
+    count: Responder | None = count_unavailable
     counted: list[Seen] = field(default_factory=list)
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
@@ -215,7 +222,8 @@ def make_cfg(
     final_reserve: bool = False,
 ):
     """The proxy's config. Without `final_reserve` (these tests' runaway
-    mechanics), the final reserve is zero: test_final_reserve.py covers it."""
+    mechanics), the final reserve is zero and an ordinary call's output is
+    priced at its whole max_tokens: test_final_reserve.py covers both."""
     raw = yaml.safe_load(Path("config/columba.yaml").read_text())
     raw["proxy"] = {"upstream_url": upstream_url}
     raw["state_dir"] = str(tmp_path / "var")
@@ -229,7 +237,10 @@ def make_cfg(
     cfg = config.parse(raw, secrets_dir=str(secrets))
     if final_reserve:
         return cfg
-    return replace(cfg, review=replace(cfg.review, final_turn_calls=0))
+    return replace(
+        cfg,
+        review=replace(cfg.review, final_turn_calls=0, max_output_tokens=10**9),
+    )
 
 
 def user(content: list[dict]) -> dict[str, Any]:
@@ -1236,6 +1247,7 @@ async def test_upstream_errors_are_relayed_unchanged_and_cost_nothing(env, statu
 
 
 async def test_count_tokens_is_settled_free(env):
+    env.upstream.count = count_42
     resp = await env.post(
         env.token(),
         {"model": "claude-sonnet-5-5", "messages": []},
