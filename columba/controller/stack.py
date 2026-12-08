@@ -162,9 +162,8 @@ def addons_path(cfg: Config, profile: Profile | str) -> str:
     """Odoo's addons_path as the container sees it: /stack/... entries, with
     the submodule of each repo the profile names replaced by its tree.
 
-    Given a repo name instead of a Profile (phase B and `odoo-run` until
-    story 7.8), that repo's submodule becomes /review/pr (the PR merged
-    into its base), as before E7."""
+    Given a repo name instead of a Profile (`odoo-run`), that repo's
+    submodule becomes /review/pr (the PR merged into its base)."""
     if isinstance(profile, str):
         trees = {profile: CONTAINER_PR} if profile else {}
     else:

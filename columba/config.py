@@ -139,7 +139,6 @@ class ReviewConfig:
     """The review container (story 1.4b)."""
 
     image: str = "columba-review:dev"
-    memory: str = "8g"
     cpus: float = 2
     # The review's hard deadline (E7, story 7.5: the live session's). The
     # agents' GitHub token is renewed meanwhile (3.2).
@@ -219,18 +218,14 @@ class E2EConfig:
     # The server's name on the E2E network, as the review container sees it.
     postgres_host: str = "columba-pg"
     postgres_port: int = 5432
-    # The Docker network a review container joins only at the hand-over.
+    # The Docker network a review container joins between create and start.
     network: str = "columba-e2e"
     # odoo/ and the two parent addon repos with their submodules (story 2.2).
     stack_dir: Path = Path("var/stack")
     stack_branch: str = "18.0"
-    # A review container with E2E gets this memory (E7: two Odoo servers and
-    # a live session, spike 7.0) and, until story 7.8 removes the key, phase
-    # B gets timeout_minutes on top of review.timeout_minutes.
+    # A review container gets this memory (E7: two Odoo servers and a live
+    # session, spike 7.0).
     memory: str = "9g"
-    timeout_minutes: int = 45
-    # Until story 7.8: the single port of phase B and of `columba odoo-run`.
-    http_port: int = 8069
     # E7: the port pool. The first two serve the review databases, in the
     # order of columba.session.DATABASES (anon, scratch), fixed for the
     # review; `odoo-env test` takes any port of the pool no running server
@@ -475,7 +470,6 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
         "review",
         {
             "image",
-            "memory",
             "cpus",
             "timeout_minutes",
             "model",
@@ -497,7 +491,7 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
         },
     )
     kwargs: dict[str, Any] = {}
-    for key in ("image", "memory", "model", "background_model"):
+    for key in ("image", "model", "background_model"):
         if key in data:
             kwargs[key] = str(data[key])
     if "effort" in data:
@@ -615,8 +609,6 @@ _E2E_STR = (
 _E2E_INT = (
     "template_max_age_days",
     "postgres_port",
-    "timeout_minutes",
-    "http_port",
     "staging_proxy_port",
     "staging_max_calls",
 )

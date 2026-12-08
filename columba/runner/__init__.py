@@ -1,18 +1,15 @@
 """The runner: one Agent SDK session inside the review container (story 1.4b).
 
-It reads /review/job.json, starts Claude Code full-auto with Columba's own
-agents and nothing from the checkout, checks /review/out/findings.json, asks
-the same session for a corrected file at most twice, and writes
-/review/out/run.json. The controller trusts none of it: it freezes and checks
-the files itself (ADR 0001). With E2E (story 2.3) it then checks the plan the
-same way, says `phase A done`, waits for the controller's hand-over, and runs
-phase B (`e2e.py`).
+It reads /review/job.json and runs the live session (story 7.5, `live.py`):
+Claude Code full-auto with Columba's own agents and nothing from the
+checkout, its result files checked on every write, and /review/out/run.json
+written. The controller trusts none of it: it checks and collects the files
+itself (ADR 0001).
 
-A resumed review (story 3.2) either resumes the recorded session with a
-short controller-written message (`resume_session` in job.json), or runs
-phase B only (`phase` B): phase A's results were frozen in an earlier
-attempt. The runner reports its session id on a `session` progress line as
-soon as it knows it, so the controller can resume it.
+A resumed review (story 3.2) resumes the recorded session with a short
+controller-written message (`resume_session` in job.json). The runner
+reports its session id on a `session` progress line as soon as it knows
+it, so the controller can resume it.
 
 The container holds no key that can post on GitHub or spend money: model calls
 go to the metering proxy (ANTHROPIC_BASE_URL) with a per-review token
@@ -23,7 +20,6 @@ SDK, the `runner` extra.
 from __future__ import annotations
 
 import contextlib
-import errno
 import json
 import os
 import re
@@ -47,37 +43,19 @@ from claude_agent_sdk import (
     ResultError,
     ResultMessage,
     SdkMcpTool,
-    SystemMessage,
     create_sdk_mcp_server,
     tool,
 )
 from claude_agent_sdk import __version__ as _sdk_version
-from jsonschema import Draft202012Validator
 
 from columba import schemas, session
 from columba.config import DEFAULT_REVIEW_EFFORT, REVIEW_EFFORTS, ReviewEffort
-from columba.schemas import (
-    LIVE_FINDINGS_VERSION,
-    _validator,
-    findings_rule_problems,
-    previous_findings_problems,
-    previous_review_head,
-    read_findings_archive,
-)
+from columba.schemas import LIVE_FINDINGS_VERSION, _validator
 
 RUNNER_VERSION = "0.1.0"
 
 EXIT_OK, EXIT_INVALID, EXIT_ERROR = 0, 3, 4
-MAX_RETRIES = 2
-FINDINGS_MAX_BYTES = 1024 * 1024
-PLAN_MAX_BYTES = 64 * 1024
-PHASE_A_DONE = "phase A done"  # the progress step that asks for the hand-over
 SESSION_STEP = "session"  # the progress line that reports the session id
-RESUME_MESSAGE = (
-    "The review was interrupted. Continue from where you stopped; do not "
-    "redo finished work."
-)
-DATASETS = ("anonymized", "fixture")
 PROGRESS_MAX_LINES = 10_000
 STEP_MAX_CHARS = 150  # keeps a progress line under the controller's 1 KB
 
@@ -175,15 +153,11 @@ class Job:
     model: str
     background_model: str
     retention_days: int
-    phase: str = "A"  # two-phase only (7.8 removes it)
     plugin_dirs: tuple[str, ...] = ()
     triage: dict[str, Any] | None = None
     effort: ReviewEffort = DEFAULT_REVIEW_EFFORT
-    e2e: bool = False  # phase B follows the code review (story 2.3)
-    dataset: str | None = None  # anonymized | fixture, with e2e only
     resume_session: str | None = None  # the session to resume (story 3.2)
-    # Story 7.5: the live session (job.json carries `attempt`).
-    live: bool = False
+    # Story 7.5: the live session's attempt, env.json, databases and limits.
     attempt: int = 1
     env: str | None = None  # /review/env/env.json
     databases: tuple[str, ...] = ()
@@ -205,50 +179,9 @@ def load_job(path: Path) -> Job:
     triage = data.get("triage")
     if triage is not None and not isinstance(triage, dict):
         raise JobError("job.json: triage is not an object")
-    if "attempt" in data:
-        return _live_job(data, triage)
-    effort = data.get("effort", DEFAULT_REVIEW_EFFORT)
-    if effort not in REVIEW_EFFORTS:
-        raise JobError("job.json: effort is not valid")
-    e2e = data.get("e2e", False)
-    dataset = data.get("dataset")
-    if not isinstance(e2e, bool) or (e2e and dataset not in DATASETS):
-        raise JobError("job.json: e2e or dataset is not valid")
-    resume = data.get("resume_session")
-    if resume is not None and (not isinstance(resume, str) or not _NAME.match(resume)):
-        raise JobError("job.json: resume_session is not valid")
-    if data.get("phase", "A") not in ("A", "B") or (
-        data.get("phase") == "B" and not e2e
-    ):
-        raise JobError("job.json: phase is not valid")
-    try:
-        job = Job(
-            review_id=_str(data, "review_id", _NAME),
-            owner=_str(data, "owner", _NAME),
-            repo=_str(data, "repo", _NAME),
-            pr=_int(data, "pr"),
-            title=_str(data, "title"),
-            base_ref=_str(data, "base_ref"),
-            base_sha=_str(data, "base_sha", _SHA),
-            head_sha=_str(data, "head_sha", _SHA),
-            model=_str({"model": "sonnet", **data}, "model", _MODEL),
-            background_model=_str(data, "background_model", _MODEL),
-            retention_days=_int(data, "retention_days"),
-            phase=_str(data, "phase", _NAME),
-            plugin_dirs=tuple(
-                _str({"p": p}, "p") for p in data.get("plugin_dirs") or ()
-            ),
-            triage=triage,
-            effort=effort,
-            e2e=e2e,
-            dataset=dataset if e2e else None,
-            resume_session=resume,
-        )
-    except (KeyError, TypeError) as e:
-        raise JobError(f"job.json: {e}") from e
-    if any(not p.startswith("/columba/plugins/") for p in job.plugin_dirs):
-        raise JobError("job.json: plugin_dirs outside /columba/plugins")
-    return job
+    if "attempt" not in data:
+        raise JobError("job.json: not a live session's (no attempt)")
+    return _live_job(data, triage)
 
 
 _INVOCATION = re.compile(r"^a[0-9]{1,2}:T[0-9]{1,4}$")
@@ -288,7 +221,6 @@ def _live_job(data: dict[str, Any], triage: dict[str, Any] | None) -> Job:
             triage=triage,
             effort=effort,
             resume_session=resume,
-            live=True,
             attempt=max(1, _int(data, "attempt")),
             env=_str(data, "env") if data.get("env") is not None else None,
             databases=tuple(databases),
@@ -407,10 +339,10 @@ def build_options(
     session_id: str | None = None,
     final: bool = False,
 ) -> ClaudeAgentOptions:
-    """The session's options. A live job (story 7.5) adds the PostToolUse
-    validation of its result files, `ODOO_ENV_HOLDER` (the session id) and
-    git's safe.directory for each companion tree; `final` is the final
-    turn's: output capped at `final_turn_max_output_tokens`, no web search.
+    """The session's options (story 7.5), with the PostToolUse validation of
+    its result files, `ODOO_ENV_HOLDER` (the session id) and git's
+    safe.directory for each companion tree; `final` is the final turn's:
+    output capped at `final_turn_max_output_tokens`, no web search.
     `session_id` names a new session (its holder id from the start)."""
     _, orchestrator = load_agent(paths.agents / "orchestrator.md")
     agents = {}
@@ -445,17 +377,13 @@ def build_options(
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": job.background_model,
     }
     tools = list(TOOLS)
-    hooks = None
-    if job.live:
-        holder = resume or session_id
-        if holder:
-            env["ODOO_ENV_HOLDER"] = holder
-        env.update(safe_directories(paths.companions))
-        hooks = {
-            "PostToolUse": [
-                HookMatcher(matcher="Write|Edit", hooks=[output_hook(paths)])
-            ]
-        }
+    holder = resume or session_id
+    if holder:
+        env["ODOO_ENV_HOLDER"] = holder
+    env.update(safe_directories(paths.companions))
+    hooks = {
+        "PostToolUse": [HookMatcher(matcher="Write|Edit", hooks=[output_hook(paths)])]
+    }
     if final:
         # D4: the final turn's calls stay within the proxy's final bound
         env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(job.final_turn_max_output_tokens)
@@ -709,101 +637,6 @@ def _previous_review(
     }
 
 
-def correction_message(problems: list[str]) -> str:
-    listed = "\n".join(f"- {p}" for p in problems)
-    return (
-        "/review/out/findings.json does not pass the check. Problems (field "
-        "path: constraint):\n"
-        f"{listed}\n\n"
-        "Read the schema again, fix these, and write the whole corrected file "
-        "to /review/out/findings.json. Do not review again."
-    )
-
-
-def plan_correction_message(problems: list[str]) -> str:
-    listed = "\n".join(f"- {p}" for p in problems)
-    return (
-        "/review/out/e2e-plan.json does not pass the check. Problems (field "
-        "path: constraint):\n"
-        f"{listed}\n\n"
-        "Read the schema again, fix these, and write the whole corrected file "
-        "to /review/out/e2e-plan.json. Do not review again and do not change "
-        "findings.json."
-    )
-
-
-def check_findings(
-    out: Path, head_sha: str, previous_head: str | None = None
-) -> list[str]:
-    """Problems with out/findings.json: field paths and constraint names only,
-    never the rejected values. Empty when the file is valid. `previous_head`:
-    the previous review's head in a delta review (story 3.3), whose findings
-    the file must account for in `previous`."""
-    problems = _check_file(
-        out, "findings.json", "findings", FINDINGS_MAX_BYTES, head_sha
-    )
-    if problems:
-        return problems
-    data = json.loads((out / "findings.json").read_bytes())
-    archive = (
-        read_findings_archive(out.parent / "previous" / "findings.json")
-        if previous_head is not None
-        else None
-    )
-    return findings_rule_problems(data) + previous_findings_problems(
-        data, previous_head, archive
-    )
-
-
-def check_plan(out: Path, head_sha: str) -> list[str]:
-    """The same check for out/e2e-plan.json, plus unique case IDs."""
-    problems = _check_file(out, "e2e-plan.json", "e2e-plan", PLAN_MAX_BYTES, head_sha)
-    if problems:
-        return problems
-    data = json.loads((out / "e2e-plan.json").read_bytes())
-    ids = [case["id"] for case in (*data["tours"], *data["browser"])]
-    if len(ids) != len(set(ids)):
-        return ["tours/browser: case ids must be unique"]
-    return []
-
-
-def _check_file(
-    out: Path, name: str, schema: str, max_bytes: int, head_sha: str
-) -> list[str]:
-    try:
-        fd = os.open(out / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return ["(file): missing"]
-    except OSError as e:
-        if e.errno == errno.ELOOP:
-            return ["(file): not a regular file"]
-        return ["(file): unreadable"]
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return ["(file): not a regular file"]
-        if info.st_size > max_bytes:
-            return [f"(file): larger than {max_bytes} bytes"]
-        raw = os.read(fd, max_bytes + 1)
-    finally:
-        os.close(fd)
-    if len(raw) > max_bytes:
-        return [f"(file): larger than {max_bytes} bytes"]
-    try:
-        data = json.loads(raw)
-    except (ValueError, RecursionError):  # RecursionError: nesting too deep
-        return ["(file): not valid JSON"]
-    validator: Draft202012Validator = _validator(schema)
-    try:
-        errors = sorted(validator.iter_errors(data), key=lambda e: list(e.path))
-        problems = [_describe(e) for e in errors[:20]]
-    except RecursionError:
-        return ["(file): nested too deeply"]
-    if isinstance(data, dict) and data.get("head_sha") != head_sha:
-        problems.append("head_sha: must equal the job's head_sha")
-    return problems
-
-
 def _describe(error: Any) -> str:
     where = "/".join(map(str, error.absolute_path)) or "(top)"
     expected = ""
@@ -847,11 +680,8 @@ class RunRecord:
     mcp_servers: list[dict[str, Any]] = field(default_factory=list)
     plugins: list[dict[str, Any]] = field(default_factory=list)
     cli_stderr_lines: int = 0  # counted only: stderr may quote anything
-    # With E2E: plan_invalid | no_answer | abort | go | cutoff | phase_b_error.
-    e2e: str | None = None
-    # Story 3.2: the session resumed for this attempt; phase B only.
+    # Story 3.2: the session resumed for this attempt.
     resumed_session: str | None = None
-    phase_b_only: bool = False
     # Story 7.5: the live session's final turn (done | skipped | failed).
     final_turn: str | None = None
     corrections: int = 0
@@ -958,46 +788,6 @@ def _short(value: Any) -> str | None:
 ClientFactory = Callable[[ClaudeAgentOptions], Any]
 
 
-async def _attempt(
-    record: RunRecord,
-    out: Path,
-    prompt: str,
-    options: ClaudeAgentOptions,
-    client_factory: ClientFactory,
-) -> None:
-    record.attempts += 1
-    failed: str | None = None
-    async with client_factory(options) as client:
-        await client.query(prompt)
-        async for message in client.receive_response():
-            if isinstance(message, SystemMessage) and message.subtype == "init":
-                known = record.session_id
-                record.on_init(message.data)
-                if record.session_id != known:
-                    record.write(out)  # the session id, as soon as it is known
-                if record.session_id and record.session_id != record._reported:
-                    # for the controller, which can resume it (story 3.2)
-                    record._reported = record.session_id
-                    _append_progress(out, SESSION_STEP, session_id=record.session_id)
-            elif isinstance(message, ResultMessage):
-                record.on_result(message)
-                failed = None
-                if message.is_error:
-                    failed = _api_code(message.api_error_status) or (
-                        f"session_{_code(message.subtype)}"
-                    )
-        with contextlib.suppress(Exception):  # versions are best effort
-            record.on_mcp_status(await client.get_mcp_status())
-    if failed:
-        raise _SessionError(failed)
-
-
-class _SessionError(Exception):
-    def __init__(self, code: str):
-        super().__init__(code)
-        self.code = code
-
-
 def _code(text: str | None) -> str:
     return re.sub(r"[^a-z0-9_]", "_", (text or "unknown").lower())[:40]
 
@@ -1007,8 +797,6 @@ def _api_code(status: int | None) -> str | None:
 
 
 def _error_code(error: BaseException) -> str:
-    if isinstance(error, _SessionError):
-        return error.code
     if isinstance(error, CLINotFoundError):
         return "cli_not_found"
     if isinstance(error, ResultError):
@@ -1024,151 +812,14 @@ async def run_review(
     *,
     client_factory: ClientFactory = ClaudeSDKClient,
     environ: Mapping[str, str] = os.environ,
-    handover_wait: float | None = None,
-    phase_b: Callable[..., Any] | None = None,
 ) -> int:
-    """Run the review session; write out/run.json; return the exit code.
-    The exit code is phase A's: phase B reports through out/cases.json."""
-    if job.live:
-        from columba.runner import live
+    """Run the live session (story 7.5); write out/run.json; return the
+    exit code."""
+    from columba.runner import live
 
-        return await live.run_live(
-            job, paths, client_factory=client_factory, environ=environ
-        )
-    record = RunRecord(review_id=job.review_id, effort=job.effort)
-    record.write(paths.out)
-    code = _refusal(environ)
-    if code:
-        return _finish(record, paths.out, "error", code)
-    context7 = bool(environ.get("CONTEXT7_API_KEY"))
-    stderr_sink = _StderrCounter(record)
-
-    def options(resume: str | None) -> ClaudeAgentOptions:
-        return build_options(
-            job, paths, context7=context7, resume=resume, stderr=stderr_sink
-        )
-
-    if job.phase == "B":
-        # Story 3.2 D5.1: phase A's results were frozen in an earlier
-        # attempt; the session (if any) continues for the browser checks.
-        record.phase_b_only = True
-        record.session_id = job.resume_session
-        await _phase_b(
-            job,
-            paths,
-            record,
-            options,
-            client_factory,
-            handover_wait=handover_wait,
-            phase_b=phase_b,
-        )
-        return _finish(record, paths.out, "ok", None)
-    prompt, first = first_message(job), None
-    if job.resume_session is not None:
-        # Story 3.2 D5.2: the interrupted session goes on where it stopped.
-        prompt, first = RESUME_MESSAGE, job.resume_session
-        record.resumed_session = record.session_id = job.resume_session
-    try:
-        for retry in range(MAX_RETRIES + 1):
-            resume = record.session_id if retry else first
-            await _attempt(record, paths.out, prompt, options(resume), client_factory)
-            problems = check_findings(
-                paths.out, job.head_sha, previous_review_head(job.triage)
-            )
-            if not problems:
-                break
-            if record.session_id is None:
-                return _finish(
-                    record, paths.out, "invalid_findings", "findings_invalid"
-                )
-            prompt = correction_message(problems)
-        else:
-            return _finish(record, paths.out, "invalid_findings", "findings_invalid")
-    except Exception as e:  # noqa: BLE001 - every failure becomes a short code
-        return _finish(record, paths.out, "error", _error_code(e))
-    if job.e2e:
-        await _e2e(
-            job,
-            paths,
-            record,
-            options,
-            client_factory,
-            handover_wait=handover_wait,
-            phase_b=phase_b,
-        )
-    return _finish(record, paths.out, "ok", None)
-
-
-async def _e2e(
-    job: Job,
-    paths: Paths,
-    record: RunRecord,
-    options: Callable[[str | None], ClaudeAgentOptions],
-    client_factory: ClientFactory,
-    *,
-    handover_wait: float | None,
-    phase_b: Callable[..., Any] | None,
-) -> None:
-    """D3 and D6: the plan's check and corrections, `phase A done`, the wait
-    for the hand-over, then phase B. Never fails phase A's result."""
-    try:
-        problems = check_plan(paths.out, job.head_sha)
-        for _ in range(MAX_RETRIES):
-            if not problems or record.session_id is None:
-                break
-            await _attempt(
-                record,
-                paths.out,
-                plan_correction_message(problems),
-                options(record.session_id),
-                client_factory,
-            )
-            problems = check_plan(paths.out, job.head_sha)
-    except Exception:  # noqa: BLE001 - phase A's findings stand
-        problems = ["(session): failed"]
-    if problems:
-        record.e2e = "plan_invalid"  # no hand-over: the controller records it
-        return
-    await _phase_b(
-        job,
-        paths,
-        record,
-        options,
-        client_factory,
-        handover_wait=handover_wait,
-        phase_b=phase_b,
+    return await live.run_live(
+        job, paths, client_factory=client_factory, environ=environ
     )
-
-
-async def _phase_b(
-    job: Job,
-    paths: Paths,
-    record: RunRecord,
-    options: Callable[[str | None], ClaudeAgentOptions],
-    client_factory: ClientFactory,
-    *,
-    handover_wait: float | None,
-    phase_b: Callable[..., Any] | None,
-) -> None:
-    """`phase A done`, the wait for the hand-over, then phase B."""
-    import asyncio
-
-    from columba.runner import e2e
-
-    _append_progress(paths.out, PHASE_A_DONE)
-    record.write(paths.out)
-    wait = e2e.HANDOVER_WAIT_SECONDS if handover_wait is None else handover_wait
-    record.e2e = await e2e.wait_for_handover(paths.review / "handover", timeout=wait)
-    if record.e2e != "go":
-        return
-    try:
-        agent = e2e.AgentSession(record.session_id, client_factory, options, record)
-        ctx = e2e.load(job, paths, agent)
-        await asyncio.to_thread(phase_b or e2e.run, ctx)
-        if ctx.cut_off:
-            record.e2e = "cutoff"  # the controller reports phase_b_timeout
-    except Exception:  # noqa: BLE001 - cases.json says what ran
-        record.e2e = "phase_b_error"
 
 
 def _append_progress(out: Path, step: str, **extra: str) -> None:

@@ -69,13 +69,15 @@ def test_test_refs(ref, ok):
     assert bool(session.TEST_REF.fullmatch(ref)) is ok
 
 
-def test_live_phases_are_accepted_beside_todays():
+def test_live_phases_and_case_ids_are_the_only_ones():
     for phase in session_phases():
         phases.check(phases.Event(phase, phases.now()))
-    for case_id in ("T12", "E3", "anon", "scratch", "T1.test_x@both_ch"):
+    assert session_phases() == phases.PHASES  # story 7.8
+    for case_id in ("T12", "E3", "anon", "scratch"):
         phases.check(phases.Event("test", phases.now(), case_id=case_id))
-    with pytest.raises(phases.PhaseError):
-        phases.check(phases.Event("test", phases.now(), case_id="demo"))
+    for case_id in ("demo", "T1.test_x@both_ch", "B1"):
+        with pytest.raises(phases.PhaseError):
+            phases.check(phases.Event("test", phases.now(), case_id=case_id))
 
 
 def session_phases():

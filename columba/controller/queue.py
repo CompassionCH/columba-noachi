@@ -916,12 +916,6 @@ class Scheduler:
                 return None, position
             else:
                 mode = resumes.START
-        elif point.kind == resumes.FROZEN:
-            # D5.1, before the money and attempt checks: publishing phase A
-            # needs no model call; phase B again only within the remainder
-            run_b = point.phase_b and self.cfg.e2e.enabled
-            run_b = run_b and enough and room and allowed
-            mode = resumes.PHASE_B if run_b else resumes.PUBLISH
         elif not allowed:
             queue._set_state(job, JobState.FAILED, resumes.RESUME_LIMIT)
             return None, position
