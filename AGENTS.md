@@ -74,9 +74,9 @@ against them.
   code, never by you: leave its files unopened, unprinted and uncopied.
 - **Nothing derived from the anonymized copy reaches GitHub** (ADR 0006):
   only phase A prose, names from the code, enums and numbers.
-- **Only listed test PRs until go-live.** A repo's `live_prs` in the config
-  decides what gets reviewed; change the list only when the maintainer
-  asks.
+- **The maintainer decides what gets reviewed.** A repo's `live_prs`
+  (`all` or a list of PR numbers) sets it; change it only when the
+  maintainer asks.
 - **Paid runs and GitHub writes are deliberate acts.** `columba run`,
   `review-local` and `publish-test` spend Anthropic credit or post on
   GitHub; run them only when asked to. Tests use fakes for the Anthropic
