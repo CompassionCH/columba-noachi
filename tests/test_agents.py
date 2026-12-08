@@ -144,10 +144,22 @@ def test_acceptance_lessons(orchestrator):
     assert "Before you lower such a finding, establish production's state" in (
         orchestrator
     )
+    assert "another flow that handles money or donor data" in orchestrator
+    assert "would fail on a column state production may hold" in orchestrator
+    assert "from the copy's schema when its `copy_state` is `behind`" in orchestrator
+    assert "is the expected result: record it as `pass`" in orchestrator
+    assert "Only a wrong order that upgrades and then breaks a flow is a `fail`" in (
+        orchestrator
+    )
+    assert "`null` means no trial merge was tried (see `reason`), never a" in (
+        orchestrator
+    )
     assert 'never write "no blocking issue"' in orchestrator
     assert "say which order fails and how" in orchestrator
     assert "Run a case for each method the pull request touches" in orchestrator
     assert "never raises or lowers a finding's level" in orchestrator
     for name in ("code-reviewer", "second-opinion"):
         assert "`github_state` says `merged`" in text(name)
+        assert "flow that handles money or donor data" in text(name)
+        assert "column state production may hold" in text(name)
     assert "never switch to another method silently" in text("e2e-tester")

@@ -50,8 +50,9 @@ class Companion:
     head_sha: str | None
     base_sha: str | None
     # The trial merge of the head into its own base had no conflict (a
-    # `merged` tree exists). Says nothing of the PR's state on GitHub.
-    trial_merge_ok: bool
+    # `merged` tree exists); None when none was tried (outside the stack,
+    # not readable). Says nothing of the PR's state on GitHub.
+    trial_merge_ok: bool | None
     eligibility: str  # session.COMPANION_ELIGIBILITY
     reason: str | None  # session.COMPANION_REASONS or None
     in_stack: bool
@@ -65,7 +66,7 @@ class Companion:
 
     @property
     def runs(self) -> bool:
-        return self.eligibility == RUN and self.trial_merge_ok and self.in_stack
+        return self.eligibility == RUN and self.trial_merge_ok is True and self.in_stack
 
 
 @dataclass(frozen=True)
@@ -101,7 +102,7 @@ class CompanionSet:
                 launcher._clone(
                     mirror, _host(dest, c.repo, "base"), c.base_sha, git_env
                 )
-                if c.trial_merge_ok:
+                if c.trial_merge_ok is True:
                     merged = _host(dest, c.repo, "merged")
                     launcher._clone(mirror, merged, c.base_sha, git_env)
                     ok = launcher._merge(merged, c.head_sha, git_env)
@@ -415,7 +416,7 @@ def _resolve(
             candidate.number,
             None,
             None,
-            False,
+            None,
             NOT_READABLE,
             "app_not_installed",
             stacked,
@@ -464,7 +465,7 @@ def _resolve(
         pull.number,
         sha,
         base,
-        merged_sha is not None,
+        (merged_sha is not None) if stacked else None,
         eligibility,
         reason,
         stacked,
@@ -522,7 +523,7 @@ def _repin(
                 c,
                 head_sha=None,
                 base_sha=None,
-                trial_merge_ok=False,
+                trial_merge_ok=None,
                 merged_sha=None,
                 eligibility=READ_ONLY,
                 reason=refusal,
@@ -549,7 +550,9 @@ def _check_pin(c: Companion) -> None:
         and sha(c.head_sha)
         and sha(c.base_sha)
         and sha(c.merged_sha)
-        and c.trial_merge_ok is (c.merged_sha is not None)
+        and c.trial_merge_ok in (True, False, None)
+        and (c.trial_merge_ok is True) == (c.merged_sha is not None)
+        and (c.trial_merge_ok is None) == (not c.in_stack or c.head_sha is None)
         and c.github_state in (*GITHUB_STATES, None)
         and c.eligibility in session.COMPANION_ELIGIBILITY
         and (c.reason is None or c.reason in session.COMPANION_REASONS)

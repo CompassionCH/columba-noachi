@@ -244,7 +244,7 @@ def test_a_repo_not_in_read_repos_is_not_readable_and_nothing_fetched(gh, fake, 
         "not_readable",
         "app_not_installed",
         None,
-        False,
+        None,
     )
     assert not [r for r in fake.requests if "elsewhere" in r.url.path]
     assert not (config.state_dir / "mirrors" / "elsewhere.git").exists()
@@ -472,7 +472,7 @@ def test_a_repo_outside_the_stack_runs_as_a_script_only(
         "run",
         "outside_stack",
         False,
-        False,
+        None,  # no trial merge was tried: not a conflict
     )
     assert found.runnable() == []
     dest = tmp_path / "companions"

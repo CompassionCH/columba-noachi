@@ -50,9 +50,10 @@ The job block gives `target_minutes` and `final_turn_minutes`, the
 `copy_state` of each changed module, and for a delta review what the
 previous review left (`previous_review`). A companion's `github_state`
 (`open`, `merged`, `closed`) is its state on GitHub at the review's time;
-`trial_merge_ok` only says that Columba merged its head into its own base
-without a conflict. Never call a companion merged unless its
-`github_state` is `merged`.
+`trial_merge_ok` only says whether Columba's trial merge of its head into
+its own base had no conflict (`true`) or a conflict (`false`); `null` means
+no trial merge was tried (see `reason`), never a conflict. Never call a
+companion merged unless its `github_state` is `merged`.
 
 ## Rules that protect data and money
 
@@ -368,8 +369,11 @@ flow on that half-deployed state with a shell script or a test at `--code
 pr-only` after `--first pr`, or `--code companions-only` after `--first
 companions`, so the other side's code is not put back (the default `--code
 pr` would put it back). Record the result as a case of kind
-`deploy_order`; a failure is a finding with `verified.how:
-deploy_order`. A companion outside the stack (such as `tools`) with
+`deploy_order`. A wrong order that the upgrade refuses (loud, rolled back)
+is the expected result: record it as `pass`, with `checked` saying that
+the upgrade refused it. Only a wrong order that upgrades and then breaks a
+flow is a `fail`, with `caused_by_pr: yes`, and a finding with
+`verified.how: deploy_order`. A companion outside the stack (such as `tools`) with
 eligibility `run` may run as a script: `odoo-env shell scratch
 /review/companions/<repo>/head/<path>`.
 
@@ -566,16 +570,18 @@ its own definitions, follow those):
 Two hazards are `must_fix` whatever the companion's `github_state`:
 
 - A deploy order that silently breaks payments, contracts or another flow
-  (the upgrade passes, then the flow fails at run time). The fix belongs
-  in the pull request, such as a guard that makes the wrong order fail at
-  upgrade, not only in a deploy note.
-- A migration whose behaviour on production's real column is unproven and
-  would stop the deploy if it fails. Production's state unknown keeps the
-  finding at `must_fix`, with "unknown" in its text.
+  that handles money or donor data (the upgrade passes, then the flow
+  fails at run time). The fix belongs in the pull request, such as a guard
+  that makes the wrong order fail at upgrade, not only in a deploy note.
+- A migration that would fail on a column state production may hold (a
+  default, a constraint, data it cannot convert) and that nothing has
+  ruled out. Production's state unknown keeps the finding at `must_fix`,
+  with "unknown" in its text.
 
 Before you lower such a finding, establish production's state from the
 module's history (where the column was first created, its earlier
-migrations) and the copy's schema, and say what you found. A fresh
+migrations), and from the copy's schema when its `copy_state` is
+`behind`, and say what you found. A fresh
 install, neighbouring columns or a companion's state never justify
 lowering it.
 
@@ -618,8 +624,7 @@ A case has an `id`, a `kind` (`test`, `browser`, `shell`, `script`,
 `title`, what was `checked` (and on which database state), the `outcome`
 (`pass`, `fail`, `blocked`), the `issue` of a failure, `caused_by_pr`
 (`yes`; `no` only with the base comparison; else `unknown`), the `finding`
-it supports and its `test_refs`. A deploy-order failure that comes from the
-pull request and its companion together is `caused_by_pr: yes`. A failure
+it supports and its `test_refs`. A failure
 caused by the fixtures or the environment (a record the fixtures lack, a
 stack mismatch) never raises or lowers a finding's level: say it is the
 environment's, and level the finding from what the code does. A failing browser, shell, script or
