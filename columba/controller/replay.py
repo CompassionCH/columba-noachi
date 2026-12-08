@@ -32,6 +32,8 @@ from columba.controller.github import GitHub, GitHubError
 from columba.controller.triage import Triage, TriageIncomplete, triage
 
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
+# collected/a<n>/: an attempt's records (launcher.write_collected).
+ATTEMPT_DIR = re.compile(r"a[0-9]{1,2}")
 
 
 class Refused(Exception):
@@ -203,16 +205,25 @@ def write(
     findings: dict[str, Any],
     decision: dict[str, Any],
 ) -> None:
-    """D5: the frozen files (E2E results among them), then the findings as
-    they publish, the verdict and the review body, which holds every
-    comment the publisher would have put on a line. No body: the guard
-    held the review, and the verdict says so."""
+    """D5: the frozen files (E2E results among them) and each attempt's
+    collected records (`a<n>/`: tests.jsonl, db-history.jsonl,
+    env-setup.json), then the findings as they publish, the verdict and
+    the review body, which holds every comment the publisher would have
+    put on a line. No body: the guard held the review, and the verdict
+    says so."""
     if out.exists():
         shutil.rmtree(out)  # the last replay of this commit wins
     out.mkdir(parents=True, mode=0o700)
     for path in sorted(frozen.iterdir()) if frozen.is_dir() else ():
-        if path.is_file() and not path.is_symlink():
+        if path.is_symlink():
+            continue
+        if path.is_file():
             shutil.copyfile(path, out / path.name)
+        elif path.is_dir() and ATTEMPT_DIR.fullmatch(path.name):
+            (out / path.name).mkdir(mode=0o700)
+            for record in sorted(path.iterdir()):
+                if record.is_file() and not record.is_symlink():
+                    shutil.copyfile(record, out / path.name / record.name)
     (out / "findings.json").write_text(
         json.dumps(findings, indent=2) + "\n", encoding="utf-8"
     )
