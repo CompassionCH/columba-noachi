@@ -99,7 +99,7 @@ def test_the_replays_companion_is_found_and_checked_out(
     in_stack = companion.lower() in companions.stack_repos(cfg)
     assert c.in_stack is in_stack
     if not in_stack:
-        assert c.reason == "outside_stack" and not c.trial_merge_ok
+        assert c.reason == "outside_stack" and c.trial_merge_ok is None
     dest = tmp_path / "companions"
     found.checkout(dest, git_env=launcher._git_env(cfg.state_dir.resolve()))
     trees = sorted(p.name for p in (dest / companion).iterdir())
