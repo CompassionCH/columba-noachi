@@ -240,6 +240,15 @@ MIGRATIONS = [
     # large; the bound covers it although no call of that size was
     # recorded. NULL until such a refusal; it only grows.
     "ALTER TABLE proxy_tokens ADD COLUMN final_floor_tokens INTEGER;",
+    # 16: rerun eligibility from a flag, not the reason's text (milestone 2,
+    # V4): 1 when the job's review was published unfinished; a rerun
+    # clears it. Jobs already done so are carried.
+    """
+    ALTER TABLE jobs ADD COLUMN published_unfinished INTEGER NOT NULL DEFAULT 0;
+    UPDATE jobs SET published_unfinished = 1
+        WHERE state = 'done' AND (reason = 'published unfinished'
+                                  OR reason LIKE 'published unfinished; %');
+    """,
 ]
 
 

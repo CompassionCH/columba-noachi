@@ -630,7 +630,9 @@ Shared rules for E7:
   writes `collected/env-status.json` (`env-status.schema.json` and
   `env-status-sample.json`; `copy_state` has `env.json`'s object form,
   `{"state", "basis"}` per module). `e2e` is `runs`, `merge_conflict`,
-  `no_stack` or `disabled` (E2E off in the config), `merge` is `ok` or
+  `no_stack` (the stack missing or half synced: the known module checks
+  stay, unmet, and "No blocking issues" is withheld, milestone 2 V2) or
+  `disabled` (E2E off in the config), `merge` is `ok` or
   `conflict`; each database's state is the last one of `env-setup.json`
   (C5) or, if the bring-up never wrote it, the launch state; `reason` is
   one of `template_missing`, `template_too_old`, `ahead`, `replay`,
@@ -713,7 +715,9 @@ Shared rules for E7:
   from attempt 1) or either narrowed to `/Class` or `/Class.method`
   (`session.TEST_REF`). A test case's outcome is derived by the controller
   from `tests.jsonl`, never taken from the agent: `pass` only if the
-  invocation completed and every referenced method passed.
+  invocation completed on the case's `database` with its `code` as profile
+  (milestone 2 V1) and every referenced method passed, at least one of
+  them (all skipped proves nothing, V3).
 - **C8 The checkpoint.** `schemas.checkpoint_problems(files,
   invocations=, declared=, changes_modules=)` is the coherence rule both
   the watcher (7.5) and the controller (7.6) apply: `notes.json` first,
@@ -770,7 +774,9 @@ Shared rules for E7:
   check declared in the last write is not lost. The controller's own
   required checks: for each changed Odoo module (the PR's, and with profile
   `pr` the companions'), a completed invocation with profile `pr` that ran
-  at least one method of that module with no `fail` or `error` among them
+  at least one method of that module that passed (all skipped is
+  `required_check_unresolved`, milestone 2 V3), with no `fail` or `error`
+  among them
   (an upgrade alone, or tags that select another module's tests, do not
   count), or a browser case whose `modules` include it; when that
   module's methods failed, the check is met only by a case that cites the
@@ -848,7 +854,9 @@ Shared rules for E7:
   `save_post` and `discard_pending_post` take `rerun=` (default 0, today's
   behaviour). `/columba go <sha>` by an approver on a head published
   unfinished reopens its job once per command; its review posts with the
-  new `rerun`. For `rerun` n of 1 or more, the remote markers and ids carry
+  new `rerun`. Whether a head was published unfinished is the job's
+  `published_unfinished` flag (migration 16, milestone 2 V4), never its
+  reason's text. For `rerun` n of 1 or more, the remote markers and ids carry
   it (review marker `<!-- columba:head=<sha> rerun=<n> -->`, started marker
   likewise, check `external_id` `<repo>#<pr>@<sha>~r<n>`; rerun 0 keeps
   today's), and reconciliation and recovery match the exact marker or id
@@ -856,6 +864,7 @@ Shared rules for E7:
   review's GitHub post. Only a command posted after the unfinished review
   was published counts, and its comment id is consumed atomically with the
   requeue (one `UPDATE jobs ... WHERE state = 'done' AND
+  published_unfinished = 1 AND
   (rerun_comment_id IS NULL OR rerun_comment_id < :comment_id)`, the new
   id stored); the head's original spending approval and any older command
   never count.

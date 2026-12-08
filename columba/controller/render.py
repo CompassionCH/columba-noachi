@@ -71,6 +71,11 @@ class Reason(StrEnum):
         "the end-to-end tests did not run (this PR does not merge cleanly into"
         " its base)"
     )
+    # Milestone 2 (V2): Columba's Odoo stack is missing or half synced.
+    E2E_NO_STACK = (
+        "the end-to-end tests did not run (Columba's Odoo stack is missing or"
+        " incomplete)"
+    )
 
 
 # Why E2E keeps a live review from a verdict (C9, `Report.env_problem()`).
@@ -720,8 +725,10 @@ ISSUE_WORDS = {
     "other": "other problem",
 }
 E2E_CASES_LIMIT = 12_000
-NOT_APPLICABLE_TEXT = (
-    "Not applicable: the change touches no Odoo module and needs no browser check."
+# Milestone 2 (V2): the stack is missing or half synced, a Columba problem.
+NO_STACK_TEXT = (
+    "The end-to-end tests did not run: Columba's Odoo stack is missing or"
+    " incomplete (a problem on Columba's side, not this pull request's)."
 )
 # Story 7.2 gate A6: E2E is off in Columba's configuration.
 E2E_DISABLED_TEXT = "The end-to-end tests are turned off in Columba's configuration."
@@ -968,6 +975,8 @@ def decide_live(report: Any, findings: dict[str, Any]) -> Decision:
     status = report.env_status
     if status is not None and status["e2e"] == "merge_conflict":
         reasons.append(Reason.E2E_MERGE_CONFLICT)  # story 7.2 gate A2
+    if status is not None and status["e2e"] == "no_stack":
+        reasons.append(Reason.E2E_NO_STACK)  # milestone 2, V2
     if (problem := report.env_problem()) is not None:
         reasons.append(E2E_REASONS[problem])
     states = {check.state for check in report.checks()}
@@ -1065,7 +1074,7 @@ def live_e2e_section(report: Any, *, org: str = "CompassionCH") -> list[str]:
     if status is not None and status["e2e"] == "merge_conflict":
         lines.append(MERGE_CONFLICT_TEXT.format(base="its base branch"))
     elif status is not None and status["e2e"] == "no_stack":
-        lines.append(NOT_APPLICABLE_TEXT)
+        lines.append(NO_STACK_TEXT)
     elif status is not None and status["e2e"] == "disabled":
         lines.append(E2E_DISABLED_TEXT)
     lines.append(f"With this PR's code (`{report.head_sha[:7]}`).")
