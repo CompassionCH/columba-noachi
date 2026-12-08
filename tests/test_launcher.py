@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from importlib.resources import files
 from pathlib import Path
@@ -775,6 +775,123 @@ def test_container_options_and_mounts(remote, config, monkeypatch):
     (start,) = [c for c in docker.calls if c[0] == "start"]
     assert start[1] not in args  # started by the id docker create returned
     assert result.outcome == "ok"
+
+
+# Replay fidelity: a replay sees the stack as of its commit
+
+
+@pytest.fixture
+def stack_world_cfg(config, tmp_path):
+    from tests import stack_world
+
+    world = stack_world.build(tmp_path / "world")
+    e2e = dataclasses.replace(config.e2e, stack_dir=world.root)
+    return world, dataclasses.replace(config, e2e=e2e)
+
+
+def test_a_replay_sees_the_stack_as_of_its_commit(remote, stack_world_cfg, monkeypatch):
+    from tests.stack_world import T2
+
+    world, cfg = stack_world_cfg
+    monkeypatch.setattr(launcher, "_commit_date", lambda *_: T2)
+    dirs = prepare(remote, cfg, replay=True)
+    assert dirs.cfg.e2e.stack_dir == dirs.stack
+    site = "addons-compassion-base/compassion-website/models.py"
+    assert (dirs.stack / site).read_text() == "old\n"  # not the later fix
+    assert (world.root / site).read_text() == "fixed\n"
+    assert launcher.stack_as_of(dirs.root) == T2.isoformat()
+    assert mounts(launcher.container_args(dirs))["/stack"] == (str(dirs.stack), True)
+
+
+def test_a_live_review_sees_the_synced_stack(remote, stack_world_cfg):
+    world, cfg = stack_world_cfg
+    dirs = prepare(remote, cfg)
+    assert dirs.cfg.e2e.stack_dir == world.root
+    assert not dirs.stack.exists() and launcher.stack_as_of(dirs.root) is None
+    assert mounts(launcher.container_args(dirs))["/stack"] == (str(world.root), True)
+
+
+def test_a_replay_never_mounts_a_half_synced_stack(remote, stack_world_cfg):
+    world, cfg = stack_world_cfg
+    (world.root / "revisions.json").unlink()
+    dirs = prepare(remote, cfg, replay=True)
+    assert "/stack" not in mounts(launcher.container_args(dirs))
+
+
+def test_a_replay_whose_stack_cannot_be_dated_stops(
+    remote, stack_world_cfg, monkeypatch
+):
+    from tests.stack_world import T0
+
+    _world, cfg = stack_world_cfg
+    monkeypatch.setattr(launcher, "_commit_date", lambda *_: T0 - timedelta(days=1))
+    with pytest.raises(launcher.LaunchError, match="cannot be dated"):
+        prepare(remote, cfg, replay=True)
+
+
+@pytest.fixture
+def dated_remote(tmp_path):
+    """A PR repo with dated history: base B (T1), the reviewed commit H
+    (T2), then 18.0's L and the PR's H2 (both T3)."""
+    from tests.stack_world import T1, T2, T3
+    from tests.stack_world import git as dated_git
+
+    work, bare = tmp_path / "site-work", tmp_path / "site-dated.git"
+    dated_git("init", "-q", str(work))
+
+    def commit(name, when):
+        (work / name).write_text(name)
+        dated_git("add", name, cwd=work)
+        dated_git("commit", "-q", "-m", name, cwd=work, when=when)
+        return dated_git("rev-parse", "HEAD", cwd=work)
+
+    base = commit("base", T1)
+    later = commit("later", T3)
+    dated_git("checkout", "-q", "-b", "feature", base, cwd=work)
+    head = commit("head", T2)
+    fix = commit("fix", T3)
+    dated_git("init", "-q", "--bare", str(bare))
+    dated_git("push", "-q", str(bare), f"{later}:refs/heads/18.0", cwd=work)
+    dated_git("push", "-q", str(bare), "feature:refs/pull/7/head", cwd=work)
+    return Remote(str(bare), base, head, later), fix
+
+
+def reachable_times(tree):
+    out = git(
+        "rev-list", "--all", "--reflog", "--format=%ct", "--no-commit-header", cwd=tree
+    )
+    return {int(line) for line in out.splitlines()}
+
+
+@pytest.mark.parametrize("replay", [True, False])
+def test_a_replays_clones_reach_nothing_after_the_reviewed_commit(
+    dated_remote, stack_world_cfg, replay
+):
+    from columba.controller import environment
+    from tests.stack_world import T2
+
+    _world, cfg = stack_world_cfg
+    remote, fix = dated_remote
+    if not replay:  # a live review reviews the PR's head
+        remote = dataclasses.replace(remote, head_sha=fix)
+    dirs = prepare(remote, cfg, replay=replay, e2e=environment.E2EStart("runs"))
+    # a companion's tree, laid out as companions.checkout does
+    companion = dirs.companions / "other" / "head"
+    mirror = cfg.state_dir.resolve() / "mirrors" / "site.git"
+    env = launcher._git_env(cfg.state_dir.resolve())
+    launcher._clone(mirror, companion, remote.head_sha, env)
+    launcher.seal_replay_trees(dirs, env)
+    stamp = int(T2.timestamp())
+    for tree in (dirs.base, dirs.head, dirs.pr, companion):
+        times = reachable_times(tree)
+        if replay:
+            assert max(times) <= stamp, tree.name
+            assert git("for-each-ref", cwd=tree) == ""
+        else:  # a live review keeps its clones as they were
+            assert max(times) > stamp
+    # the agents' diff still works inside head/
+    diff = git("diff", f"{remote.base_sha}...HEAD", cwd=dirs.head)
+    assert "head" in diff
 
 
 def test_linux_reaches_the_host_through_host_gateway(remote, config, monkeypatch):
