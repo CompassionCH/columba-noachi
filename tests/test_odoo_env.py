@@ -121,6 +121,38 @@ def test_data_only_anon_is_queried_never_upgraded_or_served(fake):
     assert odoo(fake, "run", ANON, "--code", "base", "--", "--version") == 0
 
 
+def test_run_on_a_data_only_anon_only_queries(fake):
+    """Milestone 2 E2: a server launch or another subcommand through `run`
+    would serve or change a data_only anon; only queries pass."""
+    fake.env["databases"][ANON].update(state="data_only", reason="replay")
+    fake.write()
+    for args in (
+        [],
+        ["--stop-after-init"],
+        ["--no-http"],
+        ["-p", "8070"],
+        ["neutralize"],
+        ["populate"],
+        ["-u", "base"],
+        ["shell", "-i", "x"],
+    ):
+        assert (
+            odoo(fake, "run", ANON, "--code", "base", "--", *args)
+            == odoo_env.EXIT_NOT_READY
+        ), args
+    assert fake.calls() == []
+    assert odoo(fake, "run", ANON, "--code", "base", "--", "--help") == 0
+    assert odoo(fake, "run", ANON, "--code", "base", "--", "shell") == 0
+
+
+def test_run_purpose():
+    assert databases.run_purpose([]) == "serve"
+    assert databases.run_purpose(["--version"]) == "query"
+    assert databases.run_purpose(["shell", "--no-http"]) == "query"
+    assert databases.run_purpose(["-i", "m"]) == "change"
+    assert databases.run_purpose(["db", "--help"]) == "serve"
+
+
 def test_data_only_messages(fake, capsys):
     fake.env["databases"][ANON].update(state="data_only", reason="ahead")
     fake.write()
