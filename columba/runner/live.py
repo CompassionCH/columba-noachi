@@ -187,7 +187,9 @@ def open_checks(out: Path, attempt: int) -> dict[str, str]:
         (collected / session.REQUIRED).write_text(
             "".join(json.dumps(line) + "\n" for line in generation.required)
         )
-        cp.copy_confined(out, session.TESTS, records / session.TESTS, 64 << 20)
+        cp.copy_confined(
+            out, session.TESTS, records / session.TESTS, report.TESTS_MAX_BYTES
+        )
         stop = {"schema_version": 1, "stop": None, "wrap_up": None, "minutes": 0}
         (collected / "stop.json").write_text(json.dumps(stop))
         loaded = report.load(collected, None)

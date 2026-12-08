@@ -51,7 +51,7 @@ import httpx
 from columba import checkpoint as cp
 from columba import phases, schemas, session
 from columba.config import Config
-from columba.controller import rules
+from columba.controller import report, rules
 from columba.controller.delta import PREVIOUS_DIR
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubError
@@ -1998,7 +1998,7 @@ def stop_reason(
     final_turn: bool,
     chosen: Chosen | None,
 ) -> str | None:
-    """D6: `stopped` for an operator's stop, `runaway` when the latch
+    """D6: `stopped` for the controller's stop, `runaway` when the latch
     fired, `time_limit` by time (the wrap-up or the hard deadline), `budget`
     when the final reserve was reached (the loop says `funds` when the
     month's room cut the grant), else `session_failed` unless the session
@@ -2767,7 +2767,7 @@ STOP_FILE = "stop.json"
 ENV_STATUS_FILE = "env-status.json"
 ATTEMPT_RECORDS = (session.TESTS, session.DB_HISTORY, session.ENV_SETUP)
 RECORD_LIMITS = {
-    session.TESTS: 64 * 1024 * 1024,  # streamed (gate 7.5 A5)
+    session.TESTS: report.TESTS_MAX_BYTES,  # streamed (gate 7.5 A5)
     session.DB_HISTORY: cp.JSONL_MAX_BYTES,
     session.ENV_SETUP: 256 * 1024,
 }

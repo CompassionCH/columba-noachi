@@ -217,6 +217,24 @@ def test_the_complete_fixture_loads_with_its_records(c):
     assert report.secrets == ("fixture-role-pw-1", "fixture-admin-pw-1")
 
 
+def test_a_tests_file_of_more_than_20000_lines_is_read_whole(c):
+    many = [method(name=f"test_{n}") for n in range(20_001)]
+    c.tests([invocation(), *many, invocation("T2")])
+    report = c.load()
+    assert isinstance(report, reports.Report)
+    assert set(report.invocations) == {"T1", "T2"}
+    assert len(report.invocations["T1"].methods) == 20_001
+
+
+def test_a_tests_file_over_the_bound_is_refused_not_cut(c, monkeypatch):
+    c.tests([invocation(), method()])
+    size = (c.dir / "a1" / "tests.jsonl").stat().st_size
+    monkeypatch.setattr(reports, "TESTS_MAX_BYTES", size - 1)
+    refused = c.load()
+    assert isinstance(refused, reports.Refused)
+    assert any("tests.jsonl: larger than" in p for p in refused.problems)
+
+
 def test_an_invalid_file_without_a_stop_is_refused(c):
     c.edit("e2e.json", lambda e2e: e2e["cases"][0].update(kind="nonsense"))
     refused = c.load()

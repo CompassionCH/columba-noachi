@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from functools import cache
 from importlib import resources
 from pathlib import Path
@@ -160,18 +160,27 @@ def declared_checks(
     return found
 
 
-def read_jsonl(name: str, raw: bytes) -> tuple[list[dict[str, Any]], list[str]]:
-    """Parse and check one of JSONL_SCHEMAS's files. Returns the valid
-    records and one problem per refused line, by line number and field path
-    only (never a value)."""
+def read_jsonl(
+    name: str,
+    raw: bytes | Iterable[bytes],
+    *,
+    max_lines: int | None = MAX_JSONL_LINES,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse and check one of JSONL_SCHEMAS's files, whole (`bytes`) or
+    streamed (an iterable of lines, such as an open binary file, bounded by
+    the caller). Returns the valid records and one problem per refused line,
+    by line number and field path only (never a value). `max_lines` None:
+    no line count bound."""
     schema = JSONL_SCHEMAS[name]
     records: list[dict[str, Any]] = []
     problems: list[str] = []
-    for number, line in enumerate(raw.splitlines(), start=1):
+    lines = raw.splitlines() if isinstance(raw, bytes) else raw
+    for number, line in enumerate(lines, start=1):
+        line = line.rstrip(b"\r\n")
         if not line.strip():
             continue
-        if number > MAX_JSONL_LINES:
-            problems.append(f"line {number}: more than {MAX_JSONL_LINES} lines")
+        if max_lines is not None and number > max_lines:
+            problems.append(f"line {number}: more than {max_lines} lines")
             break
         if len(line) > MAX_JSONL_LINE_BYTES:
             problems.append(f"line {number}: longer than {MAX_JSONL_LINE_BYTES} bytes")
