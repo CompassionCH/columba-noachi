@@ -154,6 +154,9 @@ class Client:
         Path("/review/out/findings.json").write_text(FINDINGS)
         await asyncio.sleep(3600)
 
+    def receive_messages(self):
+        return self.receive_response()
+
     async def interrupt(self):
         pass
 

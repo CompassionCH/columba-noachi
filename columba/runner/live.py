@@ -7,7 +7,14 @@ three ways:
 
 - it completes: the result files are checked as a checkpoint, and up to
   `session.MAX_CORRECTIONS` corrections are asked for if they are not
-  coherent;
+  coherent. A result that comes while subagents or background tasks the
+  agent started still run is not the end: the same client stays open (the
+  tasks live in its CLI process), the agent is told to wait for them
+  (`wait_message`, at most `MAX_WAITS` times) and the runner reads on
+  until they have finished and the agent has used their results. A result
+  is final only once the CLI reports itself idle (a finished task may still
+  owe a turn); background shells and monitors hold the session at most
+  `SHELL_WAIT_SECONDS` in all;
 - the controller writes `/review/env/wrap-up` (time, or the proxy's final
   reserve reached): the session is interrupted, and once the interrupt has
   returned (the CLI process gone: no subagent, no call in flight) the
@@ -27,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import shutil
 import stat
@@ -36,7 +44,15 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from claude_agent_sdk import ResultMessage, SystemMessage
+from claude_agent_sdk import (
+    TERMINAL_TASK_STATUSES,
+    HookMatcher,
+    ResultMessage,
+    SystemMessage,
+    TaskNotificationMessage,
+    TaskStartedMessage,
+    TaskUpdatedMessage,
+)
 
 from columba import checkpoint as cp
 from columba import phases, schemas, session
@@ -63,6 +79,30 @@ INTERRUPT_WAIT_SECONDS = 120.0  # for the interrupted turn's result
 BRINGUP_STOP_SECONDS = 60.0
 ODOO_ENV_STOP_SECONDS = 120
 COMPLETE, WRAP_UP, FAILED = "complete", "wrap_up", "failed"
+# Messages telling the agent to wait for the subagents and background
+# tasks it left running when its turn ended (acceptance of #442, second
+# replay: the session ended with the e2e-tester on its first page).
+MAX_WAITS = 3
+WAIT_STEP = "wait_tasks"  # its progress line, and its phase
+# Subagents and workflows are waited for up to the wrap-up: their end wakes
+# the session for a turn that brings their results. A background shell or
+# monitor may never end, and the agent cannot stop one: the session waits
+# for those at most this long in all, then ends without them (the agent's
+# files are what count).
+SHELL_WAIT_SECONDS = 15 * 60
+AGENT_TASK_TYPES = frozenset({"subagent", "workflow"})  # Stop hook `type`
+AGENT_STREAM_TYPES = frozenset({"local_agent", "local_workflow"})  # task_type
+# The CLI reports its session state (`session_state_changed`: running,
+# requires_action, idle) in the stream; `idle` is its turn-over signal, after
+# any follow-up turn a finished task owed.
+STATE_EVENTS_ENV = {"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1"}
+STATE_CHANGED = "session_state_changed"
+# Turns that ask the agent to resolve its declared required checks left
+# without a clear result, when the session ends with time left (acceptance
+# of #443: a session ended at a third of its time with a check unresolved).
+MAX_CHECK_TURNS = 2
+CHECKS_STEP = "required_checks"  # its progress line
+CHECK_WHAT_CHARS = 200
 RESUME_MESSAGE = (
     "Columba was interrupted and resumes this review in a new attempt. The"
     " environment was rebuilt: both databases were made again (new role and"
@@ -82,6 +122,86 @@ def correction_message(problems: list[str]) -> str:
         "Read the schemas again, fix these, and write each corrected file"
         " whole. Do not review again."
     )
+
+
+def wait_message(running: Mapping[str, str]) -> str:
+    """The message that holds the session open for its running tasks; the
+    tasks named by their type only (their descriptions are the agent's)."""
+    kinds = sorted(set(running.values()))
+    count = len(running)
+    if count == 1:
+        what = "subagent or background task"
+    else:
+        what = "subagents or background tasks"
+    return (
+        f"Do not end the review yet: {count} {what} you started"
+        f" ({', '.join(kinds)}) {'is' if count == 1 else 'are'} still running,"
+        " and ending now would stop them. Wait for each to finish: reply in"
+        " one line and stop your turn, and each task's result reaches you in"
+        " a new message when it ends. Then collect their results, bring"
+        " findings.json, notes.json and e2e.json up to date with them, and"
+        " end only when none is running."
+    )
+
+
+def checks_message(checks: Mapping[str, str]) -> str:
+    listed = "\n".join(f"- {cid}: {what}" for cid, what in checks.items())
+    return (
+        "You still have time, and these required checks you declared have no"
+        f" clear result yet:\n{listed}\n\n"
+        "Resolve each one: run what it needs; for a failure you attribute to"
+        " the base, run the same test or case at the base on the same"
+        " database, or it stays of unknown cause. If you cannot resolve one,"
+        " record why in notes.json and in its case. Then bring findings.json,"
+        " notes.json and e2e.json up to date and end."
+    )
+
+
+def open_checks(out: Path, attempt: int) -> dict[str, str]:
+    """The declared required checks of the current checkpoint without a
+    clear result (met), as the controller's report decides it: the
+    checkpoint laid out as `collected/` in a temporary directory, then
+    `report.load` and `Report.checks`. Empty when there is no checkpoint
+    or the report refuses it."""
+    import tempfile
+
+    from columba.controller import report
+
+    generation = cp.current(out)
+    if generation is None:
+        return {}
+    # A check whose cases cite an earlier attempt's records (`a1:T3`) is
+    # the controller's to resolve at collection: those records are not here.
+    earlier = {
+        case.get("required_check")
+        for case in (generation.files.get(session.E2E) or {}).get("cases", ())
+        if cp.referenced_attempts({session.E2E: {"cases": [case]}})
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        collected = Path(tmp) / "collected"
+        records = collected / f"a{attempt}"
+        records.mkdir(parents=True)
+        for name, data in generation.files.items():
+            (collected / name).write_text(json.dumps(data))
+        (collected / session.CHECKPOINT_META).write_text(json.dumps(generation.meta))
+        (collected / session.REQUIRED).write_text(
+            "".join(json.dumps(line) + "\n" for line in generation.required)
+        )
+        cp.copy_confined(out, session.TESTS, records / session.TESTS, 64 << 20)
+        stop = {"schema_version": 1, "stop": None, "wrap_up": None, "minutes": 0}
+        (collected / "stop.json").write_text(json.dumps(stop))
+        loaded = report.load(collected, None)
+        if isinstance(loaded, report.Refused):
+            return {}
+        return {
+            check.name: str(loaded.declared[check.name].get("what", ""))[
+                :CHECK_WHAT_CHARS
+            ]
+            for check in loaded.checks()
+            if check.declared
+            and check.state != report.MET
+            and check.name not in earlier
+        }
 
 
 def stop_odoo_env(database: str) -> None:
@@ -127,6 +247,7 @@ class Live:
         wrap_poll: float = WRAP_POLL_SECONDS,
         final_open_wait: float = session.FINAL_OPEN_WAIT_SECONDS,
         interrupt_wait: float = INTERRUPT_WAIT_SECONDS,
+        shell_wait: float = SHELL_WAIT_SECONDS,
         watcher_poll: float = session.CHECKPOINT_POLL_SECONDS,
     ) -> None:
         self.job = job
@@ -143,6 +264,7 @@ class Live:
         self.wrap_poll = wrap_poll
         self.final_open_wait = final_open_wait
         self.interrupt_wait = interrupt_wait
+        self.shell_wait = shell_wait
         self.record = RunRecord(review_id=job.review_id, effort=job.effort)
         self.stderr = _StderrCounter(self.record)
         self.session_id = job.resume_session or str(uuid.uuid4())
@@ -157,6 +279,17 @@ class Live:
         )
         self.bringup: Any = _Null()
         self.failure: str | None = None
+        # The tasks of the current client's CLI process, id -> (kind, an
+        # agent task): as the message stream reports them, and as the last
+        # Stop hook listed them (the authority when it did).
+        self.tasks: dict[str, tuple[str, bool]] = {}
+        self.stop_tasks: dict[str, tuple[str, bool]] | None = None
+        self.told: set[str] = set()  # task ids the agent was told to wait for
+        self.waits = 0  # wait messages sent, every client of the run
+        self.wait_started: str | None = None
+        self.shell_deadline: float | None = None  # loop time, the run's whole
+        self.check_turns = 0  # turns asking for the open required checks
+        self.interrupting = False
 
     # --- files --------------------------------------------------------------------
 
@@ -202,7 +335,7 @@ class Live:
     # --- the session ----------------------------------------------------------------
 
     def options(self, *, final: bool = False) -> Any:
-        return build_options(
+        options = build_options(
             self.job,
             self.paths,
             context7=bool(self.environ.get("CONTEXT7_API_KEY")),
@@ -211,6 +344,57 @@ class Live:
             stderr=self.stderr,
             final=final,
         )
+        options.env = {**options.env, **STATE_EVENTS_ENV}
+        hooks = dict(options.hooks or {})
+        hooks["Stop"] = [*hooks.get("Stop", []), HookMatcher(hooks=[self.on_stop])]
+        options.hooks = hooks
+        return options
+
+    # --- running tasks --------------------------------------------------------------
+
+    async def on_stop(
+        self, data: Mapping[str, Any], tool_use_id: str | None, context: Any
+    ) -> dict[str, Any]:
+        """The Stop hook: the CLI lists the session's background work still
+        in flight as the main agent stops."""
+        listed = data.get("background_tasks") if isinstance(data, Mapping) else None
+        if isinstance(listed, list):
+            self.stop_tasks = {
+                str(task.get("id")): (
+                    _kind(task.get("agent_type") or task.get("type")),
+                    task.get("type") in AGENT_TASK_TYPES,
+                )
+                for task in listed
+                if isinstance(task, Mapping)
+                and task.get("status") not in TERMINAL_TASK_STATUSES
+            }
+        return {}
+
+    def track(self, message: Any) -> None:
+        """Follow the tasks the message stream reports."""
+        if isinstance(message, TaskStartedMessage):
+            self.tasks[message.task_id] = (
+                _kind(message.task_type),
+                message.task_type in AGENT_STREAM_TYPES,
+            )
+        elif isinstance(message, TaskNotificationMessage):
+            self.tasks.pop(message.task_id, None)
+        elif isinstance(message, TaskUpdatedMessage):
+            status = message.status or message.patch.get("status")
+            if status in TERMINAL_TASK_STATUSES:
+                self.tasks.pop(message.task_id, None)
+
+    def running(self) -> dict[str, tuple[str, bool]]:
+        """The tasks still running as the last result came: the Stop hook's
+        list when it gave one, else what the stream reported."""
+        if self.stop_tasks is not None:
+            return dict(self.stop_tasks)
+        return dict(self.tasks)
+
+    def end_wait(self, outcome: str) -> None:
+        if self.wait_started is not None:
+            self.phase(WAIT_STEP, self.wait_started, outcome)
+            self.wait_started = None
 
     async def turn(self, prompt: str, *, final: bool = False) -> str:
         """One message to the session: COMPLETE, FAILED, or WRAP_UP when
@@ -218,11 +402,14 @@ class Live:
         process ended before this returns)."""
         options = self.options(final=final)
         self.record.attempts += 1
+        # a new CLI process: the tasks of the last one ended with it
+        self.tasks, self.stop_tasks, self.told = {}, None, set()
+        self.interrupting = False
         try:
             async with self.client_factory(options) as client:
                 self.started = True
                 await client.query(prompt)
-                receiver = asyncio.ensure_future(self._receive(client))
+                receiver = asyncio.ensure_future(self._receive(client, wait=not final))
                 if final:
                     failed = await receiver
                     return FAILED if failed else COMPLETE
@@ -235,6 +422,7 @@ class Live:
                     failed = receiver.result()
                     return FAILED if failed else COMPLETE
                 # D4: interrupt, and wait until the interrupt has returned
+                self.interrupting = True
                 try:
                     await client.interrupt()
                     await asyncio.wait_for(receiver, self.interrupt_wait)
@@ -242,35 +430,118 @@ class Live:
                     receiver.cancel()
                     with contextlib.suppress(BaseException):
                         await receiver
+                self.end_wait("timeout")
                 return WRAP_UP
         except Exception as error:  # noqa: BLE001 - a short code, no text
             self.failure = _error_code(error)
+            self.end_wait("failed")
             return FAILED
 
-    async def _receive(self, client: Any) -> str | None:
-        failed = None
-        async for message in client.receive_response():
-            if isinstance(message, SystemMessage) and message.subtype == "init":
-                known = self.record.session_id
-                self.record.on_init(message.data)
-                if self.record.session_id != known:
-                    self.record.write(self.paths.out)
-                sid = self.record.session_id
-                if sid and sid != self.record._reported:
-                    self.record._reported = sid
-                    _append_progress(self.paths.out, SESSION_STEP, session_id=sid)
-            elif isinstance(message, ResultMessage):
+    async def _receive(self, client: Any, *, wait: bool = True) -> str | None:
+        """Read the session until it has ended: a result, the CLI idle (when
+        it reports its state) and no task of its own still to wait for
+        (`wait`; the final turn ends at its result). Returns the failure
+        code, if any."""
+        failed: str | None = None
+        result = states = False
+        state: str | None = None
+        limit: float | None = None  # loop time: stop reading on, shells only
+        loop = asyncio.get_running_loop()
+        messages = client.receive_messages().__aiter__()
+        while True:
+            timeout = None if limit is None else max(0.0, limit - loop.time())
+            try:
+                message = await asyncio.wait_for(messages.__anext__(), timeout)
+            except StopAsyncIteration:
+                break
+            except TimeoutError:
+                self.end_wait("timeout")  # only shells left, their time used
+                break
+            self.track(message)
+            if isinstance(message, ResultMessage):
                 self.record.on_result(message)
+                result = True
                 failed = None
                 if message.is_error:
                     failed = _api_code(message.api_error_status) or (
                         f"session_{_code(message.subtype)}"
                     )
+            elif (
+                isinstance(message, SystemMessage) and message.subtype == STATE_CHANGED
+            ):
+                states = True
+                state = message.data.get("state")
+                if state != "idle":
+                    limit = None  # the CLI took up work
+            else:
+                limit = None  # the session moved on
+                if isinstance(message, SystemMessage) and message.subtype == "init":
+                    self._on_init(message)
+                continue
+            if not result:
+                continue
+            if failed or self.interrupting or not wait:
+                break
+            if states and state != "idle":
+                continue  # a turn is still owed: the CLI is not idle
+            action, limit, running = self._after_result(loop.time())
+            if action == "end":
+                break
+            result = False
+            self.stop_tasks = None
+            if action == "tell":
+                kinds = {task_id: kind for task_id, (kind, _) in running.items()}
+                await client.query(wait_message(kinds))
+        if not self.interrupting:
+            self.end_wait("failed")  # the stream ended or failed mid-wait
         if failed:
             self.failure = failed
         with contextlib.suppress(Exception):
             self.record.on_mcp_status(await client.get_mcp_status())
         return failed
+
+    def _after_result(
+        self, now: float
+    ) -> tuple[str, float | None, dict[str, tuple[str, bool]]]:
+        """At a result with the CLI idle: "end", "tell" (send the wait
+        message) or "read" on, with the time limit of reading on."""
+        running = self.running()
+        if not running:
+            self.end_wait("ok")
+            return "end", None, running
+        agents = any(agent for _, agent in running.values())
+        if not all(agent for _, agent in running.values()):
+            if self.shell_deadline is None:
+                self.shell_deadline = now + self.shell_wait
+            if not agents and now >= self.shell_deadline:
+                self.end_wait("timeout")
+                return "end", None, running
+        new = set(running) - self.told
+        if new and (self.waits >= MAX_WAITS or self.wrap_up.exists()):
+            # the bound reached, or the wrap-up due: end as before
+            self.end_wait("skipped")
+            return "end", None, running
+        limit = None if agents else self.shell_deadline
+        if not new:
+            # told already: the CLI brings each result in a turn of its own
+            # when the task ends; read on
+            return "read", limit, running
+        self.waits += 1
+        self.told |= new
+        if self.wait_started is None:
+            self.wait_started = phases.now()
+        _append_progress(self.paths.out, WAIT_STEP, tasks=str(len(running)))
+        return "tell", None, running
+
+    def _on_init(self, message: SystemMessage) -> None:
+        known = self.record.session_id
+        self.record.on_init(message.data)
+        if self.record.session_id != known:
+            self.record.write(self.paths.out)
+        sid = self.record.session_id
+        if sid and sid != self.record._reported:
+            self.record._reported = sid
+            _append_progress(self.paths.out, SESSION_STEP, session_id=sid)
 
     async def _wait_for(self, path: Path, limit: float | None = None) -> bool:
         loop = asyncio.get_running_loop()
@@ -310,20 +581,37 @@ class Live:
             prompt = RESUME_MESSAGE
             self.record.resumed_session = self.record.session_id = self.session_id
         state = await self.turn(prompt)
-        if state == COMPLETE:
+        while state == COMPLETE:
             for _ in range(session.MAX_CORRECTIONS):
                 problems = self.problems()
                 if not problems:
-                    return
+                    break
                 self.record.corrections += 1
                 state = await self.turn(correction_message(problems))
                 if state != COMPLETE:
                     break
-            else:
+            if state != COMPLETE:
+                break
+            if self.problems():
+                return  # still incoherent: the last checkpoint stands
+            checks = self.open_checks()
+            if not checks:
                 return
-            if state == COMPLETE:
-                return
+            self.check_turns += 1
+            _append_progress(self.paths.out, CHECKS_STEP, checks=str(len(checks)))
+            state = await self.turn(checks_message(checks))
         await self.final_turn()
+
+    def open_checks(self) -> dict[str, str]:
+        """The open required checks worth one more turn: none past
+        MAX_CHECK_TURNS or once the wrap-up is due."""
+        if self.check_turns >= MAX_CHECK_TURNS or self.wrap_up.exists():
+            return {}
+        self.watcher.poll()  # the files just written, as a checkpoint
+        try:
+            return open_checks(self.paths.out, self.job.attempt)
+        except Exception:  # noqa: BLE001 - the session ends as before
+            return {}
 
     async def final_turn(self) -> None:
         """D4: the final turn, after the interrupt (or the session's end)."""
@@ -364,6 +652,13 @@ class Live:
         for database in self.job.databases:
             with contextlib.suppress(Exception):
                 self.stop_server(database)
+
+
+def _kind(value: Any) -> str:
+    """A task's kind, for the wait message: its agent type or task type."""
+    if isinstance(value, str) and value and len(value) <= 60:
+        return value
+    return "task"
 
 
 def _append_line(path: Path, line: str) -> None:
