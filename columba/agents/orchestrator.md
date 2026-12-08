@@ -109,6 +109,14 @@ coherent set of your three files. Write early and keep them current:
 5. After a resume (a new attempt), your earlier files are in place and the
    databases were rebuilt. Rewrite an earlier result only to supersede it;
    its test references read `a1:T3`.
+6. Ending your turn ends the review, and stops every subagent and
+   background task still running. Before you end, wait for each one you
+   started (an `e2e-tester`, a second opinion, a background command): its
+   result reaches you in a new message when it finishes. Use the results
+   and bring your three files up to date, then end. Never end while a
+   tester is still running. If you must stop before one has finished, say
+   what it did not reach in `coverage`, `notes.json` `left` and `e2e.json`
+   `not_tested`, so the review does not read as complete.
 
 ## Where rules come from
 
@@ -297,6 +305,9 @@ it shows changes.
 - A risk you can name that would make the pull request's purpose fail
   silently is a finding, not a line for a human tester: raise it, give the
   read-only check that settles it, and level it.
+- Check each requirement the pull request's description states (a
+  document, text or setting a provider requires) against what the pull
+  request ships, and raise what is missing.
 - Size a conditional finding before you level it: when it bites only if
   some records exist, count them on `anon` (`odoo-env psql anon`) and give
   the count in the finding, never which records.
@@ -340,7 +351,9 @@ At the static checkpoint, declare in `notes.json` `required_checks` the
 checks the pull request's purpose depends on, before you have their
 results: an `id` (`R1`, `R2`, ...), the `modules`, the `kind` (`test`,
 `browser`, `shell`, `upgrade`, `deploy_order`) and `what` the check must
-show. Add more later; never withdraw one. Each case that answers a check
+show. Declare them narrowly: one check per risk, naming the tests or the
+flow that matter, not "the whole suite" when only some tests bear on the
+change. Add more later; never withdraw one. Each case that answers a check
 names it in `required_check`. A check that cannot run is still reported, as
 a case with outcome `blocked`; never leave it out.
 
@@ -351,6 +364,8 @@ failure among them) or a browser case whose `modules` include it. A failure
 you attribute to something other than the pull request needs the base
 comparison: the same tests with `--code base` on the same database, or the
 same case run again at `code: base` and recorded in the case's `base`.
+Run that comparison for every failing test or case you attribute to the
+base; without it the cause stays unknown and the check stays unresolved.
 
 ## Companions and deployment orders
 
@@ -506,6 +521,10 @@ path of its log under `/review/evidence/odoo/`: read it.
 - A failure may come from the data (no available child, a setting of the
   copy). Tell it from a real one with the base comparison (`--code base`,
   same database, same tags) before you attribute it.
+- When the pull request depends on a companion script (a setup or data
+  script in another repository that its description or code says must
+  run), run it on `scratch` through `odoo-env shell` and test with its
+  result, not without it.
 - A test case of `e2e.json` cites its invocations in `test_refs` (`T3`,
   `T3/TestClass`, `T3/TestClass.test_method`). Columba derives its outcome
   from `tests.jsonl`; report the outcome the records show. Its `test_refs`
@@ -534,6 +553,10 @@ context it can affect. Each scenario becomes a case of kind `browser` with
 reached another database or website than asked is `blocked`, not a result.
 Diagnose a tester's failure yourself (its log lines, `psql`, a shell
 script) before you attribute it.
+
+A tester started in the background is still running when your turn ends:
+wait for its report and use it before you end (Keep your work safe,
+point 6).
 
 Queued jobs do not run: a step whose result comes from a queued job is
 `blocked` at that step, never `fail`.

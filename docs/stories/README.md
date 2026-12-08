@@ -788,8 +788,10 @@ Shared rules for E7:
   (the step `reviewing <area>` shows the area when it is a triage area,
   else "reviewing an area"); `phases.LIVE_CONTAINER_PHASES` (`bring_up`,
   `catch_up`, `rehearsal`, `upgrade`, `odoo_start`, `test`,
-  `browser_case`, `final_turn`; `case_id` a database, `T<n>` or `E<n>`)
-  and the controller's new `environment`; `contexts.LIVE_CONTEXTS` with
+  `browser_case`, `final_turn`; `case_id` a database, `T<n>` or `E<n>`;
+  and `wait_tasks`, without `case_id`: the live session held open for the
+  subagents and background tasks it left running, outcome `ok`, `timeout`,
+  `skipped` or `failed`) and the controller's new `environment`; `contexts.LIVE_CONTEXTS` with
   `ch_donor_on_pl_site` and `pl_donor_on_ch_site`;
   `session.FINAL_TURN_MESSAGE` and `MAX_CORRECTIONS` (2).
 - **C11 The delta session (FR18).** Hard stop

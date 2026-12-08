@@ -10,7 +10,12 @@ import json
 from pathlib import Path
 
 import pytest
-from claude_agent_sdk import HookMatcher
+from claude_agent_sdk import (
+    HookMatcher,
+    SystemMessage,
+    TaskNotificationMessage,
+    TaskStartedMessage,
+)
 
 from columba import session
 from columba.controller.launcher import AGENTS_DIR
@@ -67,8 +72,11 @@ def paths(tmp_path) -> Paths:
     return Paths(review=review, agents=AGENTS_DIR)
 
 
-def write_files(out: Path, *, coherent: bool = True) -> None:
-    (out / session.NOTES).write_text(json.dumps(NOTES))
+def write_files(out: Path, *, coherent: bool = True, checks: bool = False) -> None:
+    """The result files; their required checks (R1, R2, never met: no
+    e2e.json) only with `checks`, which asks for check turns."""
+    notes = NOTES if checks else {**NOTES, "required_checks": []}
+    (out / session.NOTES).write_text(json.dumps(notes))
     findings = copy.deepcopy(FINDINGS)
     if not coherent:
         findings["head_sha"] = "f" * 40  # another head than notes.json's
@@ -133,6 +141,9 @@ class FakeClient:
         yield result_message(
             is_error=self.turn.error, api_error_status=403 if self.turn.error else None
         )
+
+    def receive_messages(self):
+        return self.receive_response()
 
     async def interrupt(self):
         self.s.log.append("interrupt")
@@ -417,3 +428,417 @@ def test_the_hook_answers_schema_errors_by_path_never_value(paths):
     assert hook(paths, "/review/head/notes.json") == {}
     (out / session.E2E).write_text("{")
     assert "not valid JSON" in hook(paths, "out/e2e.json")["reason"]
+
+
+# --- subagents and background tasks still running at the result -------------------
+
+
+class Round:
+    """One turn of a scripted client, up to its result: the tasks the stream
+    reports, the Stop hook's list of (id, status) (None: the hook gives
+    none; an id `a…` is a subagent, `s…` a shell), the files, the CLI's
+    session state after the result (None: it reports none)."""
+
+    def __init__(
+        self, *, started=(), ended=(), stop=None, write=None, on=None, state=None
+    ):
+        self.started, self.ended = started, ended
+        self.stop, self.write, self.on, self.state = stop, write, on, state
+
+
+class Scripted:
+    """A fake ClaudeSDKClient factory: one client playing its rounds in
+    order, whoever started the turn; with none left, it is silent until
+    interrupted."""
+
+    def __init__(self, paths: Paths, rounds: list[Round], later=()):
+        self.paths = paths
+        self.rounds = list(rounds)
+        self.later = list(later)  # the rounds of the next clients
+        self.clients = 0
+        self.prompts: list[str] = []
+        self.options: list = []
+        self.log: list[str] = []
+
+    def __call__(self, options):
+        self.clients += 1
+        self.options.append(options)
+        rounds = self.rounds if self.clients == 1 else self.later
+        return ScriptedClient(self, options, rounds)
+
+
+class ScriptedClient:
+    def __init__(self, script: Scripted, options, rounds: list[Round]):
+        self.script = script
+        self.options = options
+        self.rounds = rounds
+        self.interrupted = asyncio.Event()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    async def query(self, prompt):
+        self.script.prompts.append(prompt)
+
+    async def receive_messages(self):
+        yield init_message()
+        while self.rounds:
+            async for message in self.play(self.rounds.pop(0)):
+                yield message
+        await self.interrupted.wait()
+        self.script.log.append("interrupted result")
+        yield result_message()
+
+    async def play(self, turn: Round):
+        if turn.state:  # a CLI that reports its state: the turn under way
+            yield self.state("running")
+        for task_id, kind in turn.started:
+            yield TaskStartedMessage(
+                subtype="task_started",
+                data={},
+                task_id=task_id,
+                description="a description",
+                uuid="u",
+                session_id=SESSION,
+                task_type=kind,
+            )
+        for task_id in turn.ended:
+            yield TaskNotificationMessage(
+                subtype="task_notification",
+                data={},
+                task_id=task_id,
+                status="completed",
+                output_file="/tmp/x",
+                summary="done",
+                uuid="u",
+                session_id=SESSION,
+            )
+        if turn.write:
+            turn.write(self.script.paths.out)
+        if turn.on:
+            turn.on()
+        if turn.stop is not None:
+            data = {
+                "hook_event_name": "Stop",
+                "stop_hook_active": False,
+                "background_tasks": [
+                    {"id": i, "status": status, "description": "d"}
+                    | (
+                        {"type": "subagent", "agent_type": "e2e-tester"}
+                        if i.startswith("a")
+                        else {"type": "shell", "command": "sleep"}
+                    )
+                    for i, status in turn.stop
+                ],
+            }
+            for matcher in self.options.hooks["Stop"]:
+                for hook in matcher.hooks:
+                    await hook(data, None, None)
+        yield result_message()
+        if turn.state:
+            yield self.state(turn.state)
+
+    @staticmethod
+    def state(state):
+        return SystemMessage(
+            subtype="session_state_changed",
+            data={"type": "system", "subtype": "session_state_changed", "state": state},
+        )
+
+    async def interrupt(self):
+        self.script.log.append("interrupt")
+        self.interrupted.set()
+
+    async def get_mcp_status(self):
+        return {}
+
+
+def progress_steps(paths: Paths) -> list[dict]:
+    path = paths.out / "progress.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def wait_events(paths: Paths) -> list[dict]:
+    path = paths.out / "phases.jsonl"
+    if not path.exists():
+        return []
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    return [e for e in events if e["phase"] == "wait_tasks"]
+
+
+def test_a_result_with_a_running_tester_holds_the_session_and_waits(paths, tmp_path):
+    script = Scripted(
+        paths,
+        [
+            # the orchestrator starts the tester in the background and ends
+            Round(started=[("a1", "local_agent")], stop=[("a1", "running")]),
+            # its answer to the wait message: one line, the tester still runs
+            Round(stop=[("a1", "running")]),
+            # the CLI's own turn once the tester ended: results used
+            Round(ended=["a1"], stop=[], write=write_files),
+        ],
+    )
+    code, record, *_ = run(paths, script, tmp_path)
+    assert code == 0 and record["outcome"] == "ok"
+    assert script.clients == 1  # the same client: the tester lives in its CLI
+    assert len(script.prompts) == 2  # told once, never again for the same task
+    assert script.prompts[1] == live.wait_message({"a1": "e2e-tester"})
+    assert "1 subagent or background task" in script.prompts[1]
+    assert "(e2e-tester)" in script.prompts[1]
+    assert not script.rounds
+    (event,) = wait_events(paths)
+    assert event["outcome"] == "ok"
+    assert {"step": "wait_tasks", "tasks": "1"}.items() <= progress_steps(paths)[
+        -1
+    ].items()
+
+
+def test_no_running_task_no_wait(paths, tmp_path):
+    script = Scripted(paths, [Round(stop=[("a1", "completed")], write=write_files)])
+    code, record, *_ = run(paths, script, tmp_path)
+    assert code == 0 and record["outcome"] == "ok"
+    assert len(script.prompts) == 1
+    assert wait_events(paths) == []
+
+
+def test_the_waits_are_bounded(paths, tmp_path):
+    """Each result leaves a new task running: at most MAX_WAITS messages,
+    then the session ends as before."""
+    rounds = [
+        Round(stop=[(f"a{n}", "running")], write=write_files)
+        for n in range(live.MAX_WAITS + 1)
+    ]
+    script = Scripted(paths, rounds)
+    code, record, *_ = run(paths, script, tmp_path)
+    assert code == 0
+    assert len(script.prompts) == 1 + live.MAX_WAITS
+    assert not script.rounds
+    (event,) = wait_events(paths)
+    assert event["outcome"] == "skipped"
+
+
+def test_no_wait_once_the_wrap_up_is_due(paths, tmp_path):
+    def wrap_up():
+        (paths.env / session.WRAP_UP).write_text("")
+
+    script = Scripted(
+        paths, [Round(stop=[("a1", "running")], write=write_files, on=wrap_up)]
+    )
+    code, record, *_ = run(paths, script, tmp_path)
+    assert code == 0 and record["final_turn"] is None
+    assert len(script.prompts) == 1
+
+
+def test_without_the_stop_hook_list_the_stream_decides(paths, tmp_path):
+    script = Scripted(
+        paths,
+        [
+            Round(started=[("b1", "local_bash")]),
+            Round(ended=["b1"], write=write_files),
+        ],
+    )
+    code, *_ = run(paths, script, tmp_path)
+    assert code == 0
+    assert len(script.prompts) == 2 and "(local_bash)" in script.prompts[1]
+
+
+def test_the_stop_hook_list_wins_over_the_stream(paths, tmp_path):
+    """A task the stream never saw end, which the CLI no longer lists as
+    running (a foreground subagent), holds nothing."""
+    script = Scripted(
+        paths, [Round(started=[("a1", "local_agent")], stop=[], write=write_files)]
+    )
+    run(paths, script, tmp_path)
+    assert len(script.prompts) == 1
+
+
+def test_the_options_carry_the_stop_hook(paths):
+    runner = live.Live(
+        load_job(paths.job), paths, client_factory=None, environ=PROXY_ENV
+    )
+    options = runner.options()
+    assert [m.hooks for m in options.hooks["Stop"]] == [[runner.on_stop]]
+    assert "PostToolUse" in options.hooks
+
+
+def test_the_session_reports_its_state(paths):
+    runner = live.Live(
+        load_job(paths.job), paths, client_factory=None, environ=PROXY_ENV
+    )
+    assert runner.options().env["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"] == "1"
+
+
+def test_a_result_is_final_only_once_the_cli_is_idle(paths, tmp_path):
+    """The tester ends during the orchestrator's last call: the Stop hook
+    lists nothing running, but the CLI owes the turn with its report."""
+    script = Scripted(
+        paths,
+        [
+            Round(stop=[("a1", "completed")], state="running"),
+            Round(ended=["a1"], stop=[], write=write_files, state="idle"),
+        ],
+    )
+    code, record, *_ = run(paths, script, tmp_path)
+    assert code == 0 and record["outcome"] == "ok"
+    assert not script.rounds  # the follow-up turn was read
+    assert len(script.prompts) == 1
+
+
+def test_a_shell_that_never_ends_holds_the_session_only_so_long(paths, tmp_path):
+    script = Scripted(
+        paths,
+        [
+            Round(stop=[("s1", "running")], write=write_files, state="idle"),
+            # its one-line answer; then nothing, the shell never ends
+            Round(stop=[("s1", "running")], state="idle"),
+        ],
+    )
+    code, record, *_ = run(paths, script, tmp_path, shell_wait=0.2)
+    assert code == 0 and record["outcome"] == "ok"
+    assert record["final_turn"] is None
+    assert len(script.prompts) == 2 and "(shell)" in script.prompts[1]
+    assert not script.rounds
+    (event,) = wait_events(paths)
+    assert event["outcome"] == "timeout"
+    assert "interrupt" not in script.log
+
+
+def test_a_shell_beside_a_running_tester_does_not_cut_the_tester(paths, tmp_path):
+    script = Scripted(
+        paths,
+        [
+            Round(stop=[("a1", "running"), ("s1", "running")], state="idle"),
+            Round(stop=[("a1", "running"), ("s1", "running")], state="idle"),
+            Round(
+                ended=["a1"], stop=[("s1", "running")], write=write_files, state="idle"
+            ),
+            Round(stop=[("s1", "running")], state="idle"),
+        ],
+    )
+    # by the tester's end the shells' time is long gone: the session ends
+    code, record, *_ = run(paths, script, tmp_path, shell_wait=0.0)
+    assert code == 0 and record["outcome"] == "ok"
+    assert len(script.prompts) == 2
+    assert len(script.rounds) == 1  # ended at the tester's report turn
+    (event,) = wait_events(paths)
+    assert event["outcome"] == "timeout"
+
+
+def test_the_wrap_up_during_a_wait_interrupts_then_the_final_turn(paths, tmp_path):
+    def wrap_up():
+        (paths.env / session.WRAP_UP).write_text("")
+
+    (paths.env / session.FINAL_OPEN).write_text("")
+    script = Scripted(
+        paths,
+        [
+            Round(stop=[("a1", "running")], state="idle"),
+            # the one-line answer; the tester still runs as the time comes
+            Round(stop=[("a1", "running")], state="idle", on=wrap_up),
+        ],
+        later=[Round(write=write_files, state="idle")],  # the final turn
+    )
+    code, record, *_ = run(paths, script, tmp_path)
+    assert script.log[:2] == ["interrupt", "interrupted result"]
+    assert script.clients == 2  # the final turn on a new client
+    assert script.prompts[-1] == session.FINAL_TURN_MESSAGE
+    assert len(script.prompts) == 3
+    events = [
+        e["phase"]
+        for e in json.loads(
+            "[" + ",".join((paths.out / "phases.jsonl").read_text().splitlines()) + "]"
+        )
+    ]
+    assert events == ["wait_tasks", "final_turn"]
+    (event,) = wait_events(paths)
+    assert event["outcome"] == "timeout"
+
+
+# --- required checks left open with time to spare ---------------------------------
+
+
+def write_checks(out: Path) -> None:
+    write_files(out, checks=True)
+
+
+def test_open_required_checks_get_a_turn_at_most_twice(paths, tmp_path):
+    sessions = Sessions(paths, [Turn(write=write_checks), Turn(), Turn()])
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert code == 0 and record["outcome"] == "ok"
+    assert record["final_turn"] is None
+    assert len(sessions.options) == 1 + live.MAX_CHECK_TURNS
+    for prompt in sessions.prompts[1:]:
+        assert prompt.startswith("You still have time")
+        assert "- R1: A donation below the minimum amount" in prompt
+        assert "- R2: The module's own tests pass" in prompt
+        assert "at the base on the same database" in prompt
+    # the same session, resumed
+    first, *later = sessions.options
+    assert all(o.resume == first.session_id for o in later)
+    steps = [json.loads(line) for line in (paths.out / "progress.jsonl").open()]
+    assert [s["checks"] for s in steps if s["step"] == "required_checks"] == [
+        "2",
+        "2",
+    ]
+    assert set(live.open_checks(paths.out, 1)) == {"R1", "R2"}
+
+
+def test_no_check_turn_without_open_checks(paths, tmp_path):
+    sessions = Sessions(paths, [Turn(write=write_files)])
+    run(paths, sessions, tmp_path)
+    assert len(sessions.prompts) == 1
+
+
+def test_no_check_turn_once_the_wrap_up_is_due(paths, tmp_path):
+    sessions = Sessions(paths, [Turn(write=write_checks), Turn(), Turn()])
+    run(paths, sessions, tmp_path)  # the checkpoint, R1 and R2 open
+    runner = live.Live(
+        load_job(paths.job), paths, client_factory=None, environ=PROXY_ENV
+    )
+    assert set(runner.open_checks()) == {"R1", "R2"}
+    (paths.env / session.WRAP_UP).write_text("")
+    assert runner.open_checks() == {}
+
+
+def test_a_check_turn_cut_by_the_wrap_up_gets_the_final_turn(paths, tmp_path):
+    def wrap_up():
+        (paths.env / session.WRAP_UP).write_text("")
+
+    (paths.env / session.FINAL_OPEN).write_text("")
+    sessions = Sessions(
+        paths,
+        [Turn(write=write_checks), Turn(on_query=wrap_up, hang=True), Turn()],
+    )
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert record["final_turn"] == "done"
+    assert sessions.prompts[-1] == session.FINAL_TURN_MESSAGE
+    assert len(sessions.prompts) == 3
+
+
+def test_a_resumed_attempt_leaves_checks_on_earlier_records_to_the_controller(
+    paths, tmp_path
+):
+    """R2's case cites attempt 1's records (`a1:T1`), which are not in this
+    container: the controller resolves it at collection; only R1 is asked."""
+    data = {**JOB, "attempt": 2, "resume_session": SESSION}
+    data["carried_invocations"] = ["a1:T1"]
+    paths.job.write_text(json.dumps(data))
+    e2e = sample("e2e-sample.json")
+    case = {**e2e["cases"][0], "test_refs": ["a1:T1"]}
+    e2e["cases"] = [case]
+    e2e["not_tested"] = []
+
+    def write(out: Path) -> None:
+        write_files(out, checks=True)
+        (out / session.E2E).write_text(json.dumps(e2e))
+
+    sessions = Sessions(paths, [Turn(write=write), Turn(), Turn()])
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert code == 0, record
+    assert len(sessions.prompts) == 3
+    for prompt in sessions.prompts[1:]:
+        assert "- R1:" in prompt and "R2" not in prompt
+    assert set(live.open_checks(paths.out, 2)) == {"R1"}

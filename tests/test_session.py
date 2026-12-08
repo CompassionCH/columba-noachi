@@ -94,6 +94,7 @@ def test_live_phase_lists_match_the_plan():
         "test",
         "browser_case",
         "final_turn",
+        "wait_tasks",
     )
     assert "environment" in phases.LIVE_CONTROLLER_PHASES
     assert not {"handover", "clone"} & set(phases.LIVE_CONTROLLER_PHASES)
