@@ -45,6 +45,7 @@ import urllib.request
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -632,8 +633,13 @@ class LocalRuntime:
         return {repo: tree["sha"] for repo, tree in trees.items()}
 
     def history(self, record: dict[str, Any]) -> None:
+        """Append one record. The caller's `installed` is what the command
+        asked for: it becomes `requested`, and `installed` what Odoo
+        really installed of it."""
         record = {"at": now(), **record}
-        record["installed"] = list(record.get("installed") or [])[:500]
+        requested = list(record.get("requested", record.get("installed")) or [])
+        record["requested"] = requested[:500]
+        record["installed"] = self.really_installed(record["database"], requested)
         record["upgraded"] = list(record.get("upgraded") or [])[:500]
         validate("db-history", record)
         line = json.dumps(record, sort_keys=True) + "\n"
@@ -921,9 +927,11 @@ class LocalRuntime:
         env: dict[str, str] | None = None,
         append_log: bool = False,
         stop: Callable[[], bool] | None = None,
+        on_start: Callable[[], None] | None = None,
     ) -> int | None:
-        """Run to the end, output to `log`; None past `timeout` (stopped);
-        Cancelled when the runtime is cancelled or `stop()` says so."""
+        """Run to the end, output to `log`, and call `on_start` after spawn.
+        Return None past `timeout` (stopped), raise Cancelled when the runtime
+        is cancelled or `stop()` says so."""
         if self._cancel.is_set() or (stop is not None and stop()):
             raise Cancelled("cancelled")
         if timeout <= 0:
@@ -945,6 +953,8 @@ class LocalRuntime:
         finally:
             os.close(fd)
         try:
+            if on_start is not None:
+                on_start()
             if stdin is not None and proc.stdin is not None:
                 with contextlib.suppress(BrokenPipeError):
                     proc.stdin.write(stdin)
@@ -1026,6 +1036,19 @@ class LocalRuntime:
             " ('installed', 'to upgrade', 'to remove')) END;",
         )
         return {m for m in data or [] if isinstance(m, str)}
+
+    def really_installed(self, database: str, requested: Sequence[str]) -> list[str]:
+        """Of the modules a command asked Odoo to install, those installed
+        on the database now: Odoo skips a module it cannot find, and a
+        failed command rolls its install back. None when the state cannot
+        be read, rather than a guess."""
+        if not requested:
+            return []
+        try:
+            present = self.installed_modules(database)
+        except OdooEnvError:
+            return []
+        return [m for m in dict.fromkeys(requested) if m in present][:500]
 
     def default_partition(
         self, database: str, profile: str, installed: set[str]
@@ -1452,7 +1475,7 @@ END IF; END$web$;"""
         the isolation."""
         rest = list(dict.fromkeys([*modules, *contract.FIXTURE_MODULES]))
         rest = [m for m in rest if m != contract.FIRST_MODULE]
-        installed = [contract.FIRST_MODULE, *rest]
+        requested: list[str] = []
         common = [
             "--stop-after-init",
             "--no-http",
@@ -1469,18 +1492,23 @@ END IF; END$web$;"""
                     continue
                 argv = self.odoo_argv(SCRATCH, profile, [*common, "-i", ",".join(step)])
                 code = self.run_odoo(
-                    argv, log, end - time.monotonic(), append_log=i > 0, stop=stop
+                    argv,
+                    log,
+                    end - time.monotonic(),
+                    append_log=i > 0,
+                    stop=stop,
+                    on_start=partial(requested.extend, step),
                 )
                 judged = self.judge(SCRATCH, code, log)
                 if not judged.ok:
-                    judged.installed = installed
+                    judged.installed = requested
                     self.isolate_partial(SCRATCH, profile)
                     return judged
         except Cancelled:
             self.isolate_partial(SCRATCH, profile)
-            return Outcome("cancelled", log, installed=installed)
+            return Outcome("cancelled", log, installed=requested)
         self.isolate(SCRATCH, profile)
-        return Outcome("ok", log, installed=installed)
+        return Outcome("ok", log, installed=requested)
 
     def fixture_step(
         self, profile: str, *, stop: Callable[[], bool] | None = None

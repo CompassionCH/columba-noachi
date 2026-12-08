@@ -102,7 +102,8 @@ if rule.get("fail_module"):
 code = rule.get("code", 0)
 if code == 0:
     installed.setdefault(dbname, [])
-    installed[dbname] = sorted(set(installed[dbname]) | set(modules("-i")))
+    added = set(modules("-i")) - set(rule.get("ignore", []))  # Odoo skips these
+    installed[dbname] = sorted(set(installed[dbname]) | added)
     json.dump(installed, open(state, "w"))
 sys.exit(code)
 """

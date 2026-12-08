@@ -22,6 +22,8 @@ def test_stop_reasons_and_their_controller_texts():
         == "The review reached its 120-minute limit."
     )
     assert session.stop_text("time_limit", 60).startswith("The review reached its 60")
+    # `stopped` is the controller's own stop; no operator stop exists
+    assert "operator" not in session.stop_text("stopped", 60)
     for reason in session.STOP_REASONS:
         text = session.stop_text(reason, 120)
         assert text.endswith(".") and "{" not in text
