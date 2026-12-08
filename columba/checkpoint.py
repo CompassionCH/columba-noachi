@@ -33,6 +33,7 @@ from columba import schemas, session
 MAX_BYTES = 1024 * 1024  # each of notes.json, findings.json, e2e.json
 JSONL_MAX_BYTES = 8 * 1024 * 1024  # tests.jsonl, required.jsonl
 REQUIRED_KEYS = ("id", "modules", "kind", "what")
+COPY_OVERSIZED = "oversized"
 
 
 def now() -> str:
@@ -154,15 +155,15 @@ def invocations_of(out: Path, attempt: int | None = None) -> set[str]:
     return found
 
 
-def copy_confined(directory: Path, name: str, target: Path, limit: int) -> bool:
+def copy_confined(directory: Path, name: str, target: Path, limit: int) -> str | None:
     """Stream `directory/name` (`open_confined`) to a new `target`, at most
-    `limit` bytes; False when missing, refused or larger."""
-    fd, _ = open_confined(directory, name)
+    `limit` bytes. Return None on success or the reason it was skipped."""
+    fd, reason = open_confined(directory, name)
     if fd is None:
-        return False
+        return reason
     with os.fdopen(fd, "rb") as source:
         if os.fstat(source.fileno()).st_size > limit:
-            return False
+            return COPY_OVERSIZED
         out = os.open(
             target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
         )
@@ -175,8 +176,8 @@ def copy_confined(directory: Path, name: str, target: Path, limit: int) -> bool:
                 sink.write(chunk)
     if copied > limit:
         target.unlink()
-        return False
-    return True
+        return COPY_OVERSIZED
+    return None
 
 
 def changes_modules(env: Mapping[str, Any] | None) -> bool:

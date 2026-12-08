@@ -40,6 +40,7 @@ INVALID_FINDINGS = "invalid_findings"
 # A collected tests.jsonl is read streaming up to the collector's own bound
 # (launcher.RECORD_LIMITS); a larger one is a problem, never truncated.
 TESTS_MAX_BYTES = 64 * 1024 * 1024
+TESTS_OVERSIZED = f"{session.TESTS}.oversized"  # written by the collector
 # D12: an unreadable env-status.json or stop.json publishes as unfinished.
 FALLBACK_STOP = "session_failed"
 
@@ -564,6 +565,8 @@ def _jsonl(
     """A collected JSON Lines file's valid records and its problems. With
     `limit`, the file is streamed line by line, with no line count bound,
     and a file larger than `limit` bytes is a problem, never cut short."""
+    if limit is not None and path.with_name(TESTS_OVERSIZED).is_file():
+        return [], [f"{name}: larger than {limit >> 20} MiB"]
     try:
         with path.open("rb") as handle:
             if limit is None:

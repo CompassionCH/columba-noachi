@@ -3831,6 +3831,26 @@ def test_collection_takes_coherent_live_files_newer_than_the_generation(remote, 
     assert not chosen.live and chosen.meta["seq"] == 1
 
 
+def test_collection_passes_an_oversized_tests_file_to_report_validation(
+    remote, config, app, tmp_path
+):
+    from columba.controller import report
+
+    def steps(out, env):
+        def finish():
+            write_live(out, remote.head_sha)
+            with (out / session.TESTS).open("wb") as handle:
+                handle.truncate(report.TESTS_MAX_BYTES + 1)
+
+        return [finish]
+
+    result, _, _ = live_launch(remote, config, app, tmp_path, steps)
+    assert result.stop is None
+    loaded = report.load(result.frozen.dir, None)
+    assert isinstance(loaded, report.Refused)
+    assert loaded.problems == ("a1/tests.jsonl: larger than 64 MiB",)
+
+
 def test_collection_copies_the_records_of_the_attempts_its_references_name(
     remote, config
 ):
