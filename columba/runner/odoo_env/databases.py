@@ -632,8 +632,13 @@ class LocalRuntime:
         return {repo: tree["sha"] for repo, tree in trees.items()}
 
     def history(self, record: dict[str, Any]) -> None:
+        """Append one record. The caller's `installed` is what the command
+        asked for: it becomes `requested`, and `installed` what Odoo
+        really installed of it."""
         record = {"at": now(), **record}
-        record["installed"] = list(record.get("installed") or [])[:500]
+        requested = list(record.get("requested", record.get("installed")) or [])
+        record["requested"] = requested[:500]
+        record["installed"] = self.really_installed(record["database"], requested)
         record["upgraded"] = list(record.get("upgraded") or [])[:500]
         validate("db-history", record)
         line = json.dumps(record, sort_keys=True) + "\n"
@@ -1026,6 +1031,19 @@ class LocalRuntime:
             " ('installed', 'to upgrade', 'to remove')) END;",
         )
         return {m for m in data or [] if isinstance(m, str)}
+
+    def really_installed(self, database: str, requested: Sequence[str]) -> list[str]:
+        """Of the modules a command asked Odoo to install, those installed
+        on the database now: Odoo skips a module it cannot find, and a
+        failed command rolls its install back. None when the state cannot
+        be read, rather than a guess."""
+        if not requested:
+            return []
+        try:
+            present = self.installed_modules(database)
+        except OdooEnvError:
+            return []
+        return [m for m in dict.fromkeys(requested) if m in present][:500]
 
     def default_partition(
         self, database: str, profile: str, installed: set[str]

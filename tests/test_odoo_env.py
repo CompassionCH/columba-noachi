@@ -285,14 +285,43 @@ def test_upgrade_of_anon_uses_env_partition_then_isolates(fake):
     assert flag(call, "-i") == "new_module"  # not installed on anon: -i
     assert flag(call, "-u") == "account_compassion,website_compassion"
     assert "--load-language" not in " ".join(call["argv"])  # anon keeps its own
-    assert "ir_cron" in fake.calls("psql")[-1]["script"]
+    assert any("ir_cron" in c["script"] for c in fake.calls("psql"))
     record = fake.history()[-1]
     assert (record["installed"], record["profile"]) == (["new_module"], "pr")
+    assert record["requested"] == ["new_module"]
     assert record["shas"] == {
         "compassion-website": "a" * 40,
         "compassion-accounting": "b" * 40,
     }
     assert fake.runtime().state(ANON)["state"] == "ready"
+
+
+def test_history_records_what_odoo_installed_not_what_was_asked(fake):
+    # diagnosis of the #443 replay: a module Odoo skipped was listed as installed
+    fake.gate()
+    fake.env["partition"]["pr"]["install"] = ["new_module", "skipped_module"]
+    fake.write()
+    fake.installed(ANON, ["website_compassion", "account_compassion"])
+    fake.rule("skipped_module", ignore=["skipped_module"])
+    assert odoo(fake, "upgrade", ANON) == 0
+    record = fake.history()[-1]
+    assert record["requested"] == ["new_module", "skipped_module"]
+    assert record["installed"] == ["new_module"]
+
+
+def test_history_of_a_failed_install_records_nothing_installed(fake):
+    fake.gate()
+    fake.env["partition"]["pr"]["install"] = ["new_module"]
+    fake.write()
+    fake.installed(ANON, ["website_compassion", "account_compassion"])
+    fake.rule("new_module", code=1)
+    assert odoo(fake, "upgrade", ANON) != 0
+    record = fake.history()[-1]
+    assert (record["result"], record["requested"], record["installed"]) == (
+        "failed",
+        ["new_module"],
+        [],
+    )
 
 
 def test_isolation_sets_the_admin_password_and_the_wiring(fake):
