@@ -182,6 +182,16 @@ def _modules(text: str) -> list[str]:
     return names
 
 
+def _seconds(text: str) -> int:
+    try:
+        seconds = int(text)
+    except ValueError:
+        seconds = 0
+    if seconds < 1:
+        raise argparse.ArgumentTypeError("a whole number of seconds, at least 1")
+    return seconds
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Every command and argument (C4). Databases are `anon` and `scratch`,
     profiles `--code pr` (default), `pr-only`, `companions-only`, `base`."""
@@ -215,8 +225,13 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--holder", type=_holder, default=None)
 
     command("status", "Databases, states, bring-up, servers, profiles, holds.")
-    p = command("wait", "Block until a database's bring-up has ended.")
+    p = command(
+        "wait",
+        "Block until a database's bring-up has ended; with --timeout, at most"
+        " that many seconds, then exit 4 if it is still running.",
+    )
     database(p, optional=True)
+    p.add_argument("--timeout", type=_seconds, default=None)
     p = command("run", "odoo-bin with these arguments (after --).")
     database(p)
     code(p)

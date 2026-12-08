@@ -1793,6 +1793,8 @@ def gate_waiting(setup: dict[str, Any], database: str) -> bool:
 
 def cmd_wait(args: argparse.Namespace, rt: LocalRuntime) -> int:
     wanted = [args.database] if args.database else list(session.DATABASES)
+    timeout = getattr(args, "timeout", None)
+    limit = min(timeout, WAIT_LIMIT_SECONDS) if timeout else WAIT_LIMIT_SECONDS
     start = time.monotonic()
     while True:
         setup = rt.setup()
@@ -1819,9 +1821,17 @@ def cmd_wait(args: argparse.Namespace, rt: LocalRuntime) -> int:
                     f"{', '.join(waiting)}: waiting for your static checkpoint"
                     " (findings.json)"
                 )
-        if time.monotonic() - start >= WAIT_LIMIT_SECONDS:
+        elapsed = time.monotonic() - start
+        if elapsed >= limit:
+            if timeout and limit < WAIT_LIMIT_SECONDS:
+                # The agent's short wait (it keeps its prompt cache warm
+                # between calls): nothing failed, it runs `wait` again.
+                raise StepTimeout(
+                    f"the bring-up is still running after {timeout} s;"
+                    " run `odoo-env wait` again"
+                )
             raise StepTimeout("the bring-up has not ended")
-        rt.sleep(POLL_SECONDS * 4)
+        rt.sleep(min(POLL_SECONDS * 4, max(limit - elapsed, 0.0)))
 
 
 def module_flags(args: Sequence[str]) -> tuple[list[str], list[str]]:
