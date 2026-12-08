@@ -10,7 +10,12 @@ import json
 from pathlib import Path
 
 import pytest
-from claude_agent_sdk import HookMatcher, TaskNotificationMessage, TaskStartedMessage
+from claude_agent_sdk import (
+    HookMatcher,
+    SystemMessage,
+    TaskNotificationMessage,
+    TaskStartedMessage,
+)
 
 from columba import session
 from columba.controller.launcher import AGENTS_DIR
@@ -133,6 +138,9 @@ class FakeClient:
         yield result_message(
             is_error=self.turn.error, api_error_status=403 if self.turn.error else None
         )
+
+    def receive_messages(self):
+        return self.receive_response()
 
     async def interrupt(self):
         self.s.log.append("interrupt")
@@ -423,33 +431,45 @@ def test_the_hook_answers_schema_errors_by_path_never_value(paths):
 
 
 class Round:
-    """One `receive_response` of a scripted client: the tasks the stream
-    reports, the Stop hook's list (None: the hook gives none), the files."""
+    """One turn of a scripted client, up to its result: the tasks the stream
+    reports, the Stop hook's list of (id, status) (None: the hook gives
+    none; an id `a…` is a subagent, `s…` a shell), the files, the CLI's
+    session state after the result (None: it reports none)."""
 
-    def __init__(self, *, started=(), ended=(), stop=None, write=None, on=None):
+    def __init__(
+        self, *, started=(), ended=(), stop=None, write=None, on=None, state=None
+    ):
         self.started, self.ended = started, ended
-        self.stop, self.write, self.on = stop, write, on
+        self.stop, self.write, self.on, self.state = stop, write, on, state
 
 
 class Scripted:
-    """A fake ClaudeSDKClient factory: one client reading its rounds in
-    order, one round per result, whoever started the turn."""
+    """A fake ClaudeSDKClient factory: one client playing its rounds in
+    order, whoever started the turn; with none left, it is silent until
+    interrupted."""
 
-    def __init__(self, paths: Paths, rounds: list[Round]):
+    def __init__(self, paths: Paths, rounds: list[Round], later=()):
         self.paths = paths
         self.rounds = list(rounds)
+        self.later = list(later)  # the rounds of the next clients
         self.clients = 0
         self.prompts: list[str] = []
+        self.options: list = []
+        self.log: list[str] = []
 
     def __call__(self, options):
         self.clients += 1
-        return ScriptedClient(self, options)
+        self.options.append(options)
+        rounds = self.rounds if self.clients == 1 else self.later
+        return ScriptedClient(self, options, rounds)
 
 
 class ScriptedClient:
-    def __init__(self, script: Scripted, options):
+    def __init__(self, script: Scripted, options, rounds: list[Round]):
         self.script = script
         self.options = options
+        self.rounds = rounds
+        self.interrupted = asyncio.Event()
 
     async def __aenter__(self):
         return self
@@ -460,9 +480,18 @@ class ScriptedClient:
     async def query(self, prompt):
         self.script.prompts.append(prompt)
 
-    async def receive_response(self):
-        turn = self.script.rounds.pop(0)
+    async def receive_messages(self):
         yield init_message()
+        while self.rounds:
+            async for message in self.play(self.rounds.pop(0)):
+                yield message
+        await self.interrupted.wait()
+        self.script.log.append("interrupted result")
+        yield result_message()
+
+    async def play(self, turn: Round):
+        if turn.state:  # a CLI that reports its state: the turn under way
+            yield self.state("running")
         for task_id, kind in turn.started:
             yield TaskStartedMessage(
                 subtype="task_started",
@@ -493,18 +522,32 @@ class ScriptedClient:
                 "hook_event_name": "Stop",
                 "stop_hook_active": False,
                 "background_tasks": [
-                    {"id": i, "type": "subagent", "status": s, "description": "d"}
-                    | ({"agent_type": "e2e-tester"} if i.startswith("a") else {})
-                    for i, s in turn.stop
+                    {"id": i, "status": status, "description": "d"}
+                    | (
+                        {"type": "subagent", "agent_type": "e2e-tester"}
+                        if i.startswith("a")
+                        else {"type": "shell", "command": "sleep"}
+                    )
+                    for i, status in turn.stop
                 ],
             }
             for matcher in self.options.hooks["Stop"]:
                 for hook in matcher.hooks:
                     await hook(data, None, None)
         yield result_message()
+        if turn.state:
+            yield self.state(turn.state)
+
+    @staticmethod
+    def state(state):
+        return SystemMessage(
+            subtype="session_state_changed",
+            data={"type": "system", "subtype": "session_state_changed", "state": state},
+        )
 
     async def interrupt(self):
-        pass
+        self.script.log.append("interrupt")
+        self.interrupted.set()
 
     async def get_mcp_status(self):
         return {}
@@ -616,3 +659,96 @@ def test_the_options_carry_the_stop_hook(paths):
     options = runner.options()
     assert [m.hooks for m in options.hooks["Stop"]] == [[runner.on_stop]]
     assert "PostToolUse" in options.hooks
+
+
+def test_the_session_reports_its_state(paths):
+    runner = live.Live(
+        load_job(paths.job), paths, client_factory=None, environ=PROXY_ENV
+    )
+    assert runner.options().env["CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"] == "1"
+
+
+def test_a_result_is_final_only_once_the_cli_is_idle(paths, tmp_path):
+    """The tester ends during the orchestrator's last call: the Stop hook
+    lists nothing running, but the CLI owes the turn with its report."""
+    script = Scripted(
+        paths,
+        [
+            Round(stop=[("a1", "completed")], state="running"),
+            Round(ended=["a1"], stop=[], write=write_files, state="idle"),
+        ],
+    )
+    code, record, *_ = run(paths, script, tmp_path)
+    assert code == 0 and record["outcome"] == "ok"
+    assert not script.rounds  # the follow-up turn was read
+    assert len(script.prompts) == 1
+
+
+def test_a_shell_that_never_ends_holds_the_session_only_so_long(paths, tmp_path):
+    script = Scripted(
+        paths,
+        [
+            Round(stop=[("s1", "running")], write=write_files, state="idle"),
+            # its one-line answer; then nothing, the shell never ends
+            Round(stop=[("s1", "running")], state="idle"),
+        ],
+    )
+    code, record, *_ = run(paths, script, tmp_path, shell_wait=0.2)
+    assert code == 0 and record["outcome"] == "ok"
+    assert record["final_turn"] is None
+    assert len(script.prompts) == 2 and "(shell)" in script.prompts[1]
+    assert not script.rounds
+    (event,) = wait_events(paths)
+    assert event["outcome"] == "timeout"
+    assert "interrupt" not in script.log
+
+
+def test_a_shell_beside_a_running_tester_does_not_cut_the_tester(paths, tmp_path):
+    script = Scripted(
+        paths,
+        [
+            Round(stop=[("a1", "running"), ("s1", "running")], state="idle"),
+            Round(stop=[("a1", "running"), ("s1", "running")], state="idle"),
+            Round(
+                ended=["a1"], stop=[("s1", "running")], write=write_files, state="idle"
+            ),
+            Round(stop=[("s1", "running")], state="idle"),
+        ],
+    )
+    # by the tester's end the shells' time is long gone: the session ends
+    code, record, *_ = run(paths, script, tmp_path, shell_wait=0.0)
+    assert code == 0 and record["outcome"] == "ok"
+    assert len(script.prompts) == 2
+    assert len(script.rounds) == 1  # ended at the tester's report turn
+    (event,) = wait_events(paths)
+    assert event["outcome"] == "timeout"
+
+
+def test_the_wrap_up_during_a_wait_interrupts_then_the_final_turn(paths, tmp_path):
+    def wrap_up():
+        (paths.env / session.WRAP_UP).write_text("")
+
+    (paths.env / session.FINAL_OPEN).write_text("")
+    script = Scripted(
+        paths,
+        [
+            Round(stop=[("a1", "running")], state="idle"),
+            # the one-line answer; the tester still runs as the time comes
+            Round(stop=[("a1", "running")], state="idle", on=wrap_up),
+        ],
+        later=[Round(write=write_files, state="idle")],  # the final turn
+    )
+    code, record, *_ = run(paths, script, tmp_path)
+    assert script.log[:2] == ["interrupt", "interrupted result"]
+    assert script.clients == 2  # the final turn on a new client
+    assert script.prompts[-1] == session.FINAL_TURN_MESSAGE
+    assert len(script.prompts) == 3
+    events = [
+        e["phase"]
+        for e in json.loads(
+            "[" + ",".join((paths.out / "phases.jsonl").read_text().splitlines()) + "]"
+        )
+    ]
+    assert events == ["wait_tasks", "final_turn"]
+    (event,) = wait_events(paths)
+    assert event["outcome"] == "timeout"
