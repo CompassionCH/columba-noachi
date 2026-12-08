@@ -168,6 +168,7 @@ def test_the_companion_lines(c):
                 "repo": "x",
                 "number": 5,
                 "head_sha": None,
+                "github_state": None,
                 "eligibility": "not_readable",
                 "reason": "app_not_installed",
             },
@@ -175,9 +176,11 @@ def test_the_companion_lines(c):
 
     c.edit("env-status.json", companions)
     text = section(c)
-    assert "Reviewed with CompassionCH/compassion-accounting#298 at `bbbbbbb`." in text
+    accounting = "CompassionCH/compassion-accounting#298 (open on GitHub)"
+    assert f"Reviewed with {accounting} at `bbbbbbb`." in text
     assert (
-        "CompassionCH/tools#31 was read only: its author is not on the roster." in text
+        "CompassionCH/tools#31 (open on GitHub) was read only: "
+        "its author is not on the roster." in text
     )
     assert "CompassionCH/x#5 was not readable." in text
 

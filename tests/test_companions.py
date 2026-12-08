@@ -240,7 +240,7 @@ def test_a_repo_not_in_read_repos_is_not_readable_and_nothing_fetched(gh, fake, 
     no_branch_matches(fake, "accounting", "tools", "clash", "empty")
     found = run_find(gh, config, "acme/elsewhere#3")
     (c,) = found.companions
-    assert (c.eligibility, c.reason, c.head_sha, c.merged) == (
+    assert (c.eligibility, c.reason, c.head_sha, c.trial_merge_ok) == (
         "not_readable",
         "app_not_installed",
         None,
@@ -361,13 +361,14 @@ def test_live_with_a_push_proof_runs_merged_in_the_stack(gh, fake, config, repos
 
     (c,) = found.companions
     assert (c.head_sha, c.base_sha) == (acc.head_sha, acc.tip_sha)
-    assert (c.eligibility, c.reason, c.merged, c.in_stack, c.found_by) == (
+    assert (c.eligibility, c.reason, c.trial_merge_ok, c.in_stack, c.found_by) == (
         "run",
         None,
         True,
         True,
         "body_link",
     )
+    assert c.github_state == "open"
     assert found.runnable() == ["accounting"]
     assert fake.calls("GET", "/repos/acme/accounting/activity")
 
@@ -376,7 +377,11 @@ def test_live_without_a_push_proof_is_read_only(gh, fake, config, repos):
     serve(fake, repos["accounting"], pusher="mallory")
     no_branch_matches(fake, "tools", "clash", "empty")
     (c,) = run_find(gh, config, "acme/accounting#298").companions
-    assert (c.eligibility, c.reason, c.merged) == ("read_only", "no_push_proof", True)
+    assert (c.eligibility, c.reason, c.trial_merge_ok) == (
+        "read_only",
+        "no_push_proof",
+        True,
+    )
 
 
 def test_an_author_outside_the_roster_is_read_only(gh, fake, config, repos):
@@ -401,7 +406,22 @@ def test_replay_takes_the_matching_commit_without_a_push_proof(gh, fake, config,
         acc.base_sha,
         "run",
     )
+    assert c.github_state == "open"  # closed now, open at the reviewed date
     assert not fake.calls("GET", "/repos/acme/accounting/activity")
+
+
+def test_github_state_is_the_prs_own_not_the_trial_merges():
+    """Lesson of the E7 acceptance: a clean trial merge was read as "merged
+    on GitHub". The GitHub state is a field of its own, as of the review."""
+    stamp = at(30).isoformat()
+    merged = {"state": "closed", "merged_at": stamp, "closed_at": stamp}
+    closed = {"state": "closed", "merged_at": None, "closed_at": stamp}
+    assert companions.github_state({"state": "open"}, None) == "open"
+    assert companions.github_state(merged, None) == "merged"
+    assert companions.github_state(closed, None) == "closed"
+    assert companions.github_state(merged, at(10)) == "open"
+    assert companions.github_state(merged, at(40)) == "merged"
+    assert companions.github_state(closed, at(40)) == "closed"
 
 
 def test_replay_d2_refuses_a_commit_of_another_pr(repos):
@@ -428,7 +448,7 @@ def test_a_merge_conflict_is_read_only_without_merged(
     no_branch_matches(fake, "accounting", "tools", "empty")
     found = run_find(gh, config, "acme/clash#5")
     (c,) = found.companions
-    assert (c.eligibility, c.reason, c.merged, c.merged_sha) == (
+    assert (c.eligibility, c.reason, c.trial_merge_ok, c.merged_sha) == (
         "read_only",
         "merge_conflict",
         False,
@@ -448,7 +468,7 @@ def test_a_repo_outside_the_stack_runs_as_a_script_only(
     no_branch_matches(fake, "accounting", "clash", "empty")
     found = run_find(gh, config, "https://github.com/acme/tools/pull/31")
     (c,) = found.companions
-    assert (c.eligibility, c.reason, c.in_stack, c.merged) == (
+    assert (c.eligibility, c.reason, c.in_stack, c.trial_merge_ok) == (
         "run",
         "outside_stack",
         False,
@@ -540,7 +560,8 @@ def test_a_pinned_replay_commit_of_another_pr_is_refused(gh, fake, config, repos
         "number": 298,
         "head_sha": tools.first_sha,
         "base_sha": acc.base_sha,
-        "merged": False,
+        "github_state": "open",
+        "trial_merge_ok": False,
         "merged_sha": None,
         "eligibility": "run",
         "reason": None,

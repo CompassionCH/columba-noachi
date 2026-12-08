@@ -23,7 +23,7 @@ The review stopped before it wrote its findings: what it investigated and what i
 With this PR's code (`0123456`).
 Databases: the anonymized copy: not installed (26 days old); the scratch database: not installed.
 No test database could be brought up to the PR's code.
-Reviewed with CompassionCH/compassion-accounting#298 at `bbbbbbb`.
+Reviewed with CompassionCH/compassion-accounting#298 (open on GitHub) at `bbbbbbb`.
 Required checks without a clear result: `account_compassion` (no result), `website_compassion` (no result).
 
 No end-to-end case ran yet.
