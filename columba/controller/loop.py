@@ -459,6 +459,9 @@ class Controller:
                 where,
                 _describe(error),
             )
+            # The PR's older heads are obsolete whatever the lookup says:
+            # never start a paid review of one of them in this iteration.
+            queue.supersede_pr(head.repo, head.number, head.head_sha)
             return True
         if review is None:
             return False
