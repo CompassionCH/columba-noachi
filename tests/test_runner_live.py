@@ -816,3 +816,29 @@ def test_a_check_turn_cut_by_the_wrap_up_gets_the_final_turn(paths, tmp_path):
     assert record["final_turn"] == "done"
     assert sessions.prompts[-1] == session.FINAL_TURN_MESSAGE
     assert len(sessions.prompts) == 3
+
+
+def test_a_resumed_attempt_leaves_checks_on_earlier_records_to_the_controller(
+    paths, tmp_path
+):
+    """R2's case cites attempt 1's records (`a1:T1`), which are not in this
+    container: the controller resolves it at collection; only R1 is asked."""
+    data = {**JOB, "attempt": 2, "resume_session": SESSION}
+    data["carried_invocations"] = ["a1:T1"]
+    paths.job.write_text(json.dumps(data))
+    e2e = sample("e2e-sample.json")
+    case = {**e2e["cases"][0], "test_refs": ["a1:T1"]}
+    e2e["cases"] = [case]
+    e2e["not_tested"] = []
+
+    def write(out: Path) -> None:
+        write_files(out, checks=True)
+        (out / session.E2E).write_text(json.dumps(e2e))
+
+    sessions = Sessions(paths, [Turn(write=write), Turn(), Turn()])
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert code == 0, record
+    assert len(sessions.prompts) == 3
+    for prompt in sessions.prompts[1:]:
+        assert "- R1:" in prompt and "R2" not in prompt
+    assert set(live.open_checks(paths.out, 2)) == {"R1"}
