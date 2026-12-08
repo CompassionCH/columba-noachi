@@ -467,3 +467,32 @@ async def test_calls_in_flight_size_the_reserve_too(tmp_path):
         verdict = await verdict
     # without the first call's size the reserve is far smaller and it fits
     assert verdict is proxy.WAIT
+
+
+async def test_a_failed_count_of_an_ordinary_call_keeps_the_recorded_bound(env):
+    """Gate 7.5 recheck: a 529 on count_tokens neither refuses a large call
+    with most of the budget left nor sets final_due."""
+
+    async def overloaded(request, body):
+        if request.path == proxy.COUNT_TOKENS:
+            return web.json_response({"type": "error"}, status=529)
+        return web.json_response(
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": body.get("model"),
+                "content": [],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 10},
+            }
+        )
+
+    env.upstream.respond = overloaded
+    token = env.token(budget=float(reserve(env) + Decimal("2.0")))
+    # sized by its 300 kB, the reserve alone would pass the budget
+    big = msg(model=SONNET, max_tokens=1000, system="s" * 300_000)
+    resp = await env.post(token, big)
+    assert resp.status == 200
+    await resp.read()
+    assert not env.tokens.final_due("r1") and not env.tokens.exhausted("r1")

@@ -430,8 +430,8 @@ class BudgetHooks:
             and self._count_tokens is not None
         ):
             # gate 7.5 A1: this call may raise the final bound; its exact
-            # input sizes the reserve it must leave (bytes if the count
-            # fails: never less than its tokens)
+            # input sizes the reserve it must leave (the recorded bound if
+            # the count fails)
             return self._admit_counted(call_id, token, body, wire_bytes)
         return self._admit_ordinary(call_id, token, body, wire_bytes)
 
@@ -448,7 +448,12 @@ class BudgetHooks:
                 type(error).__name__,
             )
         size = counted if _is_int(counted) and 0 <= counted <= wire_bytes else None
-        self._sizes[call_id] = (token.review_id, wire_bytes if size is None else size)
+        if size is None:
+            # a failed count (429, 529, timeout) never refuses the call nor
+            # sets final_due: the reserve keeps the recorded bound
+            log.warning("review=%s call not counted: recorded bound", token.review_id)
+            size = self._ledger.largest_request_tokens(token.review_id)
+        self._sizes[call_id] = (token.review_id, size)
         if self._tokens.exhausted(token.review_id):  # meanwhile
             return SPENDING_LIMIT
         if self._tokens.final_due(token.review_id):
