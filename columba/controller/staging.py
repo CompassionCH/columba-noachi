@@ -1,5 +1,5 @@
-"""The staging proxy: phase B's only road to staging Connect (story 5.2,
-ADR 0010, ADR 0001).
+"""The staging proxy: the review's only road to staging Connect (story 5.2,
+ADR 0010, ADR 0001; one live session since E7).
 
 Odoo and the review agent share the container, so no staging credential
 may enter it. The clone gets dummy Connect parameters and this proxy's
@@ -12,8 +12,8 @@ URLs, which carry the review's metering token:
   staging API key and the kept bearer in place of the dummies; the answer
   comes back with any credential in it replaced by a dummy.
 
-A token works only while its review's staging window is open: from the
-hand-over's `go` to the end of phase B (D8). Phase A never reaches staging.
+A token works only while its review's staging window is open: from right
+before the review container starts to the end of its session (D8).
 
 The credentials live only in this process's memory. Logs carry the review
 id, method, route, status and duration, never a token, a query string, a
@@ -48,7 +48,7 @@ from columba.controller.state import State
 log = logging.getLogger("columba.staging")
 
 STAGING_FILE = "staging.yaml"
-# The keys phase B needs, under `connect:` (connect_token_cert serves
+# The keys the review needs, under `connect:` (connect_token_cert serves
 # inbound calls from Connect, out of scope).
 CONNECT_KEYS = (
     "connect_url",
@@ -61,7 +61,7 @@ CONNECT_KEYS = (
 STAGING, CONNECT_FAKE = "staging", "connect_fake"
 DUMMY = "columba-dummy"
 DUMMY_TOKEN = "columba-dummy-token"
-# What the hand-over sets on the clone (D3); Odoo reads them through
+# What the environment sets on anon (D3); Odoo reads them through
 # res.config.settings.get_param.
 DUMMY_PARAMETERS: Mapping[str, str] = {
     "message_center_compassion.connect_api_key": DUMMY,
@@ -108,16 +108,16 @@ def load_credentials(cfg: Config) -> Credentials | None:
     never a value or a parser message (it may quote the file)."""
     path = cfg.secrets_dir / STAGING_FILE
     if not path.exists():
-        log.info("staging proxy off: no %s; phase B keeps connect_fake", STAGING_FILE)
+        log.info("staging proxy off: no %s; reviews keep connect_fake", STAGING_FILE)
         return None
     try:
         data = yaml.safe_load(read_secret(path))
     except SecretFileError as error:
-        log.warning("staging proxy off: %s; phase B keeps connect_fake", error)
+        log.warning("staging proxy off: %s; reviews keep connect_fake", error)
         return None
     except (OSError, UnicodeError, yaml.YAMLError) as error:
         log.warning(
-            "staging proxy off: %s unreadable (%s); phase B keeps connect_fake",
+            "staging proxy off: %s unreadable (%s); reviews keep connect_fake",
             STAGING_FILE,
             type(error).__name__,
         )
@@ -125,7 +125,7 @@ def load_credentials(cfg: Config) -> Credentials | None:
     connect = data.get("connect") if isinstance(data, dict) else None
     if not isinstance(connect, dict):
         log.warning(
-            "staging proxy off: %s has no connect section; phase B keeps connect_fake",
+            "staging proxy off: %s has no connect section; reviews keep connect_fake",
             STAGING_FILE,
         )
         return None
@@ -142,7 +142,7 @@ def load_credentials(cfg: Config) -> Credentials | None:
     if missing or bad:
         log.warning(
             "staging proxy off: %s connect keys missing or empty %s, not http(s)"
-            " URLs %s; phase B keeps connect_fake",
+            " URLs %s; reviews keep connect_fake",
             STAGING_FILE,
             missing,
             bad,
@@ -170,7 +170,7 @@ class _Open:
 
 
 class Window:
-    """The reviews whose phase B may reach staging now, with what the proxy
+    """The reviews whose session may reach staging now, with what the proxy
     keeps for each (its call count and staging bearer). In memory, shared
     between the launcher's threads and the proxy's: a restart starts empty."""
 
@@ -535,7 +535,7 @@ def create_app(
     return app
 
 
-# -- what the launcher and the hand-over see ------------------------------------
+# -- what the launcher and the environment see ---------------------------------
 
 
 class Staging:
@@ -620,7 +620,7 @@ class Staging:
 
 def start(cfg: Config) -> Staging | None:
     """The staging proxy when staging.yaml holds its keys and it starts;
-    None otherwise (said once in the log): phase B keeps connect_fake."""
+    None otherwise (said once in the log): reviews keep connect_fake."""
     credentials = load_credentials(cfg)
     if credentials is None:
         return None
@@ -629,7 +629,7 @@ def start(cfg: Config) -> Staging | None:
         staging.start()
     except Exception as error:  # noqa: BLE001 - reviews run with connect_fake
         log.error(
-            "staging proxy not started (%s); phase B keeps connect_fake",
+            "staging proxy not started (%s); reviews keep connect_fake",
             type(error).__name__,
         )
         return None
