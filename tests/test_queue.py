@@ -1437,18 +1437,19 @@ def _done(state, cfg, reason=UNFINISHED):
     with state.db:
         state.db.execute(
             "UPDATE jobs SET state = 'done', reason = ?, review_id = 'r1',"
+            " published_unfinished = (? = 'published unfinished'),"
             " budget_usd = 2.5, started_at = '2026-12-07T09:00:00+00:00',"
             " finished_at = '2026-12-07T10:00:00+00:00', review_dir = '/x',"
             " session_id = 's', resumes = 1, resume_from = 'session'"
             " WHERE id = ?",
-            (reason, job.id),
+            (reason, reason, job.id),
         )
     return queue, job
 
 
 def test_a_rerun_reopens_an_unfinished_head_once_per_command(state, cfg):
     queue, job = _done(state, cfg)
-    assert queue.rerun(job.id, 20, reason=UNFINISHED)
+    assert queue.rerun(job.id, 20)
     again = load_job(state, job.id)
     assert again is not None
     assert (again.state, again.reason, again.reruns, again.rerun_comment_id) == (
@@ -1462,32 +1463,77 @@ def test_a_rerun_reopens_an_unfinished_head_once_per_command(state, cfg):
     assert (again.session_id, again.resumes, again.resume_from) == (None, 0, None)
     assert again.finished_at is None and again.enqueued_at > job.enqueued_at
     # the same command polled again, or before the rerun is done: nothing
-    assert not queue.rerun(job.id, 20, reason=UNFINISHED)
-    assert not queue.rerun(job.id, 21, reason=UNFINISHED)
+    assert not queue.rerun(job.id, 20)
+    assert not queue.rerun(job.id, 21)
     # the rerun published unfinished too: an older command still does nothing
     with state.db:
         state.db.execute(
-            "UPDATE jobs SET state = 'done', reason = ? WHERE id = ?",
+            "UPDATE jobs SET state = 'done', reason = ?, published_unfinished = 1"
+            " WHERE id = ?",
             (UNFINISHED, job.id),
         )
-    assert not queue.rerun(job.id, 19, reason=UNFINISHED)
-    assert not queue.rerun(job.id, 20, reason=UNFINISHED)
-    assert queue.rerun(job.id, 21, reason=UNFINISHED)
+    assert not queue.rerun(job.id, 19)
+    assert not queue.rerun(job.id, 20)
+    assert queue.rerun(job.id, 21)
     assert load_job(state, job.id).reruns == 2
 
 
 def test_a_complete_head_is_not_rerun(state, cfg):
     queue, job = _done(state, cfg, reason="published")
-    assert not queue.rerun(job.id, 20, reason=UNFINISHED)
+    assert not queue.rerun(job.id, 20)
     assert load_job(state, job.id).state == JobState.DONE
-    assert not queue.rerun(job.id + 1, 20, reason=UNFINISHED)
+    assert not queue.rerun(job.id + 1, 20)
     with pytest.raises(ValueError):
-        queue.rerun(job.id, 0, reason=UNFINISHED)
+        queue.rerun(job.id, 0)
+
+
+def test_a_job_done_with_its_finalization_pending_is_flagged_by_reconciliation(
+    state, cfg
+):
+    """Milestone 2 (V4): reconciliation flags a job already done (its
+    finalization was pending) whose review it finds published unfinished."""
+    queue, job = _done(state, cfg, reason="finalization pending")
+    assert not load_job(state, job.id).published_unfinished
+    assert not queue.mark_published(job.id, UNFINISHED, unfinished=True)
+    again = load_job(state, job.id)
+    assert again.published_unfinished and again.reason == "finalization pending"
+    assert queue.rerun(job.id, 20)
+    assert not load_job(state, job.id).published_unfinished  # cleared
+
+
+def test_migration_16_carries_jobs_already_published_unfinished(tmp_path):
+    import sqlite3
+
+    from columba.controller.state import MIGRATIONS
+
+    path = tmp_path / "s.db"
+    db = sqlite3.connect(path)
+    for number, script in enumerate(MIGRATIONS[:15], start=1):
+        db.executescript(script)
+        db.execute(f"PRAGMA user_version = {number}")
+    cols = "repo, pr, head_sha, base_sha, author, state, reason, estimate_usd,"
+    cols += " changed_lines, triage_json, enqueued_at"
+    for n, reason in enumerate(
+        [UNFINISHED, UNFINISHED + "; github token expires on its own", "published"]
+    ):
+        db.execute(
+            f"INSERT INTO jobs ({cols}) VALUES ('site', ?, ?, ?, 'a', 'done', ?,"
+            " 1, 1, '{}', '2026-12-07T10:00:00+00:00')",
+            (n + 1, f"{n}" * 40, "b" * 40, reason),
+        )
+    db.commit()
+    db.close()
+    state = State(path)
+    flags = [
+        row[0]
+        for row in state.db.execute("SELECT published_unfinished FROM jobs ORDER BY pr")
+    ]
+    assert flags == [1, 1, 0]
 
 
 def test_a_rerun_stores_the_current_base(state, cfg):
     """Gate O1: the requeue keeps the base the command was read on, so a
     moved base does not re-triage it as a delta."""
     queue, job = _done(state, cfg)
-    assert queue.rerun(job.id, 20, reason=UNFINISHED, base_sha="d" * 40)
+    assert queue.rerun(job.id, 20, base_sha="d" * 40)
     assert load_job(state, job.id).base_sha == "d" * 40
