@@ -62,6 +62,13 @@ runs) refuses to start.
   only those, and other eligible PRs are polled and logged, never queued, so
   no money is spent on them. Eligibility and the money rules apply either
   way.
+- **A head already reviewed is adopted.** When the controller first sees an
+  eligible head with no job in its state, it looks on GitHub for the App's
+  finished review of that head. If there is one (posted from another
+  machine, or before a loss of the state), the head is recorded as done,
+  logged "adopted the review already on GitHub", and nothing is launched,
+  spent or posted. A started comment or an unfinished review is not
+  adopted.
 - **Where the results go.** In `live` mode a covered PR gets its started
   comment, its check and one `COMMENT` review on GitHub. In `dry-run` mode
   they are files under `<state_dir>/dry-run/<repo>/<pr>/<sha>/` instead.

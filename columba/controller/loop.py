@@ -86,6 +86,7 @@ from columba.schemas import previous_findings_problems, previous_review_head
 log = logging.getLogger(__name__)
 
 NOT_LISTED = "not in live_prs"
+ADOPTED = "adopted the review already on GitHub"
 PUBLICATION_FAILED = "publication failed"
 PREVIOUS_UNAVAILABLE = "previous review's findings unavailable"  # story 3.3
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}")
@@ -426,11 +427,44 @@ class Controller:
                     reason = found.proof.reason if found.proof else "not checked"
                     log.info("%s: no push proof (%s): no job", where, reason)
                     queue.supersede_pr(head.repo, head.number, head.head_sha)
+                elif self._adopted(queue, head):
+                    continue
                 else:
                     self._enqueue(queue, head)
                     creatable.add((head.repo, head.number, head.head_sha))
             queue.cancel_closed(open_prs, repo.name)
         return Poll(True, heads, frozenset(creatable))
+
+    def _adopted(self, queue: Queue, head: PullHead) -> bool:
+        """A head first seen, with no job in the state: when the App's
+        finished review of it is already on GitHub (another machine, or a
+        lost state), the head is done without a launch, a spend or a post.
+        A lookup error leaves the head without a job until the next poll,
+        so no review is paid for one that may exist."""
+        if (
+            self._publisher is None
+            or self.state.db.execute(
+                "SELECT 1 FROM jobs WHERE repo = ? AND pr = ? AND head_sha = ?",
+                (head.repo, head.number, head.head_sha),
+            ).fetchone()
+        ):
+            return False
+        where = f"{head.repo}#{head.number} {head.head_sha[:7]}"
+        try:
+            review = self._publisher.adoptable_review(head)
+        except Exception as error:
+            log.warning(
+                "%s: its review on GitHub could not be looked up (%s): no job "
+                "until the next poll",
+                where,
+                _describe(error),
+            )
+            return True
+        if review is None:
+            return False
+        job = queue.adopt(head, ADOPTED)
+        log.info("job %d %s: %s", job.id, where, ADOPTED)
+        return True
 
     def _enqueue(self, queue: Queue, head: PullHead) -> None:
         row = self.state.db.execute(
