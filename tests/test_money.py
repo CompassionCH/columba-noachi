@@ -1152,6 +1152,7 @@ def test_pause_reason_tells_funds_from_runaway(cfg):
 def config_file(tmp_path: Path, cfg) -> Path:
     raw = yaml.safe_load(Path("config/columba.yaml").read_text())
     raw["state_dir"] = str(cfg.state_dir)
+    raw["spend"]["monthly_cap_usd"] = 200  # the figures below assume this cap
     path = tmp_path / "columba.yaml"
     path.write_text(yaml.safe_dump(raw))
     return path

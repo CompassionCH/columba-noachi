@@ -7,8 +7,10 @@ scheduler's worker threads; each opens its own State and Publisher (sqlite3
 connections never cross threads; the publisher's file lock serializes
 writes between them).
 
-Until go-live only PRs listed in their repo's `live_prs` get jobs
-(`listed`, D5). Every other eligible PR is polled and logged, never queued.
+Only PRs their repo's `live_prs` covers get jobs (`listed`, D5): since
+go-live (2026-12-08) `all` covers every eligible PR; a list of numbers
+restricts a staged rollout to those, and every other eligible PR is polled
+and logged, never queued.
 """
 
 from __future__ import annotations
@@ -83,7 +85,7 @@ from columba.schemas import previous_findings_problems, previous_review_head
 
 log = logging.getLogger(__name__)
 
-NOT_LISTED = "not listed before go-live"
+NOT_LISTED = "not in live_prs"
 PUBLICATION_FAILED = "publication failed"
 PREVIOUS_UNAVAILABLE = "previous review's findings unavailable"  # story 3.3
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}")
@@ -104,12 +106,9 @@ HeadKey = tuple[str, int, str]
 
 
 def listed(cfg: Config, repo: str, pr: int) -> bool:
-    """D5, the one place of the go-live rule: until E6, only PRs listed in
-    their repo's `live_prs` get jobs, in every mode. E6 lifts it here."""
-    try:
-        return pr in cfg.repo(repo).live_prs
-    except KeyError:
-        return False
+    """D5, the go-live rule: only PRs their repo's `live_prs` covers (`all`
+    or a list of numbers, `Config.live_pr`) get jobs, in every mode."""
+    return cfg.live_pr(repo, pr)
 
 
 def _describe(error: BaseException) -> str:
