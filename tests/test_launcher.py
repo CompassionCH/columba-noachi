@@ -22,7 +22,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from columba import cli, runner
+from columba import cli, runner, session
 from columba.config import parse
 from columba.controller import launcher
 from columba.controller.eligibility import PullHead
@@ -1870,13 +1870,30 @@ def test_review_local_shows_only_known_progress_labels(
 
 
 def test_the_agents_are_told_the_labels_the_controller_shows():
+    """Story 7.7 D5: the labels are session's; the prompt lists each."""
+    assert launcher.PROGRESS_LABELS == session.PROGRESS_LABELS
     prompt = (launcher.AGENTS_DIR / "orchestrator.md").read_text()
     for label in launcher.PROGRESS_LABELS:
-        if label != "reviewing":
-            assert f'"{label}"' in prompt
-            assert launcher.progress_label(label) == label
+        assert f'"{label}"' in prompt
+        assert launcher.progress_label(label) == label
     assert '"reviewing <area>"' in prompt
     assert launcher.progress_label("Reviewing  checkout area") == "reviewing an area"
+
+
+def test_a_reviewing_step_shows_only_a_triage_area():
+    areas = ("website_compassion", "(root)", "a@b")
+    shown = launcher.progress_label
+    assert (
+        shown("reviewing website_compassion", areas) == "reviewing website_compassion"
+    )
+    assert shown("Reviewing  (root)", areas) == "reviewing (root)"
+    assert shown("reviewing website_compassion") == "reviewing an area"
+    assert shown("reviewing Website_Compassion", areas) == "reviewing an area"
+    assert shown("reviewing my_compassion", areas) == "reviewing an area"
+    assert shown("reviewing a@b", areas) == "reviewing an area"  # never a mention
+    assert shown("reviewing an area", areas) == "reviewing an area"
+    assert shown("writing findings", areas) == "writing findings"
+    assert shown("reviewing", areas) is None
 
 
 def test_the_orchestrator_names_the_fan_out_step_and_triage_keys():

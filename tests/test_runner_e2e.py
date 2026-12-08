@@ -125,9 +125,8 @@ def hand_over(paths, deadline=None, port=8069):
 def test_the_job_carries_e2e_and_its_dataset(paths):
     job = runner.load_job(paths.job)
     assert (job.e2e, job.dataset) == (True, "anonymized")
-    message = runner.first_message(job)
-    assert '"e2e": true' in message and '"dataset": "anonymized"' in message
-    assert "/review/out/e2e-plan.json" in message
+    # Story 7.7: the live session's first message names its own three files.
+    assert "/review/out/e2e-plan.json" not in runner.first_message(job)
 
 
 @pytest.mark.parametrize(
@@ -144,7 +143,7 @@ def test_an_e1_job_has_no_e2e(tmp_path):
     path.write_text(json.dumps(JOB))
     job = runner.load_job(path)
     assert (job.e2e, job.dataset) == (False, None)
-    assert "e2e" not in runner.first_message(job)
+    assert '"e2e": true' not in runner.first_message(job)
 
 
 # D3: the end of phase A

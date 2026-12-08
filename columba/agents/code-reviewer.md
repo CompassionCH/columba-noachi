@@ -30,6 +30,9 @@ findings to the orchestrator as text; you do not write any file.
   request.
 - The diff is `git -C /review/head diff <base_sha>...<head_sha>`; narrow it to
   your paths with `-- <path>`.
+- `/review/pr/` is the head merged into the base, the companions are under
+  `/review/companions/<repo>/`, the whole Odoo stack is under `/stack/`, all
+  read-only.
 
 ## Where rules come from
 
@@ -50,6 +53,22 @@ configuration when useful (`pre-commit` with
 
 Name Switzerland–Poland or Nordic only when you know the effect on that
 instance.
+
+## Trying things on `scratch`
+
+To settle a point in your area, you may run an Odoo shell script on the
+`scratch` database: write it under `/review/evidence/` and run
+`odoo-env shell scratch <script>`; read either database with
+`odoo-env psql <db> -- <psql args>` (`anon` is read-only). Do not commit
+(`env.cr.commit()`) unless the point needs it. Before the orchestrator's
+static checkpoint, only `--code base` runs (other profiles exit 8); then
+say in your findings what you would run. Never run `fresh`, `upgrade`,
+`test`, `order`, `rehearse`, `serve` or `hold`: the orchestrator owns the
+databases. Never run code from a companion whose eligibility is not `run`.
+
+**Never copy a value read from a database into your findings**: counts,
+model, field and module names and invented examples only, never a name,
+an e-mail address, an amount, an id or any other value of a record.
 
 ## What you return
 
@@ -76,6 +95,6 @@ Include the information the orchestrator needs for coverage and human review.
 Use plain text with backticks for code names, fields, and parameters.
 Leave out emojis, `@` mentions, links, and images. Report progress with the
 `report_progress` tool at each major step, using exactly
-one of these step names: "reading the rules", "reading the diff", "running
-linters", "reviewing <area>". Never put file contents in a step. Never wait
-for a human.
+one of these step names: "reading the rules", "reading the diff",
+"reviewing <area>" (with the area's exact name), "reproducing a finding".
+Never put file contents in a step. Never wait for a human.
