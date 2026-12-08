@@ -72,8 +72,11 @@ def paths(tmp_path) -> Paths:
     return Paths(review=review, agents=AGENTS_DIR)
 
 
-def write_files(out: Path, *, coherent: bool = True) -> None:
-    (out / session.NOTES).write_text(json.dumps(NOTES))
+def write_files(out: Path, *, coherent: bool = True, checks: bool = False) -> None:
+    """The result files; their required checks (R1, R2, never met: no
+    e2e.json) only with `checks`, which asks for check turns."""
+    notes = NOTES if checks else {**NOTES, "required_checks": []}
+    (out / session.NOTES).write_text(json.dumps(notes))
     findings = copy.deepcopy(FINDINGS)
     if not coherent:
         findings["head_sha"] = "f" * 40  # another head than notes.json's
@@ -752,3 +755,64 @@ def test_the_wrap_up_during_a_wait_interrupts_then_the_final_turn(paths, tmp_pat
     assert events == ["wait_tasks", "final_turn"]
     (event,) = wait_events(paths)
     assert event["outcome"] == "timeout"
+
+
+# --- required checks left open with time to spare ---------------------------------
+
+
+def write_checks(out: Path) -> None:
+    write_files(out, checks=True)
+
+
+def test_open_required_checks_get_a_turn_at_most_twice(paths, tmp_path):
+    sessions = Sessions(paths, [Turn(write=write_checks), Turn(), Turn()])
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert code == 0 and record["outcome"] == "ok"
+    assert record["final_turn"] is None
+    assert len(sessions.options) == 1 + live.MAX_CHECK_TURNS
+    for prompt in sessions.prompts[1:]:
+        assert prompt.startswith("You still have time")
+        assert "- R1: A donation below the minimum amount" in prompt
+        assert "- R2: The module's own tests pass" in prompt
+        assert "at the base on the same database" in prompt
+    # the same session, resumed
+    first, *later = sessions.options
+    assert all(o.resume == first.session_id for o in later)
+    steps = [json.loads(line) for line in (paths.out / "progress.jsonl").open()]
+    assert [s["checks"] for s in steps if s["step"] == "required_checks"] == [
+        "2",
+        "2",
+    ]
+    assert set(live.open_checks(paths.out, 1)) == {"R1", "R2"}
+
+
+def test_no_check_turn_without_open_checks(paths, tmp_path):
+    sessions = Sessions(paths, [Turn(write=write_files)])
+    run(paths, sessions, tmp_path)
+    assert len(sessions.prompts) == 1
+
+
+def test_no_check_turn_once_the_wrap_up_is_due(paths, tmp_path):
+    sessions = Sessions(paths, [Turn(write=write_checks), Turn(), Turn()])
+    run(paths, sessions, tmp_path)  # the checkpoint, R1 and R2 open
+    runner = live.Live(
+        load_job(paths.job), paths, client_factory=None, environ=PROXY_ENV
+    )
+    assert set(runner.open_checks()) == {"R1", "R2"}
+    (paths.env / session.WRAP_UP).write_text("")
+    assert runner.open_checks() == {}
+
+
+def test_a_check_turn_cut_by_the_wrap_up_gets_the_final_turn(paths, tmp_path):
+    def wrap_up():
+        (paths.env / session.WRAP_UP).write_text("")
+
+    (paths.env / session.FINAL_OPEN).write_text("")
+    sessions = Sessions(
+        paths,
+        [Turn(write=write_checks), Turn(on_query=wrap_up, hang=True), Turn()],
+    )
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert record["final_turn"] == "done"
+    assert sessions.prompts[-1] == session.FINAL_TURN_MESSAGE
+    assert len(sessions.prompts) == 3
