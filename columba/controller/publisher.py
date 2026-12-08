@@ -342,10 +342,7 @@ class Publisher:
         self._review_urls: dict[tuple[str, int, str, int], str] = {}
 
     def may_write(self, repo: str, pr: int) -> bool:
-        return self.cfg.mode == "live" and any(
-            watched.name == repo and pr in watched.live_prs
-            for watched in self.cfg.repos
-        )
+        return self.cfg.mode == "live" and self.cfg.live_pr(repo, pr)
 
     @contextmanager
     def _locked(self) -> Iterator[None]:

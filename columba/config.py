@@ -64,9 +64,13 @@ class GitHubConfig:
 class RepoConfig:
     name: str
     base_branches: tuple[str, ...]
-    # PR numbers that get real GitHub writes in live mode; every other PR
-    # stays a dry run until E6 (PRD epic list).
-    live_prs: tuple[int, ...] = ()
+    # The PRs that get jobs and, in live mode, real GitHub writes: a tuple
+    # of PR numbers (a staged rollout; empty: none), or None for every
+    # eligible PR (`live_prs: all`, go-live 2026-12-08).
+    live_prs: tuple[int, ...] | None = ()
+
+    def is_live(self, pr: int) -> bool:
+        return self.live_prs is None or pr in self.live_prs
 
 
 @dataclass(frozen=True)
@@ -280,6 +284,12 @@ class Config:
                 return repo
         raise KeyError(name)
 
+    def live_pr(self, repo: str, pr: int) -> bool:
+        """The go-live rule (D5): whether a PR of a watched repo gets jobs
+        and, in live mode, GitHub writes; its repo's `live_prs` lists it or
+        is `all`. False for a repo Columba does not watch."""
+        return any(r.name == repo and r.is_live(pr) for r in self.repos)
+
     @property
     def db_path(self) -> Path:
         return self.state_dir / "columba.sqlite3"
@@ -305,6 +315,19 @@ def _require(data: dict[str, Any], section: str, *keys: str) -> None:
     missing = [k for k in keys if k not in data]
     if missing:
         raise ConfigError(f"{section}: missing keys {missing}")
+
+
+def _live_prs(value: object, where: str) -> tuple[int, ...] | None:
+    """`all` (every eligible PR: None) or a list of PR numbers."""
+    if value is None:
+        return ()
+    if value == "all":
+        return None
+    if not isinstance(value, list | tuple) or not all(
+        isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in value
+    ):
+        raise ConfigError(f"{where}: `all` or a list of PR numbers, not {value!r}")
+    return tuple(value)
 
 
 def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
@@ -364,7 +387,7 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
         branches = tuple(str(b) for b in spec["base_branches"])
         if not branches:
             raise ConfigError(f"repos.{name}: base_branches is empty")
-        live = tuple(int(n) for n in spec.get("live_prs") or ())
+        live = _live_prs(spec.get("live_prs"), f"repos.{name}.live_prs")
         repos.append(RepoConfig(name=str(name), base_branches=branches, live_prs=live))
 
     sp = _take(

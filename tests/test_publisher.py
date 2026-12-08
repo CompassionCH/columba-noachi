@@ -238,6 +238,15 @@ def test_live_write_gate(setup, mode, repo, number):
     )
 
 
+@pytest.mark.parametrize("mode", ["dry-run", "live"])
+def test_live_write_gate_with_live_prs_all(setup, mode):
+    cfg, app, remote = setup
+    cfg = replace(cfg, repos=(replace(cfg.repos[0], live_prs=None), cfg.repos[1]))
+    pub = publisher((cfg, app, remote), mode)
+    assert pub.may_write("site", 2) == (mode == "live")
+    assert not pub.may_write("other", 2)
+
+
 @pytest.mark.parametrize(
     ("mode", "number"), [("dry-run", 1), ("replay", 1), ("live", 2)]
 )

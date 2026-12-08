@@ -438,6 +438,46 @@ def test_only_listed_prs_are_live(base_cfg):
     assert not listed(base_cfg, "elsewhere", 1)
 
 
+def test_live_prs_all_covers_every_pr_of_its_repo(base_cfg):
+    cfg = replace(base_cfg, repos=(RepoConfig("site", ("18.0",), live_prs=None),))
+    assert listed(cfg, "site", 9)
+    assert not listed(cfg, "elsewhere", 9)
+
+
+def go_live(h):
+    h.cfg = replace(h.cfg, repos=(RepoConfig("site", ("18.0",), live_prs=None),))
+
+
+def test_after_go_live_an_unlisted_eligible_pr_gets_a_job(h):
+    go_live(h)
+    h.world.add(9)
+    c = h.started()
+    try:
+        poll = c.poll()
+        assert h.job(9).state == JobState.QUEUED
+        assert poll.creatable == {("site", 9, SHA)}
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize(
+    "change", [{"draft": True}, {"pusher": "mallory"}], ids=["draft", "no-proof"]
+)
+def test_after_go_live_a_draft_or_a_non_roster_push_gets_no_job(h, change):
+    go_live(h)
+    h.world.add(9)
+    if "pusher" in change:
+        h.world.pusher[9] = change["pusher"]
+    else:
+        h.world.prs[9].update(change)
+    c = h.started()
+    try:
+        poll = c.poll()
+        assert h.jobs() == [] and poll.creatable == frozenset()
+    finally:
+        c.close()
+
+
 def test_the_controller_never_claims_a_replay(h):
     """Story 6.1: a replay is review-local's, even of a listed PR."""
     job = Job(
@@ -736,7 +776,7 @@ def test_an_unlisted_pr_gets_no_job_and_an_old_one_is_cancelled(h, fake):
         unlisted = h.job(9)
         assert (unlisted.state, unlisted.reason) == (
             JobState.CANCELLED,
-            "not listed before go-live",
+            "not in live_prs",
         )
         assert [j.pr for j in h.jobs()] == [9, 1]
         assert h.world.comments[9] == []
