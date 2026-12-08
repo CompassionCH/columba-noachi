@@ -109,6 +109,14 @@ coherent set of your three files. Write early and keep them current:
 5. After a resume (a new attempt), your earlier files are in place and the
    databases were rebuilt. Rewrite an earlier result only to supersede it;
    its test references read `a1:T3`.
+6. Ending your turn ends the review, and stops every subagent and
+   background task still running. Before you end, wait for each one you
+   started (an `e2e-tester`, a second opinion, a background command): its
+   result reaches you in a new message when it finishes. Use the results
+   and bring your three files up to date, then end. Never end while a
+   tester is still running. If you must stop before one has finished, say
+   what it did not reach in `coverage`, `notes.json` `left` and `e2e.json`
+   `not_tested`, so the review does not read as complete.
 
 ## Where rules come from
 
@@ -534,6 +542,10 @@ context it can affect. Each scenario becomes a case of kind `browser` with
 reached another database or website than asked is `blocked`, not a result.
 Diagnose a tester's failure yourself (its log lines, `psql`, a shell
 script) before you attribute it.
+
+A tester started in the background is still running when your turn ends:
+wait for its report and use it before you end (Keep your work safe,
+point 6).
 
 Queued jobs do not run: a step whose result comes from a queued job is
 `blocked` at that step, never `fail`.
