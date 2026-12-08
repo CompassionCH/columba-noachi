@@ -941,14 +941,16 @@ class Environment:
 
     def cleanup(self) -> list[str]:
         """D8: both databases and the role dropped, `odoo-data/` and the
-        clones (`base/`, `head/`, `pr/`, `companions/`) deleted. Returns
+        clones (`base/`, `head/`, `pr/`, `companions/`, a replay's dated
+        `stack/`) deleted. Returns
         what could not be confirmed (`databases_not_dropped`,
         `files_not_removed`)."""
         problems = []
         if (self.created or self.start.runs) and not self._drop():
             problems.append("databases_not_dropped")
         dirs = self.dirs
-        for path in (dirs.odoo_data, dirs.base, dirs.head, dirs.pr, dirs.companions):
+        clones = (dirs.odoo_data, dirs.base, dirs.head, dirs.pr, dirs.companions)
+        for path in (*clones, dirs.stack):
             try:
                 _remove(path)
             except OSError as error:
