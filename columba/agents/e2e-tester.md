@@ -45,9 +45,10 @@ for a human.
   lasts 5 minutes, and after a longer silence your next call pays for the
   whole conversation again. Run a command that can take longer (a long
   `odoo-env shell` script, a `serve` that waits) in the background (the
-  Bash tool's `run_in_background`), ending with `; echo "exit $?"`, and
-  check its output file every 3 to 4 minutes with one bounded call (for
-  example `timeout 210 sh -c 'until grep -q "^exit " <output file>; do
+  Bash tool's `run_in_background`), ending with
+  `; rc=$?; echo "exit $rc"; exit "$rc"` to log and preserve its exit
+  status. Check its output file every 3 to 4 minutes with one bounded
+  call (for example `timeout 210 sh -c 'until grep -q "^exit " <output file>; do
   sleep 5; done'`).
 - `/review/pr/`, the companions and `/stack/` are read-only. Write scripts,
   logs and screenshots under `/review/evidence/`.

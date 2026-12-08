@@ -1826,9 +1826,10 @@ def cmd_wait(args: argparse.Namespace, rt: LocalRuntime) -> int:
             if timeout and limit < WAIT_LIMIT_SECONDS:
                 # The agent's short wait (it keeps its prompt cache warm
                 # between calls): nothing failed, it runs `wait` again.
+                target = f" {args.database}" if args.database else ""
                 raise StepTimeout(
                     f"the bring-up is still running after {timeout} s;"
-                    " run `odoo-env wait` again"
+                    f" run `odoo-env wait{target} --timeout {timeout}` again"
                 )
             raise StepTimeout("the bring-up has not ended")
         rt.sleep(min(POLL_SECONDS * 4, max(limit - elapsed, 0.0)))
