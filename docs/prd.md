@@ -378,6 +378,15 @@ from the code).
 
 ## Decisions Log
 
+- 2026-12-08 — (Build) **Counts measured on the anonymized copy are
+  published as orders of magnitude.** Compassion publishes its volumes,
+  but exact figures can still be sensitive in some contexts, so the
+  review agents never write an exact count or amount measured on the
+  copy (an invented example: "612 transactions in 30 days"); they say
+  "none", "a few", "dozens", "hundreds", "about a thousand" or "tens of
+  thousands". A conditional finding is still sized on the copy, by its
+  magnitude. Counts from the code, the diff, tests and the agents' own
+  fixtures stay exact.
 - 2026-12-08 — (Build) **A replay sees the stack and its clones as of the
   reviewed commit's date.** The acceptance replay of #419 saw fixes merged
   after the reviewed commit, in the synced stack and in its clones' refs.
