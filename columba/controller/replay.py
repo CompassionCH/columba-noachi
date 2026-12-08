@@ -204,13 +204,15 @@ def write(
     body: str | None,
     findings: dict[str, Any],
     decision: dict[str, Any],
+    stack_as_of: str | None = None,
 ) -> None:
     """D5: the frozen files (E2E results among them) and each attempt's
     collected records (`a<n>/`: tests.jsonl, db-history.jsonl,
     env-setup.json), then the findings as they publish, the verdict and
     the review body, which holds every comment the publisher would have
     put on a line. No body: the guard held the review, and the verdict
-    says so."""
+    says so. `stack_as_of`: the date of the dated stack the replay saw
+    (`launcher.date_stack`), said in the body and the verdict."""
     if out.exists():
         shutil.rmtree(out)  # the last replay of this commit wins
     out.mkdir(parents=True, mode=0o700)
@@ -227,8 +229,26 @@ def write(
     (out / "findings.json").write_text(
         json.dumps(findings, indent=2) + "\n", encoding="utf-8"
     )
+    if stack_as_of is not None:
+        decision = {**decision, "stack_as_of": stack_as_of}
+        if body is not None:
+            body = with_stack_line(body, stack_as_of)
     if body is None:
         decision = {**decision, "held": True}
     (out / "verdict.json").write_text(json.dumps(decision) + "\n", encoding="utf-8")
     if body is not None:
         (out / "review.md").write_text(body + "\n", encoding="utf-8")
+
+
+def with_stack_line(body: str, stack_as_of: str) -> str:
+    """The controller's line on the stack a replay saw, before the body's
+    `Done by` line (at its end without one)."""
+    line = (
+        f"Stack as of {stack_as_of}: each tree of the stack at its last commit"
+        " at or before the reviewed commit."
+    )
+    lines = body.split("\n")
+    for i in range(len(lines) - 1, -1, -1):
+        if lines[i].startswith("Done by:"):
+            return "\n".join([*lines[:i], line, "", *lines[i:]])
+    return f"{body}\n\n{line}"

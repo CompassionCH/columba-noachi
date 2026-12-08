@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from importlib.resources import files
 from pathlib import Path
@@ -775,6 +775,58 @@ def test_container_options_and_mounts(remote, config, monkeypatch):
     (start,) = [c for c in docker.calls if c[0] == "start"]
     assert start[1] not in args  # started by the id docker create returned
     assert result.outcome == "ok"
+
+
+# Replay fidelity: a replay sees the stack as of its commit
+
+
+@pytest.fixture
+def stack_world_cfg(config, tmp_path):
+    from tests import stack_world
+
+    world = stack_world.build(tmp_path / "world")
+    e2e = dataclasses.replace(config.e2e, stack_dir=world.root)
+    return world, dataclasses.replace(config, e2e=e2e)
+
+
+def test_a_replay_sees_the_stack_as_of_its_commit(remote, stack_world_cfg, monkeypatch):
+    from tests.stack_world import T2
+
+    world, cfg = stack_world_cfg
+    monkeypatch.setattr(launcher, "_commit_date", lambda *_: T2)
+    dirs = prepare(remote, cfg, replay=True)
+    assert dirs.cfg.e2e.stack_dir == dirs.stack
+    site = "addons-compassion-base/compassion-website/models.py"
+    assert (dirs.stack / site).read_text() == "old\n"  # not the later fix
+    assert (world.root / site).read_text() == "fixed\n"
+    assert launcher.stack_as_of(dirs.root) == T2.isoformat()
+    assert mounts(launcher.container_args(dirs))["/stack"] == (str(dirs.stack), True)
+
+
+def test_a_live_review_sees_the_synced_stack(remote, stack_world_cfg):
+    world, cfg = stack_world_cfg
+    dirs = prepare(remote, cfg)
+    assert dirs.cfg.e2e.stack_dir == world.root
+    assert not dirs.stack.exists() and launcher.stack_as_of(dirs.root) is None
+    assert mounts(launcher.container_args(dirs))["/stack"] == (str(world.root), True)
+
+
+def test_a_replay_never_mounts_a_half_synced_stack(remote, stack_world_cfg):
+    world, cfg = stack_world_cfg
+    (world.root / "revisions.json").unlink()
+    dirs = prepare(remote, cfg, replay=True)
+    assert "/stack" not in mounts(launcher.container_args(dirs))
+
+
+def test_a_replay_whose_stack_cannot_be_dated_stops(
+    remote, stack_world_cfg, monkeypatch
+):
+    from tests.stack_world import T0
+
+    _world, cfg = stack_world_cfg
+    monkeypatch.setattr(launcher, "_commit_date", lambda *_: T0 - timedelta(days=1))
+    with pytest.raises(launcher.LaunchError, match="cannot be dated"):
+        prepare(remote, cfg, replay=True)
 
 
 def test_linux_reaches_the_host_through_host_gateway(remote, config, monkeypatch):

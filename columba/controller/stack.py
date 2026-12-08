@@ -13,10 +13,12 @@ import base64
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import yaml
@@ -38,6 +40,8 @@ _ODOO_URL = "https://github.com/odoo/odoo.git"
 PARENTS = ("addons-compassion-base", "addons-compassion-switzerland")
 NORDIC = "compassion-nordic"
 REVISIONS = "revisions.json"
+# A replay's dated stack (`dated`) records its date in its revisions.json.
+STACK_AS_OF = "stack_as_of"
 
 # Some submodules are pinned with SSH URLs; this process reads them over
 # HTTPS (never written into a config file).
@@ -234,6 +238,7 @@ def revisions(cfg: Config) -> dict[str, str]:
     ):
         raise StackError("revisions.json is not a map of strings to strings")
     data.pop("odoo_source", None)
+    data.pop(STACK_AS_OF, None)
     return data
 
 
@@ -449,3 +454,239 @@ def _readable(root: Path) -> None:
         _add_bits(top, 0o755)
         for name in files:
             _add_bits(os.path.join(top, name), 0o644)
+
+
+# --- a replay's dated stack ---------------------------------------------------
+
+# How far back the first fetch of a tree's history reaches before the date,
+# and how many times it then deepens before it takes the whole history.
+_SINCE_MARGIN = timedelta(days=60)
+_DEEPEN = 500
+_DEEPEN_TRIES = 4
+
+
+def dated(
+    cfg: Config, when: datetime, dest: Path, git: Callable[..., str]
+) -> dict[str, str]:
+    """A replay's stack in `dest`, as of `when` (the reviewed commit's
+    committer date): each tree of `cfg.e2e.stack_dir` at its last commit on
+    the stack's branch at or before `when` (`git rev-list -1 --before`),
+    each submodule at its parent's gitlink at that commit. A pinned Odoo
+    stays at its pin (production's, not a branch's). The synced stack is
+    only read: each tree's history is fetched into a git directory of
+    `dest`'s own, which borrows the stack's objects and is removed once the
+    trees are written; the trees hold no `.git`, so nothing later than
+    `when` is in them. A tree at the commit the stack holds is linked from
+    it, not copied. `git` runs git with the remotes' credentials. Writes and
+    returns the dated revisions (`revisions.json`, with `stack_as_of`).
+    Raises StackError."""
+    root = Path(cfg.e2e.stack_dir).resolve()
+    try:
+        synced = json.loads((root / REVISIONS).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise StackError(
+            "revisions.json missing or invalid: run columba stack sync"
+        ) from e
+    if not isinstance(synced, dict):
+        raise StackError("revisions.json is not a map of strings to strings")
+    dest.mkdir(parents=True, mode=0o755)
+    scratch = dest.parent / f".{dest.name}-git"
+    shutil.rmtree(scratch, ignore_errors=True)
+    scratch.mkdir(mode=0o700)
+    branch = cfg.e2e.stack_branch
+    found: dict[str, str] = {}
+    try:
+        trees = [(ODOO, None if synced.get("odoo_source") == "pinned" else branch)]
+        trees += [(NORDIC, "18.0"), *((parent, branch) for parent in PARENTS)]
+        for name, on in trees:
+            source = root / name
+            gd = _borrow(git, scratch / f"{name}.git", source)
+            if on is None:
+                sha = git(["--git-dir", str(gd), "rev-parse", "HEAD^{commit}"])
+            else:
+                sha = _as_of(git, gd, source, on, when)
+            found[name] = sha
+            if name in PARENTS:
+                _write_tree(git, gd, sha, dest / name, None)
+                found |= _dated_submodules(
+                    git, cfg, gd, sha, source, dest / name, scratch, name
+                )
+            else:
+                _write_tree(git, gd, sha, dest / name, source)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    found["odoo_source"] = str(synced.get("odoo_source", "branch"))
+    found[STACK_AS_OF] = when.isoformat()
+    _write_json(dest / REVISIONS, found)
+    _readable(dest)
+    return found
+
+
+def _source_git_dir(git: Callable[..., str], tree: Path) -> Path | None:
+    """The git directory of a checkout of the synced stack, None when the
+    stack does not hold it."""
+    if not (tree / ".git").exists():
+        return None
+    return Path(git(["-C", str(tree), "rev-parse", "--absolute-git-dir"]))
+
+
+def _borrow(
+    git: Callable[..., str], gd: Path, source: Path, url: str | None = None
+) -> Path:
+    """A bare git directory that reads `source`'s objects (alternates) and
+    shares its shallow boundary, with `source`'s remote (or `url`) as
+    origin. Nothing is written into `source`."""
+    git(["init", "--quiet", "--bare", str(gd)])
+    own = _source_git_dir(git, source)
+    if own is not None:
+        objects = (own / "objects").resolve()
+        (gd / "objects" / "info" / "alternates").write_text(f"{objects}\n")
+        if (own / "shallow").is_file():
+            shutil.copyfile(own / "shallow", gd / "shallow")
+        head = git(["--git-dir", str(own), "rev-parse", "HEAD"])
+        git(["--git-dir", str(gd), "update-ref", "--no-deref", "HEAD", head])
+        if url is None:
+            url = git(["--git-dir", str(own), "config", "--get", "remote.origin.url"])
+    if not url:
+        raise StackError(f"{source.name}: no remote to date it from")
+    git(["--git-dir", str(gd), "config", "remote.origin.url", url])
+    return gd
+
+
+def _commit_time(git: Callable[..., str], gd: Path, rev: str) -> int:
+    stamp = git(["--git-dir", str(gd), "log", "-1", "--format=%ct", rev])
+    if not stamp.isdigit():
+        raise StackError("git log failed")
+    return int(stamp)
+
+
+def _as_of(
+    git: Callable[..., str], gd: Path, source: Path, branch: str, when: datetime
+) -> str:
+    """The last commit of `branch` at or before `when`. When the stack's
+    own commit (the branch's tip at the sync) is not later, it is that one
+    and nothing is fetched."""
+    stamp = int(when.timestamp())
+    if (
+        _source_git_dir(git, source) is not None
+        and _commit_time(git, gd, "HEAD") <= stamp
+    ):
+        return git(["--git-dir", str(gd), "rev-parse", "HEAD^{commit}"])
+    ref = f"refs/remotes/origin/{branch}"
+    fetch = ["--git-dir", str(gd), "fetch", "--quiet", "--no-tags"]
+    since = int((when - _SINCE_MARGIN).timestamp())
+    git([*fetch, f"--shallow-since=@{since}", "origin", f"+refs/heads/{branch}:{ref}"])
+    before = ["--git-dir", str(gd), "rev-list", "-1", f"--before=@{stamp}", ref]
+    for attempt in range(_DEEPEN_TRIES + 1):
+        sha = git(before)
+        if sha:
+            return sha
+        shallow = git(["--git-dir", str(gd), "rev-parse", "--is-shallow-repository"])
+        if shallow != "true":
+            break
+        deepen = (
+            ["--unshallow"] if attempt == _DEEPEN_TRIES else [f"--deepen={_DEEPEN}"]
+        )
+        git([*fetch, *deepen, "origin", f"+refs/heads/{branch}:{ref}"])
+    raise StackError(f"{source.name}: no commit of {branch} at or before {when}")
+
+
+def _write_tree(
+    git: Callable[..., str], gd: Path, sha: str, dest: Path, source: Path | None
+) -> None:
+    """The files of commit `sha` in `dest`, without `.git`: hard links to
+    `source`'s checkout when it holds that very commit (a tree that has not
+    moved), else a checkout from `gd`."""
+    if source is not None and _checked_out(git, source) == sha:
+        try:
+            _link_tree(source, dest)
+            return
+        except OSError:  # another file system: check it out instead
+            shutil.rmtree(dest, ignore_errors=True)
+    dest.mkdir(parents=True, exist_ok=True)
+    work = ["--git-dir", str(gd), "--work-tree", str(dest)]
+    git([*work, "checkout", "--quiet", "--force", "--detach", sha])
+
+
+def _checked_out(git: Callable[..., str], tree: Path) -> str | None:
+    if _source_git_dir(git, tree) is None:
+        return None
+    return git(["-C", str(tree), "rev-parse", "HEAD"])
+
+
+def _link_tree(source: Path, dest: Path) -> None:
+    """`source`'s files hard-linked into `dest` (links copied as links),
+    its top-level `.git` left out. The dated stack is never written: it is
+    read here and mounted read-only."""
+    for top, dirs, files in os.walk(source, followlinks=False):
+        rel = Path(top).relative_to(source)
+        if rel == Path("."):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            files = [f for f in files if f != ".git"]
+        (dest / rel).mkdir(parents=True, exist_ok=True)
+        for name in list(dirs):
+            if os.path.islink(os.path.join(top, name)):
+                dirs.remove(name)
+                files.append(name)
+        for name in files:
+            src = os.path.join(top, name)
+            if os.path.islink(src):
+                os.symlink(os.readlink(src), dest / rel / name)
+            else:
+                os.link(src, dest / rel / name)
+
+
+def _dated_submodules(
+    git: Callable[..., str],
+    cfg: Config,
+    gd: Path,
+    sha: str,
+    source: Path,
+    dest: Path,
+    scratch: Path,
+    parent: str,
+) -> dict[str, str]:
+    """Each submodule of the parent's commit `sha` at its gitlink, in
+    `dest`; fetched by SHA when the stack does not hold that commit."""
+    urls = (
+        dict(_submodules(dest / ".gitmodules"))
+        if (dest / ".gitmodules").is_file()
+        else {}
+    )
+    parent_url = git(["--git-dir", str(gd), "config", "--get", "remote.origin.url"])
+    found: dict[str, str] = {}
+    listing = git(["--git-dir", str(gd), "ls-tree", "-r", "-z", sha])
+    gitlinks = []
+    for entry in listing.split("\0"):
+        meta, _, path = entry.partition("\t")
+        fields = meta.split()
+        if len(fields) == 3 and fields[0] == "160000":
+            gitlinks.append((path, fields[2]))
+    for i, (path, pinned) in enumerate(gitlinks):
+        url = _absolute_url(urls.get(path, ""), parent_url)
+        sub_source = source / path
+        sub_gd = _borrow(git, scratch / f"{parent}-{i}.git", sub_source, url)
+        have = ["--git-dir", str(sub_gd), "cat-file", "-e", f"{pinned}^{{commit}}"]
+        try:
+            git(have)
+        except StackError:
+            fetch = ["--git-dir", str(sub_gd), "fetch", "--quiet", "--no-tags"]
+            git([*fetch, "--depth", "1", "origin", pinned])
+        target = dest / path
+        if target.is_dir():
+            target.rmdir()  # the empty directory of the gitlink
+        _write_tree(git, sub_gd, pinned, target, sub_source)
+        found[f"{parent}/{path}"] = pinned
+    return found
+
+
+def _absolute_url(url: str, parent_url: str) -> str:
+    """A submodule's URL, a relative one (`../repo`) resolved against its
+    parent's remote."""
+    if not url.startswith("../"):
+        return url
+    base = parent_url.rstrip("/")
+    while url.startswith("../"):
+        url = url.removeprefix("../")
+        base = base.rsplit("/", 1)[0]
+    return f"{base}/{url}"
