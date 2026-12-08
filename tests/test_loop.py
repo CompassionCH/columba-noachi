@@ -568,6 +568,20 @@ def test_a_failed_lookup_makes_no_job_until_the_next_poll(h, fake):
         c.close()
 
 
+def test_a_failed_lookup_still_supersedes_the_older_head(h, fake):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        assert h.job(1).state == JobState.QUEUED
+        h.world.move(1, NEW)
+        fake.on("GET", f"{REPO}/pulls/1/reviews", 502)
+        c.poll()
+        assert h.job(1).state == JobState.SUPERSEDED
+    finally:
+        c.close()
+
+
 def test_a_head_with_a_job_is_not_looked_up_again(h, fake):
     h.world.add(1)
     c = h.started()
