@@ -945,9 +945,10 @@ def test_cleanup_drops_the_databases_and_removes_the_filestore_and_clones(world)
     env.prepare()
     (world.dirs.odoo_data / "filestore").mkdir()
     (world.dirs.evidence / "log").write_text("x")
+    (world.dirs.stack / "odoo").mkdir(parents=True)  # a replay's dated stack
     assert env.cleanup() == []
     assert ("drop_review_dbs", RID) in pg.calls
-    for gone in ("odoo-data", "base", "head", "pr", "companions"):
+    for gone in ("odoo-data", "base", "head", "pr", "companions", "stack"):
         assert not (world.dirs.root / gone).exists()
     assert (world.dirs.evidence / "log").exists()
     assert world.dirs.out.exists()

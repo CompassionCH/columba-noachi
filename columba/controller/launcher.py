@@ -170,6 +170,12 @@ class ReviewDirs:
         return self.root / "head"
 
     @property
+    def stack(self) -> Path:
+        """A replay's dated stack, the container's /stack in its place
+        (`date_stack`)."""
+        return self.root / "stack"
+
+    @property
     def out(self) -> Path:
         """The container's /review/out: `attempts/<n>/out/` (C2); `out/` in
         a directory that is not a live session's."""
@@ -381,13 +387,14 @@ def prepare(
     )
 
     dirs, replay_date = _checkout(dirs, reader_token, remote_url)
+    dirs = date_stack(dirs, replay_date, reader_token)
     env = _git_env(state_dir)
     if companion_search is not None:
         from columba.controller import companions
 
         found = companions.find(
             companion_search.gh,
-            cfg,
+            dirs.cfg,
             head,
             companion_search.body,
             replay_date=replay_date,
@@ -454,6 +461,65 @@ def _checkout(
                 dirs = dataclasses.replace(dirs, e2e=_merge_conflict(dirs.e2e))
         replay_date = _commit_date(mirror, head.head_sha, env) if dirs.replay else None
     return dirs, replay_date
+
+
+STACK_AS_OF = "stack-as-of.json"  # in the review directory, kept after cleanup
+
+
+def date_stack(
+    dirs: ReviewDirs, replay_date: datetime | None, reader_token: str
+) -> ReviewDirs:
+    """A replay sees the stack as it was (replay fidelity): every tree at
+    its last commit on the stack's branch at or before the reviewed
+    commit's committer date, built in the review's own `stack/` and used
+    in place of `e2e.stack_dir` for everything of this review (addons
+    paths, profiles, inventories, impact, the /stack mount). The synced
+    stack is never mounted in a replay: one that is missing or half synced
+    leaves the replay without a stack. The date and the dated revisions go
+    to `stack-as-of.json`. A live review is returned unchanged."""
+    if not dirs.replay or replay_date is None:
+        return dirs
+    from columba.controller import stack
+
+    cfg = dirs.cfg
+    dated_cfg = dataclasses.replace(
+        cfg, e2e=dataclasses.replace(cfg.e2e, stack_dir=dirs.stack)
+    )
+    dirs = dataclasses.replace(dirs, cfg=dated_cfg)
+    _remove(dirs.stack)
+    try:
+        stack.revisions(cfg)
+    except stack.StackError:
+        return dirs
+    state_dir = cfg.state_dir.resolve()
+    git = stack._run_git(
+        stack._auth_env(_git_env(state_dir), cfg.github.org, reader_token)
+    )
+    try:
+        found = stack.dated(cfg, replay_date, dirs.stack, git)
+    except (stack.StackError, OSError) as error:
+        _remove(dirs.stack)
+        raise LaunchError(
+            f"the stack cannot be dated for the replay ({error})"
+        ) from None
+    record = {
+        "as_of": replay_date.isoformat(),
+        "branch": cfg.e2e.stack_branch,
+        "revisions": found,
+    }
+    (dirs.root / STACK_AS_OF).write_text(json.dumps(record, indent=2) + "\n")
+    return dirs
+
+
+def stack_as_of(review_dir: Path) -> str | None:
+    """The date a replay's stack was taken at (`date_stack`), None when the
+    review had no dated stack."""
+    try:
+        data = json.loads((review_dir / STACK_AS_OF).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    when = data.get("as_of") if isinstance(data, dict) else None
+    return when if isinstance(when, str) else None
 
 
 def companion_search(
@@ -713,9 +779,11 @@ def _reuse_live(
         dirs.companions,
         dirs.odoo_data,
         dirs.collected,
+        dirs.stack,
     ):
         _remove(path)
     dirs, replay_date = _checkout(dirs, reader_token, remote_url)
+    dirs = date_stack(dirs, replay_date, reader_token)
     dirs.companions.mkdir(mode=0o700)
     if pinned:
         if companion_search is None:

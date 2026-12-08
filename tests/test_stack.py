@@ -405,3 +405,97 @@ def test_sync_revokes_its_token_when_git_fails(cfg, tmp_path, monkeypatch):
     assert scope["permissions"] == {"contents": "read", "metadata": "read"}
     assert calls[0][:2] == ["clone", "--quiet"]
     assert "https://github.com/odoo/odoo.git" in calls[0]
+
+
+# --- replay fidelity: a replay's dated stack ----------------------------------
+
+
+def dated_world(tmp_path, cfg, **kwargs):
+    from tests import stack_world
+
+    world = stack_world.build(tmp_path / "world", **kwargs)
+    synced = replace(cfg, e2e=replace(cfg.e2e, stack_dir=world.root))
+    return world, synced
+
+
+@pytest.fixture
+def run_git(tmp_path):
+    """Git as the controller runs it (`_run_git`, isolated)."""
+    from columba.controller.launcher import _git_env
+
+    (tmp_path / "state").mkdir(exist_ok=True)
+    return stack._run_git(_git_env(tmp_path / "state"))
+
+
+def test_a_dated_stack_holds_each_tree_as_it_was_at_the_date(cfg, tmp_path, run_git):
+    from tests.stack_world import T2, snapshot
+
+    world, synced = dated_world(tmp_path, cfg)
+    before = snapshot(world.root)
+    dest = tmp_path / "review" / "stack"
+    found = stack.dated(synced, T2, dest, run_git)
+
+    base = stack.PARENTS[0]
+    # The PR's own repo: its commit pinned at T1, not the fix of T3.
+    assert found[f"{base}/compassion-website"] == world.old
+    assert (dest / base / "compassion-website/models.py").read_text() == "old\n"
+    assert found[base] == world.p1
+    assert (dest / base / "parent.txt").read_text() == "p1\n"
+    # Trees older than the date are linked from the synced stack.
+    for path in (f"{base}/web/web_x/__init__.py", "odoo/addons/base/x.py"):
+        assert (dest / path).stat().st_ino == (world.root / path).stat().st_ino
+    assert found[STACK_AS_OF_KEY] == T2.isoformat()
+    # No git directory: nothing later than the date can be read back.
+    assert not [p for p in dest.rglob(".git")]
+    assert not (dest.parent / ".stack-git").exists()
+    assert snapshot(world.root) == before  # the synced stack is only read
+    # The dated stack reads as a stack: revisions without its date, and
+    # the same addons path.
+    dated_cfg = replace(synced, e2e=replace(synced.e2e, stack_dir=dest))
+    assert stack.revisions(dated_cfg)[f"{base}/compassion-website"] == world.old
+    assert STACK_AS_OF_KEY not in stack.revisions(dated_cfg)
+    assert stack.addons_path(dated_cfg, "") == stack.addons_path(synced, "")
+
+
+STACK_AS_OF_KEY = stack.STACK_AS_OF
+
+
+def test_a_live_review_keeps_the_synced_stack_at_its_latest(cfg, tmp_path):
+    world, synced = dated_world(tmp_path, cfg)
+    base = stack.PARENTS[0]
+    assert stack.revisions(synced)[f"{base}/compassion-website"] == world.fix
+    site = world.root / base / "compassion-website/models.py"
+    assert site.read_text() == "fixed\n"
+
+
+def test_history_older_than_the_first_fetch_is_deepened(cfg, tmp_path, run_git):
+    from datetime import timedelta
+
+    from tests.stack_world import T2
+
+    world, synced = dated_world(tmp_path, cfg, t1=T2 - timedelta(days=200))
+    dest = tmp_path / "review" / "stack"
+    found = stack.dated(synced, T2, dest, run_git)
+    assert found[stack.PARENTS[0]] == world.p1
+    site = dest / stack.PARENTS[0] / "compassion-website/models.py"
+    assert site.read_text() == "old\n"
+
+
+def test_a_date_after_the_sync_needs_no_fetch(cfg, tmp_path, run_git):
+    import shutil
+
+    from tests.stack_world import T3
+
+    world, synced = dated_world(tmp_path, cfg)
+    shutil.rmtree(world.remotes)  # nothing to fetch from
+    found = stack.dated(synced, T3, tmp_path / "review" / "stack", run_git)
+    assert found == {**stack.revisions(synced), **found}
+    assert found[f"{stack.PARENTS[0]}/compassion-website"] == world.fix
+
+
+def test_a_date_before_the_branch_began_is_refused(cfg, tmp_path, run_git):
+    from tests.stack_world import T0
+
+    _world, synced = dated_world(tmp_path, cfg)
+    with pytest.raises(StackError, match="at or before"):
+        stack.dated(synced, T0, tmp_path / "review" / "stack", run_git)

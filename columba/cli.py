@@ -624,6 +624,8 @@ def _write_replay(cfg: Config, state: State, claim, head, result, diff) -> int:
     frozen = result.frozen.dir if result.frozen is not None else None
     source = report.collected_dir(frozen, result.session_dir) or frozen
     assert source is not None
+    from columba.controller.launcher import stack_as_of
+
     out = replays.directory(cfg, head)
     replays.write(
         out,
@@ -631,6 +633,7 @@ def _write_replay(cfg: Config, state: State, claim, head, result, diff) -> int:
         body=None if replayed.payload is None else replayed.payload["body"],
         findings=replayed.findings,
         decision=replayed.decision.to_json(),
+        stack_as_of=stack_as_of(result.session_dir.parent),
     )
     if replayed.held:
         print(f"Held by the publication guard, no review body: {out}")

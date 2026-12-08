@@ -14,6 +14,7 @@ import pytest
 
 from columba import cli
 from columba.controller import launcher
+from columba.controller import replay as replays
 from columba.controller.eligibility import PullHead
 from columba.controller.launcher import PRMoved
 from columba.controller.state import State
@@ -510,3 +511,21 @@ def test_a_live_replay_writes_the_live_format(
         assert (out / "a1" / name).is_file(), name
     assert (out / "e2e.json").is_file()
     no_github_write(github)
+
+
+def test_a_replay_says_the_date_of_the_stack_it_saw(tmp_path):
+    """Replay fidelity: the controller's line, before `Done by`, and the
+    verdict say which stack date the replay used."""
+    out = tmp_path / "out"
+    body = "## Verdict\n\nfine\n\nDone by: Claude Opus 5.5 · high effort"
+    when = "2026-11-10T12:00:00+00:00"
+    replays.write(
+        out, tmp_path / "none", body=body, findings={}, decision={}, stack_as_of=when
+    )
+    lines = (out / "review.md").read_text().splitlines()
+    line = f"Stack as of {when}: each tree of the stack at its last commit"
+    assert lines[-3].startswith(line)
+    assert lines[-1].startswith("Done by:")
+    assert json.loads((out / "verdict.json").read_text())["stack_as_of"] == when
+    replays.write(out, tmp_path / "none", body=body, findings={}, decision={})
+    assert "Stack as of" not in (out / "review.md").read_text()
