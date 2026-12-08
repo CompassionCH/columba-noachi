@@ -219,7 +219,9 @@ async def test_nothing_uses_the_full_budget_before_final_open(env):
     env.tokens.mark_final_due("r1")  # final_due, but not open yet
     resp = await env.post(token, msg(model=OPUS, max_tokens=100))
     assert resp.status == 403 and await message(resp) == FINAL_DUE
-    assert env.upstream.seen == []
+    assert [  # only counted, for free (M1: its size may raise the floor)
+        s for s in env.upstream.seen if not s.path_qs.startswith(proxy.COUNT_TOKENS)
+    ] == []
     assert not env.tokens.exhausted("r1")
 
 
@@ -314,7 +316,6 @@ async def test_the_count_tokens_body_holds_only_the_listed_fields(env):
 @pytest.mark.parametrize(
     "change",
     [
-        {"max_tokens": 8001},  # above the output cap
         {
             "tools": [
                 {"type": "web_search_20250305", "name": "web_search", "max_uses": 1}
@@ -597,6 +598,8 @@ async def test_a_replay_sized_session_spends_most_of_its_budget_before_final_due
         context = min(150_000, 110_000 + 500 * i)
         body = msg(model=OPUS, max_tokens=128_000, system="s" * (context * 7 // 2))
         call = book.start_call("r1", proxy.MESSAGES, model=OPUS)
+        sent = hooks.before_forward(call, "r1", proxy.MESSAGES, body)
+        assert sent.rewritten and body["max_tokens"] == 32_000  # clamped
         verdict = hooks.admit(
             call, info, proxy.MESSAGES, body, len(json.dumps(body).encode())
         )
@@ -630,3 +633,112 @@ async def test_a_replay_sized_session_spends_most_of_its_budget_before_final_due
         pytest.fail("never reached final_due")
     assert tokens.final_due("r1") and not tokens.exhausted("r1")
     assert spent >= Decimal(8), spent
+
+
+# --- milestone 2 recheck: clamp the output, never trust the CLI ---------------
+
+
+async def test_an_ordinary_call_is_clamped_to_the_cap_and_reserved_as_sent(env):
+    gate = asyncio.Event()
+    respond = env.upstream.respond
+
+    async def held(request, body):
+        if request.path == proxy.MESSAGES:
+            await gate.wait()
+        return await respond(request, body)
+
+    env.upstream.respond = held
+    token = env.token(budget=15.0)
+    body = msg(
+        model=OPUS,
+        max_tokens=128_000,
+        thinking={"type": "enabled", "budget_tokens": 100_000},
+    )
+    task = asyncio.create_task(env.post(token, body))
+    await until(
+        lambda: any(s.path_qs.startswith(MESSAGES_QS) for s in env.upstream.seen)
+    )
+    (sent,) = [s for s in env.upstream.seen if s.path_qs.startswith(MESSAGES_QS)]
+    forwarded = json.loads(sent.body)
+    assert forwarded["max_tokens"] == 32_000
+    assert forwarded["thinking"] == {"type": "enabled", "budget_tokens": 31_999}
+    (row,) = [r for r in env.rows() if r["endpoint"] == proxy.MESSAGES]
+    expected = worst_case_usd(
+        OPUS,
+        body_bytes=len(sent.body),  # a count above its bytes is not used
+        max_tokens=32_000,
+        web_search_uses=0,
+        prices=env.cfg.prices,
+    ).quantize(MICRO)
+    assert Decimal(str(row["reserved_usd"])) == expected
+    gate.set()
+    await (await task).read()
+
+
+def test_clamp_output_leaves_a_body_within_the_cap_alone():
+    body = msg(max_tokens=1000, thinking={"type": "enabled", "budget_tokens": 900})
+    assert not proxy.clamp_output(body, 32_000)
+    assert body["max_tokens"] == 1000 and body["thinking"]["budget_tokens"] == 900
+    adaptive = msg(max_tokens=64_000, thinking={"type": "adaptive"})
+    assert proxy.clamp_output(adaptive, 32_000)
+    assert adaptive["max_tokens"] == 32_000
+    assert adaptive["thinking"] == {"type": "adaptive"}
+    low = msg(max_tokens=64_000, thinking={"type": "enabled", "budget_tokens": 2000})
+    assert proxy.clamp_output(low, 32_000)
+    assert low["thinking"]["budget_tokens"] == 2000
+
+
+async def test_a_final_call_above_its_cap_is_clamped_not_refused(env):
+    token = env.token(budget=5.0)
+    open_final(env)
+    resp = await env.post(token, msg(model=OPUS, max_tokens=128_000))
+    assert resp.status == 200
+    await resp.read()
+    (sent,) = [s for s in env.upstream.seen if s.path_qs.startswith(MESSAGES_QS)]
+    assert json.loads(sent.body)["max_tokens"] == 8000
+    assert not env.tokens.exhausted("r1")
+
+
+# --- milestone 2 recheck: every refusal after final_due records its size -----
+
+
+async def test_a_larger_call_refused_after_final_due_raises_the_floor(env):
+    token = env.token(budget=15.0)
+    env.tokens.mark_final_due("r1", floor_tokens=100_000)
+    env.counted = 140_000
+    big = msg(model=OPUS, max_tokens=1000, system="s" * 600_000)
+    resp = await env.post(token, big)
+    assert resp.status == 403 and await message(resp) == FINAL_DUE
+    margin = env.cfg.review.final_turn_input_margin_tokens
+    assert final_bound(env.state.db, "r1", env.cfg.review).input_tokens == (
+        140_000 + margin
+    )
+    # a small call is refused without a count, the floor unchanged
+    env.counts.clear()
+    small = await env.post(token, msg(model=OPUS, max_tokens=100))
+    assert small.status == 403 and env.counts == []
+    assert final_bound(env.state.db, "r1", env.cfg.review).input_tokens == (
+        140_000 + margin
+    )
+
+
+async def test_a_call_counted_while_final_due_is_set_raises_the_floor(tmp_path):
+    """The `meanwhile` path: final_due is set while the call is counted."""
+    cfg = make_cfg(tmp_path, "https://api.example.invalid", final_reserve=True)
+    state = State(cfg.db_path)
+    tokens, book = TokenStore(state), Ledger(state)
+
+    async def count(body):
+        tokens.mark_final_due("r1")  # another call reached the reserve
+        return 150_000
+
+    hooks = proxy.BudgetHooks(book, cfg.prices, tokens, cfg.review, count)
+    info = tokens.lookup(tokens.issue("r1", budget_usd=15.0, ttl_seconds=60))
+    body = msg(model=OPUS, max_tokens=1000, system="s" * 600_000)
+    call = book.start_call("r1", proxy.MESSAGES, model=OPUS)
+    verdict = await hooks.admit(
+        call, info, proxy.MESSAGES, body, len(json.dumps(body).encode())
+    )
+    assert verdict.message == FINAL_DUE
+    margin = cfg.review.final_turn_input_margin_tokens
+    assert final_bound(state.db, "r1", cfg.review).input_tokens == 150_000 + margin

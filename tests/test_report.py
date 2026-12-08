@@ -930,3 +930,13 @@ def test_a_schema_invalid_file_at_a_stop_is_refused_not_a_crash(tmp_path):
     loaded = reports.load(collected, None)
     assert isinstance(loaded, reports.Refused)
     assert any(p.startswith("e2e.json") for p in loaded.problems)
+
+
+def test_the_orchestrator_is_told_a_case_cites_only_its_own_state():
+    """Milestone 2 recheck: the prompt matches V1's rule."""
+    prompt = (
+        Path(__file__).parents[1] / "columba" / "agents" / "orchestrator.md"
+    ).read_text()
+    text = " ".join(prompt.split())
+    assert "name only invocations run on the case's own database" in text
+    assert "never as a reference of the PR's case" in text

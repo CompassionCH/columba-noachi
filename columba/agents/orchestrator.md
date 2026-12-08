@@ -495,7 +495,10 @@ path of its log under `/review/evidence/odoo/`: read it.
   same database, same tags) before you attribute it.
 - A test case of `e2e.json` cites its invocations in `test_refs` (`T3`,
   `T3/TestClass`, `T3/TestClass.test_method`). Columba derives its outcome
-  from `tests.jsonl`; report the outcome the records show.
+  from `tests.jsonl`; report the outcome the records show. Its `test_refs`
+  name only invocations run on the case's own database with its own code
+  profile; a comparison with the base goes in the case's `base` run, never
+  as a reference of the PR's case.
 - Never write "well tested", "sound" or "correct" without the evidence
   that shows it, and the database state it was shown on.
 
