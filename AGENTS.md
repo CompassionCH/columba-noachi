@@ -72,8 +72,9 @@ against them.
 - **Secrets are loaded by path.** The secrets directory
   (`$COLUMBA_SECRETS_DIR`, default `~/.config/columba/`) is read by the
   code, never by you: leave its files unopened, unprinted and uncopied.
-- **Nothing derived from the anonymized copy reaches GitHub** (ADR 0006):
-  only phase A prose, names from the code, enums and numbers.
+- **Nothing derived from the anonymized copy reaches GitHub** (ADR 0006,
+  amended by ADR 0011): only the agent's prose, names from the code,
+  enums, and orders of magnitude for counts measured on the copy.
 - **The maintainer decides what gets reviewed.** A repo's `live_prs`
   (`all` or a list of PR numbers) sets it; change it only when the
   maintainer asks.
