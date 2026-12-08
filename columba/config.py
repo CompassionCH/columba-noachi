@@ -177,7 +177,7 @@ class ReviewConfig:
     # as input and final_turn_max_output_tokens as output (spike 7.0).
     final_turn_calls: int = 3
     final_turn_max_output_tokens: int = 8000
-    final_turn_input_margin_tokens: int = 20000
+    final_turn_input_margin_tokens: int = 40000
     # A delta review's hard stop (FR18); its target scales in proportion
     # (delta_target_minutes).
     delta_timeout_minutes: int = 60

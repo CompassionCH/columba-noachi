@@ -370,6 +370,9 @@ class BudgetHooks:
         self._tokens = tokens
         self._review = review if review is not None else ReviewConfig()
         self._count_tokens = count_tokens
+        # gate 7.5 A1: per call admitted or waiting, its review and the
+        # most input tokens it can have (counted, else its bytes)
+        self._sizes: dict[int, tuple[str, int]] = {}
 
     def _committed(self, call_id: int, token: TokenInfo) -> Decimal:
         return self._ledger.committed_usd(token.review_id, exclude_call_id=call_id)
@@ -383,8 +386,10 @@ class BudgetHooks:
             log.warning("review=%s reached its final reserve", review_id)
         return FINAL_DUE
 
-    def reserve_usd(self, review_id: str) -> Decimal:
-        return self._ledger.final_reserve_usd(review_id, self._review, self._prices)
+    def reserve_usd(self, review_id: str, *, at_least: int = 0) -> Decimal:
+        return self._ledger.final_reserve_usd(
+            review_id, self._review, self._prices, at_least=at_least
+        )
 
     def before_forward(
         self, call_id: int, review_id: str, endpoint: str, body: dict[str, Any]
@@ -418,6 +423,68 @@ class BudgetHooks:
             return self._admit_final(call_id, token, body)
         if self._tokens.final_due(review_id):
             return FINAL_DUE
+        largest = self._ledger.largest_request_tokens(review_id)
+        if (
+            wire_bytes > largest
+            and call_id not in self._sizes
+            and self._count_tokens is not None
+        ):
+            # gate 7.5 A1: this call may raise the final bound; its exact
+            # input sizes the reserve it must leave (bytes if the count
+            # fails: never less than its tokens)
+            return self._admit_counted(call_id, token, body, wire_bytes)
+        return self._admit_ordinary(call_id, token, body, wire_bytes)
+
+    async def _admit_counted(
+        self, call_id: int, token: TokenInfo, body: dict[str, Any], wire_bytes: int
+    ) -> Refusal | Wait | None:
+        counted = None
+        try:
+            counted = await self._count_tokens(count_tokens_body(body))
+        except Exception as error:  # noqa: BLE001 - its bytes bound it
+            log.warning(
+                "review=%s count_tokens failed (%s)",
+                token.review_id,
+                type(error).__name__,
+            )
+        size = counted if _is_int(counted) and 0 <= counted <= wire_bytes else None
+        self._sizes[call_id] = (token.review_id, wire_bytes if size is None else size)
+        if self._tokens.exhausted(token.review_id):  # meanwhile
+            return SPENDING_LIMIT
+        if self._tokens.final_due(token.review_id):
+            return FINAL_DUE
+        return self._admit_ordinary(call_id, token, body, wire_bytes)
+
+    def _size(self, call_id: int, review_id: str, wire_bytes: int) -> int:
+        """At most this many input tokens: its count, else its bytes."""
+        known = self._sizes.get(call_id)
+        if known is None:
+            size = min(wire_bytes, self._ledger.largest_request_tokens(review_id))
+            if self._count_tokens is None:
+                size = wire_bytes  # no count: the bytes bound it
+            self._sizes[call_id] = (review_id, size)
+            return size
+        return known[1]
+
+    def _in_flight_size(self, review_id: str, call_id: int) -> int:
+        """The largest input of the review's other calls in flight (they
+        are recorded once settled, and raise the final bound then)."""
+        pending = self._ledger.pending_ids(review_id)
+        largest = 0
+        for other, (owner, size) in list(self._sizes.items()):
+            if owner != review_id or other == call_id:
+                continue
+            if other not in pending:
+                del self._sizes[other]  # settled or discarded
+            else:
+                largest = max(largest, size)
+        return largest
+
+    def _admit_ordinary(
+        self, call_id: int, token: TokenInfo, body: dict[str, Any], wire_bytes: int
+    ) -> Refusal | Wait | None:
+        review_id = token.review_id
+        searches = _web_searches(body)
         model = body.get("model")
         worst = worst_case_usd(
             model if isinstance(model, str) else None,
@@ -426,12 +493,19 @@ class BudgetHooks:
             web_search_uses=sum(max(0, t["max_uses"]) for t in searches),
             prices=self._prices,
         ).quantize(MICRO, rounding=ROUND_CEILING)  # exactly what is reserved
-        room = usd(token.budget_usd) - self.reserve_usd(review_id)
+        # gate 7.5 A1: the reserve as it will be once this call and the
+        # calls in flight are recorded
+        at_least = max(
+            self._size(call_id, review_id, wire_bytes),
+            self._in_flight_size(review_id, call_id),
+        )
+        room = usd(token.budget_usd) - self.reserve_usd(review_id, at_least=at_least)
         if self._committed(call_id, token) + worst <= room:
             self._ledger.reserve(call_id, worst)
             return None
         if self._ledger.reserved_in_flight(review_id, exclude_call_id=call_id):
             return WAIT
+        self._sizes.pop(call_id, None)
         return self._final_due(review_id)
 
     async def _admit_final(
@@ -488,7 +562,7 @@ class BudgetHooks:
         return self._final_due(token.review_id)
 
     def after_call(self, call_id: int, row: dict[str, Any]) -> None:
-        return None
+        self._sizes.pop(call_id, None)  # recorded now: the ledger has it
 
 
 def count_tokens_body(body: dict[str, Any]) -> dict[str, Any]:

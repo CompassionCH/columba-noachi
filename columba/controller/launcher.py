@@ -841,7 +841,9 @@ def _reuse_live(
         path.mkdir(mode=0o700, exist_ok=True)
     dirs.github.mkdir(mode=0o700, exist_ok=True)
     dirs.session.mkdir(exist_ok=True)
-    generation = cp.current(previous.out)
+    # gate 7.5 A3: what collection would take from the attempt (its live
+    # files when coherent and newer), not only the watcher's last generation
+    generation = choose_checkpoint(previous)
     if generation is not None:
         cp.seed(
             dirs.out,
@@ -3071,7 +3073,7 @@ STOP_FILE = "stop.json"
 ENV_STATUS_FILE = "env-status.json"
 ATTEMPT_RECORDS = (session.TESTS, session.DB_HISTORY, session.ENV_SETUP)
 RECORD_LIMITS = {
-    session.TESTS: cp.JSONL_MAX_BYTES,
+    session.TESTS: 64 * 1024 * 1024,  # streamed (gate 7.5 A5)
     session.DB_HISTORY: cp.JSONL_MAX_BYTES,
     session.ENV_SETUP: 256 * 1024,
 }
@@ -3174,60 +3176,56 @@ def write_collected(
     """`collected/` (C8): the chosen set, its `checkpoint.json` and
     `required.jsonl`, `a<n>/` records of the newest attempt and of each
     attempt its references name, and `stop.json`. `env-status.json`, the
-    environment's, is kept."""
-    collected = dirs.collected
-    collected.mkdir(mode=0o700, exist_ok=True)
-    for entry in list(collected.iterdir()):
-        if entry.name != ENV_STATUS_FILE:
-            _remove(entry)
-    files: dict[str, Path] = {}
+    environment's, is kept. Committed whole (gate 7.5 A4): built in a
+    temporary directory beside it, then renamed into place, so a crash
+    never leaves a partial `collected/` (at worst none, and recovery
+    collects again from the attempt)."""
+    root, collected = dirs.root, dirs.collected
+    for stale in root.glob(".collected-*"):
+        _remove(stale)
+    building = root / f".collected-{secrets.token_hex(6)}"
+    building.mkdir(mode=0o700)
 
     def put(path: Path, text: str) -> None:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
 
+    status, _ = cp.read_bytes(collected, ENV_STATUS_FILE, cp.MAX_BYTES)
+    if status is not None:
+        put(building / ENV_STATUS_FILE, status.decode("utf-8", "replace"))
+    names = list(chosen.files)
     for name, data in chosen.files.items():
-        put(collected / name, json.dumps(data, indent=2) + "\n")
-        files[name] = collected / name
-    put(collected / session.CHECKPOINT_META, json.dumps(chosen.meta, indent=2) + "\n")
+        put(building / name, json.dumps(data, indent=2) + "\n")
+    put(building / session.CHECKPOINT_META, json.dumps(chosen.meta, indent=2) + "\n")
     put(
-        collected / session.REQUIRED,
+        building / session.REQUIRED,
         "".join(json.dumps(line) + "\n" for line in chosen.required),
     )
     for attempt in sorted({dirs.attempt, *cp.referenced_attempts(chosen.files)}):
         if not 1 <= attempt <= dirs.attempt:
             continue
-        target = collected / f"a{attempt}"
+        target = building / f"a{attempt}"
         target.mkdir(mode=0o700)
-        source = attempt_out(dirs.root, attempt)
+        source = attempt_out(root, attempt)
         for name in ATTEMPT_RECORDS:
-            raw, _ = cp.read_bytes(source, name, RECORD_LIMITS[name])
-            if raw is not None:
-                with os.fdopen(
-                    os.open(
-                        target / name,
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                        0o600,
-                    ),
-                    "wb",
-                ) as f:
-                    f.write(raw)
-    write_stop(dirs, stop=stop, wrap_up=wrap_up, minutes=minutes)
-    files[STOP_FILE] = collected / STOP_FILE
-    return Frozen(collected, files, {}, ())
-
-
-def write_stop(
-    dirs: ReviewDirs, *, stop: str | None, wrap_up: str | None, minutes: int
-) -> None:
+            cp.copy_confined(source, name, target / name, RECORD_LIMITS[name])
     data = {"schema_version": 1, "stop": stop, "wrap_up": wrap_up, "minutes": minutes}
     schemas.validate_stop(data)
-    path = dirs.collected / STOP_FILE
-    path.unlink(missing_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(json.dumps(data, indent=2) + "\n")
+    put(building / STOP_FILE, json.dumps(data, indent=2) + "\n")
+    old = None
+    if collected.exists() or collected.is_symlink():
+        old = root / f".collected-old-{secrets.token_hex(6)}"
+        os.rename(collected, old)
+    os.rename(building, collected)
+    cp._sync_dir(root)
+    if old is not None:
+        _remove(old)
+    files = {name: collected / name for name in names}
+    files[STOP_FILE] = collected / STOP_FILE
+    return Frozen(collected, files, {}, ())
 
 
 def collect_interrupted(dirs: ReviewDirs) -> Frozen | None:
@@ -3241,6 +3239,13 @@ def collect_interrupted(dirs: ReviewDirs) -> Frozen | None:
     return write_collected(
         dirs, chosen, stop="interrupted", wrap_up=None, minutes=minutes
     )
+
+
+def live_checkpoint(cfg: Config, root: Path, review_id: str) -> Chosen | None:
+    """Gate 7.5 A3: what a collection would take from a live review
+    directory's newest attempt (job.json's), or None."""
+    dirs = live_dirs(ReviewDirs(review_id, root, None, cfg))  # type: ignore[arg-type]
+    return choose_checkpoint(dirs) if dirs.live else None
 
 
 def live_dirs(dirs: ReviewDirs) -> ReviewDirs:

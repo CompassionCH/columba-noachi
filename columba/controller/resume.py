@@ -125,7 +125,7 @@ def _checkpoint(job: Job, cfg: Config) -> Checkpoint:
     ):
         return START_OVER  # no checkpoint, or one for another base or head
     if "attempt" in recorded:
-        return _live(job, root, recorded)
+        return _live(job, cfg, root, recorded)
     frozen = root / "frozen"
     if _regular(frozen / "findings.json") and not launcher.check_findings_file(
         frozen / "findings.json", job.head_sha, previous_review_head(job.triage)
@@ -143,10 +143,9 @@ def _checkpoint(job: Job, cfg: Config) -> Checkpoint:
     return START_OVER
 
 
-def _live(job: Job, root: Path, recorded: dict[str, Any]) -> Checkpoint:
+def _live(job: Job, cfg: Config, root: Path, recorded: dict[str, Any]) -> Checkpoint:
     """Story 7.5 D7: where a live session's review stands."""
     from columba import session as names
-    from columba.checkpoint import current
 
     attempt = recorded.get("attempt")
     if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 1:
@@ -156,7 +155,8 @@ def _live(job: Job, root: Path, recorded: dict[str, Any]) -> Checkpoint:
         LIVE,
         collected=_regular(root / "collected" / names.NOTES),
         session=session is not None and transcript(root, session) is not None,
-        checkpoint=current(root / "attempts" / str(attempt) / "out") is not None,
+        # gate 7.5 A3: what collection would take, live files included
+        checkpoint=launcher.live_checkpoint(cfg, root, job.review_id) is not None,
     )
 
 

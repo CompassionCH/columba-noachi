@@ -42,10 +42,10 @@ def now() -> str:
 # --- confined reads ------------------------------------------------------------
 
 
-def read_bytes(directory: Path, name: str, limit: int) -> tuple[bytes | None, str]:
-    """`directory/name` without following a link at either level, as a
-    regular file of at most `limit` bytes. (None, reason) otherwise;
-    reason `missing` when it does not exist."""
+def open_confined(directory: Path, name: str) -> tuple[int | None, str]:
+    """An fd on `directory/name`, a regular file reached without following
+    a link at either level; (None, reason) otherwise, `missing` when it
+    does not exist."""
     try:
         dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -63,10 +63,19 @@ def read_bytes(directory: Path, name: str, limit: int) -> tuple[bytes | None, st
             return None, "a symlink" if error.errno == errno.ELOOP else "unreadable"
     finally:
         os.close(dir_fd)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None, "not a regular file"
+    return fd, ""
+
+
+def read_bytes(directory: Path, name: str, limit: int) -> tuple[bytes | None, str]:
+    """`directory/name` (`open_confined`) of at most `limit` bytes."""
+    fd, reason = open_confined(directory, name)
+    if fd is None:
+        return None, reason
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return None, "not a regular file"
         if info.st_size > limit:
             return None, f"larger than {limit} bytes"
         chunks, size = [], 0
@@ -113,8 +122,61 @@ def read_jsonl(directory: Path, name: str) -> list[dict[str, Any]]:
 
 def invocations_of(out: Path, attempt: int | None = None) -> set[str]:
     """The invocation ids of `out/tests.jsonl`, qualified `a<n>:` when
-    `attempt` is given."""
-    return schemas.invocation_ids(read_jsonl(out, session.TESTS), attempt)
+    `attempt` is given. The file is streamed line by line, whatever its
+    size (gate 7.5 A5): each valid invocation record counts, a refused line
+    is skipped."""
+    fd, _ = open_confined(out, session.TESTS)
+    if fd is None:
+        return set()
+    prefix = "" if attempt is None else f"a{attempt}:"
+    found: set[str] = set()
+    with os.fdopen(fd, "rb") as f:
+        while True:
+            line = f.readline(schemas.MAX_JSONL_LINE_BYTES + 1)
+            if not line:
+                break
+            if len(line) > schemas.MAX_JSONL_LINE_BYTES:
+                while line and not line.endswith(b"\n"):  # skip the rest
+                    line = f.readline(65536)
+                continue
+            if b'"invocation"' not in line:
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if (
+                isinstance(record, dict)
+                and record.get("record") == "invocation"
+                and not schemas.error_paths("test-record", record)
+            ):
+                found.add(prefix + record["id"])
+    return found
+
+
+def copy_confined(directory: Path, name: str, target: Path, limit: int) -> bool:
+    """Stream `directory/name` (`open_confined`) to a new `target`, at most
+    `limit` bytes; False when missing, refused or larger."""
+    fd, _ = open_confined(directory, name)
+    if fd is None:
+        return False
+    with os.fdopen(fd, "rb") as source:
+        if os.fstat(source.fileno()).st_size > limit:
+            return False
+        out = os.open(
+            target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+        )
+        copied = 0
+        with os.fdopen(out, "wb") as sink:
+            while chunk := source.read(1024 * 1024):
+                copied += len(chunk)
+                if copied > limit:
+                    break
+                sink.write(chunk)
+    if copied > limit:
+        target.unlink()
+        return False
+    return True
 
 
 def changes_modules(env: Mapping[str, Any] | None) -> bool:
@@ -354,13 +416,14 @@ def qualify(files: Mapping[str, Any], attempt: int) -> dict[str, Any]:
 
 def seed(
     new_out: Path,
-    previous: Generation,
+    previous: Any,
     *,
     from_attempt: int,
     attempt: int,
 ) -> Generation:
-    """D7: the new attempt's `out/` starts from the earlier attempt's
-    current checkpoint, its references qualified: the three files in
+    """D7: the new attempt's `out/` starts from the earlier attempt's last
+    checkpoint (a Generation, or the collection's choice: anything with
+    `files` and `required`), its references qualified: the three files in
     `out/`, and its first generation (`gen-000001`, `carried_from` set)."""
     files = qualify(previous.files, from_attempt)
     for name, data in files.items():

@@ -3970,3 +3970,75 @@ def test_a_resume_with_pinned_companions_needs_the_reader(remote, config):
             e2e=e2e,
             live=True,
         )
+
+
+# -- gate 7.5: the collection selector for recovery, atomic collection ----------
+
+
+def test_recovery_takes_coherent_live_files_the_watcher_had_not_polled(remote, config):
+    """Gate 7.5 A3: no generation yet, but coherent files on disk."""
+    from columba.controller import environment
+
+    e2e = environment.E2EStart("no_stack")
+    first = prepare(remote, config, live=True, e2e=e2e)
+    write_live(first.out, remote.head_sha)
+    assert launcher.live_checkpoint(config, first.root, first.review_id) is not None
+    resume = launcher.Resume(launcher.SESSION, first.root, "sess-1")
+    dirs = launcher.reuse(
+        pull_head(remote),
+        config,
+        "reader",
+        resume,
+        review_id=first.review_id,
+        remote_url=remote.url,
+        e2e=e2e,
+        live=True,
+    )
+    seeded = json.loads((dirs.out / "findings.json").read_text())
+    assert seeded["head_sha"] == remote.head_sha
+    from columba import checkpoint as cp
+
+    assert cp.current(dirs.out).meta["carried_from"] == 1
+
+
+def test_a_collection_is_committed_whole(remote, config, monkeypatch):
+    """Gate 7.5 A4: a crash while collecting leaves the earlier collection
+    as it was, or none; never a partial one."""
+    dirs = live_review(remote, config)
+    write_live(dirs.out, remote.head_sha)
+    chosen = launcher.choose_checkpoint(dirs)
+    launcher.write_collected(dirs, chosen, stop=None, wrap_up=None, minutes=120)
+    before = sorted(p.name for p in dirs.collected.iterdir())
+    real = launcher.cp.copy_confined
+
+    def crash(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(launcher.cp, "copy_confined", crash)
+    with pytest.raises(OSError):
+        launcher.write_collected(
+            dirs, chosen, stop="time_limit", wrap_up="time", minutes=120
+        )
+    assert sorted(p.name for p in dirs.collected.iterdir()) == before
+    assert stop_json(dirs.root)["stop"] is None
+    monkeypatch.setattr(launcher.cp, "copy_confined", real)
+    real_rename = os.rename
+    calls = []
+
+    def rename(src, dst):
+        calls.append(dst)
+        if len(calls) == 2:  # after moving the old one aside
+            raise OSError("killed")
+        real_rename(src, dst)
+
+    monkeypatch.setattr(launcher.os, "rename", rename)
+    with pytest.raises(OSError):
+        launcher.write_collected(
+            dirs, chosen, stop="time_limit", wrap_up="time", minutes=120
+        )
+    assert not dirs.collected.exists()  # none: recovery collects again
+    monkeypatch.setattr(launcher.os, "rename", real_rename)
+    frozen = launcher.collect_interrupted(launcher.live_dirs(dirs))
+    assert stop_json(dirs.root)["stop"] == "interrupted"
+    assert not list(dirs.root.glob(".collected-*"))  # leftovers removed
+    assert frozen.dir == dirs.collected
