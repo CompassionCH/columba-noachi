@@ -9,16 +9,37 @@ For the people who run and maintain Columba. What it is and why: the
 Needs [uv](https://docs.astral.sh/uv/) and Docker. The secrets are files in
 `~/.config/columba/` (or `$COLUMBA_SECRETS_DIR`), each readable by its owner
 only: `github-app.pem` (the GitHub App's private key), `anthropic.key`,
-`context7.key`, and `staging.yaml` for staging Connect (see below).
-Settings are in [`config/columba.yaml`](../config/columba.yaml).
+`context7.key`, `columba-pg.password` for Columba's PostgreSQL, and
+`staging.yaml` for staging Connect (see below). Settings are in
+[`config/columba.yaml`](../config/columba.yaml).
 
 ```sh
 uv sync
-uv run columba check-setup   # App, installed repos, scoped tokens, roster
+uv run columba check-setup   # secrets, Anthropic, PostgreSQL, App, repos, tokens, roster
 uv run columba image-build   # the review image, with the latest tools
+uv run columba stack sync    # Columba's checkout of the Odoo stack
 uv run columba poll --once   # the PRs Columba would review; writes nothing
 uv run pytest && uv run ruff check .
 ```
+
+`check-setup` prints one line per check and exits 1 if any fails. Besides
+the secrets, the App and the roster, it checks that Columba's PostgreSQL
+answers and holds a usable template, and that the App is installed on every
+repo of `review.read_repos`, since companion PRs are looked for and fetched
+there.
+
+The config loader refuses keys it does not know. E7 removed
+`review.memory`, `e2e.timeout_minutes` and `e2e.http_port`: delete them
+from an older config. It added `review.target_minutes`,
+`final_turn_minutes`, `final_turn_calls`, `final_turn_max_output_tokens`,
+`final_turn_input_margin_tokens`, `delta_timeout_minutes` and
+`max_companions`, and `e2e.http_ports`, `max_servers` and the bring-up
+timeouts (`clone_timeout_minutes`, `catch_up_timeout_minutes`,
+`upgrade_timeout_minutes`, `install_timeout_minutes`,
+`fixtures_timeout_minutes`, `server_start_timeout_minutes`); each has a
+default. `review.timeout_minutes` is now the live session's hard stop
+(120), `e2e.memory` the whole container's memory (9g), and
+`review.delta_base_usd` the base of a delta session's estimate (3.5).
 
 ## Run the controller
 
@@ -27,11 +48,13 @@ uv run columba run           # poll, queue, review and publish until stopped
 uv run columba run --once    # one iteration, wait for its reviews, then exit
 ```
 
-`columba run` is one process: it serves the metering proxy on a background
-thread and, every `poll_interval_seconds`, polls the watched repos, queues the
-eligible heads whose latest push a roster member made, admits them under the
-monthly budget, reviews each in its container and publishes the result. A
-second `columba run` (or a `review-local` while it runs) refuses to start.
+`columba run` is one process: it serves the metering proxy and the staging
+proxy on background threads and, every `poll_interval_seconds`, polls the
+watched repos, queues the eligible heads whose latest push a roster member
+made, admits them under the monthly budget, reviews each in its container
+and publishes the result. Once a day it also deletes old review directories
+(see "Retention"). A second `columba run` (or a `review-local` while it
+runs) refuses to start.
 
 - **Listed PRs only until go-live.** Only PRs listed in their repo's
   `live_prs` in the config get reviews, in every mode. Other eligible PRs are
@@ -42,10 +65,113 @@ second `columba run` (or a `review-local` while it runs) refuses to start.
 - **Alerts.** The 75% monthly spend alert is a file in
   `<state_dir>/alerts/`.
 - **Stopping.** Ctrl-C or `SIGTERM` once: no new polls or reviews; the
-  running reviews finish and publish, then it exits. A second signal exits at
-  once; the next start recovers what was running (a review that already spent
-  is paused, never given a second budget, and resumes on its own within the
-  budget it has left, at most `review.max_resumes` times).
+  running reviews finish and publish, then it exits. A second signal exits
+  at once, and the next start recovers what was running (see "When a
+  review stops").
+
+A review held by the large-review gate waits for a comment
+`/columba go <full head sha>` on the PR from an account in
+`github.gate_approvers`. The same comment, posted after a review of that
+head was published unfinished, asks for one fresh full review of the head
+(see "When a review stops").
+
+## How a review runs
+
+A review is one Agent SDK session in one container (ADR 0011;
+[`design.md`](design.md) §2 has the steps). Before the container starts,
+the controller finds the companion PRs, prepares the review's environment
+(the `environment` phase) and writes it to the review directory's `env/`.
+From the session's first minute the reviewer has the PR merged into its
+base (`/review/pr`), its companion PRs, the stack and two databases, and
+runs Odoo on them only through `odoo-env`.
+
+The reviewer reads first. Until it has saved what it found by reading, with
+the checks the PR's purpose depends on (its static checkpoint), no database
+runs the PR's or a companion's code: the bring-up prepares the databases at
+the base, and `odoo-env` refuses every command that would run the PR's code
+(exit 8). After that checkpoint the bring-up upgrades the databases with the
+PR, and the reviewer runs the modules' tests, scripts, upgrades, deploy
+orders and browser checks. It keeps `notes.json`, `findings.json` and
+`e2e.json` in its `out/` current; a watcher in the container keeps each
+coherent set as a checkpoint generation, and whatever stops the review, the
+controller publishes the last one.
+
+The session aims at `review.target_minutes` (60) and stops at
+`review.timeout_minutes` (120); a delta session at
+`review.delta_timeout_minutes` (60), with a target in the same proportion.
+A live review costs more and takes longer than reviews before E7: spike 7.0's
+session cost about 3 USD, and the estimate's base (`spend.estimate_base_usd`,
+5) leaves room for the final reserve until the acceptance runs recalibrate
+it.
+
+### The final turn and the budget
+
+The final turn is how a review writes up what it found before it is cut
+off. The controller signals it by writing `env/wrap-up` in two cases: when
+the deadline minus `review.final_turn_minutes` is reached, or when the
+proxy refuses an ordinary call because it no longer fits the budget minus
+the final reserve. The runner then interrupts the session, records the
+`final_turn` phase, and waits for `env/final-open`, which the controller
+writes once the ledger has opened the reserve (at most 120 seconds; without
+it there is no final turn and the last checkpoint stands). It resumes the
+same session with `session.FINAL_TURN_MESSAGE`, the output capped and no
+web search, and allows up to two schema corrections.
+
+The final reserve is held back from the review's budget from its first
+call: `review.final_turn_calls` (3) calls, each of at most the largest
+request the ledger recorded for the review plus
+`review.final_turn_input_margin_tokens` (40000) of input and
+`review.final_turn_max_output_tokens` (8000) of output. Until it opens,
+an ordinary call is admitted only if its worst case fits the budget minus
+the reserve. After it opens, the proxy counts each call's input with the
+free token-counting endpoint and admits only calls within that bound.
+A review that hits its budget this way is published unfinished with stop
+`budget` rather than paused.
+
+### When a review stops
+
+A review that ends on its own with a coherent, complete checkpoint is
+published with a verdict. Any other ending publishes the last coherent
+checkpoint as an **Unfinished review**, with the stop in the controller's
+words (`session.STOP_TEXTS`), every finding so far, what was investigated
+and what is left, and no verdict unless a Must fix. The stop reasons are:
+
+| Stop | When |
+|---|---|
+| `time_limit` | the final turn was called by time, or the hard deadline passed |
+| `budget` | the final reserve was reached |
+| `funds` | the same, in a grant the month's room had cut, or the latch fired for want of funds |
+| `runaway` | the runaway latch fired (`spend.runaway_factor` times the estimate) |
+| `interrupted` | the controller stopped and the review could not resume |
+| `session_failed` | the container or the session died, or ended without a usable checkpoint |
+
+The reason and the deadline are in the review directory's
+`collected/stop.json`. A run whose final turn was called is unfinished even
+when its files are complete. A newer head or a closed PR stops the
+container too (stop `stopped`), but then nothing is published: the newer
+head's review takes over. A result whose files are not coherent at all
+fails (`invalid findings`), or stays paused when the latch fired.
+
+A review interrupted by a controller restart after it spent is paused,
+then claimed again with the same review id and the unspent part of its
+budget, at most `review.max_resumes` times. A collected result is
+published without a model call. Otherwise, when the remainder still holds
+one worst-case call and the final reserve and the session's transcript is
+on disk, the session resumes in a new attempt (`attempts/<n>/`): the
+environment is rebuilt (new role, passwords and databases), the earlier
+checkpoint is carried into the new `out/`, and earlier test runs are named
+with their attempt (`a1:T3`). When it cannot resume, its last checkpoint is
+published as unfinished with stop `interrupted`.
+
+Columba never retries an unfinished head by itself: the next push gets a
+delta session that reviews in full the areas the unfinished review did not
+reach, with the full review's limits and estimate. To review the same head
+again, an approver posts `/columba go <full head sha>` on the PR after the
+unfinished review was published. Each such comment reopens the job once
+for one fresh full review with a new review id and budget; it posts a new
+review beside the unfinished one (its markers carry `rerun=<n>`). An edited
+comment, an older one, or the comment that approved the head's spending
+does not count.
 
 ## Look inside
 
@@ -53,7 +179,15 @@ second `columba run` (or a `review-local` while it runs) refuses to start.
 uv run columba queue    # unfinished jobs: state, estimate, budget, reason
 uv run columba money    # the month's budget position and the 75% alert
 uv run columba spend    # model spend per review this month
+uv run columba stats    # time and cost per phase of the last reviews
+uv run columba stats --review <id>   # one review's phases
 ```
+
+`stats` lists the controller's phases (`queue`, `prepare`, `environment`,
+`review`, `check`, `publish`, `cleanup`, `resume`) and the container's
+(`bring_up`, `catch_up`, `rehearsal`, `upgrade`, `odoo_start`, `test`,
+`browser_case`, `final_turn`); phases recorded by older reviews are listed
+after them.
 
 `spend` shows settled and incomplete calls apart. An incomplete call's
 answer did not finish. When the proxy saw the call's usage before the cut
@@ -66,9 +200,27 @@ answer, a cut or unreadable JSON answer, a malformed stream, a row a crash
 left pending), and cut streams whose later server-side rounds the proxy may
 not have seen (a request with a web search tool, or usage with iterations).
 
-A review held by the large-review gate waits for a comment
-`/columba go <full head sha>` on the PR from an account in
-`github.gate_approvers`.
+Each review has a directory `<state_dir>/reviews/<review id>/`, readable
+by the IT team and never published. It holds `job.json`, the session's
+transcripts in `session/`, `env/` (`env.json`, the Odoo configs and the
+review's generated passwords in `db.env`), each attempt's `out/` under
+`attempts/<n>/` (the agent's files, `tests.jsonl`, `db-history.jsonl`,
+`env-setup.json`, progress and phases, and `checkpoint/` with every
+generation), `evidence/` (Odoo logs under `odoo/`, scripts, screenshots),
+and `collected/`, what the controller took to publish: the chosen
+checkpoint's files, the records it names per attempt (`a<n>/`),
+`env-status.json` and `stop.json`. The clones of the code and the
+filestores are deleted at the end of the run.
+
+## Retention
+
+Once per UTC day `columba run` deletes the review directories under
+`<state_dir>/reviews/` older than `retention_days` (365), counted from the
+newest entry directly inside each, except those of a job that is not yet
+done, superseded, cancelled or failed. It never follows a link and never
+touches anything outside that folder; the log says how many it deleted.
+Replays under `<state_dir>/replay/`, dry-run results and the state
+database are not swept.
 
 ## Replay a past pull request
 
@@ -93,8 +245,13 @@ anything is queued or spent. The commit is reviewed, and tested, against
 the merge-base of the commit and the PR's base branch (for a PR merged with
 a merge commit, which that branch now holds, the base GitHub recorded for
 the PR), or against `--base-sha`. It is always a full review, never a delta.
+Its companion PRs are found as for a live review; a companion runs only at
+a commit that is one of its own PR's commits.
 
-A replay is paid like any review: it goes through the queue, the money
+A replay is one live session like any review. Its `anon` database is
+`data_only` (the copy already holds what the PR later shipped), so `scratch`
+carries the PR's upgrade path, installed from nothing at the base with the
+fixtures. It is paid like any review: it goes through the queue, the money
 rules and the runaway guard, and its job has the mode `replay`, which
 `columba run` never claims. Its budget is the claim's grant,
 `spend.runaway_factor` times its estimate within the month's room, as for
@@ -104,19 +261,21 @@ Nothing is posted on GitHub. The review as the publisher would have posted
 it, with each comment it would have put on a line written in the body
 under its file:line, is `review.md` in
 `<state_dir>/replay/<repo>/<pr>/<sha>/`, beside `findings.json`,
-`verdict.json` and the frozen files of the run (the E2E results among
-them); the command prints the path at the end. A review the publication
-guard would have held gets no `review.md`: its `verdict.json` says
+`verdict.json` and the collected files of the run (`notes.json`,
+`e2e.json`, `env-status.json`, `stop.json` among them); the command prints
+the path at the end. A replay that stopped early is written as the
+unfinished review it would have published. A review the publication guard
+would have held gets no `review.md`: its `verdict.json` says
 `"held": true` and the command says so. A replay asked again replaces the
 last one, with a new budget. A replay never supersedes, changes or runs a
 job of the controller: a commit that already has one is not replayed.
 
 ## The end-to-end test database
 
-Reviews with E2E clone a template on Columba's own PostgreSQL, the
+Every review's databases live on Columba's own PostgreSQL, the
 `columba-pg` container of [`deploy/compose.yaml`](../deploy/compose.yaml). It
-holds only checked templates and review clones, publishes no host port, and
-the controller reaches it through `docker exec`. Start it once:
+holds only checked templates and the reviews' databases, publishes no host
+port, and the controller reaches it through `docker exec`. Start it once:
 
 ```sh
 umask 077; openssl rand -hex 24 > ~/.config/columba/columba-pg.password
@@ -134,6 +293,7 @@ trusted side: `{"created_at": ..., "anonymizer": ..., "audit": "passed"}`.
 
 ```sh
 uv run columba template import var/pg-import/<dump>   # check, wire, promote
+uv run columba template import var/pg-import/<dump> --revisions <file>
 uv run columba template status                        # dataset, age, counts
 uv run columba template promote <db> --as <name> --dataset fixture
 ```
@@ -145,16 +305,94 @@ from the schema, a missing or failed audit: the candidate is dropped, the
 refusal is recorded, and the current template stays in use. A passing
 candidate gets its test wiring (local URLs, crons, mail servers and queue
 jobs off, `admin` login) and becomes the template; the one it replaces is
-kept as `<name>_prev`. Reviews refuse a template older than
-`e2e.template_max_age_days`, counted from the dump's `created_at`.
-At approval Columba also records the installed module names and company
-count for the Switzerland–Poland impact estimate. Templates approved before
-this was introduced show an unknown inventory until the next import.
+kept as `<name>_prev`. A template older than
+`e2e.template_max_age_days`, counted from the dump's `created_at`, is not
+cloned: the review's `anon` is `unavailable` and `scratch` carries the
+tests. At approval Columba also records the installed module names and
+company count for the Switzerland–Poland impact estimate, and, with
+`--revisions`, production's pins (a JSON map of repo path to SHA, shaped
+like the stack's `revisions.json`), which help tell whether the copy is
+behind or ahead of a PR. Templates approved before this was introduced show
+an unknown inventory until the next import.
+
+## The review's databases and odoo-env
+
+Each review gets one PostgreSQL role and two databases owned by it, named
+from the review id; the role cannot create other databases.
+
+- `anon` (`cr_<hex>`) is a clone of the anonymized template, the main
+  database. The controller wires it before the container starts (URLs for
+  its port, the Connect dummies, PayU's sandbox, crons off, queued jobs
+  cancelled, the admin password) and reads where it stands for each changed
+  module (`copy_state`: `behind`, `ahead`, `unknown`, `not_installed`,
+  from the module versions, a schema probe and production's pins). In the
+  container the bring-up catches it up to the PR's base at `--code base`
+  from minute 0, and after the static checkpoint upgrades or installs the
+  PR's modules at `--code pr`. It is `data_only`, queried and never served
+  or upgraded, when a changed module is `ahead`, and always in a replay;
+  it is `unavailable` when the template is missing or too old.
+  `odoo-env psql anon` is read-only, and `anon` is never reset.
+- `scratch` (`cs_<hex>`) starts empty with `pg_trgm` and `unaccent`. Every
+  install there goes through `odoo-env`: `l10n_ch` first, then the
+  requested modules, their dependencies and the fixtures' modules in one
+  `-i` with five languages, then the fixture script (invented values only:
+  a Poland company, a MyCompassion website per company, a PayU test
+  provider, funds and an available child), then the isolation. It carries
+  the PR's upgrade path when `anon` cannot (a replay, `ahead`, a failed
+  base step, `unavailable`), the migration rehearsal when a migration needs
+  one, deploy-order experiments and the modules' own tests (a `--demo`
+  install). A pass on `scratch` proves a fresh install's state, not
+  production's.
+
+A database's state is `ready`, `data_only`, `empty`, `failed` or
+`unavailable`. Each review's result says which database state each case
+proved, and the published E2E section shows each database's state, the
+copy's age and the copy state of each changed module.
+
+The agent runs Odoo only through `odoo-env`, a command in the review image.
+It never sees a password on its command line: `env/db.env` holds the
+role's, the Odoo admin's and one per company-context login, and `env.json`
+the rest. The commands it uses most:
+
+```sh
+odoo-env status                       # databases, states, bring-up, copy_state, servers, holds
+odoo-env wait anon                    # until anon's bring-up has ended
+odoo-env test anon --tags /module:Class [--code base]   # tests, recorded as T<n>
+odoo-env serve scratch --code pr      # serve on its port; prints the URL
+odoo-env psql anon -- -c '\d res_partner'   # read-only on anon
+odoo-env shell scratch script.py      # odoo-bin shell; the script kept in evidence
+odoo-env fresh scratch -i m1,m2 --demo   # reset scratch, install from nothing
+odoo-env rehearse                     # the migration rehearsal on scratch
+odoo-env order scratch --first pr     # one deploy order on a clean scratch
+odoo-env login anon ch_donor_on_pl_site  # a company-context user
+odoo-env hold anon / release anon     # reserve a database for a series
+```
+
+`--code` chooses the trees Odoo sees: `pr` (the default: the PR and its
+runnable companions merged into their bases), `pr-only`,
+`companions-only` and `base`. At most `e2e.max_servers` (2) Odoo servers run
+at once, each database on its port from `e2e.http_ports`; `odoo-env test`
+leases a free port of the pool. The exit codes are 0 ok, 1 failed, 2 usage,
+3 busy (held or no server slot after 10 minutes), 4 timeout, 5 not ready,
+6 refused, 7 stack failed (a module no PR changes failed to install), 8
+gated (the PR's code before the static checkpoint) and 70 internal. Each
+command prints the path of its Odoo log under `evidence/odoo/`.
+
+Test outcomes come from `odoo-env`'s records of Odoo's log
+(`tests.jsonl`), never from the agent: a test case of `e2e.json` cites its
+invocations, and the controller derives the outcome. `db-history.jsonl`
+records every command that changed a database and `env-setup.json` the
+bring-up's steps. Each bring-up step has its own timeout in the `e2e`
+section (catch-up, upgrade, install, fixtures, server start), and the
+controller's clone of the template has `e2e.clone_timeout_minutes`. At the
+end of the run both databases and the
+role are dropped; a database a crash left behind is dropped on the
+controller's next poll.
 
 ## The Odoo stack and odoo-run (E2E)
 
-The end-to-end tests run Odoo 18 in the review image on Columba's own
-checkout of the stack: `odoo/` and the two parent repos
+The review container runs Odoo 18 on Columba's own checkout of the stack,
+mounted read-only as `/stack`: `odoo/` and the two parent repos
 `addons-compassion-base` and `addons-compassion-switzerland` with their
 submodules, in `e2e.stack_dir`.
 The stack also carries `compassion-nordic` at `18.0`. Its manifests and the
@@ -178,11 +416,14 @@ read-only App token, revoked at the end. `revisions.json` in the stack
 records each tree's and submodule's SHA and `odoo_source` as `pinned` or
 `branch`. Sync before a test session, while no review is running. Sync
 changes the checked-out trees and invalidates `revisions.json` until the
-new stack is ready.
+new stack is ready; a review launched meanwhile finds no stack and runs
+without end-to-end tests (`no_stack`).
 
 `columba odoo-run` runs Odoo in the review image, hardened as a review
 container, on a database of Columba's PostgreSQL without real data (a dev or
-fixture database; it refuses review clones and the template). It connects as
+fixture database; it refuses the reviews' `cr_*` and `cs_*` databases and
+the template). It is the maintainer's tool; review agents use `odoo-env`.
+It connects as
 `columba_build`, whose password is `columba-build.password` in the secrets
 directory:
 
@@ -204,26 +445,28 @@ Each step prints how long it took. Drop a database you no longer need with
 
 ## Staging Connect (E2E)
 
-Phase B reaches Compassion's staging Connect API through the staging
+A review reaches Compassion's staging Connect API through the staging
 proxy that `columba run` and `review-local` serve beside the metering
 proxy, on `e2e.staging_proxy_port`. The review container reaches it at
 `e2e.staging_url_in_container`. Its credentials are `staging.yaml` in the
-secrets directory, readable by its owner only, with these keys under `connect:`: `connect_url`, `connect_api_key`,
-`connect_client`, `connect_secret` and `connect_token_server`
-(`connect_token_cert` may be there too; phase B does not use it). They never
-enter the review container: the clone gets the dummy `columba-dummy` for the
-API key, client and secret, and the proxy puts the real values back on the
-way out (ADR 0010). Without the file, or with a key missing or empty, the
-proxy stays off and phase B keeps `connect_fake`. The controller says so once
-at start.
+secrets directory, readable by its owner only, with these keys under
+`connect:`: `connect_url`, `connect_api_key`, `connect_client`,
+`connect_secret` and `connect_token_server` (`connect_token_cert` may be
+there too; reviews do not use it). They never enter the review container:
+the databases get the dummy `columba-dummy` for the API key, client and
+secret (on `anon` from the controller's wiring, on `scratch` from
+`odoo-env isolate`), and the proxy puts the real values back on the way
+out (ADR 0010). Without the file, or with a key missing or empty, the
+proxy stays off and reviews keep `connect_fake`. The controller says so
+once at start.
 
-A review's token opens staging only from the hand-over's `go` until phase B
-ends. Every call is forwarded (all writes are allowed on staging), and the
-proxy answers 429 after
-`e2e.staging_max_calls` calls of one review.
+A review's token opens staging for the whole session: the window opens
+right before the container starts and closes when the run ends. Every call
+is forwarded (all writes are allowed on staging), and the proxy answers 429
+after `e2e.staging_max_calls` calls of one review.
 
 To tell whether a review ran against staging, look at `wiring.staging` in
-the review's `frozen/e2e.json`, `staging` or `connect_fake`. The controller
+the review's `env/env.json`, `staging` or `connect_fake`. The controller
 log also has `staging window open` and `staging window closed after N
 call(s)` for the review, and one `staging review=<id> <method> <route>
-<status>` line per call.
+<status> <seconds>` line per call.

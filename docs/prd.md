@@ -168,8 +168,8 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   company, a user allowed both with each company active in turn, and a donor
   of one company on the other company's website. The report names the
   contexts that ran; Nordic is reported "untested".
-- **FR27** — E2E never reaches a production system. Test databases (fixture
-  and anonymized copy) are staging databases: the payment provider is its
+- **FR27** — E2E never reaches a production system. Test databases (scratch
+  and the anonymized copy) are staging databases: the payment provider is its
   staging system, as on the team's dev databases, on both datasets;
   anonymized data may reach staging systems. Crons and queued jobs are off
   before the first boot and after every upgrade. Every integration with a
@@ -191,9 +191,10 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   use and its age is reported.
 - **FR30** — E2E on the anonymized copy stops when the approved copy is older
   than 4 weeks.
-- **FR31** — Every review gets its own clones (fixture and anonymized),
-  destroyed afterwards; the agents have full access to their own clones and
-  none to other reviews' databases.
+- **FR31** — Every review gets its own databases (a clone of the
+  anonymized copy and an empty scratch database), destroyed afterwards;
+  the agents have full access to their own databases and none to other
+  reviews' databases.
 
 ### Spend
 
