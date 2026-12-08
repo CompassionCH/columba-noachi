@@ -13,7 +13,7 @@ import socket
 import sqlite3
 import time
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -172,18 +172,30 @@ async def default_respond(request: web.Request, body: dict) -> web.StreamRespons
     return web.json_response(json_message(), headers={"request-id": "req_up_1"})
 
 
+async def count_42(request: web.Request, body: dict) -> web.StreamResponse:
+    return web.json_response({"input_tokens": 42})
+
+
 @dataclass
 class Upstream:
     seen: list[Seen] = field(default_factory=list)
     respond: Responder = default_respond
     url: str = ""
+    # the proxy's own /v1/messages/count_tokens (story 7.5: it counts a
+    # large call's input; its body has no max_tokens, a client's here has),
+    # whatever `respond` does; None hands it to `respond`
+    count: Responder | None = count_42
+    counted: list[Seen] = field(default_factory=list)
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         raw = await request.read()
-        self.seen.append(
-            Seen(request.method, request.path_qs, CIMultiDict(request.headers), raw)
-        )
+        seen = Seen(request.method, request.path_qs, CIMultiDict(request.headers), raw)
         body = json.loads(raw) if raw else {}
+        own = request.path == proxy.COUNT_TOKENS and "max_tokens" not in body
+        if own and self.count is not None:
+            self.counted.append(seen)  # the proxy's own, apart from `seen`
+            return await self.count(request, body)
+        self.seen.append(seen)
         return await self.respond(request, body)
 
     def app(self) -> web.Application:
@@ -195,7 +207,15 @@ class Upstream:
 # --- fixtures ----------------------------------------------------------------
 
 
-def make_cfg(tmp_path: Path, upstream_url: str, *, prices: bool = True):
+def make_cfg(
+    tmp_path: Path,
+    upstream_url: str,
+    *,
+    prices: bool = True,
+    final_reserve: bool = False,
+):
+    """The proxy's config. Without `final_reserve` (these tests' runaway
+    mechanics), the final reserve is zero: test_final_reserve.py covers it."""
     raw = yaml.safe_load(Path("config/columba.yaml").read_text())
     raw["proxy"] = {"upstream_url": upstream_url}
     raw["state_dir"] = str(tmp_path / "var")
@@ -206,7 +226,10 @@ def make_cfg(tmp_path: Path, upstream_url: str, *, prices: bool = True):
     key = secrets / "anthropic.key"
     key.write_text(FAKE_KEY + "\n")
     key.chmod(0o600)
-    return config.parse(raw, secrets_dir=str(secrets))
+    cfg = config.parse(raw, secrets_dir=str(secrets))
+    if final_reserve:
+        return cfg
+    return replace(cfg, review=replace(cfg.review, final_turn_calls=0))
 
 
 def user(content: list[dict]) -> dict[str, Any]:
@@ -562,18 +585,21 @@ async def test_a_connection_lost_before_any_event_keeps_its_reservation(env, cap
 # --- story 1.5 AC5: the runaway latch ----------------------------------------
 
 SPENDING_LIMIT = "Columba: this review reached its spending limit"
+# Story 7.5: before the final turn opens, a call that does not fit is
+# refused without latching and marks the review final_due.
+FINAL_DUE = proxy.FINAL_DUE.message
 
 
-async def test_a_refused_first_call_latches_the_review(env):
+async def test_a_refused_first_call_marks_final_due_without_latching(env):
     token = env.token(budget=0.5)
     first = await env.post(token, msg(max_tokens=100_000))  # worst case ~1.0 USD
     assert first.status == 403
     assert await error_of(first) == "permission_error"
-    assert (await first.json())["error"]["message"] == SPENDING_LIMIT
-    assert env.tokens.exhausted("r1")
+    assert (await first.json())["error"]["message"] == FINAL_DUE
+    assert not env.tokens.exhausted("r1") and env.tokens.final_due("r1")
     smaller = await env.post(token, msg(max_tokens=10))
     assert smaller.status == 403
-    assert (await smaller.json())["error"]["message"] == SPENDING_LIMIT
+    assert (await smaller.json())["error"]["message"] == FINAL_DUE
     assert env.upstream.seen == [] and env.rows() == []
     # count_tokens is free: not a paid call
     free = await env.post(token, msg(), path="/v1/messages/count_tokens")
@@ -584,7 +610,7 @@ async def test_a_refused_first_call_latches_the_review(env):
     await other.read()
 
 
-async def test_a_waiting_call_that_still_does_not_fit_latches(env):
+async def test_a_waiting_call_that_still_does_not_fit_is_final_due(env):
     gate = asyncio.Event()
     # the first call's stream ends before its usage: incomplete, it keeps its
     # ~1.0 reservation
@@ -602,13 +628,13 @@ async def test_a_waiting_call_that_still_does_not_fit_latches(env):
     # woken by the settlement, not by the 120-second limit
     refused = await asyncio.wait_for(second, 5)
     assert refused.status == 403
-    assert (await refused.json())["error"]["message"] == SPENDING_LIMIT
-    assert env.tokens.exhausted("r1")
+    assert (await refused.json())["error"]["message"] == FINAL_DUE
+    assert not env.tokens.exhausted("r1") and env.tokens.final_due("r1")
     assert len(env.upstream.seen) == 1
     assert [r["state"] for r in env.rows()] == ["incomplete"]
 
 
-async def test_a_call_waits_at_most_the_limit_then_latches(
+async def test_a_call_waits_at_most_the_limit_then_is_final_due(
     tmp_path, upstream, aiohttp_server, aiohttp_client
 ):
     env = await start(
@@ -625,8 +651,8 @@ async def test_a_call_waits_at_most_the_limit_then_latches(
     second = await env.post(token, body)  # nothing settles meanwhile
     assert time.monotonic() - started >= 0.3
     assert second.status == 403
-    assert (await second.json())["error"]["message"] == SPENDING_LIMIT
-    assert env.tokens.exhausted("r1")
+    assert (await second.json())["error"]["message"] == FINAL_DUE
+    assert not env.tokens.exhausted("r1") and env.tokens.final_due("r1")
     assert env.proxy.waiting == 0
     gate.set()
     resp = await first
@@ -672,7 +698,7 @@ async def test_queued_calls_without_a_reservation_are_not_waited_for(env):
     resp = await env.post(token, msg(max_tokens=100_000))
     assert resp.status == 403
     assert time.monotonic() - started < 5
-    assert env.tokens.exhausted("r1")
+    assert env.tokens.final_due("r1") and not env.tokens.exhausted("r1")
     ledger.discard(queued)
 
 
@@ -712,7 +738,7 @@ async def test_each_wait_counts_from_its_own_arrival(
     refused = await c
     assert refused.status == 403
     assert time.monotonic() - c_started < 0.6 + 0.2
-    assert env.tokens.exhausted("r1")
+    assert env.tokens.final_due("r1") and not env.tokens.exhausted("r1")
     gates[1].set()
     assert (await b).status == 200
 
@@ -775,7 +801,7 @@ async def test_a_call_that_fits_exactly_is_forwarded(env):
     other = env.token("r2", budget=1.0)
     settled_call(env.ledger, "r2", 0.989605)
     assert (await env.post(other, raw)).status == 403
-    assert env.tokens.exhausted("r2")
+    assert env.tokens.final_due("r2") and not env.tokens.exhausted("r2")
 
 
 async def test_an_exactly_affordable_call_priced_in_decimal_is_forwarded(env):
@@ -858,9 +884,12 @@ async def test_startup_latches_a_review_left_over_its_budget(
 
 async def test_the_latch_survives_a_proxy_restart(env):
     token = env.token(budget=0.5)
-    assert (await env.post(token, msg(max_tokens=100_000))).status == 403
+    env.tokens.mark_exhausted("r1")
+    assert (await env.post(token, msg(max_tokens=10))).status == 403
     state = State(env.cfg.db_path)  # what a restarted proxy opens
-    hooks = proxy.BudgetHooks(Ledger(state), env.cfg.prices, TokenStore(state))
+    hooks = proxy.BudgetHooks(
+        Ledger(state), env.cfg.prices, TokenStore(state), env.cfg.review
+    )
     info = TokenStore(state).lookup(token)
     refusal = hooks.admit(1, info, proxy.MESSAGES, msg(max_tokens=1), 100)
     assert refusal == proxy.Refusal(403, "permission_error", SPENDING_LIMIT)
@@ -907,7 +936,7 @@ async def test_a_refusal_for_another_reason_leaves_no_latch(env):
     stale = await env.post(token, msg(max_tokens=100_000))
     assert stale.status == 401
     assert not env.tokens.exhausted("r1")
-    hooks = proxy.BudgetHooks(env.ledger, env.cfg.prices, env.tokens)
+    hooks = proxy.BudgetHooks(env.ledger, env.cfg.prices, env.tokens, env.cfg.review)
     info = TokenInfo("r1", 0.5, datetime.now(UTC) + timedelta(hours=1))
     bad = {**msg(), "max_tokens": None}
     assert hooks.admit(1, info, proxy.MESSAGES, bad, 10).status == 400
@@ -1832,6 +1861,7 @@ async def test_count_tokens_failures_are_free_with_their_status(
         return web.json_response({"input_tokens": 1})
 
     env.upstream.respond = slow
+    env.upstream.count = None  # the client's own count_tokens call
     resp = await env.post(env.token(), {"messages": []}, path=proxy.COUNT_TOKENS)
     assert resp.status == 504
     (row,) = env.rows()
@@ -2039,8 +2069,8 @@ def test_bytes_after_a_deflate_stream_fail_the_decoder():
 class RewritingHooks(proxy.BudgetHooks):
     """Turns a tool-schema default 1 into true: equal in Python, not in JSON."""
 
-    def __init__(self, ledger, prices, tokens, *, flag: bool):
-        super().__init__(ledger, prices, tokens)
+    def __init__(self, ledger, prices, tokens, review, *, flag: bool):
+        super().__init__(ledger, prices, tokens, review)
         self.flag = flag
         self.admitted: list[tuple[dict, int]] = []
 
@@ -2071,7 +2101,9 @@ async def test_forward_and_admit_see_the_same_bytes(
 ):
     cfg = make_cfg(tmp_path, upstream.url)
     state = State(cfg.db_path)
-    hooks = RewritingHooks(Ledger(state), cfg.prices, TokenStore(state), flag=flag)
+    hooks = RewritingHooks(
+        Ledger(state), cfg.prices, TokenStore(state), cfg.review, flag=flag
+    )
     app = proxy.create_app(cfg, state, hooks=hooks)
     server = await aiohttp_server(app, **proxy.SERVER_KWARGS)
     env = Env(await aiohttp_client(server), state, cfg, upstream)
@@ -2140,6 +2172,7 @@ async def test_count_tokens_cut_mid_body_records_the_relay_failure(
         return resp
 
     env.upstream.respond = hang
+    env.upstream.count = None  # the client's own count_tokens call
     resp = await env.post(env.token(), {"messages": []}, path=proxy.COUNT_TOKENS)
     assert resp.status == 200
     with pytest.raises(aiohttp.ClientPayloadError):

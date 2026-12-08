@@ -1,0 +1,418 @@
+"""Story 7.5: the live session in the runner (D1, D1b, D4), with a fake
+Agent SDK client: one session, the wrap-up, the final turn, corrections,
+the result files' schema hook and the session's end."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+from pathlib import Path
+
+import pytest
+from claude_agent_sdk import HookMatcher
+
+from columba import session
+from columba.controller.launcher import AGENTS_DIR
+from columba.runner import Paths, build_options, live, load_job, output_hook
+from tests.test_runner import PROXY_ENV, SESSION, init_message, result_message
+
+SAMPLES = Path("columba/schemas")
+HEAD = "0123456789abcdef0123456789abcdef01234567"
+BASE = "b" * 40
+
+
+def sample(name: str) -> dict:
+    return json.loads((SAMPLES / name).read_text())
+
+
+NOTES = sample("notes-sample.json")
+FINDINGS = sample("findings-v6-sample.json")
+for _item in FINDINGS["findings"]:
+    _item["verified"] = {"state": "read", "how": None, "cases": []}
+
+JOB = {
+    "review_id": "site-12-aaaaaaa-20261119T101500Z-0badcafe",
+    "owner": "acme",
+    "repo": "site",
+    "pr": 12,
+    "title": "A title",
+    "base_ref": "18.0",
+    "base_sha": BASE,
+    "head_sha": HEAD,
+    "model": "claude-opus-5-5",
+    "background_model": "claude-haiku-5-5",
+    "retention_days": 365,
+    "effort": "high",
+    "plugin_dirs": [],
+    "env": "/review/env/env.json",
+    "companions": [],
+    "databases": ["anon", "scratch"],
+    "attempt": 1,
+    "target_minutes": 60,
+    "final_turn_minutes": 15,
+    "final_turn_max_output_tokens": 8000,
+}
+
+
+@pytest.fixture
+def paths(tmp_path) -> Paths:
+    review = tmp_path / "review"
+    for sub in ("out", "session", "env", "companions"):
+        (review / sub).mkdir(parents=True)
+    (review / "job.json").write_text(json.dumps(JOB))
+    env = sample("env-sample.json")
+    env["changed_modules"] = {}  # no declared check needed
+    (review / "env" / session.ENV_JSON).write_text(json.dumps(env))
+    return Paths(review=review, agents=AGENTS_DIR)
+
+
+def write_files(out: Path, *, coherent: bool = True) -> None:
+    (out / session.NOTES).write_text(json.dumps(NOTES))
+    findings = copy.deepcopy(FINDINGS)
+    if not coherent:
+        findings["head_sha"] = "f" * 40  # another head than notes.json's
+    (out / session.FINDINGS).write_text(json.dumps(findings))
+
+
+class Turn:
+    """What the fake session does on one query."""
+
+    def __init__(self, *, write=None, hang=False, error=False, on_query=None):
+        self.write = write  # callable(out)
+        self.hang = hang  # until interrupted
+        self.error = error  # an API error result (a refused call)
+        self.on_query = on_query
+
+
+class Sessions:
+    """A fake ClaudeSDKClient factory playing one Turn per client."""
+
+    def __init__(self, paths: Paths, turns: list[Turn]):
+        self.paths = paths
+        self.turns = list(turns)
+        self.options: list = []
+        self.prompts: list[str] = []
+        self.log: list[str] = []
+
+    def __call__(self, options):
+        self.options.append(options)
+        return FakeClient(self, self.turns.pop(0), options)
+
+
+class FakeClient:
+    def __init__(self, sessions: Sessions, turn: Turn, options):
+        self.s = sessions
+        self.turn = turn
+        self.final = "CLAUDE_CODE_MAX_OUTPUT_TOKENS" in options.env
+        self.interrupted = asyncio.Event()
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        self.s.log.append("exit")
+        phases = self.s.paths.out / "phases.jsonl"
+        # the final_turn phase is never recorded while the session's CLI runs
+        assert (
+            self.final or not phases.exists() or "final_turn" not in phases.read_text()
+        )
+
+    async def query(self, prompt):
+        self.s.prompts.append(prompt)
+        if self.turn.on_query:
+            self.turn.on_query()
+        if self.turn.write:
+            self.turn.write(self.s.paths.out)
+
+    async def receive_response(self):
+        yield init_message()
+        if self.turn.hang:
+            await self.interrupted.wait()
+            self.s.log.append("interrupted result")
+        yield result_message(
+            is_error=self.turn.error, api_error_status=403 if self.turn.error else None
+        )
+
+    async def interrupt(self):
+        self.s.log.append("interrupt")
+        self.interrupted.set()
+
+    async def get_mcp_status(self):
+        return {}
+
+
+class Bring:
+    def __init__(self, *args):
+        self.started = self.stopped = 0
+
+    def start(self):
+        self.started += 1
+
+    def stop(self, timeout):
+        self.stopped += 1
+
+
+def run(paths, sessions, tmp_path, **kwargs):
+    job = load_job(paths.job)
+    stopped: list[str] = []
+    state = tmp_path / "state"
+    (state / "holds").mkdir(parents=True)
+    (state / "holds" / "anon.json").write_text("{}")
+    bring = Bring()
+    runner = live.Live(
+        job,
+        paths,
+        client_factory=sessions,
+        environ=PROXY_ENV,
+        bringup_factory=lambda env, out: bring,
+        stop_server=stopped.append,
+        state_dir=state,
+        wrap_poll=0.01,
+        watcher_poll=0.01,
+        **kwargs,
+    )
+    code = asyncio.run(runner.run())
+    record = json.loads((paths.out / "run.json").read_text())
+    return code, record, stopped, state, bring
+
+
+def phases_of(paths: Paths) -> list[str]:
+    path = paths.out / "phases.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line)["phase"] for line in path.read_text().splitlines()]
+
+
+def test_the_live_job_reads_attempt_env_and_limits(paths):
+    job = load_job(paths.job)
+    assert job.live and job.attempt == 1 and job.phase == "A"
+    assert job.databases == ("anon", "scratch")
+    assert (job.target_minutes, job.final_turn_minutes) == (60, 15)
+    assert job.final_turn_max_output_tokens == 8000
+
+
+def test_one_session_that_completes_needs_no_final_turn(paths, tmp_path):
+    sessions = Sessions(paths, [Turn(write=write_files)])
+    code, record, stopped, state, bring = run(paths, sessions, tmp_path)
+    assert code == 0 and record["outcome"] == "ok"
+    assert len(sessions.options) == 1  # one session, one message
+    assert sessions.prompts[0].startswith("Review pull request site#12")
+    assert phases_of(paths) == []
+    assert record["final_turn"] is None
+    # D1b: the holds cleared, every detached server stopped
+    assert not (state / "holds").exists()
+    assert stopped == ["anon", "scratch"]
+    assert bring.started == 1 and bring.stopped >= 1
+    # the watcher took the last checkpoint
+    assert session.current_checkpoint(paths.out) is not None
+
+
+def test_a_new_session_holds_with_its_own_session_id(paths, tmp_path):
+    sessions = Sessions(paths, [Turn(write=write_files)])
+    run(paths, sessions, tmp_path)
+    (options,) = sessions.options
+    assert options.session_id and options.resume is None
+    assert options.env["ODOO_ENV_HOLDER"] == options.session_id
+    assert options.env["BASH_DEFAULT_TIMEOUT_MS"] == "1800000"
+
+
+def test_wrap_up_by_time_interrupts_then_runs_the_final_turn(paths, tmp_path):
+    env = paths.env
+
+    def wrap_up():
+        (env / session.WRAP_UP).write_text("")
+
+    def final_open():
+        (env / session.FINAL_OPEN).write_text("")
+
+    def before_final():
+        # the phase is recorded after the interrupt returned and the CLI
+        # ended; the controller then opens the reserve
+        assert phases_of(paths) == ["final_turn"]
+        assert sessions.log == ["interrupt", "interrupted result", "exit"]
+
+    sessions = Sessions(
+        paths,
+        [
+            Turn(on_query=wrap_up, hang=True),
+            Turn(on_query=before_final, write=write_files),
+        ],
+    )
+    final_open()  # the supervisor's answer, already there
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert code == 0 and record["final_turn"] == "done"
+    first, final = sessions.options
+    assert sessions.prompts[1] == session.FINAL_TURN_MESSAGE
+    # the same session, resumed, with the output capped and no web search
+    assert final.resume == first.session_id and final.session_id is None
+    assert final.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "8000"
+    assert "WebSearch" not in final.tools and final.disallowed_tools == ["WebSearch"]
+    assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS" not in first.env
+    assert "WebSearch" in first.tools
+
+
+def test_a_refused_call_ends_the_session_and_the_final_turn_follows(paths, tmp_path):
+    """Wrap-up by final_due: the proxy refuses the call, the turn ends with
+    an API error, the final turn follows once the reserve is open."""
+    (paths.env / session.FINAL_OPEN).write_text("")
+    sessions = Sessions(paths, [Turn(error=True), Turn(write=write_files)])
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert code == 0 and record["final_turn"] == "done"
+    assert phases_of(paths) == ["final_turn"]
+    assert sessions.prompts[1] == session.FINAL_TURN_MESSAGE
+
+
+def test_without_final_open_the_final_turn_is_skipped(paths, tmp_path):
+    def wrap_up():
+        write_files(paths.out)
+        (paths.env / session.WRAP_UP).write_text("")
+
+    sessions = Sessions(paths, [Turn(on_query=wrap_up, hang=True)])
+    code, record, *_ = run(paths, sessions, tmp_path, final_open_wait=0.05)
+    assert record["final_turn"] == "skipped"
+    assert len(sessions.options) == 1  # no call the proxy would refuse
+    assert phases_of(paths) == ["final_turn"]
+    assert session.current_checkpoint(paths.out) is not None  # it stands
+
+
+def test_incoherent_files_get_corrections(paths, tmp_path):
+    sessions = Sessions(
+        paths,
+        [
+            Turn(write=lambda out: write_files(out, coherent=False)),
+            Turn(write=write_files),
+        ],
+    )
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert code == 0 and record["corrections"] == 1
+    assert "head_sha" in sessions.prompts[1]
+    assert sessions.options[1].resume == sessions.options[0].session_id
+
+
+def test_corrections_are_bounded(paths, tmp_path):
+    bad = Turn(write=lambda out: write_files(out, coherent=False))
+    sessions = Sessions(paths, [bad, *(Turn() for _ in range(session.MAX_CORRECTIONS))])
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert code == 3 and record["outcome"] == "invalid_findings"
+    assert record["corrections"] == session.MAX_CORRECTIONS
+    assert len(sessions.options) == 1 + session.MAX_CORRECTIONS
+    assert phases_of(paths) == []
+
+
+def test_the_final_turn_gets_its_own_corrections(paths, tmp_path):
+    (paths.env / session.FINAL_OPEN).write_text("")
+    sessions = Sessions(
+        paths,
+        [
+            Turn(error=True),
+            Turn(write=lambda out: write_files(out, coherent=False)),
+            Turn(write=write_files),
+        ],
+    )
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert code == 0 and record["corrections"] == 1
+    assert record["final_turn"] == "done"
+    final = sessions.options[2]
+    assert final.env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] == "8000"  # same window
+
+
+def test_the_resumed_attempt_resumes_the_session_with_the_rebuilt_message(
+    paths, tmp_path
+):
+    data = {**JOB, "attempt": 2, "resume_session": SESSION}
+    data["carried_invocations"] = ["a1:T1"]
+    paths.job.write_text(json.dumps(data))
+    sessions = Sessions(paths, [Turn(write=write_files)])
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert code == 0
+    assert sessions.prompts == [live.RESUME_MESSAGE]
+    (options,) = sessions.options
+    assert options.resume == SESSION and options.env["ODOO_ENV_HOLDER"] == SESSION
+
+
+def test_no_proxy_no_session(paths, tmp_path):
+    sessions = Sessions(paths, [])
+    job = load_job(paths.job)
+    runner = live.Live(
+        job, paths, client_factory=sessions, environ={}, state_dir=tmp_path
+    )
+    assert asyncio.run(runner.run()) == 4
+    assert sessions.options == []
+
+
+# --- build_options and the hook -------------------------------------------------
+
+
+def test_the_e2e_tester_is_offered_with_its_own_effort(paths, tmp_path):
+    agents = tmp_path / "agents"
+    agents.mkdir()
+    for path in AGENTS_DIR.iterdir():
+        (agents / path.name).write_text(path.read_text())
+    tester = (agents / "e2e-tester.md").read_text()
+    lines = [line for line in tester.splitlines() if not line.startswith("effort:")]
+    without = "\n".join(lines) + "\n"
+    (agents / "e2e-tester.md").write_text(
+        without.replace("model: opus\n", "model: opus\neffort: medium\n", 1)
+    )
+    job = load_job(paths.job)
+    options = build_options(job, Paths(paths.review, agents), context7=False)
+    assert options.agents["e2e-tester"].effort == "medium"
+    assert options.agents["code-reviewer"].effort == "high"
+    # a file without an effort takes the job's
+    (agents / "e2e-tester.md").write_text(without)
+    options = build_options(job, Paths(paths.review, agents), context7=False)
+    assert options.agents["e2e-tester"].effort == "high"
+
+
+def test_each_companion_tree_is_a_safe_directory(paths):
+    for tree in ("head", "base", "merged"):
+        (paths.companions / "compassion-accounting" / tree).mkdir(parents=True)
+    (paths.companions / "tools" / "head").mkdir(parents=True)
+    options = build_options(load_job(paths.job), paths, context7=False)
+    env = options.env
+    values = [env[f"GIT_CONFIG_VALUE_{i}"] for i in range(int(env["GIT_CONFIG_COUNT"]))]
+    assert values == [
+        "/review/companions/compassion-accounting/head",
+        "/review/companions/compassion-accounting/base",
+        "/review/companions/compassion-accounting/merged",
+        "/review/companions/tools/head",
+    ]
+    assert {env[f"GIT_CONFIG_KEY_{i}"] for i in range(4)} == {"safe.directory"}
+
+
+def test_the_hook_is_on_write_and_edit(paths):
+    options = build_options(load_job(paths.job), paths, context7=False)
+    (matcher,) = options.hooks["PostToolUse"]
+    assert isinstance(matcher, HookMatcher) and matcher.matcher == "Write|Edit"
+
+
+def hook(paths, file_path: str) -> dict:
+    data = {
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Write",
+        "tool_input": {"file_path": file_path},
+        "cwd": str(paths.review),
+    }
+    return asyncio.run(output_hook(paths)(data, "tool-1", {"signal": None}))
+
+
+def test_the_hook_answers_schema_errors_by_path_never_value(paths):
+    out = paths.out
+    secret = "SECRET-VALUE-123"
+    (out / session.NOTES).write_text(json.dumps({**NOTES, "now": 5, "x": secret}))
+    answer = hook(paths, str(out / session.NOTES))
+    assert answer["decision"] == "block"
+    assert "now" in answer["reason"] and secret not in answer["reason"]
+    assert answer["hookSpecificOutput"]["hookEventName"] == "PostToolUse"
+    (out / session.NOTES).write_text(json.dumps(NOTES))
+    assert hook(paths, str(out / session.NOTES)) == {}
+    # findings must be version 6
+    old = {**FINDINGS, "schema_version": 5}
+    (out / session.FINDINGS).write_text(json.dumps(old))
+    assert hook(paths, str(out / session.FINDINGS))["decision"] == "block"
+    # other files are not its business
+    assert hook(paths, str(out / "scratch.json")) == {}
+    assert hook(paths, "/review/head/notes.json") == {}
+    (out / session.E2E).write_text("{")
+    assert "not valid JSON" in hook(paths, "out/e2e.json")["reason"]

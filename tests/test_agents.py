@@ -1,0 +1,129 @@
+"""The review agents' instructions (story 7.7, ADR 0011).
+
+The texts are the maintainer's to judge; these tests pin what the rest of
+Columba relies on them to say: the command names, the files and their
+schema versions, the triage keys, the labels, the contexts and the data
+rule.
+"""
+
+import re
+
+import pytest
+
+from columba import contexts, runner, session
+from columba.controller import launcher
+from columba.runner import odoo_env
+
+AGENTS = launcher.AGENTS_DIR
+DATA_RULE = "Never copy a value read from a database"
+
+
+def text(name: str) -> str:
+    return " ".join(runner.load_agent(AGENTS / f"{name}.md")[1].split())
+
+
+@pytest.fixture(scope="module")
+def orchestrator():
+    return text("orchestrator")
+
+
+def test_the_orchestrator_names_every_odoo_env_command(orchestrator):
+    for command in odoo_env.COMMANDS:
+        assert f"`odoo-env {command}" in orchestrator, command
+
+
+def test_the_orchestrator_names_the_exit_codes_it_must_handle(orchestrator):
+    assert "3 busy" in orchestrator and "5 not ready" in orchestrator
+    assert "8 gated" in orchestrator
+
+
+def test_the_orchestrator_names_the_three_files_and_their_versions(orchestrator):
+    for name, version in (("notes", 1), ("findings", 6), ("e2e", 1)):
+        assert f"`{name}.json` (`{name}.schema.json`, `schema_version` {version})" in (
+            orchestrator
+        )
+        assert f"/review/out/{name}.json" in orchestrator or f"`{name}.json`" in (
+            orchestrator
+        )
+    assert "/opt/columba/lib/python3.12/site-packages/columba/schemas/" in orchestrator
+
+
+def test_the_orchestrator_names_the_triage_keys(orchestrator):
+    for key in ("dependents", "tests_changed", "tour_edits", "instances", "mc_hints"):
+        assert f"`triage.{key}`" in orchestrator, key
+
+
+def test_the_orchestrator_names_every_context(orchestrator):
+    assert len(contexts.LIVE_CONTEXTS) == 6
+    for context in contexts.LIVE_CONTEXTS:
+        assert f"`{context}`" in orchestrator, context
+
+
+def test_the_orchestrator_names_every_case_kind_and_check_kind(orchestrator):
+    for kind in (*session.CASE_KINDS, *session.REQUIRED_CHECK_KINDS):
+        assert f"`{kind}`" in orchestrator, kind
+
+
+def test_the_orchestrator_keeps_spike_7_0s_lesson(orchestrator):
+    assert "Never call a migration correct from it alone" in orchestrator
+    assert "which state you proved" in orchestrator
+    assert "no `DEFAULT`" in orchestrator
+
+
+@pytest.mark.parametrize(
+    "name", ["orchestrator", "code-reviewer", "second-opinion", "e2e-tester"]
+)
+def test_every_agent_keeps_the_data_rule(name):
+    assert DATA_RULE.lower() in text(name).lower()
+
+
+@pytest.mark.parametrize("name", ["orchestrator", "code-reviewer", "second-opinion"])
+def test_reading_agents_read_rules_from_the_base(name):
+    assert "never from `/review/head/`" in text(name)
+
+
+def test_the_tester_holds_serves_and_releases_with_its_own_holder():
+    meta, _ = runner.load_agent(AGENTS / "e2e-tester.md")
+    assert meta["name"] == "e2e-tester" and meta["model"] == "opus"
+    tester = text("e2e-tester")
+    for command in ("hold", "serve", "release"):
+        assert re.search(rf"`odoo-env {command} [^`]*--holder <your id>`", tester), (
+            command
+        )
+    for context in contexts.LIVE_CONTEXTS:
+        assert f"`{context}`" in tester
+    for issue in session.CASE_ISSUES:
+        assert f"`{issue}`" in tester
+
+
+def test_the_tester_keeps_the_browser_rules_of_phase_b():
+    tester = text("e2e-tester")
+    assert "session cookie belongs to one host" in tester
+    assert "Queued jobs do not run" in tester
+    assert "`domain` of its `website` row" in tester
+
+
+def test_children_may_try_things_but_never_own_the_databases():
+    for name in ("code-reviewer", "second-opinion"):
+        child = text(name)
+        assert "`odoo-env shell scratch <script>`" in child
+        assert "the orchestrator owns the databases" in child
+
+
+def test_gate_7_7_fixes(orchestrator):
+    assert "`copy_state` is `ahead` (always so in a replay)" in orchestrator
+    assert "the copy's later state" in orchestrator
+    assert "half-deployed" in orchestrator and "`--code pr-only`" in orchestrator
+    assert "each companion with eligibility `run` (`env.json` `changed_modules`)" in (
+        orchestrator
+    )
+
+
+def test_holds_never_stall_the_bring_up(orchestrator):
+    assert "Never hold a database whose bring-up step is still running" in (
+        orchestrator
+    )
+    assert "Never hold a database whose bring-up step is still running" in (
+        text("e2e-tester")
+    )
+    assert "no database in this review" in orchestrator

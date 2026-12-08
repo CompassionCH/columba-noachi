@@ -834,3 +834,33 @@ def test_a_merge_conflict_withholds_no_blocking_issues_but_not_a_must_fix(c, tmp
     blocking = Collected(tmp_path / "b")
     without_e2e(blocking, "merge_conflict")
     assert decide(blocking.load()).verdict == Verdict.CHANGES_REQUESTED
+
+
+def test_a_schema_invalid_file_at_a_stop_is_refused_not_a_crash(tmp_path):
+    """Story 7.5 (7.6 follow-up): _drop_dangling never sees a broken file."""
+    import json as _json
+
+    from columba import session
+    from columba.controller import report as reports
+
+    collected = tmp_path / "collected"
+    collected.mkdir()
+    samples = Path("columba/schemas")
+    notes = _json.loads((samples / "notes-sample.json").read_text())
+    (collected / session.NOTES).write_text(_json.dumps(notes))
+    (collected / session.E2E).write_text(
+        _json.dumps({"schema_version": 1, "head_sha": notes["head_sha"], "cases": [{}]})
+    )
+    (collected / "stop.json").write_text(
+        _json.dumps(
+            {
+                "schema_version": 1,
+                "stop": "budget",
+                "wrap_up": "final_due",
+                "minutes": 120,
+            }
+        )
+    )
+    loaded = reports.load(collected, None)
+    assert isinstance(loaded, reports.Refused)
+    assert any(p.startswith("e2e.json") for p in loaded.problems)
