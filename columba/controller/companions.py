@@ -34,6 +34,9 @@ BODY_LINK, SAME_BRANCH = "body_link", "same_branch"
 FOUND_BY = (BODY_LINK, SAME_BRANCH)
 RUN, READ_ONLY, NOT_READABLE = session.COMPANION_ELIGIBILITY
 
+# A companion's state on GitHub (env.json `github_state`).
+GITHUB_STATES = ("open", "merged", "closed")
+
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _MAX_NUMBER = 10**9
@@ -46,18 +49,24 @@ class Companion:
     number: int
     head_sha: str | None
     base_sha: str | None
-    merged: bool
+    # The trial merge of the head into its own base had no conflict (a
+    # `merged` tree exists); None when none was tried (outside the stack,
+    # not readable). Says nothing of the PR's state on GitHub.
+    trial_merge_ok: bool | None
     eligibility: str  # session.COMPANION_ELIGIBILITY
     reason: str | None  # session.COMPANION_REASONS or None
     in_stack: bool
     found_by: str  # "body_link" | "same_branch"
+    # The PR on GitHub at the review's time (a replay: at the reviewed
+    # commit's date): open, merged or closed; None when not readable.
+    github_state: str | None = None
     # The head merged into its own base (fixed identity and date, so the
     # same SHA every time); pinned in job.json, not in env.json.
     merged_sha: str | None = None
 
     @property
     def runs(self) -> bool:
-        return self.eligibility == RUN and self.merged and self.in_stack
+        return self.eligibility == RUN and self.trial_merge_ok is True and self.in_stack
 
 
 @dataclass(frozen=True)
@@ -93,7 +102,7 @@ class CompanionSet:
                 launcher._clone(
                     mirror, _host(dest, c.repo, "base"), c.base_sha, git_env
                 )
-                if c.merged:
+                if c.trial_merge_ok is True:
                     merged = _host(dest, c.repo, "merged")
                     launcher._clone(mirror, merged, c.base_sha, git_env)
                     ok = launcher._merge(merged, c.head_sha, git_env)
@@ -133,7 +142,8 @@ class CompanionSet:
                 "number": c.number,
                 "head_sha": c.head_sha,
                 "base_sha": c.base_sha,
-                "merged": c.merged,
+                "github_state": c.github_state,
+                "trial_merge_ok": c.trial_merge_ok,
                 "eligibility": c.eligibility,
                 "reason": c.reason,
                 "in_stack": c.in_stack,
@@ -300,6 +310,21 @@ def _usable(
     return _matching(gh, org, repo, pull["number"], replay_date) is not None
 
 
+def github_state(pull: Mapping[str, Any], replay_date: datetime | None) -> str:
+    """The PR's state on GitHub now, or in a replay at `replay_date`:
+    `merged`, `closed` (without a merge) or `open`."""
+    merged_at, closed_at = _date(pull.get("merged_at")), _date(pull.get("closed_at"))
+    if replay_date is None:
+        if merged_at is not None:
+            return "merged"
+        return "open" if pull.get("state") == "open" else "closed"
+    if merged_at is not None and merged_at <= replay_date:
+        return "merged"
+    if closed_at is not None and closed_at <= replay_date:
+        return "closed"
+    return "open"
+
+
 def _date(text: Any) -> datetime | None:
     try:
         when = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
@@ -391,7 +416,7 @@ def _resolve(
             candidate.number,
             None,
             None,
-            False,
+            None,
             NOT_READABLE,
             "app_not_installed",
             stacked,
@@ -440,12 +465,13 @@ def _resolve(
         pull.number,
         sha,
         base,
-        merged_sha is not None,
+        (merged_sha is not None) if stacked else None,
         eligibility,
         reason,
         stacked,
         candidate.found_by,
-        merged_sha,
+        github_state=github_state(data, replay_date),
+        merged_sha=merged_sha,
     )
 
 
@@ -468,11 +494,12 @@ def _repin(
             number=entry["number"],
             head_sha=entry["head_sha"],
             base_sha=entry["base_sha"],
-            merged=entry["merged"],
+            trial_merge_ok=entry["trial_merge_ok"],
             eligibility=entry["eligibility"],
             reason=entry["reason"],
             in_stack=entry["in_stack"],
             found_by=entry["found_by"],
+            github_state=entry["github_state"],
             merged_sha=entry.get("merged_sha"),
         )
     except (KeyError, TypeError) as error:
@@ -483,7 +510,9 @@ def _repin(
     if c.repo.lower() not in readable:
         raise launcher.LaunchError(f"companion {c.repo} is no longer readable")
     org = cfg.github.org
-    pull = PullHead.from_api(c.repo, gh.get(f"/repos/{org}/{c.repo}/pulls/{c.number}"))
+    data = gh.get(f"/repos/{org}/{c.repo}/pulls/{c.number}")
+    pull = PullHead.from_api(c.repo, data)
+    c = dataclasses.replace(c, github_state=github_state(data, replay_date))
     if replay_date is not None and c.eligibility == RUN:
         commits = _commits(gh, org, c.repo, c.number)
         refusal = replay.companion_refusal(
@@ -494,7 +523,7 @@ def _repin(
                 c,
                 head_sha=None,
                 base_sha=None,
-                merged=False,
+                trial_merge_ok=None,
                 merged_sha=None,
                 eligibility=READ_ONLY,
                 reason=refusal,
@@ -521,7 +550,10 @@ def _check_pin(c: Companion) -> None:
         and sha(c.head_sha)
         and sha(c.base_sha)
         and sha(c.merged_sha)
-        and c.merged is (c.merged_sha is not None)
+        and c.trial_merge_ok in (True, False, None)
+        and (c.trial_merge_ok is True) == (c.merged_sha is not None)
+        and (c.trial_merge_ok is None) == (not c.in_stack or c.head_sha is None)
+        and c.github_state in (*GITHUB_STATES, None)
         and c.eligibility in session.COMPANION_ELIGIBILITY
         and (c.reason is None or c.reason in session.COMPANION_REASONS)
         and isinstance(c.in_stack, bool)

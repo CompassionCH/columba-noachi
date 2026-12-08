@@ -75,7 +75,10 @@ for a human.
    the server log's ERROR lines. Close the session when the scenario ends.
 6. On a failure, record the step, the URL path, the error, the log lines
    and the screenshot path, then go on to the next scenario. Do not debug
-   long.
+   long. Say when a failure comes from the fixtures (a record or setting
+   they lack) rather than from the code. Pay with the method the scenario
+   names; if it is not offered or does not answer, the scenario is
+   `blocked` at that step: never switch to another method silently.
 7. At the end, stop the server you started (`odoo-env stop <db>`) unless
    the orchestrator asked you to leave it, and release the hold:
    `odoo-env release <db> --holder <your id>`.

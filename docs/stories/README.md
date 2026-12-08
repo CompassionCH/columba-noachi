@@ -606,7 +606,9 @@ Shared rules for E7:
   (the stored columns of the fields the PR's diff adds, retypes or makes
   company-dependent, and those its migrations touch: module, model, field,
   table, column, why), `profiles` (per profile, the tree and SHA of the PR repo and
-  each companion repo), `companions` (repo, number, SHAs, merged,
+  each companion repo), `companions` (repo, number, SHAs, `github_state`
+  open/merged/closed at the review's time, `trial_merge_ok` (the trial
+  merge into its own base had no conflict, not a GitHub merge),
   eligibility `run`/`read_only`/`not_readable`, reason, in the stack,
   found by), `wiring` (no secret: staging, payments, and in `public`
   the values `odoo-env isolate` writes: PayU's public sandbox values

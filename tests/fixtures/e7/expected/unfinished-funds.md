@@ -43,9 +43,9 @@ Adds a donation amount check to the checkout controller. One blocking problem: t
 With this PR's code (`0123456`).
 Databases: the anonymized copy: ready (26 days old); the scratch database: ready.
 Whether the test copy already holds `account_compassion`'s change is unknown.
-Reviewed with CompassionCH/compassion-accounting#298 at `bbbbbbb`.
+Reviewed with CompassionCH/compassion-accounting#298 (open on GitHub) at `bbbbbbb`.
 Deploy orders tried: this pull request first; companions first.
-Required checks without a clear result: `account_compassion` (no result).
+Required checks without a clear result: the module tests of `account_compassion` (no result).
 
 - ✓ E1 · module tests on the scratch database, code `pr` · website\_compassion's own tests: passed. Ran the module's tests at install and post-install on a fresh install with demo data.
 - ✗ E2 · browser check on the anonymized copy, code `pr`, both companies, Switzerland active · A negative amount posted past the browser's check: failed (wrong result), caused by this pull request. Posted the donation form with a negative amount after removing the browser's check; the server created the invoice line.

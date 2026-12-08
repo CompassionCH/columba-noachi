@@ -517,7 +517,15 @@ ENV_FILE = Path(session.ENV_DIR) / session.ENV_JSON
 PREVIOUS = Path(session.PREVIOUS_DIR)
 OUTPUT_FILES = tuple(f"{session.OUT_DIR}/{name}" for name in session.CHECKPOINT_FILES)
 # What the job block repeats of env.json (C3); the rest stays in the file.
-_COMPANION_KEYS = ("repo", "number", "head_sha", "merged", "eligibility", "reason")
+_COMPANION_KEYS = (
+    "repo",
+    "number",
+    "head_sha",
+    "github_state",
+    "trial_merge_ok",
+    "eligibility",
+    "reason",
+)
 _DATABASE_KEYS = ("state", "reason", "dataset", "template_age_days")
 
 

@@ -168,6 +168,7 @@ def test_the_companion_lines(c):
                 "repo": "x",
                 "number": 5,
                 "head_sha": None,
+                "github_state": None,
                 "eligibility": "not_readable",
                 "reason": "app_not_installed",
             },
@@ -175,9 +176,11 @@ def test_the_companion_lines(c):
 
     c.edit("env-status.json", companions)
     text = section(c)
-    assert "Reviewed with CompassionCH/compassion-accounting#298 at `bbbbbbb`." in text
+    accounting = "CompassionCH/compassion-accounting#298 (open on GitHub)"
+    assert f"Reviewed with {accounting} at `bbbbbbb`." in text
     assert (
-        "CompassionCH/tools#31 was read only: its author is not on the roster." in text
+        "CompassionCH/tools#31 (open on GitHub) was read only: "
+        "its author is not on the roster." in text
     )
     assert "CompassionCH/x#5 was not readable." in text
 
@@ -222,3 +225,30 @@ def test_the_stored_decision_is_used(c):
         report, findings, Diff.from_files([]), decision=decision
     )
     assert "Changes requested" in payload["body"]
+
+
+def test_the_required_checks_line_names_each_open_check_once(c):
+    """E7 acceptance: an open declared `test` check covers its modules' own
+    checks, and only a check with no result at all says so."""
+    c.edit(
+        "notes.json",
+        lambda n: n["required_checks"].append(
+            {
+                "id": "R3",
+                "modules": ["account_compassion"],
+                "kind": "test",
+                "what": "The accounting tests pass at the PR's code.",
+            }
+        ),
+    )
+    text = section(c)
+    assert "Required checks without a clear result: R3 (no result)." in text
+    assert "`account_compassion`" not in text.split("Required checks")[1]
+
+
+def test_a_module_check_is_worded_as_its_module_tests(c):
+    text = section(c)
+    assert (
+        "Required checks without a clear result: the module tests of"
+        " `account_compassion` (no result)." in text
+    )
