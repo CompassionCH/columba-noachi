@@ -64,6 +64,8 @@ class World:
     fix: str  # site's commit pinned at T3, the stack's today
     p1: str  # the first parent at T1
     p2: str  # the first parent at T3
+    nordic_t0: str  # Nordic's 18.0 at T2 (a side branch merged at T3)
+    side: str  # that side branch's commit, dated T1
 
 
 def _commit(work: Path, when: datetime, files: dict[str, str], msg: str) -> str:
@@ -105,6 +107,15 @@ def build(tmp: Path, *, t1: datetime = T1) -> World:
     web = git("rev-parse", "HEAD", cwd=remotes / "work" / "web")
     odoo_url = _repo(remotes, stack.ODOO, [(T0, {"addons/base/x.py": "odoo\n"})])
     nordic_url = _repo(remotes, stack.NORDIC, [(T0, {"nordic.txt": "nordic\n"})])
+    nordic = remotes / "work" / stack.NORDIC
+    nordic_t0 = git("rev-parse", "HEAD", cwd=nordic)
+    # A side branch dated T1, merged into 18.0 only at T3: at T2 the branch
+    # still held nordic_t0.
+    git("checkout", "-q", "-b", "side", cwd=nordic)
+    side = _commit(nordic, T1, {"nordic.txt": "side\n"}, "side at T1")
+    git("checkout", "-q", BRANCH, cwd=nordic)
+    git("merge", "-q", "--no-ff", "-m", "merge side", "side", cwd=nordic, when=T3)
+    git("push", "-q", "-f", nordic_url, f"HEAD:refs/heads/{BRANCH}", cwd=nordic)
 
     base = remotes / "work" / stack.PARENTS[0]
     git("init", "-q", str(base))
@@ -145,7 +156,7 @@ def build(tmp: Path, *, t1: datetime = T1) -> World:
     found = stack.read_revisions(root, lambda args: git(*args))
     found["odoo_source"] = "pinned"
     (root / stack.REVISIONS).write_text(json.dumps(found))
-    return World(root, remotes, old, fix, p1, p2)
+    return World(root, remotes, old, fix, p1, p2, nordic_t0, side)
 
 
 def snapshot(root: Path) -> dict[str, tuple[int, int]]:

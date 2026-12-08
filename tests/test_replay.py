@@ -529,3 +529,14 @@ def test_a_replay_says_the_date_of_the_stack_it_saw(tmp_path):
     assert json.loads((out / "verdict.json").read_text())["stack_as_of"] == when
     replays.write(out, tmp_path / "none", body=body, findings={}, decision={})
     assert "Stack as of" not in (out / "review.md").read_text()
+    replays.write(
+        out,
+        tmp_path / "none",
+        body=body,
+        findings={},
+        decision={},
+        stack_as_of=when,
+        odoo_pinned=True,
+    )
+    text = (out / "review.md").read_text()
+    assert "before the reviewed commit, Odoo at its pin (today's, not dated)." in text
