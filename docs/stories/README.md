@@ -521,15 +521,15 @@ fresh install's. A fresh Odoo 18 Boolean column has no `DEFAULT`
 |---|---|---|---|
 | 7.0 Spike on the dedicated machine | conductor | Done 2026-12-03 (no code) | — |
 | 7.1 Demo template | — | Dropped 2026-12-03 (number kept) | — |
-| [7.2 The review environment](7.2-review-environment.md) | Opus 5.5 medium | Draft | contracts |
-| [7.3 Companion PRs](7.3-companion-prs.md) | Opus 5.5 medium | Draft | contracts |
-| [7.4a `odoo-env`: databases and servers](7.4a-odoo-env-databases.md) | Opus 5.5 medium | Draft | contracts |
-| [7.4b `odoo-env test`: execution and records](7.4b-odoo-env-test.md) | Opus 5.5 medium | Draft | contracts (C4's `Runtime`, faked) |
-| [7.5 One live session: runner, launcher, proxy](7.5-live-session.md) | Opus 5.5 medium, Opus high review at the gate | Draft | 7.2, 7.4a, 7.4b |
-| [7.6 Results, verdict, unfinished review, guard](7.6-results-verdict.md) | Opus 5.5 medium | Draft | contracts |
-| [7.7 Prompts](7.7-prompts.md) | Opus 5.5 medium; the maintainer reviews | Draft | contracts; merged right after 7.5 |
-| [7.8 Dead code removal](7.8-dead-code.md) | pi (small local model) | Draft | 7.5, 7.6, 7.7 merged |
-| [7.9 Retention and disk](7.9-retention.md) | pi (small local model) | Draft | contracts |
+| [7.2 The review environment](7.2-review-environment.md) | Opus 5.5 medium | Done 2026-12-07 (49359b5) | contracts |
+| [7.3 Companion PRs](7.3-companion-prs.md) | Opus 5.5 medium | Done 2026-12-07 (3f4e2c9) | contracts |
+| [7.4a `odoo-env`: databases and servers](7.4a-odoo-env-databases.md) | Opus 5.5 medium | Done 2026-12-07 (9850acb) | contracts |
+| [7.4b `odoo-env test`: execution and records](7.4b-odoo-env-test.md) | Opus 5.5 medium | Done 2026-12-07 (1f88a28) | contracts (C4's `Runtime`, faked) |
+| [7.5 One live session: runner, launcher, proxy](7.5-live-session.md) | Opus 5.5 medium, Opus high review at the gate | Done 2026-12-08 (0a39f38) | 7.2, 7.4a, 7.4b |
+| [7.6 Results, verdict, unfinished review, guard](7.6-results-verdict.md) | Opus 5.5 medium | Done 2026-12-07 (3958d76) | contracts |
+| [7.7 Prompts](7.7-prompts.md) | Opus 5.5 medium; the maintainer reviews | Done 2026-12-08 (0a39f38, with 7.5) | contracts; merged right after 7.5 |
+| [7.8 Dead code removal](7.8-dead-code.md) | pi (small local model) | Done 2026-12-08 (252c0f8) | 7.5, 7.6, 7.7 merged |
+| [7.9 Retention and disk](7.9-retention.md) | pi (small local model) | Done 2026-12-07 (313718c) | contracts |
 
 Waves: wave 1 in parallel, 7.3, 7.4a, 7.4b, 7.6 and 7.9; wave 2, 7.2 then
 7.5, with 7.7 alongside; then 7.8, then the docs (the conductor's:
@@ -564,12 +564,14 @@ Shared rules for E7:
 ### Contracts (landed on `e7/contracts` before any builder)
 
 - **C1 Old and new side by side.** `findings.schema.json` reads versions 1
-  to 6; `e2e-plan` and `cases` stay until 7.8. `phases.CONTROLLER_PHASES`
-  and `CONTAINER_PHASES` are the union of today's and E7's
-  (`LIVE_CONTROLLER_PHASES`, `LIVE_CONTAINER_PHASES` are E7's own lists);
-  `contexts.CONTEXTS` is unchanged and `LIVE_CONTEXTS` adds the two
-  cross-site contexts. `e2e.timeout_minutes` and `e2e.http_port` stay until
-  7.8. `config/columba.yaml` carries E7's values for keys that exist today
+  to 6; `e2e-plan` and `cases` stayed until 7.8, which removed them.
+  `phases.CONTROLLER_PHASES` and `CONTAINER_PHASES` were the union of the
+  two-phase path's and E7's until 7.8; they are now E7's own lists
+  (`LIVE_CONTROLLER_PHASES`, `LIVE_CONTAINER_PHASES`), and `columba stats`
+  sorts older phase rows after them. `contexts.CONTEXTS` is unchanged and
+  `LIVE_CONTEXTS` adds the two cross-site contexts. `e2e.timeout_minutes`,
+  `e2e.http_port` and `review.memory` stayed until 7.8, which removed them
+  (the config loader refuses them now). `config/columba.yaml` carries E7's values for keys that exist today
   (`review.timeout_minutes` 120, `review.delta_base_usd` 3.5, `e2e.memory`
   9g, `tools` in `review.read_repos`); their dataclass defaults change with
   the story that switches their meaning (7.5 for the timeout, 7.2 for the
@@ -627,8 +629,9 @@ Shared rules for E7:
   matches every secret of every attempt. After the run the controller
   writes `collected/env-status.json` (`env-status.schema.json` and
   `env-status-sample.json`; `copy_state` has `env.json`'s object form,
-  `{"state", "basis"}` per module). `e2e` is `runs`, `merge_conflict` or
-  `no_stack`; each database's state is the last one of `env-setup.json`
+  `{"state", "basis"}` per module). `e2e` is `runs`, `merge_conflict`,
+  `no_stack` or `disabled` (E2E off in the config), `merge` is `ok` or
+  `conflict`; each database's state is the last one of `env-setup.json`
   (C5) or, if the bring-up never wrote it, the launch state; `reason` is
   one of `template_missing`, `template_too_old`, `ahead`, `replay`,
   `base_step_failed`, `pr_step_failed`, `stack_failed` or null. 7.2 writes
@@ -783,7 +786,8 @@ Shared rules for E7:
   `session.FINAL_TURN_MESSAGE` and `MAX_CORRECTIONS` (2).
 - **C11 The delta session (FR18).** Hard stop
   `review.delta_timeout_minutes` (60), target
-  `review.delta_target_minutes` (30, the same proportion), the same final
+  `review.delta_target_minutes` (30), a property derived from the full
+  review's target in the same proportion, not a config key; the same final
   turn; estimate `review.delta_base_usd` (3.5) in place of
   `spend.estimate_base_usd`, plus the per-line price of the delta, capped
   at the full estimate (`triage.py`, 7.2); `/review/previous/` holds
@@ -796,8 +800,9 @@ Shared rules for E7:
   the full review's limits (7.5).
 - **C12 Money: the final reserve.** Config: `review.final_turn_calls` 3,
   `final_turn_max_output_tokens` 8000, `final_turn_input_margin_tokens`
-  20000, `final_turn_minutes` 15, `target_minutes` 60, `timeout_minutes`
-  120, `spend.estimate_base_usd` 5. Migration 13 adds `final_due_at` and
+  40000 (raised from 20000 at 7.5's gate), `final_turn_minutes` 15,
+  `target_minutes` 60, `timeout_minutes` 120, `spend.estimate_base_usd` 5
+  (in `config/columba.yaml`; the dataclass default stays 0.50). Migration 13 adds `final_due_at` and
   `final_open_at` to `proxy_tokens`. The final bound: input tokens = the
   largest request the ledger recorded for the review (`input_tokens +
   cache_write_5m_tokens + cache_write_1h_tokens + cache_read_tokens` of one
