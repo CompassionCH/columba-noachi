@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 
 from columba import config, session
-from columba.controller import launcher, stack
+from columba.controller import launcher
 from columba.controller.eligibility import PullHead
 from columba.controller.pg import Postgres
 from columba.controller.state import State
@@ -279,7 +279,7 @@ def test_a_run_killed_after_its_static_checkpoint_collects_it(
         title="t75: a live session killed",
     )
     state = State(cfg.db_path)
-    deps = launcher.E2EDeps(pg, lambda s, c: NoTemplate(), stack.addons_path)
+    deps = launcher.E2EDeps(pg, lambda s, c: NoTemplate())
     started = time.monotonic()
     result = launcher.launch(
         head,
@@ -292,7 +292,6 @@ def test_a_run_killed_after_its_static_checkpoint_collects_it(
         remote_url=url,
         state=state,
         e2e_deps=deps,
-        live=True,
         final_signals=Signals(),
         on_review_dir=roots.append,
     )

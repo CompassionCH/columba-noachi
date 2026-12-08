@@ -4,7 +4,7 @@ The controller records its own steps in the `phases` table (migration 8).
 The runner writes the steps it runs inside the container to
 `out/phases.jsonl`, one JSON object per line made by `event_line`; the
 controller imports them after the run with `read_events`. Phase names and
-outcomes come from the fixed lists below, case IDs from the E2E plan: no
+outcomes come from the fixed lists below, case IDs from fixed shapes: no
 free text, so a phase row can be shown anywhere.
 
 Cost per phase is not stored: it is the cost of the proxy `calls` of the
@@ -21,71 +21,40 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-# Steps the controller times itself.
-CONTROLLER_PHASES = (
+# The phases of a live session (E7, ADR 0011). Steps the controller times
+# itself:
+LIVE_CONTROLLER_PHASES = (
     "queue",  # enqueued -> claimed (from the jobs row)
     "prepare",  # worktrees, job.json
-    "review",  # phase A in the container: the agent's code review and plan
-    "handover",  # freeze phase A, clone, write the Odoo config, join the network
-    "clone",  # the clone alone (CREATE DATABASE ... TEMPLATE), inside handover
+    "environment",  # companions, both databases, wiring, env/ (story 7.2)
+    "review",  # the whole session in the container
     "check",  # validate result files, guard, verdict
     "publish",  # the review and the check on GitHub
-    "cleanup",  # drop the clone and the role, remove the container
+    "cleanup",  # remove the container, drop the databases and the role
     "resume",  # an interrupted review claimed again: its next attempt (3.2)
-    "environment",  # E7: companions, both databases, wiring, env/ (story 7.2)
 )
-# Steps the runner times inside the container (phase B).
-CONTAINER_PHASES = (
-    "catch_up",  # odoo-bin -u of the installed modules behind the stack (2.7)
-    "upgrade",  # odoo-bin -u/-i of the PR's modules, --stop-after-init
-    "contexts",  # the company contexts' users and companies (5.5)
-    "tours",  # the whole tour run
-    "tour",  # one tour test method (case_id T<n>.<method>[@<context>])
-    "odoo_start",  # the server until /web/login answers
-    "browser",  # the agent's whole browser session
-    "browser_case",  # one planned browser check (case_id B<n>[@<context>])
-    # E7 (ADR 0011): the live session's steps; case_id names the database
-    # (`anon`, `scratch`), the invocation (`T<n>`) or the case (`E<n>`).
+# Steps the runner times inside the container; case_id names the database
+# (`anon`, `scratch`), the invocation (`T<n>`) or the case (`E<n>`).
+LIVE_CONTAINER_PHASES = (
     "bring_up",  # the background bring-up of one database
+    "catch_up",  # odoo-bin -u of the installed modules behind the stack (2.7)
     "rehearsal",  # the migration rehearsal on scratch
+    "upgrade",  # odoo-bin -u/-i of the PR's modules, --stop-after-init
+    "odoo_start",  # the server until /web/login answers
     "test",  # one `odoo-env test` invocation (case_id T<n>)
+    "browser_case",  # one case of e2e.json (case_id E<n>)
     "final_turn",  # recorded once the interrupt has returned (story 7.5)
 )
-# The phases of a live session (E7); story 7.8 drops the others: the
-# controller's `handover` and `clone`, the container's `contexts`, `tours`,
-# `tour` and `browser`.
-LIVE_CONTROLLER_PHASES = (
-    "queue",
-    "prepare",
-    "environment",
-    "review",  # the whole session
-    "check",
-    "publish",
-    "cleanup",
-    "resume",
-)
-LIVE_CONTAINER_PHASES = (
-    "bring_up",
-    "catch_up",
-    "rehearsal",
-    "upgrade",
-    "odoo_start",
-    "test",
-    "browser_case",  # one case of e2e.json (case_id E<n>)
-    "final_turn",
-)
+CONTROLLER_PHASES = LIVE_CONTROLLER_PHASES
+CONTAINER_PHASES = LIVE_CONTAINER_PHASES
 PHASES = CONTROLLER_PHASES + CONTAINER_PHASES
 OUTCOMES = ("ok", "failed", "timeout", "skipped", "blocked", "pass", "fail", "missing")
 
 EVENTS_FILE = "phases.jsonl"
 MAX_EVENTS = 500
 MAX_LINE_BYTES = 512
-CASE_ID = re.compile(
-    r"^[TB][0-9]{1,2}(\.[A-Za-z_][A-Za-z0-9_]{0,80})?"
-    r"(@(ch_only|pl_only|both_ch|both_pl))?$"  # story 5.5: a company context
-    # E7: an `odoo-env test` invocation, a case of e2e.json, a database
-    r"|^T[0-9]{1,4}$|^E[0-9]{1,3}$|^(anon|scratch)$"
-)
+# An `odoo-env test` invocation, a case of e2e.json, a database (E7).
+CASE_ID = re.compile(r"^(T[0-9]{1,4}|E[0-9]{1,3}|anon|scratch)$")
 
 
 @dataclass(frozen=True)

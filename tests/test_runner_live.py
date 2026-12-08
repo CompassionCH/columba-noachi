@@ -186,7 +186,7 @@ def phases_of(paths: Paths) -> list[str]:
 
 def test_the_live_job_reads_attempt_env_and_limits(paths):
     job = load_job(paths.job)
-    assert job.live and job.attempt == 1 and job.phase == "A"
+    assert job.attempt == 1
     assert job.databases == ("anon", "scratch")
     assert (job.target_minutes, job.final_turn_minutes) == (60, 15)
     assert job.final_turn_max_output_tokens == 8000

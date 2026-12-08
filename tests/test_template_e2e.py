@@ -11,12 +11,14 @@ from __future__ import annotations
 import json
 import secrets
 import subprocess
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
 from columba import config
-from columba.controller import handover, template
+from columba.controller import environment, template
 from columba.controller import pg as pg_mod
 from columba.controller.pg import PgError, Postgres, template_status
 from columba.controller.state import State
@@ -55,6 +57,34 @@ class T21Postgres(Postgres):
     scratch_prefix = f"{RUN}_cs_"
     import_role = f"{RUN}_import"
     build_role = BUILD
+
+
+@dataclass(frozen=True)
+class Clone:
+    """A review's role and its `anon` clone of the template, as story 7.2's
+    `create_review_dbs` makes them (its `scratch` beside)."""
+
+    dbs: Any
+
+    @property
+    def dbname(self) -> str:
+        return self.dbs.anon
+
+    @property
+    def user(self) -> str:
+        return self.dbs.role
+
+    @property
+    def password(self) -> str:
+        return self.dbs.password
+
+    def __repr__(self) -> str:
+        return repr(self.dbs)
+
+
+def review_db(pg: Postgres, review_id: str) -> Clone:
+    oid = pg.database_oid(TPL)
+    return Clone(pg.create_review_dbs(review_id, 1, template_oid=oid))
 
 
 # Story 5.3's own databases ride on this module's server and cleanup.
@@ -96,7 +126,7 @@ def cfg(tmp_path):
     data = {
         **BASE_CONFIG,
         "state_dir": str(tmp_path / "var"),
-        "e2e": {"template": TPL, "http_port": 8069},
+        "e2e": {"template": TPL},
     }
     cfg = config.parse(data, secrets_dir=str(tmp_path / "secrets"))
     (cfg.state_dir / "pg-import").mkdir(parents=True)
@@ -375,7 +405,7 @@ def test_clean_dump_is_approved_wired_and_promoted(cfg, state, pg):
     assert flags == [["t", "f", "f"]]
 
     # What a clone sees (read here as the superuser, on synthetic data).
-    review = pg.create_review_db("wired")
+    review = review_db(pg, "wired")
     values = dict(
         pg.psql(
             "SELECT key, value FROM ir_config_parameter WHERE key IN"
@@ -444,7 +474,7 @@ def test_a_credential_no_list_names_is_cleared_and_verified(cfg, state, pg):
     assert outcome.report["wiring"]["payment_credentials_cleared"] == 2
     assert "sequra-key-1" not in json.dumps(outcome.report)
 
-    clone = pg.create_review_db("cred")
+    clone = review_db(pg, "cred")
     assert pg.psql(
         "SELECT state, sequra_account_key IS NULL"
         " AND postfinance_api_space_id IS NULL"
@@ -506,8 +536,8 @@ def test_clone_role_owns_its_clone_and_reaches_nothing_else(cfg, state, pg):
     pg._ensured = False
     pg.ensure_server()  # revokes PUBLIC's CONNECT on the new database
 
-    review = pg.create_review_db("review-1")
-    other = pg.create_review_db("review-2")
+    review = review_db(pg, "review-1")
+    other = review_db(pg, "review-2")
 
     assert review.dbname == pg_mod.clone_name("review-1", f"{RUN}_cr_")
     assert review.user == review.dbname
@@ -539,14 +569,14 @@ def test_clone_role_owns_its_clone_and_reaches_nothing_else(cfg, state, pg):
 
 def test_drop_is_idempotent_and_orphans_are_listed(cfg, state, pg):
     assert _import(cfg, state, pg, SRC).approved
-    a = pg.create_review_db("a")
-    b = pg.create_review_db("b")
+    a = review_db(pg, "a")
+    b = review_db(pg, "b")
 
-    assert pg.orphan_review_dbs({"a"}) == [b.dbname]
+    assert pg.orphan_review_dbs({"a"}) == sorted([b.dbname, b.dbs.scratch])
     pg.drop_review_db("b")
     pg.drop_review_db("b")
     assert pg.orphan_review_dbs({"a"}) == []
-    assert pg.orphan_review_dbs(set()) == [a.dbname]
+    assert pg.orphan_review_dbs(set()) == sorted([a.dbname, a.dbs.scratch])
     roles = pg.psql(
         f"SELECT rolname FROM pg_roles WHERE rolname LIKE '{LIKE_RUN[:-1]}cr\\_%';"
     )
@@ -581,7 +611,7 @@ def test_fixture_built_as_build_role_promotes_and_clones(cfg, state, pg):
     status = template_status(state, cfg, NOW, pg=pg)
     assert status.usable and status.dataset == "fixture"
 
-    review = pg.create_review_db("fixture-review")
+    review = review_db(pg, "fixture-review")
     ok = _as_role(
         review.user,
         review.password,
@@ -625,7 +655,7 @@ def test_status_age_counts_from_the_source(cfg, state, pg):
 
 def test_promote_refuses_what_the_build_role_did_not_make(cfg, state, pg):
     assert _import(cfg, state, pg, SRC).approved
-    review = pg.create_review_db("not-a-fixture")
+    review = review_db(pg, "not-a-fixture")
 
     for db in (review.dbname, SRC):
         with pytest.raises(template.TemplateError, match="not owned by"):
@@ -641,7 +671,7 @@ def test_concurrent_acl_changes_are_serialized(cfg, state, pg):
 
     def churn(i: int) -> None:
         own = T21Postgres(cfg)  # a fresh instance runs ensure_server again
-        own.create_review_db(f"c{i}")
+        review_db(own, f"c{i}")
         own.ensure_server()
         own.drop_review_db(f"c{i}")
 
@@ -701,10 +731,10 @@ def _payu_db(pg: Postgres) -> None:
 def test_payu_sandbox_lands_on_the_poland_company_only(pg):
     _payu_db(pg)
 
-    assert pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS) == "wired"
+    assert pg.set_payu_sandbox(PAYU_DB, environment.PAYU_SANDBOX_POS) == "wired"
 
-    pos = handover.PAYU_SANDBOX_POS["payu_gpo_pos_id"]
-    client = handover.PAYU_SANDBOX_POS["payu_gpo_client_id"]
+    pos = environment.PAYU_SANDBOX_POS["payu_gpo_pos_id"]
+    client = environment.PAYU_SANDBOX_POS["payu_gpo_client_id"]
     assert pg.psql(PROVIDERS, db=PAYU_DB) == [
         # The Poland company's row: sandbox values, test mode, published.
         ["1", "test", "t", pos, client, "f", "f"],
@@ -728,10 +758,10 @@ def test_payu_sandbox_lands_on_the_poland_company_only(pg):
 
 def test_wiring_is_idempotent_and_leaves_the_other_company(pg):
     _payu_db(pg)
-    pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS)
+    pg.set_payu_sandbox(PAYU_DB, environment.PAYU_SANDBOX_POS)
     before = pg.psql(PROVIDERS, db=PAYU_DB)
 
-    assert pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS) == "wired"
+    assert pg.set_payu_sandbox(PAYU_DB, environment.PAYU_SANDBOX_POS) == "wired"
 
     assert pg.psql(PROVIDERS, db=PAYU_DB) == before
 
@@ -746,9 +776,9 @@ def test_an_archived_second_poland_company_does_not_block_the_wiring(pg):
         what="archive a second Poland company",
     )
 
-    assert pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS) == "wired"
+    assert pg.set_payu_sandbox(PAYU_DB, environment.PAYU_SANDBOX_POS) == "wired"
 
-    pos = handover.PAYU_SANDBOX_POS["payu_gpo_pos_id"]
+    pos = environment.PAYU_SANDBOX_POS["payu_gpo_pos_id"]
     assert pg.psql(
         f"SELECT count(*) FROM payment_provider WHERE payu_gpo_pos_id = '{pos}';",
         db=PAYU_DB,
@@ -772,6 +802,6 @@ def test_no_single_poland_company_sets_nothing(pg, fix, outcome):
     pg.psql(fix, db=PAYU_DB, what="move the companies")
     before = pg.psql(PROVIDERS, db=PAYU_DB)
 
-    assert pg.set_payu_sandbox(PAYU_DB, handover.PAYU_SANDBOX_POS) == outcome
+    assert pg.set_payu_sandbox(PAYU_DB, environment.PAYU_SANDBOX_POS) == outcome
 
     assert pg.psql(PROVIDERS, db=PAYU_DB) == before

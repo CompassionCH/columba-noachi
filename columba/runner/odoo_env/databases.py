@@ -42,7 +42,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -202,7 +202,7 @@ def read_db_env(path: Path) -> dict[str, str]:
     return values
 
 
-# --- moved from runner/e2e.py (stories 2.8, 5.1, 5.5) -------------------------------
+# --- the isolation and the contexts (stories 2.8, 5.1, 5.5) ------------------------
 
 # Story 5.1 (D1, D2) on top of FR27: what keeps a database away from live
 # systems after each step. `ir_cron` is core; the other two tables exist only
@@ -220,69 +220,6 @@ OPTIONAL_ISOLATION: tuple[tuple[str, str], ...] = (
     ("payment_provider", PROVIDERS_IN_TEST_MODE),
 )
 
-
-def isolate_sql(tables: Iterable[str] | None = None) -> str:
-    """The crons inactive, the jobs a step queued cancelled and every
-    provider live in the copy put in test mode (phase B's isolation).
-
-    `tables`, when given, is what the caller knows the database holds: only
-    those optional statements are built, plain. With nothing known, every
-    optional statement is built under a guard on its table.
-    """
-    known = None if tables is None else set(tables)
-    parts = [CRONS_OFF]
-    for table, statement in OPTIONAL_ISOLATION:
-        if known is None:
-            parts.append(
-                f"DO $iso$BEGIN IF to_regclass('public.{table}') IS NOT NULL THEN"
-                f" EXECUTE $sql${statement}$sql$; END IF; END$iso$"
-            )
-        elif table in known:
-            parts.append(statement)
-    return ";\n".join(parts) + ";"
-
-
-CONTEXTS_MARK = "COLUMBA_CONTEXTS "
-# Story 5.5 (phase B, until 7.8): run by `odoo-bin shell` from its stdin
-# (D3, D4): the active companies by country, exactly one each (filtered in
-# Python: `res.company.country_id` is a computed field a domain cannot
-# search); a user allowed only each company found, with the admin's groups
-# and the password from its environment; the admin allowed both.
-CONTEXTS_SCRIPT = """\
-import json, os
-found = {}
-# country_id is computed from the partner and not searchable: filter here.
-active = env["res.company"].sudo().search([])
-for code in ("CH", "PL"):
-    companies = active.filtered(lambda c: c.country_id.code == code)
-    found[code] = companies.id if len(companies) == 1 else None
-admin = env.ref("base.user_admin")
-users = env["res.users"].sudo().with_context(no_reset_password=True, active_test=False)
-for code, login, variable in (
-    ("CH", "columba_ch", "COLUMBA_CH_PASSWORD"),
-    ("PL", "columba_pl", "COLUMBA_PL_PASSWORD"),
-):
-    if found[code] is None:
-        continue
-    values = {
-        "active": True,
-        "company_ids": [(6, 0, [found[code]])],
-        "company_id": found[code],
-        "groups_id": [(6, 0, admin.groups_id.ids)],
-        "password": os.environ[variable],
-    }
-    user = users.search([("login", "=", login)])
-    if user:
-        user.write(values)
-    else:
-        users.create({"name": "Columba " + code, "login": login, **values})
-if found["CH"] and found["PL"]:
-    admin.write({"company_ids": [(4, found["CH"]), (4, found["PL"])]})
-env.cr.commit()
-print("COLUMBA_CONTEXTS " + json.dumps(
-    {"companies": found, "admin": admin.id, "admin_company": admin.company_id.id}
-))
-"""
 
 # `odoo-env login` (E7): story 5.5's contexts extended with the cross-site
 # donors. The companies are found through their partner's country; the

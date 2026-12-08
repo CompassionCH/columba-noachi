@@ -381,8 +381,7 @@ def test_logins_on_a_database_run_one_at_a_time(fake):
         assert odoo(fake, "login", SCRATCH, "both_pl") == 0
 
 
-def test_the_contexts_script_and_the_login_script_compile():
-    compile(databases.CONTEXTS_SCRIPT, "contexts", "exec")
+def test_the_login_script_compiles():
     compile(databases.LOGIN_SCRIPT, "login", "exec")
 
 

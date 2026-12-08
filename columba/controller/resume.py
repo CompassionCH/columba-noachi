@@ -11,12 +11,10 @@ Where it resumes from is read here, from the review directory of its last
 launch (`jobs.review_dir`), and only when that directory was laid out for
 the job's current base and head (D4):
 
-- `frozen`: phase A's findings were frozen (at the hand-over, or collected
-  after an E1 run). Phase A is never redone; phase B may run again, or the
-  frozen result is published (D5.1);
-- `session`: phase A was not frozen and the runner reported its Agent SDK
-  session, whose transcript is on disk: the session is resumed (D5.2);
-- `start`: phase A again, in a new directory (D5.3).
+- `live` (story 7.5 D7): a live session's directory: its collected result
+  is published, or its session resumed in a next attempt, or its last
+  checkpoint published as unfinished;
+- `start`: the review again, in a new directory (D5.3).
 """
 
 from __future__ import annotations
@@ -39,12 +37,10 @@ from columba.controller.ledger import (
     usd,
     worst_case_usd,
 )
-from columba.schemas import previous_review_head
 
 # How a claim resumes (`jobs.resume_from`).
-PUBLISH, PHASE_B, SESSION, START = "publish", "phase_b", "session", "start"
+PUBLISH, SESSION, START = "publish", "session", "start"
 # Where the checkpoint is.
-FROZEN = "frozen"
 LIVE = "live"  # story 7.5: a live session's review directory
 # Controller reasons (never model text).
 BUDGET_USED = "budget_used"
@@ -62,10 +58,7 @@ _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 
 @dataclass(frozen=True)
 class Checkpoint:
-    kind: str  # frozen | session | start
-    # With `frozen`: phase B can run again (the run asked for E2E, its plan
-    # is valid, and the run had not finished: no `frozen/e2e.json`).
-    phase_b: bool = False
+    kind: str  # live | start
     # With `live` (story 7.5 D7): the run was collected (`collected/` holds
     # its result: publish it), the session's transcript is on disk (it can
     # resume), the newest attempt has a checkpoint (it can publish as
@@ -126,21 +119,7 @@ def _checkpoint(job: Job, cfg: Config) -> Checkpoint:
         return START_OVER  # no checkpoint, or one for another base or head
     if "attempt" in recorded:
         return _live(job, cfg, root, recorded)
-    frozen = root / "frozen"
-    if _regular(frozen / "findings.json") and not launcher.check_findings_file(
-        frozen / "findings.json", job.head_sha, previous_review_head(job.triage)
-    ):
-        plan_ok = _regular(frozen / "e2e-plan.json") and not launcher.check_plan_file(
-            frozen / "e2e-plan.json", job.head_sha
-        )
-        finished = (frozen / "e2e.json").exists()
-        return Checkpoint(
-            FROZEN, phase_b=recorded.get("e2e") is True and plan_ok and not finished
-        )
-    session = valid_session_id(job.session_id)
-    if session is not None and transcript(root, session) is not None:
-        return Checkpoint(SESSION)
-    return START_OVER
+    return START_OVER  # not a live session's directory
 
 
 def _live(job: Job, cfg: Config, root: Path, recorded: dict[str, Any]) -> Checkpoint:

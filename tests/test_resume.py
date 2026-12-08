@@ -31,7 +31,6 @@ SESSION = "11111111-2222-3333-4444-555555555555"
 FINDINGS = json.loads(
     files("columba.schemas").joinpath("findings-sample.json").read_text()
 )
-PLAN = json.loads(files("columba.schemas").joinpath("e2e-plan-sample.json").read_text())
 
 
 @pytest.fixture
@@ -260,43 +259,6 @@ def test_a_paused_review_is_superseded_by_a_newer_head(state, cfg, schedulers):
     assert [claim.head_sha for claim in claimed] == ["c" * 40]
 
 
-# --- D5.1: a frozen phase A, before the money and attempt checks ----------
-
-
-def test_a_frozen_phase_a_publishes_with_no_budget_left_nor_resumes(
-    state, cfg, schedulers
-):
-    cfg = replace(priced(cfg), review=replace(priced(cfg).review, max_resumes=1))
-    job = paused(state, cfg, budget=6.0, spent=6.5, resumes=3)  # over its ceiling
-    money = Money("0")
-    scheduler = schedulers(
-        cfg=cfg, money=money, point=Checkpoint(resumes.FROZEN, phase_b=True)
-    )
-    (claim,) = scheduler.tick().claimed
-    assert (claim.id, claim.resume_from, claim.resumes) == (job.id, "publish", 4)
-
-
-@pytest.mark.parametrize(
-    ("e2e", "phase_b", "spent", "resumes_done", "mode"),
-    [
-        (True, True, 1.0, 0, "phase_b"),
-        (True, True, 1.0, 2, "publish"),  # no attempt left: publish
-        (True, True, 5.0, 0, "publish"),  # the remainder cannot pay a call
-        (True, False, 1.0, 0, "publish"),  # the run had finished
-        (False, True, 1.0, 0, "publish"),  # E2E is off now
-    ],
-)
-def test_phase_b_runs_again_only_within_the_remainder(
-    state, cfg, schedulers, e2e, phase_b, spent, resumes_done, mode
-):
-    cfg = priced(cfg)
-    cfg = replace(cfg, e2e=replace(cfg.e2e, enabled=e2e))
-    paused(state, cfg, budget=6.0, spent=spent, resumes=resumes_done)
-    scheduler = schedulers(cfg=cfg, point=Checkpoint(resumes.FROZEN, phase_b=phase_b))
-    (claim,) = scheduler.tick().claimed
-    assert claim.resume_from == mode
-
-
 # --- D3: one ledger account, a fresh credential -----------------------------
 
 
@@ -398,7 +360,8 @@ def test_two_restarts_in_a_row_never_start_two_attempts(
 
 
 def review_dir(cfg, job, *, e2e=False, base_sha=None, **frozen):
-    """A review directory as a launch leaves it, with `frozen` files."""
+    """A review directory as a launch before E7 left it (no `attempt`),
+    with `frozen` files."""
     root = cfg.state_dir.resolve() / "reviews" / f"{job.review_id}-x"
     (root / "frozen").mkdir(parents=True)
     (root / "session" / "claude" / "projects" / "-review").mkdir(parents=True)
@@ -437,25 +400,16 @@ def test_no_recorded_directory_starts_over(state, cfg, tmp_path):
     assert resumes.checkpoint(job, cfg) == resumes.START_OVER
 
 
-def test_frozen_findings_are_phase_a_done(state, cfg):
+def test_a_directory_that_is_not_a_live_sessions_starts_over(state, cfg):
+    """Story 7.8: a two-phase review's directory (no `attempt`) is no
+    checkpoint, even with its findings frozen and its session on disk."""
     job = paused(state, cfg)
     findings = {**FINDINGS, "head_sha": job.head_sha}
-    plan = {**PLAN, "head_sha": job.head_sha}
-    root = review_dir(cfg, job, e2e=True, findings_json=findings, e2e_plan_json=plan)
-    job = with_dir(state, job, root, session_id=SESSION)
-    assert resumes.checkpoint(job, cfg) == Checkpoint(resumes.FROZEN, phase_b=True)
-    (root / "frozen" / "e2e.json").write_text("{}")  # the run had ended
-    assert resumes.checkpoint(job, cfg) == Checkpoint(resumes.FROZEN, phase_b=False)
-
-
-def test_an_invalid_freeze_with_a_session_on_disk_resumes_the_session(state, cfg):
-    job = paused(state, cfg)
-    root = review_dir(cfg, job, findings_json={"not": "findings"})
-    job = with_dir(state, job, root, session_id=SESSION)
-    assert resumes.checkpoint(job, cfg) == resumes.START_OVER  # no transcript
+    root = review_dir(cfg, job, e2e=True, findings_json=findings)
     transcript = root / "session" / "claude" / "projects" / "-review"
     (transcript / f"{SESSION}.jsonl").write_text("{}\n")
-    assert resumes.checkpoint(job, cfg) == Checkpoint(resumes.SESSION)
+    job = with_dir(state, job, root, session_id=SESSION)
+    assert resumes.checkpoint(job, cfg) == resumes.START_OVER
 
 
 def test_a_checkpoint_of_another_base_starts_over(state, cfg):

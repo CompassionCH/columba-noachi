@@ -100,14 +100,6 @@ def previous_findings_problems(
     return []
 
 
-def validate_e2e_plan(data: Any) -> None:
-    validate("e2e-plan", data)
-
-
-def validate_cases(data: Any) -> None:
-    validate("cases", data)
-
-
 def error_paths(name: str, data: Any) -> list[str]:
     """Where `data` breaks schema `name`: field paths only, never values (for
     logs about files a review container wrote)."""
