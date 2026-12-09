@@ -607,7 +607,7 @@ def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
     assert "What happened" not in attempts[0]["body"]
     assert not attempts[1].get("comments")
     assert "**Fix:** Validate the amount" in attempts[1]["body"]
-    assert all(attempt["body"].splitlines()[-2] == done_by for attempt in attempts)
+    assert all(attempt["body"].splitlines()[-3] == done_by for attempt in attempts)
     assert pub.review_url(head) == URL
 
 
@@ -1916,7 +1916,7 @@ def test_a_live_review_archives_notes_e2e_and_stop_beside_its_findings(
     assert body.startswith(
         "**Columba review of `aaaaaaa`: Unfinished review · Changes requested**"
     )
-    assert "### What is left" in body
+    assert "- **Not done** · " in body.split("### For the author's agent")[0]
 
 
 def test_a_generated_secret_in_a_live_result_holds_it(setup, fake, tmp_path):

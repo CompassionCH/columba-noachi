@@ -1320,9 +1320,9 @@ def test_dry_run_publishes_a_listed_pr_to_local_files(h):
     assert h.world.writes() == []
 
 
-def test_readme_describes_the_before_merging_checklist_and_attribution():
+def test_readme_describes_the_human_section_and_attribution():
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
-    assert "**Before merging**" in readme
+    assert "**Needs human attention**" in readme
     assert "Done by: Claude Opus 5.5 · high effort · Claude Code" in readme
 
 
@@ -1417,7 +1417,8 @@ def test_published_review_credits_its_metered_calls_and_recorded_run(
     else:
         (review,) = h.world.reviews[1]
         body = review["body"]
-    done_by, marker = body.splitlines()[-2:]
+    done_by, human, marker = body.splitlines()[-3:]
+    assert human == "<!-- columba:human=no -->"
     assert marker == f"<!-- columba:head={SHA} -->"
     # D5 (story 2.6): the wall time from claim to publication ends the line
     assert re.fullmatch(re.escape(f"Done by: {expected} · ") + r"[0-9]+ s", done_by)
@@ -1457,7 +1458,7 @@ def test_done_by_credits_only_models_confirmed_by_a_settled_response(h, confirme
 
     (review,) = h.world.reviews[1]
     expected = "Claude Sonnet 5.5" if confirmed else "sonnet"
-    assert review["body"].splitlines()[-2].startswith(f"Done by: {expected} · ")
+    assert review["body"].splitlines()[-3].startswith(f"Done by: {expected} · ")
 
 
 def test_done_by_includes_a_reservation_still_pending_at_publication(h):
@@ -1479,7 +1480,7 @@ def test_done_by_includes_a_reservation_still_pending_at_publication(h):
     (review,) = h.world.reviews[1]
     assert (
         review["body"]
-        .splitlines()[-2]
+        .splitlines()[-3]
         .startswith("Done by: sonnet · high effort · Claude Code · at most 0.12 $ · ")
     )
 
@@ -2280,7 +2281,7 @@ def test_phase_rows_and_the_wall_time(h):
     ]
     assert (found[0][1], found[0][2]) == (job.enqueued_at, job.started_at)
     (review,) = h.world.reviews[1]
-    assert re.search(r" · [0-9]+ s$", review["body"].splitlines()[-2])
+    assert re.search(r" · [0-9]+ s$", review["body"].splitlines()[-3])
 
 
 @kills
@@ -2311,6 +2312,47 @@ def test_a_restart_finalizes_with_the_stored_verdict(h, monkeypatch):
             "Columba finished reviewing `aaaaaaa`: changes requested"
         )
         assert h.world.check()["conclusion"] == "failure"
+    finally:
+        c.close()
+
+
+@kills
+def test_an_archive_without_a_stored_verdict_keeps_its_old_conclusion(h, monkeypatch):
+    """Astra gate, finding 2: an archive made before verdicts were stored
+    is finalized by the rule it was posted under, so a Should fix only,
+    fully covered review stays "No blocking issues"."""
+    h.world.add(1)
+    h.launches.spend = True
+    h.launches.findings = result(
+        finding(level="should_fix"),
+        coverage=[{"area": "(root)", "status": "reviewed"}],
+    )
+    real = Scheduler._finish
+
+    def killed(self, queue, claim, result=None, **kw):
+        raise Killed
+
+    monkeypatch.setattr(Scheduler, "_finish", killed)
+    monkeypatch.setattr(
+        Publisher, "finalize", lambda self, *a, **k: (_ for _ in ()).throw(Killed())
+    )
+    c = h.started()
+    cycle(c)
+    assert len(h.world.reviews[1]) == 1
+    stored = [*h.tmp_path.rglob("verdict.json"), *h.cfg.state_dir.rglob("verdict.json")]
+    assert stored
+    for path in stored:
+        path.unlink(missing_ok=True)
+    monkeypatch.setattr(Scheduler, "_finish", real)
+    monkeypatch.undo()
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    c = restart(h, c)
+    try:
+        assert h.job(1).state == JobState.DONE
+        assert h.world.body(1).startswith(
+            "Columba finished reviewing `aaaaaaa`: no blocking issues"
+        )
+        assert h.world.check()["conclusion"] == "success"
     finally:
         c.close()
 
@@ -2401,7 +2443,7 @@ def test_critical_paths_and_changed_agent_docs_ask_for_a_human(h):
     headline, body = review["body"].split("\n\n", 1)
     assert headline == "**Columba review of `aaaaaaa`: No blocking issues**"
     assert body.startswith(
-        "### Before merging\n\n"
+        "### Needs human attention\n\n"
         "- **Decision** · The PR changes the repo's agent instructions: `AGENTS.md`.\n"
         "- **Decision** · The PR changes access rules.\n"
         "- **Decision** · Confirm who may read claims.\n"
@@ -2441,7 +2483,7 @@ def test_a_recorded_tour_edit_asks_for_a_human_after_the_agent_docs(h):
     (review,) = h.world.reviews[1]
     _, body = review["body"].split("\n\n", 1)
     assert body.startswith(
-        "### Before merging\n\n"
+        "### Needs human attention\n\n"
         "- **Decision** · The PR changes the repo's agent instructions: `AGENTS.md`.\n"
         "- **Decision** · The pull request changes the steps of an existing tour"
         " test (`site/static/tests/tours/flow.js`). A tour that passes may no"
@@ -2460,7 +2502,8 @@ def test_a_question_that_points_nowhere_is_dropped_and_logged(h, caplog):
     (review,) = h.world.reviews[1]
     body = review["body"]
     assert "Who owns it?" not in body
-    assert "### Before merging" not in body and "### Coverage" not in body
+    assert "**Needs human attention:** nothing." in body
+    assert "### Coverage" not in body
     assert body.startswith("**Columba review of `aaaaaaa`: No blocking issues**")
     assert "dropped 1 question(s) that name no line" in caplog.text
 

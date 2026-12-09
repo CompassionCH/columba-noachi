@@ -67,6 +67,7 @@ from columba.controller.render import (
     Reason,
     Status,
     decide,
+    decide_legacy,
     decide_live,
     done_by_line,
     duration_text,
@@ -734,8 +735,9 @@ class Controller:
                 log.error("job %d: its review exists but no archived findings", job.id)
                 return
             # the verdict stored before the first send (story 2.6); an older
-            # archive has none: its findings alone decided
-            decision = publisher.archived_decision(head) or decide(findings)
+            # archive has none: its findings alone decided, by the rule it
+            # was posted under (Decisions Log 2026-12-09)
+            decision = publisher.archived_decision(head) or decide_legacy(findings)
             publisher.finalize(
                 head,
                 decision.verdict,

@@ -3,13 +3,15 @@ Tested on: scratch database ✓ · anonymized copy ✓.
 
 **Unfinished review.** The month's review budget limited this review.
 
-### Before merging
+### Needs human attention
 
 - **Decision** · Changes the public donation flow.
 - **Decision** · `website_compassion/controllers/checkout.py:42`: Line 42 reads `amount = float(post.get('amount'))`. Is a donation below 10 CHF allowed for a one-off gift? docs/rules/donations.md gives the minimum only for sponsorships.
 - **Manual test** · BLIK payment — The PayU sandbox did not answer.
+- **Required check** · The module tests of `account_compassion` — no result; rerun them on the PR's code.
+- **Not done** · The BLIK payment method — The PayU sandbox did not answer within the session.
 
-### Findings
+### For the author's agent
 
 - **Must fix** · Amount read from the request without validation (`website_compassion/controllers/checkout.py:42`)
 
@@ -48,9 +50,6 @@ Adds a donation amount check to the checkout controller. One blocking problem: t
 - website\_compassion (done): Read the checkout controller and its callers; traced the amount from the form to the invoice line.
 - payment flow (partial): Ran the module's tests on scratch and a browser donation on anon in the Switzerland context.
 
-### What is left
-- The BLIK payment method — The PayU sandbox did not answer within the session.
-
 **Failures caused by this PR**
 
 - ✗ E2 · browser check on the anonymized copy, code `pr`, both companies, Switzerland active · A negative amount posted past the browser's check: failed (wrong result), caused by this pull request. Posted the donation form with a negative amount after removing the browser's check; the server created the invoice line.
@@ -66,7 +65,6 @@ Databases: the anonymized copy: ready (26 days old); the scratch database: ready
 Whether the test copy already holds `account_compassion`'s change is unknown.
 Reviewed with CompassionCH/compassion-accounting#298 (open on GitHub) at `bbbbbbb`.
 Deploy orders tried: this pull request first; companions first.
-Required checks without a clear result: the module tests of `account_compassion` (no result).
 
 ### Expected impact (untested)
 
@@ -77,4 +75,5 @@ Required checks without a clear result: the module tests of `account_compassion`
 
 </details>
 
+<!-- columba:human=yes -->
 <!-- columba:head=0123456789abcdef0123456789abcdef01234567 -->

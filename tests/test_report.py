@@ -1023,3 +1023,48 @@ def test_the_orchestrator_is_told_a_case_cites_only_its_own_state():
     text = " ".join(prompt.split())
     assert "name only invocations run on the case's own database" in text
     assert "never as a reference of the PR's case" in text
+
+
+def test_one_findings_failure_never_combines_with_anothers_severity(c):
+    """Astra gate, finding 1: a Suggestion cites the only failure the PR
+    causes, a separate Should fix is read in the code, and R3 has no
+    result: no verdict. Cited by the Should fix instead, the failure gives
+    "Fixes recommended" despite R3."""
+    complete_verdict(c)
+    c.case("E2", outcome="fail", issue="wrong_result", caused_by_pr="yes")
+    c.edit(
+        "findings.json",
+        lambda f: f["findings"][0].update(
+            verified={"state": "reproduced", "how": "browser", "cases": ["E2"]}
+        ),
+    )
+    should_fix(c)
+    c.edit(
+        "notes.json",
+        lambda n: n["required_checks"].append(
+            {
+                "id": "R3",
+                "modules": ["website_compassion"],
+                "kind": "browser",
+                "what": "The receipt.",
+            }
+        ),
+    )
+    decision = decide(c.load())
+    assert decision.verdict is None
+    assert Reason.E2E_REQUIRED_CHECK_MISSING in reasons(decision)
+
+    def cite_from_the_should_fix(findings):
+        findings["findings"][0]["verified"] = {
+            "state": "read",
+            "how": None,
+            "cases": [],
+        }
+        findings["findings"][-1]["verified"] = {
+            "state": "reproduced",
+            "how": "browser",
+            "cases": ["E2"],
+        }
+
+    c.edit("findings.json", cite_from_the_should_fix)
+    assert decide(c.load()).verdict == Verdict.FIXES_RECOMMENDED

@@ -77,7 +77,7 @@
     },
     "human_needed": {
       "type": "array",
-      "description": "What a person must decide or do before the merge. `kind` places it in the review: `decision` (a business or product call, the default) and `deploy` (a step for whoever deploys) go into the Before merging checklist; `environment` (a problem of Columba's test environment, not of the PR) goes with the test environment's details, never into the checklist.",
+      "description": "What a person must decide or do before the merge. `kind` places it in the review: `decision` (a business or product call, the default) and `deploy` (a step for whoever deploys) go into the review's Needs human attention section; `environment` (a problem of Columba's test environment, not of the PR) goes with the test environment's details, never into that section.",
       "items": {
         "type": "object",
         "additionalProperties": false,

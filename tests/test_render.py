@@ -71,14 +71,18 @@ def test_neutral_headline_gives_a_fixed_reason():
     )
 
 
+NOTHING = "**Needs human attention:** nothing.\n\n"
+
+
 @pytest.mark.parametrize(
     ("extra", "blockers", "checklist"),
     [
-        ({}, (), ""),
+        ({}, (), NOTHING),
         (
             {"human_needed": [{"reason": "Confirm the routing policy."}]},
             (),
-            "### Before merging\n\n- **Decision** · Confirm the routing policy.\n\n",
+            "### Needs human attention\n\n"
+            "- **Decision** · Confirm the routing policy.\n\n",
         ),
         (
             {
@@ -93,7 +97,7 @@ def test_neutral_headline_gives_a_fixed_reason():
                 ],
             },
             ("missing",),
-            "### Before merging\n\n"
+            "### Needs human attention\n\n"
             "- **Decision** · Confirm the routing policy.\n"
             "- **Decision** · Review the public flow.\n"
             "- **Decision** · `checkout.py:42`: Who owns it?\n"
@@ -106,39 +110,56 @@ def test_neutral_headline_gives_a_fixed_reason():
                 ]
             },
             (),
-            "### Before merging\n\n- **Decision** · `checkout.py:42`: Who owns it?\n\n",
+            "### Needs human attention\n\n"
+            "- **Decision** · `checkout.py:42`: Who owns it?\n\n",
         ),
-        ({"status": "partial"}, (), ""),
+        ({"status": "partial"}, (), NOTHING),
     ],
 )
-def test_the_before_merging_checklist_follows_the_verdict(extra, blockers, checklist):
-    """Decisions Log 2026-12-09: one checklist, tagged by where each item
-    comes from; Columba's own environment and the missing verdict's
-    reason stay out of it; the summary moves into the collapsed block."""
+def test_the_human_section_follows_the_verdict(extra, blockers, checklist):
+    """Decisions Log 2026-12-09: the human section, tagged by where each
+    item comes from, or one line when nothing needs a person; then the
+    author's agent's section, the summary in its collapsed block. An
+    environment note goes to the test environment's part, never dropped
+    (Astra gate, finding 5)."""
     review = render_review(result(**extra), Diff({}, ""), blockers=blockers)
     _, body = review["body"].split("\n\n", 1)
-    assert body.startswith(checklist)
-    assert body.count("### Before merging") == bool(checklist)
+    assert body.startswith(checklist + "### For the author's agent\n\n")
+    assert body.count("### Needs human attention") == (checklist != NOTHING)
     assert "could not reach a verdict" not in body
-    assert "The copy is stale." not in body
+    human, agent = body.split("### For the author's agent")
+    assert "The copy is stale." not in human
+    assert agent.count("The copy is stale.") == ("kind" in str(extra))
+    if "kind" in str(extra):
+        assert agent.index("**Test environment**") < agent.index("The copy is stale.")
     assert "<summary>Summary</summary>\n\nSummary\n" in body
     assert "### Questions" not in body
 
 
 def test_legacy_lead_ins_tag_deploy_and_environment_items():
-    """A result written before `kind`: its lead-in places the item."""
+    """A result written before `kind`: its lead-in places the item. An
+    environment lead-in counts only for a statement; an item that asks
+    someone to act stays for a person (Astra gate, finding 5)."""
+    asks = (
+        "Deployment condition of the review stack, not of the PR: the Swiss"
+        " override lacks an argument. Check that the deployed branches are in step."
+    )
     data = result(
         human_needed=[
             {"reason": "Deploy note: restart and run -u crm together."},
             {"reason": "Deployment condition of the review copy, not of the PR."},
             {"reason": "Environment, not the change: the sandbox refuses orders."},
+            {"reason": asks},
             {"reason": "Business rule change: confirm it."},
         ]
     )
     body = render_review(data, Diff({}, ""))["body"]
-    assert "- **Deploy** · Restart and run -u crm together." in body
-    assert "- **Decision** · Business rule change: confirm it." in body
-    assert "Deployment condition" not in body and "sandbox" not in body
+    human, agent = body.split("### For the author's agent")
+    assert "- **Deploy** · Restart and run -u crm together." in human
+    assert "- **Decision** · Business rule change: confirm it." in human
+    assert f"- **Deploy** · {sanitize(asks)}" in human
+    assert "review copy" not in human and "sandbox" not in human
+    assert "review copy" in agent and "sandbox" in agent  # never dropped
 
 
 def test_every_checklist_item_is_shown_when_the_review_fits():
@@ -147,6 +168,7 @@ def test_every_checklist_item_is_shown_when_the_review_fits():
     assert all(
         f"- **Decision** · {item['reason']}" in review["body"] for item in reasons
     )
+    assert review["body"].count("<!-- columba:human=yes -->") == 1
 
 
 def test_checklist_overflow_keeps_the_reason_for_no_verdict():
@@ -198,8 +220,8 @@ def test_final_markdown_uses_controller_structure_and_only_the_real_marker():
     assert "forged" not in inline["body"]
     assert "unwanted.test" not in inline["body"]
     body = review["body"]
-    assert body.endswith(f"<!-- columba:head={SHA} -->")
-    assert body.count("<!-- columba:") == 1
+    assert body.endswith(f"<!-- columba:human=no -->\n<!-- columba:head={SHA} -->")
+    assert body.count("<!-- columba:") == 2
     assert "````render```name.py:42````" in body
     assert "```file``.py```" in body
     assert r"`pipe\|name.py`" in body
@@ -235,8 +257,8 @@ def test_archived_website_review_has_a_compact_index_and_inline_details():
         " · 1 must fix · 1 should fix · 1 suggestion\n"
     )
     assert (
-        body.index("### Before merging")
-        < body.index("### Findings")
+        body.index("### Needs human attention")
+        < body.index("### For the author's agent")
         < body.index(index)
         < body.index("<details>\n<summary>Summary</summary>")
         < body.index(sanitize(data["summary"], block=True))

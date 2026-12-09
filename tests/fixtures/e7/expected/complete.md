@@ -1,13 +1,14 @@
 **Columba review of `0123456`: Changes requested** · 1 must fix · 1 should fix · 1 suggestion
 Tested on: scratch database ✓ · anonymized copy ✓.
 
-### Before merging
+### Needs human attention
 
 - **Decision** · Changes the public donation flow.
 - **Decision** · `website_compassion/controllers/checkout.py:42`: Line 42 reads `amount = float(post.get('amount'))`. Is a donation below 10 CHF allowed for a one-off gift? docs/rules/donations.md gives the minimum only for sponsorships.
 - **Manual test** · BLIK payment — The PayU sandbox did not answer.
+- **Required check** · The module tests of `account_compassion` — no result; rerun them on the PR's code.
 
-### Findings
+### For the author's agent
 
 - **Must fix** · Amount read from the request without validation (`website_compassion/controllers/checkout.py:42`)
 
@@ -57,7 +58,6 @@ Databases: the anonymized copy: ready (26 days old); the scratch database: ready
 Whether the test copy already holds `account_compassion`'s change is unknown.
 Reviewed with CompassionCH/compassion-accounting#298 (open on GitHub) at `bbbbbbb`.
 Deploy orders tried: this pull request first; companions first.
-Required checks without a clear result: the module tests of `account_compassion` (no result).
 
 ### Expected impact (untested)
 
@@ -68,4 +68,5 @@ Required checks without a clear result: the module tests of `account_compassion`
 
 </details>
 
+<!-- columba:human=yes -->
 <!-- columba:head=0123456789abcdef0123456789abcdef01234567 -->

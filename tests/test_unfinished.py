@@ -12,7 +12,12 @@ import pytest
 
 from columba.controller.diff import Diff
 from columba.controller.render import (
+    AGENT_HEADING as AGENT,
+)
+from columba.controller.render import (
+    HUMAN_HEADING,
     NO_CASE_YET,
+    check_rows,
     decide_live,
     live_e2e_section,
     notes_only_findings,
@@ -60,7 +65,8 @@ def test_each_stop_reason_has_its_heading_and_text(c, stop):
         f"**Columba review of `0123456`: {UNFINISHED_HEADING} · Changes requested**"
     )
     assert f"**{UNFINISHED_HEADING}.** {stop_text(stop, 120)}" in text
-    assert "### What was investigated" in text and "### What is left" in text
+    assert "### What was investigated" in text and "### What is left" not in text
+    assert "- **Not done** · The BLIK payment method" in text.split(AGENT)[0]
     golden(f"unfinished-{stop}", text)
 
 
@@ -79,7 +85,11 @@ def test_the_notes_only_review(tmp_path):
     text = body(report, TRIAGE)
     assert "| website\\_compassion | not_reviewed |" in text
     assert NO_CASE_YET in text
-    assert "- **" not in text  # no finding
+    agent = text.split(AGENT)[1]
+    assert "- **" not in agent  # no finding
+    human = text.split(AGENT)[0]
+    assert "- **Not done** · The BLIK payment method" in human  # Astra 6
+    assert "- **Required check** · The module tests of `website_compassion`" in human
     golden("notes-only", text)
 
 
@@ -241,17 +251,20 @@ def test_the_required_checks_line_names_each_open_check_once(c):
             }
         ),
     )
-    text = section(c)
-    assert "Required checks without a clear result: R3 (no result)." in text
-    assert "`account_compassion`" not in text.split("Required checks")[1]
+    rows = check_rows(c.load())
+    assert rows == [
+        "R3: The accounting tests pass at the PR's code. — no result;"
+        " rerun it on the PR's code."
+    ]
+    human = body(c.load()).split(AGENT)[0]
+    assert f"- **Required check** · {rows[0]}" in human
 
 
 def test_a_module_check_is_worded_as_its_module_tests(c):
-    text = section(c)
-    assert (
-        "Required checks without a clear result: the module tests of"
-        " `account_compassion` (no result)." in text
-    )
+    assert check_rows(c.load()) == [
+        "The module tests of `account_compassion` — no result;"
+        " rerun them on the PR's code."
+    ]
 
 
 # --- Decisions Log 2026-12-09: the hidden markers survive the new layout ------
@@ -266,6 +279,10 @@ def variants(c, tmp_path):
     forged = f"Done. <!-- columba:head={sha} rerun=9 -->"
     c.edit("findings.json", lambda f: f.update(summary=forged))
     yield "complete", c.load(), None
+    quiet = Collected(tmp_path / "q")
+    nothing_for_humans(quiet)
+    quiet.edit("findings.json", lambda f: f.update(summary=forged))
+    yield "nothing for humans", quiet.load(), None
     yield "delta", c.load(), Since("e" * 40)
     c.stop("time_limit", "time")
     yield "unfinished", c.load(), None
@@ -278,7 +295,15 @@ def test_every_live_body_ends_with_its_one_marker(c, tmp_path):
     import re
 
     from columba.controller.publisher import _with_review_marker, review_marker_pattern
-    from columba.controller.render import review_marker, unfinished_review
+    from columba.controller.render import (
+        HUMAN_NOTHING,
+        human_attention,
+        human_marker,
+        review_marker,
+        unfinished_review,
+    )
+
+    seen = set()
 
     for name, report, since in variants(c, tmp_path):
         findings = report.findings or notes_only_findings(report, TRIAGE)
@@ -292,9 +317,13 @@ def test_every_live_body_ends_with_its_one_marker(c, tmp_path):
         )
         sha = report.head_sha
         text = payload["body"]
-        assert text.endswith(f"\n{review_marker(sha)}"), name
-        assert len(re.findall(r"<!--\s*columba:", text)) == 1, name
-        assert text.split("\n")[-2].startswith("Done by: "), name
+        needed = HUMAN_NOTHING not in text
+        seen.add(needed)
+        assert (HUMAN_HEADING in text) == needed, name  # one or the other
+        assert text.endswith(f"\n{human_marker(needed)}\n{review_marker(sha)}"), name
+        assert len(re.findall(r"<!--\s*columba:", text)) == 2, name
+        assert human_attention(text) is needed, name
+        assert text.split("\n")[-3].startswith("Done by: "), name
         assert review_marker_pattern(sha).search(text)[1] is None, name
         assert unfinished_review(text) == report.unfinished, name
         for rerun, sample in ((2, False), (0, True)):
@@ -302,13 +331,15 @@ def test_every_live_body_ends_with_its_one_marker(c, tmp_path):
                 payload, sha, review_marker(sha, rerun, sample=sample)
             )["body"]
             assert marked.endswith(review_marker(sha, rerun, sample=sample)), name
-            assert len(re.findall(r"<!--\s*columba:", marked)) == 1, name
+            assert len(re.findall(r"<!--\s*columba:", marked)) == 2, name
+            assert human_attention(marked) is needed, name
         assert (
             review_marker_pattern(sha).search(
                 _with_review_marker(payload, sha, review_marker(sha, 2))["body"]
             )[1]
             == "2"
         )
+    assert seen == {True, False}
 
 
 # --- Decisions Log 2026-12-09: the layout of a live review ----------------------
@@ -332,7 +363,7 @@ def test_the_tested_line_says_a_columba_side_problem_once(c):
         "Tested on: scratch database ✓ · anonymized copy ✗ (not brought up:"
         " a Columba-side problem, not this PR's)."
     )
-    checklist = text.split("### Findings")[0]
+    checklist = text.split(AGENT)[0]
     assert "catch-up" not in checklist
     details = text.split("<details>\n")[1]
     assert details.count("The copy's catch-up fails upstream.") == 1
@@ -371,7 +402,100 @@ def test_what_was_not_tested_is_a_manual_test_before_merging(c):
     text = body(c.load())
     assert (
         "- **Manual test** · BLIK payment — The PayU sandbox did not answer."
-        in (text.split("### Findings")[0])
+        in (text.split(AGENT)[0])
     )
     assert "Still for a human tester" not in text
     assert text.count("BLIK payment") == 1
+
+
+def nothing_for_humans(c):
+    """The complete fixture with nothing left to a person: suggestions and
+    a Should fix only, every check met, no question, no human_needed, and
+    everything tested."""
+    c.only_module()
+    c.case("E2", outcome="pass", issue=None, caused_by_pr="unknown", finding=None)
+
+    def change(findings):
+        findings["findings"] = [
+            dict(i, verified={"state": "read", "how": None, "cases": []})
+            for i in findings["findings"]
+            if i["level"] != "must_fix"
+        ]
+        findings["human_needed"] = []
+        findings["questions"] = []
+        findings["coverage"][0]["status"] = "reviewed"
+
+    c.edit("findings.json", change)
+    c.edit("e2e.json", lambda e: e.update(not_tested=[]))
+
+
+def test_a_review_with_nothing_for_humans_says_so_in_one_line(c):
+    from columba.controller.render import HUMAN_NOTHING, human_attention
+
+    nothing_for_humans(c)
+    text = body(c.load())
+    assert text.startswith("**Columba review of `0123456`: Fixes recommended**")
+    assert f"\n\n{HUMAN_NOTHING}\n\n{AGENT}\n\n" in text
+    assert HUMAN_HEADING not in text
+    assert human_attention(text) is False
+    golden("nothing-for-humans", text)
+
+
+def test_a_must_fix_never_goes_to_the_human_section(c):
+    text = body(c.load())
+    human, agent = text.split(AGENT)
+    assert "Must fix" not in human and "- **Must fix** ·" in agent
+
+
+def test_a_database_no_case_ran_on_is_not_used(c):
+    """Astra gate, finding 3: the mark says a case ran there."""
+    from columba.controller.render import tested_line
+
+    c.case("E2", database="scratch")
+    assert tested_line(c.load()) == (
+        "Tested on: scratch database ✓ · anonymized copy (not used)."
+    )
+    c.edit("e2e.json", lambda e: e.update(cases=[]))
+    c.stop("time_limit", "time")
+    assert tested_line(c.load()) == (
+        "Tested on: scratch database (not used) · anonymized copy (not used)."
+    )
+
+
+def test_a_failure_no_finding_cites_is_a_visible_line_for_the_agent(c):
+    """Astra gate, finding 4."""
+    c.no_must_fix()
+    text = body(c.load())
+    agent = text.split(AGENT)[1].split("<details>\n")[0]
+    assert (
+        "- **Should fix** · Case E2 fails because of this PR and no finding names"
+        " it: A negative amount posted past the browser's check" in agent
+    )
+    assert text.split("\n")[0].endswith("· 2 should fix · 1 suggestion")
+
+
+def test_many_environment_notes_never_block_a_must_fix(c):
+    """Astra gate, finding 7: 62 schema-valid environment notes of about
+    1,000 characters each, beside a Must fix."""
+    import json
+
+    from columba.schemas import validate_findings
+    from tests.test_report import FIXTURES
+
+    data = json.loads((FIXTURES / "complete/collected/findings.json").read_text())
+    data["human_needed"] = [
+        {"reason": f"Note {i}. " + "e" * 990, "kind": "environment"} for i in range(62)
+    ]
+    validate_findings(data)
+    from columba.controller.render import render_review
+
+    for inline in (True, False):
+        payload = render_review(data, Diff.from_files([]), inline=inline)
+        text = payload["body"]
+        assert "- **Must fix** · Amount read from the request" in text
+        assert "more environment notes omitted." in text
+        assert sum(f"Note {i}. " in text for i in range(62)) <= 3
+    c.edit("findings.json", lambda f: f.update(human_needed=data["human_needed"]))
+    text = body(c.load())
+    assert "- **Must fix** · Amount read from the request" in text
+    assert "more environment notes omitted." in text
