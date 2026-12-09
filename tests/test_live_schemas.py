@@ -415,3 +415,15 @@ def test_a_case_may_carry_its_base_run():
     case["base"]["outcome"] = "maybe"
     with pytest.raises(SchemaError, match="cases/1/base/outcome"):
         validate_e2e(data)
+
+
+def test_human_needed_kind_is_optional_and_closed():
+    """Decisions Log 2026-12-09: `kind` places an item in the review."""
+    data = load("findings-v6-sample.json")
+    del data["human_needed"][0]["kind"]
+    validate_findings(data)  # written before `kind`: still read
+    data["human_needed"][0]["kind"] = "environment"
+    validate_findings(data)
+    data["human_needed"][0]["kind"] = "other"
+    with pytest.raises(SchemaError, match="human_needed/0"):
+        validate_findings(data)

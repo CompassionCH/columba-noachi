@@ -74,7 +74,12 @@
   ],
   "human_needed": [
     {
-      "reason": "Changes the public donation flow."
+      "reason": "Changes the public donation flow.",
+      "kind": "decision"
+    },
+    {
+      "reason": "Run -u website_compassion on each database together with the code.",
+      "kind": "deploy"
     }
   ],
   "questions": [
