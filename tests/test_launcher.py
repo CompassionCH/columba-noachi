@@ -10,6 +10,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import threading
 import time
@@ -4044,3 +4045,84 @@ def test_a_collection_is_committed_whole(remote, config, monkeypatch):
     assert stop_json(dirs.root)["stop"] == "interrupted"
     assert not list(dirs.root.glob(".collected-*"))  # leftovers removed
     assert frozen.dir == dirs.collected
+
+
+def test_a_stop_read_that_fails_once_does_not_end_the_review(caplog):
+    """The 2026-12-09 go-live failure: one `database is locked` while the
+    stop monitor polled during the environment phase was kept and raised
+    at the next check, after the databases were ready, ending the review
+    before its container. A failed stop read is read again next time."""
+    calls = []
+
+    def should_stop():
+        calls.append(None)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return None
+
+    stop = launcher._StopMonitor(should_stop, docker=None)
+    assert stop.check() is None
+    assert stop.check() is None
+    assert len(calls) == 2
+    assert "stop not read" in caplog.text and "database is locked" in caplog.text
+
+
+def test_a_stop_read_that_keeps_failing_ends_the_review():
+    def should_stop():
+        raise sqlite3.OperationalError("disk I/O error")
+
+    stop = launcher._StopMonitor(should_stop, docker=None)
+    for _ in range(launcher.STOP_READ_ATTEMPTS - 1):
+        assert stop.check() is None
+    with pytest.raises(sqlite3.OperationalError):
+        stop.check()
+    with pytest.raises(sqlite3.OperationalError):  # kept from now on
+        stop.check()
+
+
+def test_a_stop_read_failure_other_than_sqlite_is_not_retried():
+    def should_stop():
+        raise RuntimeError("bug")
+
+    stop = launcher._StopMonitor(should_stop, docker=None)
+    with pytest.raises(RuntimeError):
+        stop.check()
+
+
+def test_the_stop_monitor_outlasts_a_writer_holding_the_state(tmp_path, monkeypatch):
+    """The go-live chain on real connections: a writer holds the state file
+    past the busy timeout while the monitor polls the stop flag on its
+    thread; once the writer is done, the next check reads no stop."""
+    from contextlib import closing
+
+    from columba.controller import state as state_module
+    from columba.controller.queue import Queue
+    from columba.controller.state import State
+
+    monkeypatch.setattr(state_module, "BUSY_TIMEOUT_SECONDS", 0.05)
+    path = tmp_path / "state.sqlite3"
+    State(path).db.close()
+    failures = []
+
+    def should_stop():
+        try:
+            state = State(path)
+            with closing(state.db):
+                return Queue(state).stop_requested(1)
+        except sqlite3.OperationalError:
+            failures.append(None)
+            raise
+
+    stop = launcher._StopMonitor(should_stop, docker=None)
+    writer = sqlite3.connect(path, isolation_level=None)
+    try:
+        writer.execute("BEGIN EXCLUSIVE")
+        with stop.active():
+            deadline = time.monotonic() + 5
+            while not failures:  # the watcher hit the lock at least once
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            writer.execute("ROLLBACK")
+            assert stop.check() is None
+    finally:
+        writer.close()
