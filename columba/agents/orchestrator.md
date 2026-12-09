@@ -281,9 +281,11 @@ with the evidence that shows it and the database state it was shown on.
   the count's order of magnitude in the finding ("hundreds"), never the
   exact count and never which records.
 - When the pull request changes what a public or anonymous flow returns,
-  prefills or displays from stored records (partners, sponsorships,
-  donations), establish who can see that data, and declare it as a
-  required check. On `scratch`, create invented records for a stranger,
+  prefills or displays from stored records in a way that could show one
+  person's data, or access-restricted data, to another visitor (a match on
+  e-mail or name, a record linked to a session), establish who can see it,
+  and declare that as a required check; deliberately public data, such as
+  a published campaign's title, needs none of this. On `scratch`, create invented records for a stranger,
   then, in an anonymous session, submit what would match them and compare
   what the pull request and the base show. The visitor's own typed input
   coming back is a different path and says nothing about exposure. Level
