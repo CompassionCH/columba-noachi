@@ -58,7 +58,7 @@ from columba.controller.ledger import (
     usd,
     worst_case_usd,
 )
-from columba.controller.state import State
+from columba.controller.state import PROXY_BUSY_TIMEOUT_SECONDS, State
 
 log = logging.getLogger("columba.proxy")
 
@@ -1644,7 +1644,7 @@ class ProxyThread:
     async def _serve(self) -> None:
         self._loop = asyncio.get_running_loop()
         self._stopping = asyncio.Event()
-        state = State(self.cfg.db_path)
+        state = State(self.cfg.db_path, timeout=PROXY_BUSY_TIMEOUT_SECONDS)
         try:
             app = create_app(self.cfg, state, **self._app_kwargs)
             runner = web.AppRunner(
@@ -1668,7 +1668,7 @@ class ProxyThread:
 def serve(cfg: Config) -> None:
     """Run the proxy until interrupted. Raises ProxyLockError when another
     proxy already serves this database."""
-    app = create_app(cfg, State(cfg.db_path))
+    app = create_app(cfg, State(cfg.db_path, timeout=PROXY_BUSY_TIMEOUT_SECONDS))
     host, port = cfg.proxy.listen_host, cfg.proxy.listen_port
     log.info("metering proxy on http://%s:%d", host, port)
     web.run_app(

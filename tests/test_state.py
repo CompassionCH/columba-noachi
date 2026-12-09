@@ -100,3 +100,17 @@ def test_connections_wait_for_a_busy_database(tmp_path):
     state = State(tmp_path / "s.sqlite3")
     busy_ms = state.db.execute("PRAGMA busy_timeout").fetchone()[0]
     assert busy_ms == BUSY_TIMEOUT_SECONDS * 1000 >= 30_000
+
+
+def test_a_latency_sensitive_connection_keeps_a_short_wait(tmp_path):
+    """The stop reads (read again) and the proxy's single thread must not
+    wait 30 s for a lock."""
+    from columba.controller.state import (
+        PROXY_BUSY_TIMEOUT_SECONDS,
+        STOP_READ_TIMEOUT_SECONDS,
+    )
+
+    assert STOP_READ_TIMEOUT_SECONDS <= PROXY_BUSY_TIMEOUT_SECONDS <= 5
+    state = State(tmp_path / "s.sqlite3", timeout=STOP_READ_TIMEOUT_SECONDS)
+    busy_ms = state.db.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert busy_ms == STOP_READ_TIMEOUT_SECONDS * 1000
