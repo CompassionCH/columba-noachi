@@ -144,6 +144,12 @@ coherent set of your three files, so write early and keep them current.
    tester has finished, say what it did not reach in `coverage`,
    `notes.json` `left` and `e2e.json` `not_tested`, so the review does not
    read as complete.
+7. Before you end with time left, resolve every declared required check:
+   each needs a case that passed, a failure traced to the pull request, a
+   failure attributed elsewhere with its base comparison run, or `blocked`
+   with why. Columba publishes no verdict while a check is unresolved, and
+   a note saying the failures are accounted for does not resolve one; so
+   run each missing base comparison before you end.
 
 ## Long commands: never wait more than about 4 minutes in one call
 
