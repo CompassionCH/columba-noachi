@@ -299,6 +299,13 @@ to record the result.
 
 ## Step 5: the browser
 
+When the pull request changes website pages, templates, controllers or
+front-end assets, launch the `e2e-tester` for the pages it affects, because
+what a visitor sees and what the browser posts (a link that leaves the
+page, a forced post past the browser's check, the language of a refusal)
+shows only in a real browser; reading and server-side tests miss it. If no
+tester can run, say so in `e2e.json` `not_tested`.
+
 Hand browser scenarios to the `e2e-tester` subagent (progress step
 "browser checks"). For each scenario give it the database, the code
 profile, the company context (`ch_only`, `pl_only`, `both_ch`, `both_pl`,
