@@ -1445,6 +1445,12 @@ def check_rows(report: Any) -> list[str]:
     """The required checks without a clear result, for the human section:
     each named, with what to rerun (Astra gate, finding 4)."""
     pending = [check for check in report.checks() if check.state != "met"]
+    # The publication guard scans checkpoint prose. The append-only log
+    # keeps the requirement even if its description changes or is removed.
+    descriptions = {
+        check["id"]: check["what"]
+        for check in report.notes.get("required_checks") or ()
+    }
     covered = {
         module
         for check in pending
@@ -1455,7 +1461,7 @@ def check_rows(report: Any) -> list[str]:
     for check in pending:
         state = NO_RESULT_WORDS if check.state == "missing" else "no clear result"
         if check.declared:
-            what = report.declared[check.name].get("what") or ""
+            what = descriptions.get(check.name)
             text = f"{check.name}" + (f": {_fit(what, 300)}" if what else "")
             rows.append(f"{text} — {state}; rerun it on the PR's code.")
         elif check.name not in covered:

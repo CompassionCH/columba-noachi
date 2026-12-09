@@ -1935,6 +1935,36 @@ def test_a_generated_secret_in_a_live_result_holds_it(setup, fake, tmp_path):
     assert pub.held_record(head)
 
 
+@pytest.mark.parametrize("final_what", ["Verify the minimum amount.", None])
+def test_required_check_uses_only_guarded_checkpoint_wording(
+    setup, tmp_path, final_what
+):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    c = _live_report(tmp_path)
+    c.drop_case("E2")
+    records = c.lines("required.jsonl")
+    records[0]["what"] = "Run the check for reader@hidden.test."
+    c.write_lines("required.jsonl", records)
+    notes = c.read("notes.json")
+    if final_what is None:
+        notes["required_checks"].pop(0)
+    else:
+        notes["required_checks"][0]["what"] = final_what
+    c.write("notes.json", notes)
+
+    report = c.load()
+    assert pub.publish_review(head, report.findings, secrets=(), report=report) == (
+        Outcome.PUBLISHED
+    )
+    body = remote.reviews[1][0]["body"]
+    assert "hidden.test" not in body
+    description = f"R1: {final_what}" if final_what else "R1"
+    assert f"**Required check** · {description} — no result" in body
+
+
 # --- story 7.6 D11: a fresh review of an unfinished head ----------------------
 
 
