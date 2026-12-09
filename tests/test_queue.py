@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
@@ -1537,3 +1538,15 @@ def test_a_rerun_stores_the_current_base(state, cfg):
     queue, job = _done(state, cfg)
     assert queue.rerun(job.id, 20, base_sha="d" * 40)
     assert load_job(state, job.id).base_sha == "d" * 40
+
+
+def test_a_failed_worker_logs_its_traceback(state, cfg, schedulers, caplog):
+    """The 2026-12-09 go-live failure logged only `OperationalError`: the
+    worker's error is logged with its message and traceback."""
+    caplog.set_level("ERROR", logger="columba.controller.queue")
+    error = sqlite3.OperationalError("database is locked")
+    finished = run_to_end(state, cfg, schedulers, _raises(error))
+    assert (finished.state, finished.reason) == (JobState.RUNNING, "cleanup unresolved")
+    (record,) = [r for r in caplog.records if "review worker failed" in r.getMessage()]
+    assert record.exc_info is not None and record.exc_info[1] is error
+    assert "database is locked" in caplog.text
