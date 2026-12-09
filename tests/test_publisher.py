@@ -1251,6 +1251,28 @@ def test_confirmed_check_completion_survives_stale_github_reads(setup, fake):
     assert check["conclusion"] == "success"
 
 
+@pytest.mark.parametrize(
+    ("verdict", "conclusion", "title"),
+    [
+        (Verdict.NO_BLOCKING_ISSUES, "success", "No blocking issues"),
+        (Verdict.FIXES_RECOMMENDED, "neutral", "Fixes recommended"),
+        (Verdict.CHANGES_REQUESTED, "failure", "Changes requested"),
+    ],
+)
+def test_each_verdict_ends_the_check_with_its_conclusion(
+    setup, verdict, conclusion, title
+):
+    """Decisions Log 2026-12-09: only a Must fix fails the check."""
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    pub.finish(head, verdict, None)
+    check = remote.checks[0]
+    assert (check["status"], check["conclusion"]) == ("completed", conclusion)
+    assert check["output"]["title"] == title
+
+
 def test_unconfirmed_check_finish_retries_its_original_payload(setup, fake):
     _, _, remote = setup
     head = PullHead.from_api("site", pr_data())

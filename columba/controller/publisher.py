@@ -56,6 +56,16 @@ log = logging.getLogger(__name__)
 
 CHECK_NAME = "Columba review"
 VERDICT_FILE = "verdict.json"
+# The check run's conclusion per verdict. Decisions Log 2026-12-09: only
+# a Must fix fails the check; "Fixes recommended" blocks nothing, but it
+# is no clean pass either, so it is neutral, like no verdict (the check's
+# title tells them apart).
+CHECK_CONCLUSIONS: dict[Verdict | None, str] = {
+    Verdict.NO_BLOCKING_ISSUES: "success",
+    Verdict.FIXES_RECOMMENDED: "neutral",
+    Verdict.CHANGES_REQUESTED: "failure",
+    None: "neutral",
+}
 PENDING_WINDOW = timedelta(minutes=10)
 PROGRESS_INTERVAL = 10.0
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+")
@@ -174,6 +184,14 @@ def _query_reader(state: State) -> Query:
             return db.execute(sql, params).fetchone()
 
     return read
+
+
+def review_marker_pattern(head_sha: str) -> re.Pattern[str]:
+    """A posted review of this head, its rerun in group 1: the marker ends
+    the body (`review_history`)."""
+    return re.compile(
+        rf"<!-- columba:head={re.escape(head_sha)}(?: rerun=([1-9][0-9]*))? -->\Z"
+    )
 
 
 def _with_review_marker(payload: Payload, sha: str, marker: str) -> Payload:
@@ -841,10 +859,7 @@ class Publisher:
     def review_history(self, head: PullHead) -> tuple[int, int | None]:
         """Return the highest finished rerun and its post ID. Without a
         finished review, return the next unused rerun and no post ID."""
-        marker = re.compile(
-            rf"<!-- columba:head={re.escape(head.head_sha)}"
-            r"(?: rerun=([1-9][0-9]*))? -->\Z"
-        )
+        marker = review_marker_pattern(head.head_sha)
         highest = -1
         finished: tuple[int, int] | None = None
         with self._locked():
@@ -1136,11 +1151,7 @@ class Publisher:
         state = self._read_check_state(head, recover_id=True)
         if not state.completed and state.pending_finish is None:
             title = verdict_title(verdict, reason)
-            conclusion = {
-                Verdict.NO_BLOCKING_ISSUES: "success",
-                Verdict.CHANGES_REQUESTED: "failure",
-                None: "neutral",
-            }[verdict]
+            conclusion = CHECK_CONCLUSIONS[verdict]
             state.pending_finish = {
                 **_check_update("completed", title, title),
                 "conclusion": conclusion,

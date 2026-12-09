@@ -9,7 +9,6 @@ from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import partial
-from itertools import chain
 from typing import Any
 
 from columba.contexts import LABELS as CONTEXT_LABELS
@@ -40,6 +39,7 @@ LEVELS = (
 
 class Verdict(StrEnum):
     CHANGES_REQUESTED = "changes_requested"
+    FIXES_RECOMMENDED = "fixes_recommended"  # Decisions Log 2026-12-09
     NO_BLOCKING_ISSUES = "no_blocking_issues"
 
 
@@ -146,12 +146,27 @@ class Status(StrEnum):
     FAILED = "failed"
 
 
+def _levels(findings: dict[str, Any]) -> set[str]:
+    return {item["level"] for item in findings["findings"]}
+
+
+def _by_severity(levels: Collection[str]) -> Verdict:
+    """Decisions Log 2026-12-09: the verdict follows the most severe
+    finding (Must fix, Should fix, else none or suggestions only)."""
+    if "must_fix" in levels:
+        return Verdict.CHANGES_REQUESTED
+    if "should_fix" in levels:
+        return Verdict.FIXES_RECOMMENDED
+    return Verdict.NO_BLOCKING_ISSUES
+
+
 def verdict(findings: dict[str, Any], blockers: Collection[object]) -> Verdict | None:
-    if any(item["level"] == "must_fix" for item in findings["findings"]):
+    levels = _levels(findings)
+    if "must_fix" in levels:
         return Verdict.CHANGES_REQUESTED
     if blockers or any(area["status"] != "reviewed" for area in findings["coverage"]):
         return None
-    return Verdict.NO_BLOCKING_ISSUES
+    return _by_severity(levels)
 
 
 def verdict_reason(blockers: Collection[object]) -> Reason:
@@ -195,8 +210,9 @@ class Decision:
 
 
 def decide(findings: dict[str, Any], blockers: Collection[object] = ()) -> Decision:
-    """FR8: changes requested on a must-fix finding; no verdict when the
-    code review gives none. A live review's verdict is `decide_live`'s."""
+    """FR8: the verdict follows the most severe finding; no verdict when
+    the code review is incomplete and has no Must fix. A live review's
+    verdict is `decide_live`'s."""
     found = verdict(findings, blockers)
     if found is None:
         return Decision(None, verdict_reason(blockers))
@@ -219,6 +235,8 @@ def verdict_title(result: Verdict | None, reason: Reasons | None = None) -> str:
     match result:
         case Verdict.CHANGES_REQUESTED:
             return "Changes requested"
+        case Verdict.FIXES_RECOMMENDED:
+            return "Fixes recommended"
         case Verdict.NO_BLOCKING_ISSUES:
             return "No blocking issues"
         case None if reason is not None:
@@ -659,41 +677,90 @@ def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
     ]
 
 
-def _human_review(
-    findings: dict[str, Any], no_verdict: Reasons | None, *, limit: int | None = None
+# Decisions Log 2026-12-09: one "Before merging" checklist, each item
+# tagged by where it comes from: the reviewer's `human_needed` (by its
+# `kind`) and `questions`, and e2e.json's `not_tested`.
+CHECKLIST_HEADING = "### Before merging"
+CHECKLIST_TAGS = (
+    ("decision", "Decision"),
+    ("deploy", "Deploy"),
+    ("manual_test", "Manual test"),
+)
+# Results written before `human_needed[].kind` existed: the reviewer's own
+# lead-in says what an item is. Only these few forms are recognized.
+_LEGACY_ENVIRONMENT = re.compile(
+    r"deployment condition of the review\b|environment, not (?:the|this)\b", re.I
+)
+_LEGACY_DEPLOY = re.compile(r"deploy(?:ment)?(?: note| step)?\s*:\s*", re.I)
+
+
+def human_kind(item: dict[str, Any]) -> str:
+    """decision, deploy or environment: the item's `kind`, or for a result
+    written before it, its lead-in."""
+    kind = item.get("kind")
+    if kind in ("decision", "deploy", "environment"):
+        return kind
+    if _LEGACY_ENVIRONMENT.match(item["reason"]):
+        return "environment"
+    return "deploy" if _LEGACY_DEPLOY.match(item["reason"]) else "decision"
+
+
+def _human_text(item: dict[str, Any]) -> str:
+    text = item["reason"]
+    if human_kind(item) == "deploy" and (match := _LEGACY_DEPLOY.match(text)):
+        rest = text[match.end() :]
+        text = rest[:1].upper() + rest[1:] if rest else text
+    return text
+
+
+def environment_notes(findings: dict[str, Any]) -> list[str]:
+    """The reviewer's notes on Columba's test environment, kept out of the
+    checklist and shown once with the environment's details."""
+    return [
+        f"- {_fit(item['reason'], 1500)}"
+        for item in findings.get("human_needed", [])
+        if human_kind(item) == "environment"
+    ]
+
+
+def _checklist(
+    findings: dict[str, Any],
+    not_tested: Iterable[dict[str, Any]] = (),
+    *,
+    limit: int | None = None,
 ) -> list[str]:
-    heading = "**Human review needed before merge:**"
-    reasons = findings.get("human_needed", [])
-    questions = findings.get("questions", [])
-    total = len(reasons) + len(questions)
-    extra = (
-        f"Columba could not reach a verdict: {reason_text(no_verdict)}"
-        if no_verdict
-        else ""
+    """The Before merging checklist, one line per item, Decision items
+    first, then Deploy, then Manual test; empty when nothing is left to a
+    person."""
+    items: dict[str, list[str]] = {tag: [] for tag, _ in CHECKLIST_TAGS}
+    for item in findings.get("human_needed", []):
+        kind = human_kind(item)
+        if kind != "environment":
+            items[kind].append(_fit(_human_text(item), 1500))
+    items["decision"].extend(
+        f"{_location(item, 120)}: {_fit(item['question'], 1500)}"
+        for item in findings.get("questions", [])
     )
-    rows = chain(
-        (_fit(item["reason"], 1500) for item in reasons),
-        (
-            f"{_location(item, 120)}: {_fit(item['question'], 1500)}"
-            for item in questions
-        ),
+    items["manual_test"].extend(
+        f"{_fit(item['what'], 200)} — {_fit(item['why'], 300)}" for item in not_tested
     )
-    lines = []
-    remaining = None if limit is None else limit - _wire_size(extra)
-    for index, reason in enumerate(rows):
-        if remaining is not None:
-            remaining -= _wire_size(reason)
-            if remaining < 0:
-                lines.append(f"{total - index} more reasons omitted.")
-                break
-        lines.append(reason)
-    if extra:
-        lines.append(extra)
-    if not lines:
+    rows = [
+        f"- **{label}** · {text}"
+        for tag, label in CHECKLIST_TAGS
+        for text in items[tag]
+    ]
+    if not rows:
         return []
-    if len(lines) == 1:
-        return [f"{heading} {lines[0]}", ""]
-    return [heading, *(f"- {reason}" for reason in lines), ""]
+    lines = [CHECKLIST_HEADING, ""]
+    remaining = limit
+    for index, row in enumerate(rows):
+        if remaining is not None:
+            remaining -= _wire_size(row)
+            if remaining < 0:
+                lines.append(f"- {len(rows) - index} more items omitted.")
+                break
+        lines.append(row)
+    return [*lines, ""]
 
 
 def _optional(
@@ -764,6 +831,54 @@ def _age(days: float | None) -> str:
     return f" ({whole} day{'s' if whole != 1 else ''} old)"
 
 
+FINDINGS_HEADING = "### Findings"
+DETAILS_SUMMARY = "Details and fix"
+
+
+def severity_counts(items: Iterable[dict[str, Any]]) -> str:
+    """ "1 must fix · 2 suggestions": the findings per severity, for the
+    verdict line; empty without findings."""
+    levels = [item["level"] for item in items]
+    parts = []
+    for level, singular, plural in (
+        ("must_fix", "must fix", "must fix"),
+        ("should_fix", "should fix", "should fix"),
+        ("suggestion", "suggestion", "suggestions"),
+    ):
+        if count := levels.count(level):
+            parts.append(f"{count} {singular if count == 1 else plural}")
+    return " · ".join(parts)
+
+
+def _verdict_line(sha: str, label: str, findings: dict[str, Any]) -> str:
+    """The headline: `unfinished_review` and the publisher read its first
+    part, `**Columba review of `<sha7>`: <label>**`."""
+    line = f"**Columba review of `{sha[:7]}`: {label}**"
+    if counts := severity_counts(findings["findings"]):
+        line += f" · {counts}"
+    return line
+
+
+def _collapsed(summary: str, body: list[str]) -> list[str]:
+    """One collapsed block; its body's Markdown renders (a blank line after
+    the summary)."""
+    if not body:
+        return []
+    return [
+        "",
+        "<details>",
+        f"<summary>{summary}</summary>",
+        "",
+        *body,
+        "",
+        "</details>",
+    ]
+
+
+def _summary(findings: dict[str, Any]) -> str:
+    return _fit(findings["summary"], 3000, lambda value: sanitize(value, block=True))
+
+
 @dataclass(frozen=True)
 class _Limits:
     location: int | None
@@ -783,7 +898,7 @@ def _assemble(
     lines = common.copy()
     comments = []
     if findings["findings"]:
-        lines.append("")
+        lines.extend((FINDINGS_HEADING, ""))
     omitted_suggestions = omitted_should_details = omitted_must_details = 0
     for level, label in LEVELS:
         items = [item for item in findings["findings"] if item["level"] == level]
@@ -815,9 +930,11 @@ def _assemble(
                 if start is not None and start != line:
                     comment.update(start_line=start, start_side="RIGHT")
                 comments.append(comment)
-            elif detail:
+            elif detail:  # not on a line of the diff: collapsed under its line
+                lines.extend(("", f"  <details><summary>{DETAILS_SUMMARY}</summary>"))
                 for paragraph in _details(item, limits.detail):
                     lines.extend(("", f"  {paragraph}"))
+                lines.extend(("", "  </details>"))
             elif level == "should_fix":
                 omitted_should_details += 1
             else:
@@ -832,6 +949,8 @@ def _assemble(
         if count:
             lines.append(f"- {count} {label} omitted.")
     lines.extend(optional)
+    # one blank line between blocks: a block left out leaves no gap
+    lines = [line for i, line in enumerate(lines) if line or (i and lines[i - 1] != "")]
     sha = findings["head_sha"]
     payload = {"event": REVIEW_EVENT, "commit_id": sha, "body": "\n".join(lines)}
     if comments:
@@ -858,16 +977,15 @@ def render_review(
         decision = decide(findings, blockers)
     reason = decision.reason
     label = verdict_title(decision.verdict, reason)
-    summary = _fit(findings["summary"], 3000, lambda value: sanitize(value, block=True))
-    headline = [
-        f"**Columba review of `{sha[:7]}`: {label}**",
-        "",
-        *_since(findings, since),
-    ]
-    common = [*headline, *_human_review(findings, reason), summary]
+    headline = [_verdict_line(sha, label, findings), "", *_since(findings, since)]
+    common = [*headline, *_checklist(findings)]
+    impact = _impact(findings)
     optional = [
-        *_impact(findings),
         *_coverage(findings, fan_out),
+        *_collapsed(
+            "Summary and expected impact" if impact else "Summary",
+            [_summary(findings), *impact],
+        ),
         "",
         *([done_by] if done_by else []),
         review_marker(sha),
@@ -889,7 +1007,7 @@ def render_review(
         if _wire_size(payload) < REQUEST_LIMIT:
             return payload
 
-    common = [*headline, *_human_review(findings, reason, limit=2400), summary]
+    common = [*headline, *_checklist(findings, limit=2400)]
     payload = _assemble(findings, diff, common, optional, compact)
     if _wire_size(payload) < REQUEST_LIMIT:
         return payload
@@ -971,17 +1089,39 @@ NOTES_ONLY_SUMMARY = (
 
 def decide_live(report: Any, findings: dict[str, Any]) -> Decision:
     """D5, C9's rule for a live review. `report` is a `report.Report`,
-    `findings` the findings as they publish (coverage completed)."""
-    if any(item["level"] == "must_fix" for item in findings["findings"]):
+    `findings` the findings as they publish (coverage completed).
+
+    Decisions Log 2026-12-09: the verdict follows the most severe finding,
+    and a case failing because of the PR that no finding cites counts as a
+    Should fix. A Must fix gives "Changes requested" whatever else is
+    open; in a finished review, a case failing because of the PR gives
+    "Fixes recommended" (at least a Should fix) whatever else is open, as
+    it gave a verdict before; anything else needs every reason below
+    cleared."""
+    levels = _levels(findings)
+    if "must_fix" in levels:
         return Decision(Verdict.CHANGES_REQUESTED)
     # ADR 0011, D7: an unfinished review has no verdict unless a Must fix,
-    # so a case failing because of the PR requests changes only when the
-    # review finished.
-    if not report.unfinished and any(
-        case.outcome == "fail" and case.case["caused_by_pr"] == "yes"
-        for case in report.cases
-    ):
-        return Decision(Verdict.CHANGES_REQUESTED)
+    # so a case failing because of the PR counts only when the review
+    # finished.
+    failing = (
+        []
+        if report.unfinished
+        else [
+            case.id
+            for case in report.cases
+            if case.outcome == "fail" and case.case["caused_by_pr"] == "yes"
+        ]
+    )
+    cited = {
+        case_id
+        for item in findings["findings"]
+        for case_id in ((item.get("verified") or {}).get("cases") or ())
+    }
+    if any(case_id not in cited for case_id in failing):
+        levels.add("should_fix")
+    if failing and "should_fix" in levels:
+        return Decision(Verdict.FIXES_RECOMMENDED)
     reasons: list[Reason] = []
     if any(area["status"] != "reviewed" for area in findings["coverage"]):
         reasons.append(Reason.COVERAGE_INCOMPLETE)
@@ -1002,7 +1142,7 @@ def decide_live(report: Any, findings: dict[str, Any]) -> Decision:
     if "unresolved" in states:
         reasons.append(Reason.E2E_REQUIRED_CHECK_UNRESOLVED)
     if not reasons:
-        return Decision(Verdict.NO_BLOCKING_ISSUES)
+        return Decision(_by_severity(levels))
     return Decision(None, reasons[0] if len(reasons) == 1 else tuple(reasons))
 
 
@@ -1050,7 +1190,10 @@ def _companion_lines(report: Any, org: str) -> list[str]:
     return lines
 
 
-def _live_case_line(result: Any) -> str:
+def _live_case_line(result: Any, *, short: bool = False) -> str:
+    """A case, in full (its title, outcome and what was checked, step by
+    step); `short`: a case that leaves nothing to fix in this PR, its
+    `checked` shortened, and left out for a pass."""
     case = result.case
     mark = OUTCOME_MARKS.get(case["outcome"], "–")
     where = f"{CASE_KIND_WORDS[case['kind']]} on {DATABASE_NAMES[case['database']]}"
@@ -1067,10 +1210,96 @@ def _live_case_line(result: Any) -> str:
     if result.derived:
         detail += f" ({DERIVED_TEXT})"
     title = _fit(case["title"], 200)
-    return (
-        f"- {mark} {case['id']} · {where} · {title}: {detail}. "
-        f"{_fit(case['checked'], 500)}"
-    )
+    line = f"- {mark} {case['id']} · {where} · {title}: {detail}."
+    if short and case["outcome"] == "pass":
+        return line
+    return f"{line} {_fit(case['checked'], SHORT_CHECKED if short else 500)}"
+
+
+SHORT_CHECKED = 240
+CASE_GROUPS = (  # Decisions Log 2026-12-09: what needs the PR fixed first
+    ("pr", "Failures caused by this PR"),
+    ("unknown", "Failures of unknown cause"),
+    ("other", "Other cases"),
+)
+
+
+def _case_group(result: Any) -> str:
+    if result.outcome == "fail" and result.cause in ("yes", "unknown"):
+        return "pr" if result.cause == "yes" else "unknown"
+    return "other"
+
+
+def e2e_counts(report: Any) -> str:
+    """The collapsed block's summary: "End-to-end tests: 4 passed · 2
+    failed, caused by this PR · 1 blocked"."""
+    status = report.env_status
+    if status is not None and status["e2e"] != "runs":
+        return "End-to-end tests: did not run"
+    counted: dict[str, int] = {}
+    for result in report.cases:
+        if result.outcome == "fail":
+            key = f"failed, {CAUSE_COUNT_WORDS[result.cause]}"
+        else:
+            key = OUTCOME_WORDS[result.outcome]
+        counted[key] = counted.get(key, 0) + 1
+    if not counted:
+        return "End-to-end tests: no case ran"
+    order = [
+        "passed",
+        *(f"failed, {CAUSE_COUNT_WORDS[c]}" for c in ("yes", "unknown", "no")),
+        *(OUTCOME_WORDS[o] for o in ("blocked", "skipped", "not_run", "missing")),
+    ]
+    parts = [f"{counted[key]} {key}" for key in order if key in counted]
+    return f"End-to-end tests: {' · '.join(parts)}"
+
+
+CAUSE_COUNT_WORDS = {
+    "yes": "caused by this PR",
+    "unknown": "cause unknown",
+    "no": "not caused by this PR",
+}
+TESTED_DATABASES = {"scratch": "scratch database", "anon": "anonymized copy"}
+_OUTSIDE = "a Columba-side problem, not this PR's"
+TESTED_WHY = {
+    "template_missing": f"no anonymized template: {_OUTSIDE}",
+    "template_too_old": f"its template is too old: {_OUTSIDE}",
+    "base_step_failed": f"not brought up: {_OUTSIDE}",
+    "stack_failed": "not installed at the stack's pins: a stack problem, not this PR's",
+    "pr_step_failed": "this PR's upgrade or install failed",
+    "ahead": "it already holds a later version of a changed module",
+    "replay": "a replay only queries it",
+}
+TESTED_NOTHING = {
+    "merge_conflict": (
+        "this PR does not merge cleanly into its base: merge or rebase it and push"
+    ),
+    "no_stack": f"Columba's Odoo stack is missing or incomplete: {_OUTSIDE}",
+    "disabled": "the end-to-end tests are turned off in Columba's configuration",
+}
+
+
+def tested_line(report: Any) -> str | None:
+    """Decisions Log 2026-12-09: one line on what the tests ran on, where
+    a problem of Columba's environment is said once."""
+    status = report.env_status
+    if status is None:
+        return None
+    if status["e2e"] in TESTED_NOTHING:
+        return f"Tested on: nothing ({TESTED_NOTHING[status['e2e']]})."
+    states = report.database_states()
+    parts = []
+    for name in sorted(states, key=lambda n: (n != "scratch", n)):
+        state, reason = states[name]
+        text = TESTED_DATABASES.get(name, name)
+        if state == "ready":
+            parts.append(f"{text} ✓")
+        elif state == "data_only":
+            parts.append(f"{text} (queried only, never served)")
+        else:
+            why = TESTED_WHY.get(reason) or DATABASE_STATE_WORDS[state]
+            parts.append(f"{text} ✗ ({why})")
+    return f"Tested on: {' · '.join(parts)}." if parts else None
 
 
 def _checks_line(report: Any) -> list[str]:
@@ -1100,10 +1329,35 @@ def _checks_line(report: Any) -> list[str]:
     return [f"Required checks without a clear result: {', '.join(open_checks)}."]
 
 
-def live_e2e_section(report: Any, *, org: str = "CompassionCH") -> list[str]:
-    """D6: the E2E section of a live review, controller text around the
-    agent's cases."""
-    lines = ["", "### End-to-end tests", ""]
+def live_e2e_section(
+    report: Any, *, org: str = "CompassionCH", notes: Iterable[str] = ()
+) -> list[str]:
+    """D6, Decisions Log 2026-12-09: the end-to-end cases, failures caused
+    by the PR first and in full, then the test environment's details
+    (`notes`: the reviewer's own notes on it). What was not tested goes to
+    the Before merging checklist."""
+    lines: list[str] = []
+    if report.e2e is None or not report.cases:
+        lines.extend((NO_CASE_YET, ""))
+    remaining = E2E_CASES_LIMIT
+    omitted = 0
+    for group, heading in CASE_GROUPS:
+        members = [r for r in report.cases if _case_group(r) == group]
+        if not members:
+            continue
+        rows = []
+        for result in members:
+            line = _live_case_line(result, short=group == "other")
+            remaining -= _wire_size(line)
+            if remaining < 0:
+                omitted += 1
+                continue
+            rows.append(line)
+        if rows:
+            lines.extend((f"**{heading}**", "", *rows, ""))
+    if omitted:
+        lines.extend((f"- {omitted} more cases omitted.", ""))
+    lines.extend(("**Test environment**", ""))
     status = report.env_status
     if status is not None and status["e2e"] == "merge_conflict":
         lines.append(MERGE_CONFLICT_TEXT.format(base="its base branch"))
@@ -1119,24 +1373,8 @@ def live_e2e_section(report: Any, *, org: str = "CompassionCH") -> list[str]:
     if report.dropped:
         lines.append(DROPPED_TEXT.format(n=report.dropped))
     lines += _checks_line(report)
-    lines.append("")
-    if report.e2e is None or not report.cases:
-        lines.append(NO_CASE_YET)
-    remaining = E2E_CASES_LIMIT
-    for index, result in enumerate(report.cases):
-        line = _live_case_line(result)
-        remaining -= _wire_size(line)
-        if remaining < 0:
-            lines.append(f"- {len(report.cases) - index} more cases omitted.")
-            break
-        lines.append(line)
-    not_tested = (report.e2e or {}).get("not_tested", ())
-    if not_tested:
-        lines.extend(("", "Still for a human tester:"))
-        lines.extend(
-            f"- {_fit(item['what'], 200)} — {_fit(item['why'], 300)}"
-            for item in not_tested
-        )
+    if notes := list(notes):
+        lines.extend(("", *notes))
     return lines
 
 
@@ -1207,21 +1445,30 @@ def render_live_review(
         label = UNFINISHED_HEADING
         if decision.verdict is not None:
             label += f" · {verdict_title(decision.verdict)}"
+        elif reason is not None:  # the headline names no reason here
+            head.extend((f"No verdict: {reason_text(reason)}.", ""))
     else:
         label = verdict_title(decision.verdict, reason)
-    summary = _fit(findings["summary"], 3000, lambda value: sanitize(value, block=True))
+    tested = tested_line(report)
     headline = [
-        f"**Columba review of `{sha[:7]}`: {label}**",
+        _verdict_line(sha, label, findings),
+        *([tested] if tested else []),
         "",
         *head,
         *_since(findings, since),
     ]
-    common = [*headline, *_human_review(findings, reason), summary]
-    optional = [
+    not_tested = (report.e2e or {}).get("not_tested", ())
+    common = [*headline, *_checklist(findings, not_tested)]
+    details = [
+        _summary(findings),
         *notes,
+        "",
+        *live_e2e_section(report, org=org, notes=environment_notes(findings)),
         *_impact(findings),
+    ]
+    optional = [
         *_coverage(findings, fan_out),
-        *live_e2e_section(report, org=org),
+        *_collapsed(e2e_counts(report), details),
         "",
         *([done_by] if done_by else []),
         review_marker(sha),
@@ -1239,7 +1486,7 @@ def render_live_review(
         payload = _assemble(findings, diff, common, optional, limits)
         if _wire_size(payload) < REQUEST_LIMIT:
             return payload
-    common = [*headline, *_human_review(findings, reason, limit=2400), summary]
+    common = [*headline, *_checklist(findings, not_tested, limit=2400)]
     payload = _assemble(findings, diff, common, optional, compact)
     if _wire_size(payload) < REQUEST_LIMIT:
         return payload

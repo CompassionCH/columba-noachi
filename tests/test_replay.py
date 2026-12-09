@@ -503,7 +503,7 @@ def test_a_live_replay_writes_the_live_format(
     assert body.startswith(
         f"**Columba review of `{history.first_sha[:7]}`: {heading}**"
     )
-    assert "### End-to-end tests" in body
+    assert "<summary>End-to-end tests: " in body
     assert "Deploy orders tried:" in body
     assert (out / "notes.json").is_file() and (out / "stop.json").is_file()
     # milestone 2 E3: the attempt records the verdict rests on go with it

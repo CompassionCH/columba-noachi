@@ -205,7 +205,7 @@ def test_controller_reasons_come_first_and_the_models_stay():
     validate_findings(found)
 
 
-def test_controller_reasons_render_in_the_human_review_block():
+def test_controller_reasons_render_in_the_before_merging_checklist():
     triage_json = changed("payment_stripe/models/payment_provider.py")
     findings = rules.add_human_needed(
         result(human_needed=[{"reason": "Check the refund flow."}]),
@@ -217,10 +217,9 @@ def test_controller_reasons_render_in_the_human_review_block():
     # the flag does not change the verdict
     assert headline == "**Columba review of `aaaaaaa`: No blocking issues**"
     assert rest.startswith(
-        "**Human review needed before merge:**\n"
-        "- The PR changes payment provider code.\n"
-        "- Check the refund flow.\n\n"
-        "Summary"
+        "### Before merging\n\n"
+        "- **Decision** · The PR changes payment provider code.\n"
+        "- **Decision** · Check the refund flow.\n\n"
     )
 
 

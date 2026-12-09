@@ -55,9 +55,13 @@ def test_verdict_prioritizes_must_fix_then_blockers_and_coverage():
     assert verdict(result(status="partial"), ()) is None
     assert verdict(result(status="not_reviewed"), ()) is None
     assert verdict(result(), ("missing",)) is None
+    # Decisions Log 2026-12-09: the verdict follows the most severe finding
+    assert verdict(result(finding(level="should_fix")), ()) == Verdict.FIXES_RECOMMENDED
+    assert verdict(result(finding(level="should_fix")), ("missing",)) is None
     assert (
-        verdict(result(finding(level="should_fix")), ()) == Verdict.NO_BLOCKING_ISSUES
+        verdict(result(finding(level="suggestion")), ()) == Verdict.NO_BLOCKING_ISSUES
     )
+    assert verdict(result(), ()) == Verdict.NO_BLOCKING_ISSUES
 
 
 def test_neutral_headline_gives_a_fixed_reason():
@@ -68,30 +72,32 @@ def test_neutral_headline_gives_a_fixed_reason():
 
 
 @pytest.mark.parametrize(
-    ("extra", "blockers", "human_needed"),
+    ("extra", "blockers", "checklist"),
     [
         ({}, (), ""),
         (
             {"human_needed": [{"reason": "Confirm the routing policy."}]},
             (),
-            "**Human review needed before merge:** Confirm the routing policy.\n\n",
+            "### Before merging\n\n- **Decision** · Confirm the routing policy.\n\n",
         ),
         (
             {
                 "human_needed": [
+                    {"reason": "Run -u crm on each database.", "kind": "deploy"},
                     {"reason": "Confirm the routing policy."},
-                    {"reason": "Review the public flow."},
+                    {"reason": "The copy is stale.", "kind": "environment"},
+                    {"reason": "Review the public flow.", "kind": "decision"},
                 ],
                 "questions": [
                     {"path": "checkout.py", "line": 42, "question": "Who owns it?"},
                 ],
             },
             ("missing",),
-            "**Human review needed before merge:**\n"
-            "- Confirm the routing policy.\n"
-            "- Review the public flow.\n"
-            "- `checkout.py:42`: Who owns it?\n"
-            "- Columba could not reach a verdict: required checks incomplete\n\n",
+            "### Before merging\n\n"
+            "- **Decision** · Confirm the routing policy.\n"
+            "- **Decision** · Review the public flow.\n"
+            "- **Decision** · `checkout.py:42`: Who owns it?\n"
+            "- **Deploy** · Run -u crm on each database.\n\n",
         ),
         (
             {
@@ -100,39 +106,57 @@ def test_neutral_headline_gives_a_fixed_reason():
                 ]
             },
             (),
-            "**Human review needed before merge:** `checkout.py:42`: Who owns it?\n\n",
+            "### Before merging\n\n- **Decision** · `checkout.py:42`: Who owns it?\n\n",
         ),
-        (
-            {"status": "partial"},
-            (),
-            "**Human review needed before merge:** "
-            "Columba could not reach a verdict: coverage incomplete\n\n",
-        ),
+        ({"status": "partial"}, (), ""),
     ],
 )
-def test_human_review_reasons_go_between_the_verdict_and_summary(
-    extra, blockers, human_needed
-):
+def test_the_before_merging_checklist_follows_the_verdict(extra, blockers, checklist):
+    """Decisions Log 2026-12-09: one checklist, tagged by where each item
+    comes from; Columba's own environment and the missing verdict's
+    reason stay out of it; the summary moves into the collapsed block."""
     review = render_review(result(**extra), Diff({}, ""), blockers=blockers)
     _, body = review["body"].split("\n\n", 1)
-    assert body.startswith(human_needed + "Summary")
-    assert body.count("Human review needed before merge:") == bool(human_needed)
+    assert body.startswith(checklist)
+    assert body.count("### Before merging") == bool(checklist)
+    assert "could not reach a verdict" not in body
+    assert "The copy is stale." not in body
+    assert "<summary>Summary</summary>\n\nSummary\n" in body
     assert "### Questions" not in body
-    assert "a human approves the merge" not in body
 
 
-def test_every_human_review_reason_is_shown_when_the_review_fits():
+def test_legacy_lead_ins_tag_deploy_and_environment_items():
+    """A result written before `kind`: its lead-in places the item."""
+    data = result(
+        human_needed=[
+            {"reason": "Deploy note: restart and run -u crm together."},
+            {"reason": "Deployment condition of the review copy, not of the PR."},
+            {"reason": "Environment, not the change: the sandbox refuses orders."},
+            {"reason": "Business rule change: confirm it."},
+        ]
+    )
+    body = render_review(data, Diff({}, ""))["body"]
+    assert "- **Deploy** · Restart and run -u crm together." in body
+    assert "- **Decision** · Business rule change: confirm it." in body
+    assert "Deployment condition" not in body and "sandbox" not in body
+
+
+def test_every_checklist_item_is_shown_when_the_review_fits():
     reasons = [{"reason": f"Confirm policy {i}. " + "x" * 460} for i in range(8)]
     review = render_review(result(human_needed=reasons), Diff({}, ""))
-    assert all(f"- {item['reason']}" in review["body"] for item in reasons)
+    assert all(
+        f"- **Decision** · {item['reason']}" in review["body"] for item in reasons
+    )
 
 
-def test_human_review_overflow_preserves_the_reason_for_no_verdict():
+def test_checklist_overflow_keeps_the_reason_for_no_verdict():
     flags = [{"reason": f"Confirm policy {i}. " + "x" * 460} for i in range(250)]
     review = render_review(result(human_needed=flags, status="partial"), Diff({}, ""))
     assert len(json.dumps(review, ensure_ascii=False, separators=(",", ":"))) < 60_000
-    assert "more reasons omitted." in review["body"]
-    assert "- Columba could not reach a verdict: coverage incomplete" in review["body"]
+    assert "more items omitted." in review["body"]
+    assert review["body"].startswith(
+        "**Columba review of `aaaaaaa`: No verdict: coverage incomplete**"
+    )
 
 
 def test_final_markdown_uses_controller_structure_and_only_the_real_marker():
@@ -206,11 +230,16 @@ def test_archived_website_review_has_a_compact_index_and_inline_details():
         "\n"
         f"- **Suggestion** · No test for the new behaviour (`{path}:17`)"
     )
-    assert body.startswith("**Columba review of `eadbdb1`: Changes requested**")
+    assert body.startswith(
+        "**Columba review of `eadbdb1`: Changes requested**"
+        " · 1 must fix · 1 should fix · 1 suggestion\n"
+    )
     assert (
-        body.index("**Human review needed before merge:**")
-        < body.index(sanitize(data["summary"], block=True))
+        body.index("### Before merging")
+        < body.index("### Findings")
         < body.index(index)
+        < body.index("<details>\n<summary>Summary</summary>")
+        < body.index(sanitize(data["summary"], block=True))
         < body.index(done_by)
         < body.index("<!-- columba:head=")
     )
@@ -247,7 +276,9 @@ def test_review_body_keeps_unanchored_details_and_incomplete_coverage():
     assert "comments" not in review
     assert (
         "- **Must fix** · Validate the amount (`checkout.py:80`)\n\n"
-        "  What happened Why it matters\n\n  **Fix:** Validate the amount"
+        "  <details><summary>Details and fix</summary>\n\n"
+        "  What happened Why it matters\n\n  **Fix:** Validate the amount\n\n"
+        "  </details>"
     ) in body
     assert body.index("**Fix:**") < body.index("### Coverage")
     assert "| Partial area | partial |" in body
@@ -453,7 +484,7 @@ def test_a_review_that_did_not_fan_out_lists_only_incomplete_areas():
     body = render_review(data, Diff({}, ""))["body"]
     assert "| crm | partial | out of time |" in body
     assert "| sale |" not in body
-    assert "<details>" not in body
+    assert "areas reviewed</summary>" not in body
 
 
 def test_a_fanned_out_review_lists_every_area_and_expands_a_group():
@@ -474,7 +505,7 @@ def test_a_fanned_out_review_lists_every_area_and_expands_a_group():
     assert "| (root) | reviewed | `README.md` |" in body
     assert "| crm | reviewed | `crm/b.py` |" in body
     assert "small" not in body
-    assert "<details>" not in body
+    assert "areas reviewed</summary>" not in body
     assert "No blocking issues" in body
 
 
@@ -605,7 +636,7 @@ def test_a_delta_review_counts_the_previous_findings_under_the_headline():
         "- Still present · Finding 1 (`m/f1.py`)",
         "- No longer applicable · Finding 2 (`m/f2.py`)",
     ]
-    assert "<details>" not in body
+    assert "previous findings</summary>" not in body
 
 
 def test_more_than_five_previous_findings_are_collapsed():

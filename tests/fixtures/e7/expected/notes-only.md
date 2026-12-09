@@ -1,8 +1,17 @@
 **Columba review of `0123456`: Unfinished review**
+Tested on: scratch database ✗ (not installed) · anonymized copy ✗ (not installed).
 
 **Unfinished review.** The review reached its 120-minute limit.
 
-**Human review needed before merge:** Columba could not reach a verdict: coverage incomplete; the review is unfinished; no test database could be brought up to the PR's code; a required check has no result
+No verdict: coverage incomplete; the review is unfinished; no test database could be brought up to the PR's code; a required check has no result.
+
+### Coverage
+| Area | Status | Files |
+|---|---|---|
+| website\_compassion | not_reviewed |  |
+
+<details>
+<summary>End-to-end tests: no case ran</summary>
 
 The review stopped before it wrote its findings: what it investigated and what is left follow.
 
@@ -13,12 +22,9 @@ The review stopped before it wrote its findings: what it investigated and what i
 ### What is left
 - The BLIK payment method — The PayU sandbox did not answer within the session.
 
-### Coverage
-| Area | Status | Files |
-|---|---|---|
-| website\_compassion | not_reviewed |  |
+No end-to-end case ran yet.
 
-### End-to-end tests
+**Test environment**
 
 With this PR's code (`0123456`).
 Databases: the anonymized copy: not installed (26 days old); the scratch database: not installed.
@@ -26,6 +32,6 @@ No test database could be brought up to the PR's code.
 Reviewed with CompassionCH/compassion-accounting#298 (open on GitHub) at `bbbbbbb`.
 Required checks without a clear result: the module tests of `account_compassion` (no result), the module tests of `website_compassion` (no result).
 
-No end-to-end case ran yet.
+</details>
 
 <!-- columba:head=0123456789abcdef0123456789abcdef01234567 -->

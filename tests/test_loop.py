@@ -1320,9 +1320,9 @@ def test_dry_run_publishes_a_listed_pr_to_local_files(h):
     assert h.world.writes() == []
 
 
-def test_readme_describes_the_human_review_callout_and_attribution():
+def test_readme_describes_the_before_merging_checklist_and_attribution():
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
-    assert "**Human review needed before merge**" in readme
+    assert "**Before merging**" in readme
     assert "Done by: Claude Opus 5.5 · high effort · Claude Code" in readme
 
 
@@ -2401,10 +2401,10 @@ def test_critical_paths_and_changed_agent_docs_ask_for_a_human(h):
     headline, body = review["body"].split("\n\n", 1)
     assert headline == "**Columba review of `aaaaaaa`: No blocking issues**"
     assert body.startswith(
-        "**Human review needed before merge:**\n"
-        "- The PR changes the repo's agent instructions: `AGENTS.md`.\n"
-        "- The PR changes access rules.\n"
-        "- Confirm who may read claims.\n"
+        "### Before merging\n\n"
+        "- **Decision** · The PR changes the repo's agent instructions: `AGENTS.md`.\n"
+        "- **Decision** · The PR changes access rules.\n"
+        "- **Decision** · Confirm who may read claims.\n"
     )
 
 
@@ -2441,11 +2441,11 @@ def test_a_recorded_tour_edit_asks_for_a_human_after_the_agent_docs(h):
     (review,) = h.world.reviews[1]
     _, body = review["body"].split("\n\n", 1)
     assert body.startswith(
-        "**Human review needed before merge:**\n"
-        "- The PR changes the repo's agent instructions: `AGENTS.md`.\n"
-        "- The pull request changes the steps of an existing tour test"
-        " (`site/static/tests/tours/flow.js`). A tour that passes may no longer"
-        " test what it did.\n"
+        "### Before merging\n\n"
+        "- **Decision** · The PR changes the repo's agent instructions: `AGENTS.md`.\n"
+        "- **Decision** · The pull request changes the steps of an existing tour"
+        " test (`site/static/tests/tours/flow.js`). A tour that passes may no"
+        " longer test what it did.\n"
     )
 
 
@@ -2460,7 +2460,7 @@ def test_a_question_that_points_nowhere_is_dropped_and_logged(h, caplog):
     (review,) = h.world.reviews[1]
     body = review["body"]
     assert "Who owns it?" not in body
-    assert "Human review needed" not in body and "### Coverage" not in body
+    assert "### Before merging" not in body and "### Coverage" not in body
     assert body.startswith("**Columba review of `aaaaaaa`: No blocking issues**")
     assert "dropped 1 question(s) that name no line" in caplog.text
 
@@ -2658,7 +2658,7 @@ def test_a_live_result_publishes_and_stores_its_verdict(h):
         assert (job.state, job.reason) == (JobState.DONE, None)
         (review,) = h.world.reviews[1]
         assert review["body"].startswith("**Columba review of `aaaaaaa`: Changes")
-        assert "### End-to-end tests" in review["body"]
+        assert "<summary>End-to-end tests: " in review["body"]
         verdict = h.tmp_path / "frozen" / job.review_id / "verdict.json"
         assert json.loads(verdict.read_text())["verdict"] == "changes_requested"
     finally:
