@@ -379,9 +379,13 @@ Each tester launch pays for its own setup, so plan scenarios to share it.
 Put the setup already done (a fast-checkout configuration, a published
 product, fixtures, a login) in the brief, for the tester to check and
 reuse rather than rebuild. When a tester reports a fixture gap (no
-available child, a missing provider), fix the fixture or record the
-scenario `blocked` before you launch another; the same scenario on the
-base meets the same gap.
+available child, a missing provider), settle whose gap it is before you
+launch another. If the pull request changes an eligibility or
+availability filter, the pull request may be what hides the record:
+verify the prerequisite yourself (`psql`, a shell script) or run the base
+with the original fixture before you treat the gap as shared or change
+the fixture. A gap the base shares meets every rerun, so fix the fixture
+or record the scenario `blocked`.
 
 ## Output
 
