@@ -227,10 +227,15 @@ flow, read `/columba/agents/reference/payments.md` now, before your static
 checkpoint, because the required checks you declare there decide what gets
 tested. Declare a check for each standard question that applies, and for
 each payment method the change touches or puts a new input before, a case
-that pays with that method in the provider's test mode (BLIK on the PayU
-sandbox, for example): each method has its own redirect and failure paths
-that a card payment does not exercise. A method that cannot run in test
-mode goes in `e2e.json` `not_tested` with why.
+that completes a payment with that method in the provider's test mode
+(BLIK on the PayU sandbox, for example): each method has its own redirect
+and failure paths that a card payment does not exercise, and reaching the
+method's selection exercises none of them. Run that case on a funnel that
+actually offers the method: first check where it is available (a funnel
+that tokenizes, such as a monthly sponsorship, may exclude it while the
+donation checkout offers it). When no funnel offers it, record it in
+`e2e.json` `not_tested` with why, rather than spend a tester on a funnel
+that cannot show it.
 
 The job block's `triage` describes the change by area (`areas`, `large`,
 `fan_out`, `children`). When `fan_out` is false, review the change

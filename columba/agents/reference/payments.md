@@ -13,7 +13,8 @@ by reading and then with a case.
   name. What does the visitor see when the server refuses?
 - Each payment method that follows: card, BLIK, a monthly charge. Run a
   case for each method the pull request touches or puts a new required
-  input before; one that cannot run goes in `not_tested` with why. A hook
+  input before, on a funnel that offers it, through to a completed test
+  payment; one that cannot run goes in `not_tested` with why. A hook
   on a payment transaction is tried on a transaction of the provider it
   targets (a PayU one for PayU) and on one of another provider.
 - Each link inside a required label: where it leads, whether it leaves the
