@@ -285,14 +285,13 @@ with the evidence that shows it and the database state it was shown on.
   prefills or displays from stored records in a way that could show one
   person's data, or access-restricted data, to another visitor (a match on
   e-mail or name, a record linked to a session), establish who can see it,
-  and declare that as a required check; deliberately public data, such as
-  a published campaign's title, needs none of this. On `scratch`, create invented records for a stranger,
-  then, in an anonymous session, submit what would match them and compare
-  what the pull request and the base show. The visitor's own typed input
-  coming back is a different path and says nothing about exposure. Level
-  the finding from what is shown to whom: a stranger's stored personal
-  data shown to an anonymous visitor is a data exposure and blocks the
-  merge.
+  and declare that as a required check. Apply this to restricted data,
+  leaving deliberately public data, such as a published campaign title,
+  outside the check. On `scratch`, use the same invented stranger records
+  and the same anonymous request on the pull request and on the base.
+  Record both outcomes in `e2e.json`, distinguishing stored data from
+  what the visitor typed. A Must fix for exposure requires both outcomes
+  and evidence that the pull request introduces or worsens the exposure.
 
 A failure supports a finding only when it comes from the change, because a
 review that blames the pull request for the copy's or the stack's
