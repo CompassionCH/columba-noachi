@@ -83,13 +83,16 @@ PROXY_TTL_MARGIN_MINUTES = 15
 # before the container is created or started, it is read again at once (a
 # pause between tries) until it succeeds, STOP_READ_ATTEMPTS tries in all:
 # at most about 10 x (1 s busy timeout + 0.5 s) = 15 s, then the review ends.
-# While the container runs, a refused read counts as no stop yet, until
-# STOP_READ_ATTEMPTS refusals in a row or STOP_UNREAD_MAX_SECONDS without a
-# successful read end the review (each read waits at most
-# state.STOP_READ_TIMEOUT_SECONDS).
+# While the container runs, a refused read counts as no stop yet, however
+# many: only STOP_UNREAD_MAX_SECONDS without a successful read end the
+# review. A saturated disk can hold the database for minutes, and there the
+# stop read matters only for an operator's stop: the proxy's budget latch
+# and the supervisor's deadline, which needs no read, guard money and time.
+# A refused read is logged at most once every STOP_READ_WARN_SECONDS.
 STOP_READ_ATTEMPTS = 10
 STOP_READ_PAUSE_SECONDS = 0.5
-STOP_UNREAD_MAX_SECONDS = 30.0
+STOP_UNREAD_MAX_SECONDS = 300.0
+STOP_READ_WARN_SECONDS = 60.0
 # Story 3.2 D6: an installation token lives an hour; the run's is renewed
 # this often (a failed renewal is tried again a minute later).
 GITHUB_RENEW_SECONDS = 40 * 60
@@ -1520,7 +1523,7 @@ class _StopMonitor:
         self._watcher: threading.Thread | None = None
         self._stopped: _Ended | None = None
         self._error: BaseException | None = None
-        self._failed_reads = 0
+        self._warned_at: float | None = None
 
     @contextmanager
     def active(self) -> Iterator[None]:
@@ -1550,9 +1553,8 @@ class _StopMonitor:
         is created or started, only a successful read lets it go on; a read
         the state database refuses is tried again, STOP_READ_ATTEMPTS times
         in all, then the review ends. Otherwise a refused read counts as no
-        stop yet (the 2026-12-09 failure): while the container runs, it ends
-        the review after STOP_READ_ATTEMPTS refusals in a row or
-        STOP_UNREAD_MAX_SECONDS without a successful read."""
+        stop yet (the 2026-12-09 failure): while the container runs, only
+        STOP_UNREAD_MAX_SECONDS without a successful read end the review."""
         if self.should_stop is None:
             return None
         with self._lock:
@@ -1566,10 +1568,15 @@ class _StopMonitor:
                     reason = self.should_stop()
                 except sqlite3.OperationalError as error:
                     attempts += 1
-                    self._failed_reads += 1
-                    if self._failed_reads == 1:
+                    now = self._clock()
+                    if (
+                        self._warned_at is None
+                        or now - self._warned_at >= STOP_READ_WARN_SECONDS
+                    ):
+                        self._warned_at = now
                         log.warning(
-                            "stop not read (%s: %s), read again",
+                            "stop not read for %.0f s (%s: %s), read again",
+                            now - self._read_at,
                             type(error).__name__,
                             error,
                         )
@@ -1579,9 +1586,9 @@ class _StopMonitor:
                             raise
                         self._sleep(STOP_READ_PAUSE_SECONDS)
                         continue
-                    if self._container_id is not None and (
-                        self._failed_reads >= STOP_READ_ATTEMPTS
-                        or self._clock() - self._read_at >= STOP_UNREAD_MAX_SECONDS
+                    if (
+                        self._container_id is not None
+                        and now - self._read_at >= STOP_UNREAD_MAX_SECONDS
                     ):
                         self._error = error
                         raise
@@ -1590,7 +1597,6 @@ class _StopMonitor:
                     self._error = error
                     raise
                 break
-            self._failed_reads = 0
             self._read_at = self._clock()
             if reason is not None:
                 self._stopped = _Ended("stopped", reason=reason)
