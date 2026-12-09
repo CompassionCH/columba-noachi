@@ -189,12 +189,16 @@ controller publishes whatever coherent result it last saved.
    guard on every string the agent wrote, which also matches every secret
    generated for the review.
 10. **Publish** (FR5–FR7, FR10, FR12). The controller renders one `COMMENT`
-    review (no model writes it): verdict, findings inline on diff lines
-    (others in the body), the environment and E2E section, coverage. An
+    review (no model writes it): the verdict line and what the tests ran
+    on, the Before merging checklist, the findings (in full inline on diff
+    lines, collapsed under their line otherwise), coverage, and one
+    collapsed block with the summary, the cases, the environment and the
+    expected impact (FR6, FR7). An
     unfinished review opens with "Unfinished review" and the stop in the
     controller's words, adds what was investigated and what is left, and
     has no verdict unless a Must fix. The check ends (success = no
-    blocking issues, failure = changes requested, neutral = no verdict);
+    blocking issues, failure = changes requested, neutral = fixes
+    recommended or no verdict);
     the started comment links to it. A hidden marker
     `<!-- columba:head=<sha> -->` lets a restarted controller find what it
     already posted.
@@ -204,9 +208,13 @@ controller publishes whatever coherent result it last saved.
     `retention_days` (1 year); a daily sweep deletes older review
     directories no unfinished job needs.
 
-**The verdict** (FR8). "Changes requested" for a Must fix, or, in a
-finished review, a case that fails because of the PR. Otherwise no verdict
-when coverage is incomplete, the review is unfinished, no database reached
+**The verdict** (FR8). It follows the most severe finding: "Changes
+requested" for a Must fix, "Fixes recommended" for a Should fix, "No
+blocking issues" for suggestions only or none; a case that fails because
+of the PR and that no finding cites counts as a Should fix (Decisions Log
+2026-12-09). A Must fix gives its verdict whatever else is open, and so
+does, in a finished review, a case that fails because of the PR ("Fixes
+recommended" at least). Otherwise no verdict when coverage is incomplete, the review is unfinished, no database reached
 `ready`, the stack was missing or half synced (`no_stack`, which keeps
 the changed modules' checks open), or a required check (the reviewer's
 declared ones, and the controller's own: a completed `pr` test run of
@@ -217,7 +225,7 @@ database and code profile and at least one cited method passed; methods
 that were all skipped prove nothing. A failure the reviewer says is not
 the PR's counts only when the same failure shows on the base (same test
 method and normalized failure with `--code base` on the same database).
-Else "No blocking issues".
+Else the verdict of the most severe finding.
 
 **Stops and resumes** (FR10, FR35). A review stopped by time, budget, the
 month's funds, the runaway guard or a crashed session is published

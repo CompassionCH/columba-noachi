@@ -48,25 +48,42 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 - **FR5** — Columba publishes one final `COMMENT` review per completed head.
   It never approves, never uses GitHub's "request changes" state, and never
   merges; the pilot branch already requires one human approval to merge.
-- **FR6** — The review opens with a plain-word verdict ("No blocking issues"
-  or "Changes requested"), then findings ranked Must fix, Should fix,
-  Suggestion (the levels of the team's `code-rules`). Each finding says what is wrong, why (the
-  convention, rule or risk), and how to fix it, with file and line. No emojis;
-  no mentions, links or images produced by the model.
-- **FR7** — The review ends with an E2E section: head SHA; the environment
-  (each database's state, the anonymized copy's age and copy state, the
-  companion PRs at their pinned commits and the deploy orders tried); each
-  case with its kind (test, browser, shell, script, upgrade, deploy order),
-  database (anonymized copy or scratch), code profile and company context;
-  outcome (pass, fail, blocked) or "not applicable" with the reason; which
-  database state a result proved (the copy's or a fresh install's); and what
-  was not tested, and why (E7, ADR 0011).
-- **FR8** — "No blocking issues" requires full coverage and every
-  required check answered: the controller's own (each changed module's own
-  tests, or a browser case covering it) and those the reviewer declared at
-  its static checkpoint, before their results existed; a declared check is
-  never withdrawn. A Must fix, or a case that fails because of the PR, is
-  enough for "Changes requested". If a required check is missing, blocked,
+- **FR6** — The review opens with a plain-word verdict ("Changes
+  requested", "Fixes recommended" or "No blocking issues") and the count of
+  findings per level, then one line on what the end-to-end tests ran on,
+  where a problem of Columba's own environment is said once. Next comes
+  one "Before merging" checklist of what is left to a person, each item
+  tagged Decision, Deploy or Manual test, then the findings, one line each,
+  ranked Must fix, Should fix, Suggestion (the levels of the team's
+  `code-rules`). Each finding says what is wrong, why (the convention, rule
+  or risk), and how to fix it, with file and line, in its inline comment
+  (collapsed under its line when it is on no line of the diff). No emojis;
+  no mentions, links or images produced by the model; the reviewer's
+  summary never states the verdict.
+- **FR7** — The review ends with one collapsed block whose title counts
+  the end-to-end cases by outcome and cause. It holds the reviewer's
+  summary; the cases failing because of the PR, in full with their steps;
+  the other cases, one line each where the data allows; the environment
+  (head SHA, each database's state, the anonymized copy's age and copy
+  state, the companion PRs at their pinned commits and the deploy orders
+  tried); and the expected impact per instance. Each case gives its kind
+  (test, browser, shell, script, upgrade, deploy order), database
+  (anonymized copy or scratch), code profile and company context; outcome
+  (pass, fail, blocked) or "not applicable" with the reason; and which
+  database state a result proved (the copy's or a fresh install's). What
+  was not tested, and why, is a Manual test item of the checklist (E7, ADR
+  0011).
+- **FR8** — The verdict follows the most severe finding: a Must fix gives
+  "Changes requested", a Should fix "Fixes recommended", suggestions only
+  or no finding "No blocking issues". A case that fails because of the PR
+  and that no finding cites counts as a Should fix. "Fixes recommended"
+  and "No blocking issues" require full coverage and every required check
+  answered: the controller's own (each changed module's own tests, or a
+  browser case covering it) and those the reviewer declared at its static
+  checkpoint, before their results existed; a declared check is never
+  withdrawn. A Must fix is enough for "Changes requested", and in a
+  finished review a case that fails because of the PR is enough for
+  "Fixes recommended". If a required check is missing, blocked,
   interrupted or failed with an unknown cause, if no database was brought
   up, or if the review is unfinished, Columba publishes no verdict and says
   why. A failure the base comparison shows is not the PR's is reported and
@@ -381,6 +398,31 @@ from the code).
   maintainer).
 
 ## Decisions Log
+
+- 2026-12-09 — (Build) **The verdict follows the most severe finding,
+  and the review is laid out for the merge decision.** Posted reviews
+  said "Changes requested" while the reviewer's summary said no issue was
+  blocking: the controller requested changes for any case failing because
+  of the PR, the reviewer judged by severity. The maintainer decided that
+  the verdict follows the most severe finding: Must fix gives "Changes
+  requested", Should fix only "Fixes recommended", suggestions only or
+  none "No blocking issues". A case failing because of the PR that no
+  finding cites counts as a Should fix; in a finished review such a case
+  still gives a verdict while a check is open, now "Fixes recommended".
+  The other outcomes without a verdict are unchanged. The check run
+  fails only on "Changes requested"; "Fixes recommended" ends it neutral,
+  like no verdict, its title telling them apart. The controller owns the
+  verdict: the reviewer's summary never states one. The body, in order:
+  the verdict line with the count per level and one line on what the
+  tests ran on (a problem of Columba's environment is said there once);
+  one "Before merging" checklist, merging the old "Human review needed"
+  and "Still for a human tester" lists, each item tagged Decision, Deploy
+  (`human_needed` by its new `kind`) or Manual test (`not_tested`), and
+  `human_needed` of kind `environment` moved to the environment's
+  details; the findings, one line each; one collapsed block titled with
+  the case counts, holding the summary, the cases failing because of the
+  PR in full, the other cases in one line each, the environment and the
+  expected impact. The footer and every hidden marker are unchanged.
 
 - 2026-12-08 — (Build) **Go-live on compassion-website: every eligible PR,
   250 USD a month.** The maintainer lifted the listed-PRs rule. A repo's
