@@ -10,7 +10,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import closing, contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import cached_property, partial
@@ -23,7 +23,7 @@ from uuid import uuid4
 import httpx
 
 from columba.config import Config, GuardConfig
-from columba.controller.delta import Since
+from columba.controller.delta import UNCITED_CASES, Since, compare_cases
 from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
@@ -44,6 +44,7 @@ from columba.controller.render import (
     started_body,
     started_is_final,
     started_marker,
+    uncited_failures,
     unfinished_review,
     verdict_title,
 )
@@ -1283,6 +1284,9 @@ class Publisher:
             ):
                 if data is not None:
                     _write_file(directory / name, json.dumps(data, indent=2) + "\n")
+            if not held and report.e2e is not None:
+                ids = [result.id for result in uncited_failures(report, findings)]
+                _write_file(directory / UNCITED_CASES, json.dumps(ids) + "\n")
 
     def _review_status(self, head: PullHead) -> Outcome | None:
         if not self.may_write(head.repo, head.number):
@@ -1472,6 +1476,13 @@ class Publisher:
                     or Outcome.HELD
                 )
 
+            if report is not None and archive is not None and since is not None:
+                previous_dir = self._findings_directory_of(
+                    _key_of(head.repo, head.number, since.head_sha)
+                )
+                since = replace(
+                    since, cases=compare_cases(previous_dir, archive, report.cases)
+                )
             payload = self._render(
                 head,
                 findings,

@@ -9,6 +9,7 @@ After the run, areas the delta leaves alone keep the previous review's
 from __future__ import annotations
 
 import json
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,14 +20,17 @@ import httpx
 from columba.config import Config
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHub, GitHubError
+from columba.schemas import validate_e2e
 
 if TYPE_CHECKING:
     from columba.controller.publisher import Publisher
+    from columba.controller.report import CaseResult
     from columba.controller.state import State
 
 # Where the container reads the previous review's findings (D3).
 PREVIOUS_DIR = "/review/previous"
 PREVIOUS_FINDINGS = f"{PREVIOUS_DIR}/findings.json"
+UNCITED_CASES = "uncited-cases.json"
 
 # Why a head with a previous review is reviewed in full (D2).
 HISTORY_REWRITTEN = "history_rewritten"  # diverged or behind: a force-push
@@ -215,6 +219,73 @@ class Since:
 
     head_sha: str
     full_reason: str | None = None
+    cases: tuple[tuple[str, str], ...] = ()  # prior case ID and delta status
+
+
+def compare_cases(
+    directory: Path, archive: dict[str, Any], current: Iterable[CaseResult]
+) -> tuple[tuple[str, str], ...]:
+    """Compare published case-only failures with the same checks on the new head."""
+    try:
+        e2e = json.loads((directory / "e2e.json").read_bytes())
+        validate_e2e(e2e)
+    except (OSError, ValueError, RecursionError):
+        return ()
+    if e2e["head_sha"] != archive["head_sha"]:
+        return ()
+    try:
+        ids = set(json.loads((directory / UNCITED_CASES).read_bytes()))
+    except FileNotFoundError:
+        # Older archives kept only the agent's outcomes. Test records are
+        # needed to confirm a module test failure. Browser reach is recorded.
+        cited = {
+            case_id
+            for finding in archive["findings"]
+            for case_id in (finding.get("verified") or {}).get("cases", ())
+        }
+        ids = {
+            case["id"]
+            for case in e2e["cases"]
+            if case["id"] not in cited
+            and case["kind"] != "test"
+            and case["outcome"] == "fail"
+            and case["caused_by_pr"] == "yes"
+            and (
+                case["kind"] != "browser"
+                or (case.get("reached") or {}).get("database") == case["database"]
+            )
+        }
+    except (OSError, TypeError, ValueError, RecursionError):
+        return ()
+
+    def key(case: dict[str, Any]) -> tuple:
+        # Case IDs are assigned afresh on each head.
+        return (
+            case["title"],
+            case["kind"],
+            case["database"],
+            case["code"],
+            case["context"],
+            tuple(sorted(case["modules"])),
+        )
+
+    previous = [case for case in e2e["cases"] if case["id"] in ids]
+    counts = Counter(key(case) for case in previous)
+    reruns = defaultdict(list)
+    for result in current:
+        reruns[key(result.case)].append(result)
+    rows = []
+    for case in previous:
+        match = key(case)
+        status = "unconfirmed"
+        if counts[match] == 1 and len(reruns[match]) == 1:
+            (result,) = reruns[match]
+            if result.outcome == "pass":
+                status = "fixed"
+            elif result.outcome == "fail" and result.cause == "yes":
+                status = "still_present"
+        rows.append((case["id"], status))
+    return tuple(rows)
 
 
 def since(triage: dict[str, Any] | None) -> Since | None:

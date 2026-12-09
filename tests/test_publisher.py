@@ -1965,6 +1965,82 @@ def test_required_check_uses_only_guarded_checkpoint_wording(
     assert f"**Required check** · {description} — no result" in body
 
 
+@pytest.mark.parametrize(
+    ("source", "rerun", "delta_text"),
+    [
+        ("browser", "pass", "1 fixed"),
+        ("browser", "fail", "1 still present"),
+        ("browser", "blocked", "1 end-to-end failure unconfirmed"),
+        ("legacy browser", "pass", "1 fixed"),
+        ("module test", "pass", "1 fixed"),
+    ],
+)
+def test_a_case_only_should_fix_is_compared_on_the_next_head(
+    setup, fake, tmp_path, source, rerun, delta_text
+):
+    from tests.test_report import invocation, method
+
+    cfg, _, remote = setup
+    pub = publisher(setup)
+    first = PullHead.from_api("site", pr_data())
+    pub.start(first, 1)
+    c = _live_report(tmp_path)
+    if source == "module test":
+        c.drop_case("E2")
+        c.case("E1", caused_by_pr="yes")
+        c.tests([invocation(), method(outcome="fail")])
+        case_id = "E1"
+    else:
+        c.case("E2", finding=None)
+        case_id = "E2"
+    c.edit("findings.json", lambda f: f.update(findings=[]))
+    report = c.load()
+    assert pub.publish_review(first, report.findings, secrets=(), report=report) == (
+        Outcome.PUBLISHED
+    )
+    assert remote.reviews[1][0]["body"].splitlines()[0].endswith("· 1 should fix")
+    if source == "legacy browser":
+        (
+            cfg.state_dir / "findings" / "site" / "1" / SHA / "uncited-cases.json"
+        ).unlink()
+
+    current = pr_data(sha="c" * 40)
+    fake.on("GET", PR, current)
+    second = PullHead.from_api("site", current)
+    fake.on(
+        "GET",
+        f"/repos/acme/site/commits/{second.head_sha}/check-runs",
+        {"check_runs": remote.checks},
+    )
+    pub.start(second, 1)
+    c.retarget(second.head_sha)
+    c.case(
+        case_id,
+        id="E4",
+        outcome=rerun,
+        issue="wrong_result" if rerun == "fail" else None,
+        caused_by_pr="yes" if rerun == "fail" else "unknown",
+    )
+    if source == "module test":
+        c.tests([invocation(), method()])
+    c.edit(
+        "findings.json", lambda f: f.update(previous={"head_sha": SHA, "findings": []})
+    )
+    report = c.load()
+    assert (
+        pub.publish_review(
+            second, report.findings, secrets=(), report=report, since=Since(SHA)
+        )
+        == Outcome.PUBLISHED
+    )
+    delta_line = next(
+        line
+        for line in remote.reviews[1][-1]["body"].splitlines()
+        if "Since the last review" in line
+    )
+    assert delta_text in delta_line
+
+
 # --- story 7.6 D11: a fresh review of an unfinished head ----------------------
 
 

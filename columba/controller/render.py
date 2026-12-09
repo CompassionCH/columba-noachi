@@ -651,17 +651,28 @@ def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
             since.full_reason, FULL_REVIEW_TEXT[HISTORY_REWRITTEN]
         )
         return [f"Full review: {text.format(sha=sha)}.", ""]
-    previous = (findings.get("previous") or {}).get("findings", [])
+    previous = [
+        *((findings.get("previous") or {}).get("findings") or ()),
+        *(
+            {"title": f"End-to-end case {case_id}", "status": status}
+            for case_id, status in since.cases
+        ),
+    ]
     counts = ", ".join(
         f"{sum(item['status'] == status for item in previous)} {words}"
         for status, words, _ in PREVIOUS_STATUSES
     )
     line = f"**Since the last review ({sha}):** {counts}."
+    unconfirmed = sum(status == "unconfirmed" for _, status in since.cases)
+    if unconfirmed:
+        noun = "failure" if unconfirmed == 1 else "failures"
+        line += f" {unconfirmed} end-to-end {noun} unconfirmed."
     if rechecked := findings.get("rechecked"):
         names = ", ".join(_fit(name, 120) for name in rechecked[:20])
         more = f" and {len(rechecked) - 20} more" if len(rechecked) > 20 else ""
         line += f" Re-checked in full: {names}{more}."
     labels = {status: label for status, _, label in PREVIOUS_STATUSES}
+    labels["unconfirmed"] = "Unconfirmed"
     rows = []
     remaining = PREVIOUS_ALLOWANCE
     for index, item in enumerate(previous):
