@@ -259,11 +259,18 @@ unattributed failure, record what you observed in `human_needed`,
 including any intermittency or suspected environment issue (a
 half-updated database, fixtures or timing). When time allows, rerun it on
 a clean database before concluding. A required check with an unattributed
-failure stays unresolved. Report unrelated conditions of the copy in
-`human_needed` as deployment conditions. A failure caused by the fixtures
+failure stays unresolved. A failure caused by the fixtures
 or the environment (a record the fixtures lack, a stack mismatch) never
 raises or lowers a finding's level: say it is the environment's, and level
 the finding from what the code does.
+
+The same holds for a condition of the environment or the deployment that
+reproduces on the base branch too, such as a stale theme parameter on the
+copy or a module missing from the stack. The pull request neither causes
+nor cures it, so it is not a `must_fix` of the pull request: report it in
+`human_needed` as a deployment condition, or at most as a `suggestion` when
+the pull request could guard against it, and say that it reproduces on the
+base.
 
 Use the `second-opinion` subagent (progress step "asking a second
 opinion") for a finding that is both consequential (it would block the
