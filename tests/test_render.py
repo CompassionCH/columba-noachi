@@ -162,6 +162,28 @@ def test_legacy_lead_ins_tag_deploy_and_environment_items():
     assert "review copy" in agent and "sandbox" in agent  # never dropped
 
 
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Before merging, verify the deployed branches are in step.",
+        "Before merging verify the deployed branches are in step.",
+        "Once the stack is up, rerun the payment suite.",
+        "Please hold the deployment until the stack is up.",
+    ],
+)
+def test_legacy_environment_lead_in_keeps_deployment_instructions_visible(instruction):
+    reason = (
+        f"Deployment condition of the review stack: accounting is behind. {instruction}"
+    )
+    body = render_review(result(human_needed=[{"reason": reason}]), Diff({}, ""))[
+        "body"
+    ]
+    human, agent = body.split("### For the author's agent")
+    assert f"- **Deploy** · {reason}" in human
+    assert reason not in agent
+    assert "<!-- columba:human=yes -->" in body
+
+
 def test_every_checklist_item_is_shown_when_the_review_fits():
     reasons = [{"reason": f"Confirm policy {i}. " + "x" * 460} for i in range(8)]
     review = render_review(result(human_needed=reasons), Diff({}, ""))

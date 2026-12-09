@@ -726,8 +726,12 @@ _LEGACY_ENVIRONMENT = re.compile(
 )
 _LEGACY_DEPLOY = re.compile(r"deploy(?:ment)?(?: note| step)?\s*:\s*", re.I)
 _ASKS = re.compile(
-    r"(?:^|[.;:!?]\s+)(?:check|confirm|make sure|ensure|verify|run|deploy|"
-    r"upgrade|restart|update)\b|\b(?:should|must|needs? to|has to|have to)\b",
+    r"(?:^|\n|[,.;:!?—]\s+)\s*"
+    r"(?:(?:before|after)\s+(?:the\s+)?(?:merg(?:e|ing)|deploy(?:ment|ing)?)\s+)?"
+    r"(?:please|check|confirm|make sure|ensure|verify|validate|review|test|"
+    r"run|re-?run|deploy|upgrade|restart|update|apply|wait|hold|merge|rebase|"
+    r"coordinate|do not|don't|(?:can|could|would) you)\b"
+    r"|\b(?:should|must|needs? to|has to|have to|required to)\b",
     re.I,
 )
 
