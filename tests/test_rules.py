@@ -219,7 +219,7 @@ def test_controller_reasons_render_in_the_human_section():
     assert rest.startswith(
         "### Needs human attention\n\n"
         "- **Decision** · The PR changes payment provider code.\n"
-        "- **Decision** · Check the refund flow.\n\n"
+        "- **Deploy** · Check the refund flow.\n\n"
     )
 
 

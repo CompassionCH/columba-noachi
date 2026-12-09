@@ -155,7 +155,10 @@ def add_human_needed(
     model = [
         item for item in findings.get("human_needed", []) if item["reason"] not in added
     ]
-    return {**findings, "human_needed": [{"reason": r} for r in added] + model}
+    return {
+        **findings,
+        "human_needed": [{"reason": r, "kind": "decision"} for r in added] + model,
+    }
 
 
 LineCount = Callable[[str, str], int | None]  # (rev, path) -> lines, or None

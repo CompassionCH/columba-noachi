@@ -2435,7 +2435,7 @@ def test_critical_paths_and_changed_agent_docs_ask_for_a_human(h):
             {"area": "(root)", "status": "reviewed"},
             {"area": "crm", "status": "reviewed"},
         ],
-        human_needed=[{"reason": "Confirm who may read claims."}],
+        human_needed=[{"reason": "Confirm who may read claims.", "kind": "decision"}],
     )
     assert h.controller().run(once=True) == 0
     assert h.job(1).triage["agent_docs_changed"] == ["AGENTS.md"]
