@@ -20,9 +20,11 @@ Each finding carries `verified`: `reproduced` with `how` and `cases`, `read`
 for a finding from reading only, or `not_reproduced` with a `why` that says
 it is uncertain.
 
-Write the `summary` in one or two sentences about what changed and your
-overall assessment, naming the database state your results proved. Keep
-individual findings in the list, and leave out the PR title and its merge
+Write the `summary` in one or two sentences about what changed, naming the
+database state your results proved. Since the controller derives and shows
+the verdict, keep verdicts, severity judgments such as "no blocking issue"
+or "no must-fix issue", and whether the PR can merge out of the summary.
+Keep individual findings in the list and leave out the PR title and merge
 notes.
 
 ## Coverage
@@ -31,8 +33,7 @@ In a full review, `coverage` names every triage area by its exact name,
 one entry per area or one per child with the child's areas in `areas`.
 Mark an area you or a child could not review fully `partial` or
 `not_reviewed` with a note saying why. Columba adds a missing area as not
-reviewed, and a review with an area not `reviewed` gets no "No blocking
-issues" verdict.
+reviewed. Incomplete coverage can leave the review without a verdict.
 
 ## Questions and human review
 
@@ -43,9 +44,13 @@ the question, and names the base branch's doc that is silent or ambiguous
 on the point when there is one. Columba drops a question whose file or line
 does not exist.
 
-Add a `human_needed` entry for changes to business rules and to public
-critical flows (donation, payment, sponsorship). Columba adds its own
-reasons for critical paths, so a list of paths there would only repeat it.
+Use `human_needed` only for issues an agent cannot resolve. Give each
+entry a `kind` of `decision` for a business or product call, `deploy` for
+a deployment step a person must take, or `environment` for a problem of
+Columba's test environment independent of the PR. The controller shows
+`environment` entries with the test environment details. When the author
+or their agent can fix an issue in code, write a finding at the appropriate
+level. Columba adds its own reasons for changes to critical paths.
 
 ## Cases
 

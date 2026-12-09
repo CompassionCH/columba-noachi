@@ -200,7 +200,10 @@ def test_acceptance_lessons(orchestrator):
     assert "`null` means no trial merge was tried (see `reason`), never a" in (
         orchestrator
     )
-    assert 'never write "no blocking issue"' in orchestrator
+    assert (
+        'keep verdicts, severity judgments such as "no blocking issue" '
+        'or "no must-fix issue", and whether the PR can merge out of the summary.'
+    ) in orchestrator
     assert "say which order fails and how" in orchestrator
     assert "Run a case for each method the pull request touches" in orchestrator
     assert "never raises or lowers a finding's level" in orchestrator

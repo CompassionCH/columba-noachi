@@ -309,12 +309,11 @@ The same holds for a failure that an environment or deployment condition
 (a stale theme parameter on the copy, a module missing from the stack)
 causes on the base branch too: when the same flow fails the same way on
 the base and the pull request does not worsen its impact, the merge
-neither causes nor cures it. Report it in `human_needed` as a deployment
-condition, or at most as a `suggestion` when the pull request could guard
-against it, and say that it reproduces on the base. Compare the failure,
-not only the condition: when the condition is present on both revisions
-but the base still works and the pull request fails, the failure is the
-pull request's finding.
+neither causes nor cures it. Record the base result. Use `human_needed`
+for a Columba test-environment problem or a deployment step a person must
+take. A guard the pull request could add is at most a `suggestion`. Compare
+the failure as well as the condition. When the condition is present on
+both revisions and only the pull request fails, the failure is a finding.
 
 Use the `second-opinion` subagent (progress step "asking a second
 opinion") for a finding that is both consequential (it would block the
@@ -409,6 +408,9 @@ finding, a question, a `human_needed` entry and a case.
 
 ### Levels
 
+The controller derives Changes requested, Fixes recommended or No blocking
+issues from the findings and test evidence.
+
 Levels follow the team's code rules (when `/review/base/` documents its
 own definitions, follow those):
 
@@ -439,12 +441,11 @@ a companion's state never justify lowering it.
 
 Write like a senior colleague explaining the problem to the author. The
 texts must agree with the levels and with each other, because the reader
-acts on the summary first. With a `must_fix`, or a failing case caused by
-the pull request, never write "no blocking issue" or the like. Before your
-last write, reread the summary, each `impact` row and each `human_needed`
-entry against the final findings, and correct what a later result
-contradicts. For deploy orders, say which order fails and how (at upgrade,
-loudly and rolled back; or at run time, silently) and what that costs.
+acts on the summary first. Before your last write, reread the summary,
+each `impact` row and each `human_needed` entry against the final
+findings, and correct what a later result contradicts. For deploy orders,
+say which order fails and how (at upgrade, loudly and rolled back, or at
+run time, silently) and what that costs.
 
 ### Style and progress
 
