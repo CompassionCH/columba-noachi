@@ -2,8 +2,9 @@
 
 The orchestrator reads this when the pull request touches a payment,
 donation, sponsorship or checkout flow. These flows carry donors' money and
-data on public pages, and each question below is one an earlier review
-missed. Answer each one that applies, by reading and then with a case.
+data on public pages, where a silent failure costs donations, and earlier
+reviews missed several of these questions. Answer each one that applies,
+by reading and then with a case.
 
 - Each required input, from the browser's check to the server's refusal: a
   value of spaces only; the browser's check bypassed (a forced post, a
