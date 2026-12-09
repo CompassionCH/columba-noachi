@@ -264,13 +264,16 @@ or the environment (a record the fixtures lack, a stack mismatch) never
 raises or lowers a finding's level: say it is the environment's, and level
 the finding from what the code does.
 
-The same holds for a condition of the environment or the deployment that
-reproduces on the base branch too, such as a stale theme parameter on the
-copy or a module missing from the stack. The pull request neither causes
-nor cures it, so it is not a `must_fix` of the pull request: report it in
-`human_needed` as a deployment condition, or at most as a `suggestion` when
-the pull request could guard against it, and say that it reproduces on the
-base.
+The same holds for a failure that an environment or deployment condition
+(a stale theme parameter on the copy, a module missing from the stack)
+causes on the base branch too: when the same flow fails the same way on
+the base and the pull request does not worsen its impact, the merge
+neither causes nor cures it. Report it in `human_needed` as a deployment
+condition, or at most as a `suggestion` when the pull request could guard
+against it, and say that it reproduces on the base. Compare the failure,
+not only the condition: when the condition is present on both revisions
+but the base still works and the pull request fails, the failure is the
+pull request's finding.
 
 Use the `second-opinion` subagent (progress step "asking a second
 opinion") for a finding that is both consequential (it would block the
