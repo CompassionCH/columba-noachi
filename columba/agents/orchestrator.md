@@ -261,6 +261,16 @@ with the evidence that shows it and the database state it was shown on.
   some records exist, count them on `anon` (`odoo-env psql anon`) and give
   the count's order of magnitude in the finding ("hundreds"), never the
   exact count and never which records.
+- When the pull request changes what a public or anonymous flow returns,
+  prefills or displays from stored records (partners, sponsorships,
+  donations), establish who can see that data, and declare it as a
+  required check. On `scratch`, create invented records for a stranger,
+  then, in an anonymous session, submit what would match them and compare
+  what the pull request and the base show. The visitor's own typed input
+  coming back is a different path and says nothing about exposure. Level
+  the finding from what is shown to whom: a stranger's stored personal
+  data shown to an anonymous visitor is a data exposure and blocks the
+  merge.
 
 A failure supports a finding only when it comes from the change, because a
 review that blames the pull request for the copy's or the stack's
