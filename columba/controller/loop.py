@@ -74,7 +74,7 @@ from columba.controller.render import (
     render_live_review,
     render_review,
 )
-from columba.controller.state import State
+from columba.controller.state import STOP_READ_TIMEOUT_SECONDS, State
 from columba.controller.triage import (
     TriageIncomplete,
     complete_coverage,
@@ -799,9 +799,10 @@ def _areas(triage: dict[str, Any] | None) -> tuple[str, ...]:
     )
 
 
-def _latched(cfg: Config, review_id: str) -> bool:
-    """Read on its own connection: the stop monitor's thread calls it too."""
-    state = State(cfg.db_path)
+def _latched(cfg: Config, review_id: str, timeout: float | None = None) -> bool:
+    """Read on its own connection: the stop monitor's thread calls it too
+    (with STOP_READ_TIMEOUT_SECONDS: it reads again)."""
+    state = State(cfg.db_path, timeout=timeout)
     with closing(state.db):
         return TokenStore(state).exhausted(review_id)
 
@@ -831,7 +832,9 @@ class _Worker:
     def stop(self) -> str | None:
         """The scheduler's stop, or the review's latch (FR35)."""
         return self.scheduler_stop() or (
-            "exhausted" if _latched(self.cfg, self.review_id) else None
+            "exhausted"
+            if _latched(self.cfg, self.review_id, STOP_READ_TIMEOUT_SECONDS)
+            else None
         )
 
     def run(self) -> Ending | launcher.RunResult:

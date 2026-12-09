@@ -12,6 +12,19 @@ from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
+# How long a connection waits for another one's lock before `database is
+# locked`. One process shares the file across the poll loop, the proxy and
+# the review workers, on a disk that a clone's CREATE DATABASE can saturate:
+# sqlite3's default 5 s was too short there (2026-12-09). For ordinary
+# writers: the poll loop, the workers' job transitions.
+BUSY_TIMEOUT_SECONDS = 30.0
+# The metering proxy's ledger connection: its single asyncio thread must
+# not stall past the settlement deadlines of other calls.
+PROXY_BUSY_TIMEOUT_SECONDS = 5.0
+# The review's stop reads and the supervisor's round signals: retried, and
+# never allowed to hold the supervisor's deadline check for long.
+STOP_READ_TIMEOUT_SECONDS = 1.0
+
 MIGRATIONS = [
     # 1: eligible heads (one review per head, FR1) and poll health (NFR4)
     """
@@ -266,10 +279,13 @@ def _now() -> str:
 
 
 class State:
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, *, timeout: float | None = None):
+        """`timeout`: how long to wait for another connection's lock,
+        BUSY_TIMEOUT_SECONDS unless the caller is latency-sensitive."""
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path)
+        wait = BUSY_TIMEOUT_SECONDS if timeout is None else timeout
+        self.db = sqlite3.connect(path, timeout=wait)
         self.db.row_factory = sqlite3.Row
         self._migrate()
 
@@ -338,7 +354,9 @@ class State:
         uri = Path(filename).as_uri() + "?mode=ro"
 
         def read(repo: str, pr: int, head_sha: str, kind: str) -> sqlite3.Row | None:
-            with closing(sqlite3.connect(uri, uri=True)) as db:
+            with closing(
+                sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_SECONDS)
+            ) as db:
                 db.row_factory = sqlite3.Row
                 return self._get_post(db, repo, pr, head_sha, kind)
 

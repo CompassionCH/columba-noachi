@@ -31,7 +31,7 @@ from columba.controller.jobs import (
     load_jobs,
 )
 from columba.controller.ledger import TokenStore, usd
-from columba.controller.state import State
+from columba.controller.state import STOP_READ_TIMEOUT_SECONDS, State
 from columba.controller.triage import Triage, TriageIncomplete
 
 log = logging.getLogger(__name__)
@@ -1064,10 +1064,13 @@ class Scheduler:
                         self._finish(queue, job, None)
                     if foreground:
                         raise
+                    # the traceback too: the class name alone left the
+                    # first live failure undiagnosable
                     log.error(
                         "review worker failed for job %d (%s)",
                         job.id,
                         type(error).__name__,
+                        exc_info=error,
                     )
                     return None
                 except BaseException:  # Ctrl-C in the foreground: same rule
@@ -1080,7 +1083,8 @@ class Scheduler:
                 self._workers.pop(job.review_id, None)
 
     def _read_stop(self, job_id: int) -> str | None:
-        state = State(self.state_path)
+        # short: the stop monitor reads it again (launcher.STOP_READ_ATTEMPTS)
+        state = State(self.state_path, timeout=STOP_READ_TIMEOUT_SECONDS)
         with closing(state.db):
             return Queue(state).stop_requested(job_id)
 
