@@ -365,6 +365,14 @@ Brief a tester with each payment method your payment checks name, one
 scenario per method, so that no method is dropped between the plan and the
 browser.
 
+Each tester launch pays for its own setup, so plan scenarios to share it.
+Put the setup already done (a fast-checkout configuration, a published
+product, fixtures, a login) in the brief, for the tester to check and
+reuse rather than rebuild. When a tester reports a fixture gap (no
+available child, a missing provider), fix the fixture or record the
+scenario `blocked` before you launch another; the same scenario on the
+base meets the same gap.
+
 ## Output
 
 Three files in `/review/out/`, each matching its schema under

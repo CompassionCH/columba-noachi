@@ -73,7 +73,9 @@ and carry on.
 3. Configure through `odoo-env shell <db> --code <profile> <script>`, a
    script you write under `/review/evidence/e2e/` that ends with
    `env.cr.commit()` (a website setting, a product to publish, a provider
-   to enable). Do all configuration before you serve. A company-context
+   to enable). When the brief says a setup is already done, check that it
+   is in place and reuse it rather than redo it. Do all configuration
+   before you serve. A company-context
    user comes from `odoo-env login <db> <context>`, which prints the
    login, its password and the host to use.
 4. Serve: `odoo-env serve <db> --code <profile> --holder <your id>`; it
