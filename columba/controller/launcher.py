@@ -74,6 +74,16 @@ AGENT_FILES = (
     "second-opinion.md",
     "e2e-tester.md",
 )
+# The orchestrator reads these on demand, at /columba/agents/reference/.
+REFERENCE_FILES = (
+    "reference/odoo-env.md",
+    "reference/migrations.md",
+    "reference/triage.md",
+    "reference/checks-and-tests.md",
+    "reference/companions.md",
+    "reference/payments.md",
+    "reference/output.md",
+)
 # Cleanup and revocation: tries, with a pause between them.
 CLEANUP_ATTEMPTS = 3
 CLEANUP_PAUSE_SECONDS = 2
@@ -1229,7 +1239,7 @@ def review_scope(cfg: Config) -> dict[str, Any]:
 
 def check_agents() -> None:
     """The trusted prompts must be there before any credential is issued."""
-    for name in AGENT_FILES:
+    for name in (*AGENT_FILES, *REFERENCE_FILES):
         path = AGENTS_DIR / name
         if path.is_symlink() or not path.is_file():
             raise LaunchError(f"the agent prompts are missing: {path}")

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -358,9 +359,7 @@ def test_no_proxy_no_session(paths, tmp_path):
 
 def test_the_e2e_tester_is_offered_with_its_own_effort(paths, tmp_path):
     agents = tmp_path / "agents"
-    agents.mkdir()
-    for path in AGENTS_DIR.iterdir():
-        (agents / path.name).write_text(path.read_text())
+    shutil.copytree(AGENTS_DIR, agents)
     tester = (agents / "e2e-tester.md").read_text()
     lines = [line for line in tester.splitlines() if not line.startswith("effort:")]
     without = "\n".join(lines) + "\n"

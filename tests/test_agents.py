@@ -13,6 +13,7 @@ import pytest
 from columba import contexts, runner, session
 from columba.controller import launcher
 from columba.runner import odoo_env
+from tests.conftest import orchestrator_instructions
 
 AGENTS = launcher.AGENTS_DIR
 DATA_RULE = "Never copy a value read from a database"
@@ -24,7 +25,20 @@ def text(name: str) -> str:
 
 @pytest.fixture(scope="module")
 def orchestrator():
-    return text("orchestrator")
+    """The main prompt and its reference files, whitespace collapsed."""
+    return " ".join(orchestrator_instructions().split())
+
+
+def test_every_reference_file_ships_and_is_pointed_to():
+    """The orchestrator reads its reference files on demand: each one the
+    launcher checks exists, and the main prompt names it by its path in the
+    container, where the agents directory is mounted."""
+    main = (AGENTS / "orchestrator.md").read_text()
+    for name in launcher.REFERENCE_FILES:
+        assert (AGENTS / name).is_file(), name
+        assert f"`/columba/agents/{name}`" in main, name
+    shipped = {p.relative_to(AGENTS).as_posix() for p in AGENTS.glob("reference/*")}
+    assert shipped == set(launcher.REFERENCE_FILES)
 
 
 def test_the_orchestrator_names_every_odoo_env_command(orchestrator):
@@ -164,7 +178,7 @@ def test_holds_never_stall_the_bring_up(orchestrator):
 def test_acceptance_lessons(orchestrator):
     """E7 acceptance: the companion's GitHub state, the two must-fix
     hazards, coherent texts and the payment methods' coverage."""
-    assert "Never call a companion merged unless its `github_state` is `merged`" in (
+    assert "Call a companion merged only when its `github_state` is `merged`" in (
         orchestrator
     )
     assert "Two hazards are `must_fix` whatever the companion's `github_state`" in (

@@ -11,7 +11,7 @@ from columba.controller import delta
 from columba.controller.github import GitHub
 from columba.controller.state import State
 from columba.controller.triage import complete_coverage, fetch_triage, triage
-from tests.conftest import BASE_CONFIG
+from tests.conftest import BASE_CONFIG, orchestrator_instructions
 from tests.test_triage import HEAD, PR
 
 PREVIOUS = "e" * 40
@@ -292,9 +292,7 @@ def test_since_reads_the_delta_or_the_full_review_from_the_triage():
 def test_the_orchestrator_names_the_delta_keys_and_the_title_rule():
     """D4: the prompt names each triage key it uses, the three statuses and
     the verbatim title."""
-    from columba.controller import launcher
-
-    prompt = (launcher.AGENTS_DIR / "orchestrator.md").read_text()
+    prompt = orchestrator_instructions()
     for key in (
         "previous",
         "delta",
