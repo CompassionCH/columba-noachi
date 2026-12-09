@@ -2778,6 +2778,28 @@ def test_a_refused_stop_read_never_lets_the_container_start(remote, config):
     assert not docker.live
 
 
+def test_an_exit_seen_after_the_deadline_is_a_timeout(remote, config):
+    """A round stalled past the deadline (a busy stop read) during which
+    the container exited: the deadline is tested before the exit."""
+    dirs = prepare(remote, config)
+    clock = Clock()
+    docker = FakeDocker(steps=[None] * 10_000)
+    stalled, rounds = [], []
+
+    def should_stop():
+        main = threading.current_thread() is threading.main_thread()
+        if main and docker.proc is not None:
+            rounds.append(None)
+        if len(rounds) == 3 and not stalled:  # in the supervision loop
+            stalled.append(None)
+            clock.sleep(24 * 3600)  # the read waited past the deadline
+            docker.proc.done = True  # meanwhile the container exited
+        return None
+
+    result = do_run(dirs, docker, clock, should_stop=should_stop)
+    assert stalled and result.error == "timeout"
+
+
 def test_concurrent_image_builds_keep_metadata_with_the_tagged_image(
     cfg, tmp_path, monkeypatch
 ):
