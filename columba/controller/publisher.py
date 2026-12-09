@@ -23,7 +23,12 @@ from uuid import uuid4
 import httpx
 
 from columba.config import Config, GuardConfig
-from columba.controller.delta import UNCITED_CASES, Since, compare_cases
+from columba.controller.delta import (
+    UNCITED_CASES,
+    Since,
+    compare_cases,
+    failed_case_methods,
+)
 from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
@@ -1285,8 +1290,11 @@ class Publisher:
                 if data is not None:
                     _write_file(directory / name, json.dumps(data, indent=2) + "\n")
             if not held and report.e2e is not None:
-                ids = [result.id for result in uncited_failures(report, findings)]
-                _write_file(directory / UNCITED_CASES, json.dumps(ids) + "\n")
+                evidence = {
+                    result.id: failed_case_methods(report, result)
+                    for result in uncited_failures(report, findings)
+                }
+                _write_file(directory / UNCITED_CASES, json.dumps(evidence) + "\n")
 
     def _review_status(self, head: PullHead) -> Outcome | None:
         if not self.may_write(head.repo, head.number):
@@ -1481,7 +1489,7 @@ class Publisher:
                     _key_of(head.repo, head.number, since.head_sha)
                 )
                 since = replace(
-                    since, cases=compare_cases(previous_dir, archive, report.cases)
+                    since, cases=compare_cases(previous_dir, archive, report)
                 )
             payload = self._render(
                 head,

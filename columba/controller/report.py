@@ -70,6 +70,7 @@ class Invocation:
     attempt: int
     record: dict[str, Any]
     methods: tuple[dict[str, Any], ...]
+    ambiguous: bool = False  # more than one invocation record for this ref
 
     @property
     def completed(self) -> bool:
@@ -155,6 +156,39 @@ class Report:
     @property
     def head_sha(self) -> str:
         return self.notes["head_sha"]
+
+    def case_method_outcomes(self, result: CaseResult) -> dict[str, str] | None:
+        """Outcomes by module.class.method, or None for ambiguous evidence."""
+        case = result.case
+        refs = case["test_refs"]
+        if self.dropped and any(
+            raw_case["id"] == result.id and raw_case["test_refs"] != refs
+            for raw_case in self.raw.get(session.E2E, {}).get("cases", ())
+        ):
+            return None
+        outcomes = {}
+        for ref in refs:
+            resolved = _resolve(ref, self.invocations)
+            if resolved is None:
+                return None
+            invocation, cls, method = resolved
+            if (
+                method is None
+                or invocation.ambiguous
+                or not invocation.completed
+                or invocation.record["database"] != case["database"]
+                or invocation.record["profile"] != case["code"]
+            ):
+                return None
+            selected = invocation.selected(cls, method)
+            if len(selected) != 1:
+                return None
+            (record,) = selected
+            identity = ".".join((record["module"], record["class"], method))
+            if identity in outcomes:
+                return None
+            outcomes[identity] = record["outcome"]
+        return outcomes
 
     @property
     def kind(self) -> str:
@@ -481,7 +515,9 @@ def load(
                 for r in records
                 if r["record"] == "method" and r["invocation"] == record["id"]
             )
-            invocations[ref] = Invocation(ref, attempt, record, methods)
+            invocations[ref] = Invocation(
+                ref, attempt, record, methods, ambiguous=ref in invocations
+            )
         db_history[attempt], bad = _jsonl(
             directory / session.DB_HISTORY, session.DB_HISTORY
         )

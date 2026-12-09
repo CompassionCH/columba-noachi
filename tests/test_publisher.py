@@ -1973,6 +1973,13 @@ def test_required_check_uses_only_guarded_checkpoint_wording(
         ("browser", "blocked", "1 end-to-end failure unconfirmed"),
         ("legacy browser", "pass", "1 fixed"),
         ("module test", "pass", "1 fixed"),
+        ("class selector", "pass", "1 end-to-end failure unconfirmed"),
+        ("different module", "pass", "1 end-to-end failure unconfirmed"),
+        ("ambiguous method", "pass", "1 end-to-end failure unconfirmed"),
+        ("duplicate invocation", "pass", "1 end-to-end failure unconfirmed"),
+        ("legacy test archive", "pass", "1 end-to-end failure unconfirmed"),
+        ("both failed methods pass", "pass", "1 fixed"),
+        ("one failed method passes", "pass", "1 end-to-end failure unconfirmed"),
         ("different selected method", "pass", "1 end-to-end failure unconfirmed"),
         ("duplicate prior case", "pass", "1 end-to-end failure unconfirmed"),
         ("duplicate current case", "pass", "1 end-to-end failure unconfirmed"),
@@ -1990,13 +1997,18 @@ def test_a_case_only_should_fix_is_compared_on_the_next_head(
     pub.start(first, 1)
     c = _live_report(tmp_path)
     module_test = source not in ("browser", "legacy browser")
+    two_failures = source in ("both failed methods pass", "one failed method passes")
     if module_test:
-        refund_ref = (
-            "T1" if source == "invocation only" else "T1/TestCheckout.test_refund"
+        refund_ref = {"invocation only": "T1", "class selector": "T1/TestCheckout"}.get(
+            source, "T1/TestCheckout.test_refund"
         )
         c.drop_case("E2")
-        c.case("E1", caused_by_pr="yes", test_refs=[refund_ref], title="Payment")
+        refs = [refund_ref]
         records = [invocation(), method(name="test_refund", outcome="fail")]
+        if two_failures:
+            refs.append("T1/TestCheckout.test_charge")
+            records.append(method(name="test_charge", outcome="fail"))
+        c.case("E1", caused_by_pr="yes", test_refs=refs, title="Payment")
         if source in ("different selected method", "duplicate prior case"):
             sibling = (
                 "test_charge"
@@ -2026,10 +2038,11 @@ def test_a_case_only_should_fix_is_compared_on_the_next_head(
         Outcome.PUBLISHED
     )
     assert remote.reviews[1][0]["body"].splitlines()[0].endswith("· 1 should fix")
+    uncited = cfg.state_dir / "findings" / "site" / "1" / SHA / "uncited-cases.json"
     if source == "legacy browser":
-        (
-            cfg.state_dir / "findings" / "site" / "1" / SHA / "uncited-cases.json"
-        ).unlink()
+        uncited.unlink()
+    elif source == "legacy test archive":
+        uncited.write_text('["E1"]\n')
 
     current = pr_data(sha="c" * 40)
     fake.on("GET", PR, current)
@@ -2051,13 +2064,28 @@ def test_a_case_only_should_fix_is_compared_on_the_next_head(
     if module_test:
         c.drop_case("E3")
         selection = (
-            "test_charge" if source == "different selected method" else "test_refund"
+            "test_charge"
+            if source in ("different selected method", "class selector")
+            else "test_refund"
         )
-        rerun_ref = (
-            "T7" if source == "invocation only" else f"T7/TestCheckout.{selection}"
+        rerun_ref = {"invocation only": "T7", "class selector": "T7/TestCheckout"}.get(
+            source, f"T7/TestCheckout.{selection}"
         )
-        c.case("E4", test_refs=[rerun_ref])
-        c.tests([invocation("T7"), method("T7", name=selection)])
+        refs = [rerun_ref]
+        module = (
+            "other_module" if source == "different module" else "website_compassion"
+        )
+        records = [invocation("T7"), method("T7", name=selection, module=module)]
+        if source == "ambiguous method":
+            records.append(method("T7", name=selection, module="other_module"))
+        if source == "duplicate invocation":
+            records.append(invocation("T7"))
+        if two_failures:
+            refs.append("T7/TestCheckout.test_charge")
+            module = "other_module" if source == "one failed method passes" else module
+            records.append(method("T7", name="test_charge", module=module))
+        c.case("E4", test_refs=refs)
+        c.tests(records)
         if source == "duplicate current case":
             c.edit(
                 "e2e.json",
