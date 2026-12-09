@@ -880,6 +880,7 @@ ISSUE_WORDS = {
     "other": "other problem",
 }
 E2E_CASES_LIMIT = 12_000
+COMPACT_CASES_LIMIT = 2400
 # Milestone 2 (V2): the stack is missing or half synced, a Columba problem.
 NO_STACK_TEXT = (
     "The end-to-end tests did not run: Columba's Odoo stack is missing or"
@@ -1063,7 +1064,7 @@ def render_review(
     impact = _impact(findings)
     notes = environment_notes(findings)
 
-    def optional(environment: bool) -> list[str]:
+    def optional(environment: bool, compact: bool) -> list[str]:
         return [
             *_coverage(findings, fan_out),
             *_collapsed(
@@ -1104,21 +1105,24 @@ def _fitted(
     *,
     headline: list[str],
     human: HumanItems,
-    optional: Callable[[bool], list[str]],
+    optional: Callable[[bool, bool], list[str]],
     footer: list[str],
     steps: tuple[_Limits, ...],
-    extra: list[str] | None = None,
+    extra: Callable[[bool], list[str]] | None = None,
 ) -> dict[str, Any]:
     """The body under GitHub's size limit: the full form first, then the
     environment notes cut (Astra gate, finding 7), then shorter and fewer
-    finding details, then the human section's overflow cut."""
+    finding and case details, then the human section's overflow cut."""
     sha = findings["head_sha"]
     marks = [human_marker(human.needed), review_marker(sha)]
 
     def build(limits: _Limits, environment: bool, limit: int | None):
         common = [*headline, *_human_section(human, limit=limit), AGENT_HEADING, ""]
-        tail = [*optional(environment), "", *footer, *marks]
-        return _assemble(findings, diff, common, tail, limits, extra or ())
+        compact = limits == COMPACT
+        tail = [*optional(environment, compact), "", *footer, *marks]
+        return _assemble(
+            findings, diff, common, tail, limits, extra(compact) if extra else ()
+        )
 
     tries = [(steps[0], True, None), *((step, False, None) for step in steps)]
     tries.append((COMPACT, False, 2400))
@@ -1473,7 +1477,11 @@ def check_rows(report: Any) -> list[str]:
 
 
 def live_e2e_section(
-    report: Any, *, org: str = "CompassionCH", notes: Iterable[str] = ()
+    report: Any,
+    *,
+    org: str = "CompassionCH",
+    notes: Iterable[str] = (),
+    case_limit: int = E2E_CASES_LIMIT,
 ) -> list[str]:
     """D6, Decisions Log 2026-12-09: the end-to-end cases, failures caused
     by the PR first and in full, then the test environment's details
@@ -1482,7 +1490,7 @@ def live_e2e_section(
     lines: list[str] = []
     if report.e2e is None or not report.cases:
         lines.extend((NO_CASE_YET, ""))
-    remaining = E2E_CASES_LIMIT
+    remaining = case_limit
     omitted = 0
     for group, heading in CASE_GROUPS:
         members = [r for r in report.cases if _case_group(r) == group]
@@ -1601,7 +1609,7 @@ def render_live_review(
         checks=check_rows(report),
         left=report.notes["left"] if report.unfinished else (),
     )
-    extra = [
+    failure_rows = [
         f"- **Should fix** · Case {result.id} fails because of this PR and no"
         f" finding names it: {_fit(result.case['title'], 120)} (its steps are in"
         " the end-to-end block below)"
@@ -1609,12 +1617,25 @@ def render_live_review(
     ]
     notes = environment_notes(findings)
 
-    def optional(environment: bool) -> list[str]:
+    def extra(compact: bool) -> list[str]:
+        if compact and len(uncited) > 1:
+            return [
+                f"- **Should fix** · {len(uncited)} cases fail because of this PR"
+                " and have no corresponding finding. See End-to-end tests below."
+            ]
+        return failure_rows
+
+    def optional(environment: bool, compact: bool) -> list[str]:
         details = [
             _summary(findings),
             *investigated,
             "",
-            *live_e2e_section(report, org=org, notes=notes if environment else ()),
+            *live_e2e_section(
+                report,
+                org=org,
+                notes=notes if environment else (),
+                case_limit=COMPACT_CASES_LIMIT if compact else E2E_CASES_LIMIT,
+            ),
             *_impact(findings),
         ]
         return [*_coverage(findings, fan_out), *_collapsed(e2e_counts(report), details)]

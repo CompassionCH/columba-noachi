@@ -6,6 +6,7 @@ them."""
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -477,8 +478,6 @@ def test_a_failure_no_finding_cites_is_a_visible_line_for_the_agent(c):
 def test_many_environment_notes_never_block_a_must_fix(c):
     """Astra gate, finding 7: 62 schema-valid environment notes of about
     1,000 characters each, beside a Must fix."""
-    import json
-
     from columba.schemas import validate_findings
     from tests.test_report import FIXTURES
 
@@ -499,3 +498,45 @@ def test_many_environment_notes_never_block_a_must_fix(c):
     text = body(c.load())
     assert "- **Must fix** · Amount read from the request" in text
     assert "more environment notes omitted." in text
+
+
+def test_many_uncited_failures_never_block_a_must_fix(c):
+    findings = c.read("findings.json")
+    must = findings["findings"][0]
+    must["verified"] = {"state": "read", "how": None, "cases": []}
+    findings["findings"] = [
+        must,
+        *(
+            dict(
+                must,
+                level="should_fix",
+                title=f"Finding {i} " + "x" * 180,
+                path=f"website_compassion/{'p' * 160}/{i}.py",
+            )
+            for i in range(1, 100)
+        ),
+    ]
+    c.write("findings.json", findings)
+    e2e = c.read("e2e.json")
+    case = e2e["cases"][1]
+    e2e["cases"] = [
+        dict(
+            case,
+            id=f"E{i}",
+            finding=None,
+            title=f"Failure {i} " + "x" * 180,
+            checked="x" * 1000,
+        )
+        for i in range(1, 101)
+    ]
+    c.write("e2e.json", e2e)
+
+    report = c.load()
+    payload = render_live_review(report, report.findings, Diff.from_files([]))
+    assert len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) < 60_000
+    text = payload["body"]
+    assert text.splitlines()[0].endswith("· 1 must fix · 199 should fix")
+    assert "- **Must fix** · Amount read from the request" in text
+    assert "- **Should fix** · 100 cases fail because of this PR" in text
+    assert "End-to-end tests: 100 failed, caused by this PR" in text
+    assert "more cases omitted." in text
