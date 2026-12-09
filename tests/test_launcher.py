@@ -690,7 +690,10 @@ def do_run(dirs, docker, clock=None, progress=None, **kwargs):
     """The run of a prepared review: supervision, cleanup and collection,
     with no environment and no credential issued."""
     clock = clock or Clock()
-    stop = launcher._StopMonitor(kwargs.pop("should_stop", None), docker)
+    fake_time = (
+        {"clock": clock, "sleep": clock.sleep} if hasattr(clock, "sleep") else {}
+    )
+    stop = launcher._StopMonitor(kwargs.pop("should_stop", None), docker, **fake_time)
     dirs.github.mkdir(mode=0o700, exist_ok=True)
     github = launcher.GitHubAccess(dirs.github)
     token = kwargs.pop("github_token", "gh-tok")
@@ -2750,6 +2753,31 @@ def test_stop_requested_during_create_keeps_the_container_from_starting(remote, 
     assert not docker.live
 
 
+def test_a_refused_stop_read_never_lets_the_container_start(remote, config):
+    """A stop may have committed while the database refuses the read: the
+    check before start never takes that for "no stop" (it reads again,
+    then ends the review); nothing starts and the container is removed."""
+    dirs = prepare(remote, config)
+    created = threading.Event()
+
+    class RefusedAfterCreate(FakeDocker):
+        def create(self, args, env):
+            cid = super().create(args, env)
+            created.set()
+            return cid
+
+    def should_stop():
+        if created.is_set():
+            raise sqlite3.OperationalError("database is locked")
+        return None
+
+    docker = RefusedAfterCreate()
+    with pytest.raises(sqlite3.OperationalError):
+        do_run(dirs, docker, should_stop=should_stop)
+    assert not any(call[0] == "start" for call in docker.calls)
+    assert not docker.live
+
+
 def test_concurrent_image_builds_keep_metadata_with_the_tagged_image(
     cfg, tmp_path, monkeypatch
 ):
@@ -4047,37 +4075,126 @@ def test_a_collection_is_committed_whole(remote, config, monkeypatch):
     assert frozen.dir == dirs.collected
 
 
+class FlakyStop:
+    """A stop callback refused by the state database while `failing`."""
+
+    def __init__(self, failing=False, reason=None):
+        self.failing, self.reason, self.calls = failing, reason, 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.failing:
+            raise sqlite3.OperationalError("database is locked")
+        return self.reason
+
+
+def running_monitor(should_stop, clock=None):
+    """A monitor whose container runs (tracked), no watcher thread."""
+    clock = clock or Clock()
+    stop = launcher._StopMonitor(
+        should_stop, docker=None, clock=clock, sleep=clock.sleep
+    )
+    stop.track("cid")
+    return stop
+
+
 def test_a_stop_read_that_fails_once_does_not_end_the_review(caplog):
     """The 2026-12-09 go-live failure: one `database is locked` while the
     stop monitor polled during the environment phase was kept and raised
     at the next check, after the databases were ready, ending the review
-    before its container. A failed stop read is read again next time."""
-    calls = []
-
-    def should_stop():
-        calls.append(None)
-        if len(calls) == 1:
-            raise sqlite3.OperationalError("database is locked")
-        return None
-
-    stop = launcher._StopMonitor(should_stop, docker=None)
+    before its container. A refused read is read again next time."""
+    should_stop = FlakyStop(failing=True)
+    stop = running_monitor(should_stop)
     assert stop.check() is None
+    should_stop.failing = False
     assert stop.check() is None
-    assert len(calls) == 2
+    assert should_stop.calls == 2
     assert "stop not read" in caplog.text and "database is locked" in caplog.text
 
 
-def test_a_stop_read_that_keeps_failing_ends_the_review():
-    def should_stop():
-        raise sqlite3.OperationalError("disk I/O error")
+def test_only_consecutive_refused_reads_end_a_running_review():
+    should_stop = FlakyStop()
+    stop = running_monitor(should_stop)
+    for _ in range(3):  # streaks one short of the limit, a read between
+        should_stop.failing = True
+        for _ in range(launcher.STOP_READ_ATTEMPTS - 1):
+            assert stop.check() is None
+        should_stop.failing = False
+        assert stop.check() is None
+    should_stop.failing = True
+    for _ in range(launcher.STOP_READ_ATTEMPTS - 1):
+        assert stop.check() is None
+    with pytest.raises(sqlite3.OperationalError):
+        stop.check()  # the tenth in a row
 
-    stop = launcher._StopMonitor(should_stop, docker=None)
+
+def test_the_error_that_ended_the_review_is_kept():
+    should_stop = FlakyStop(failing=True)
+    stop = running_monitor(should_stop)
     for _ in range(launcher.STOP_READ_ATTEMPTS - 1):
         assert stop.check() is None
     with pytest.raises(sqlite3.OperationalError):
         stop.check()
-    with pytest.raises(sqlite3.OperationalError):  # kept from now on
+    calls = should_stop.calls
+    should_stop.failing = False
+    for _ in range(3):
+        with pytest.raises(sqlite3.OperationalError):
+            stop.check()
+    assert should_stop.calls == calls == launcher.STOP_READ_ATTEMPTS
+
+
+def test_a_running_review_goes_unread_for_a_bounded_time():
+    """Few refusals, each one waiting: STOP_UNREAD_MAX_SECONDS without a
+    successful read end the review all the same."""
+    clock = Clock()
+    should_stop = FlakyStop()
+    stop = running_monitor(should_stop, clock)
+    assert stop.check() is None  # read at t0
+    should_stop.failing = True
+    clock.sleep(launcher.STOP_UNREAD_MAX_SECONDS - 1)
+    assert stop.check() is None
+    clock.sleep(1)
+    with pytest.raises(sqlite3.OperationalError):
         stop.check()
+
+
+def test_before_the_container_a_refused_read_is_no_stop_yet():
+    """No container yet (the environment phase): refusals never end the
+    review there; the confirmed read before create decides."""
+    should_stop = FlakyStop(failing=True)
+    stop = launcher._StopMonitor(should_stop, docker=None)
+    for _ in range(3 * launcher.STOP_READ_ATTEMPTS):
+        assert stop.check() is None
+
+
+def test_a_confirmed_check_reads_again_until_it_succeeds():
+    clock = Clock()
+    should_stop = FlakyStop(failing=True, reason="cancelled:PR closed")
+
+    def sleep(seconds):
+        clock.sleep(seconds)
+        if should_stop.calls == 3:
+            should_stop.failing = False
+
+    stop = launcher._StopMonitor(should_stop, docker=None, clock=clock, sleep=sleep)
+    ended = stop.check(confirmed=True)
+    assert ended is not None and ended.reason == "cancelled:PR closed"
+    assert should_stop.calls == 4
+
+
+def test_a_confirmed_check_never_takes_a_refused_read_for_no_stop():
+    clock = Clock()
+    should_stop = FlakyStop(failing=True)
+    stop = launcher._StopMonitor(
+        should_stop, docker=None, clock=clock, sleep=clock.sleep
+    )
+    with pytest.raises(sqlite3.OperationalError):
+        stop.check(confirmed=True)
+    assert should_stop.calls == launcher.STOP_READ_ATTEMPTS
+    should_stop.failing = False
+    with pytest.raises(sqlite3.OperationalError):  # kept
+        stop.check()
+    assert should_stop.calls == launcher.STOP_READ_ATTEMPTS
 
 
 def test_a_stop_read_failure_other_than_sqlite_is_not_retried():
