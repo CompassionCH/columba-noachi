@@ -326,6 +326,12 @@ When the pull request touches a payment, donation, sponsorship or checkout
 flow, read `/columba/agents/reference/payments.md` and answer each
 standard question that applies, by reading and then with a case.
 
+When the pull request touches a payment method's code or flow, run a case
+that pays with that method in the provider's test mode (BLIK on the PayU
+sandbox, for example), because each method has its own redirect and
+failure paths that a card payment does not exercise. A method that cannot
+run in test mode goes in `e2e.json` `not_tested` with why.
+
 ## Output
 
 Three files in `/review/out/`, each matching its schema under
