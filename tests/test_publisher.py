@@ -1973,6 +1973,10 @@ def test_required_check_uses_only_guarded_checkpoint_wording(
         ("browser", "blocked", "1 end-to-end failure unconfirmed"),
         ("legacy browser", "pass", "1 fixed"),
         ("module test", "pass", "1 fixed"),
+        ("different selected method", "pass", "1 end-to-end failure unconfirmed"),
+        ("duplicate prior case", "pass", "1 end-to-end failure unconfirmed"),
+        ("duplicate current case", "pass", "1 end-to-end failure unconfirmed"),
+        ("invocation only", "pass", "1 end-to-end failure unconfirmed"),
     ],
 )
 def test_a_case_only_should_fix_is_compared_on_the_next_head(
@@ -1985,10 +1989,33 @@ def test_a_case_only_should_fix_is_compared_on_the_next_head(
     first = PullHead.from_api("site", pr_data())
     pub.start(first, 1)
     c = _live_report(tmp_path)
-    if source == "module test":
+    module_test = source not in ("browser", "legacy browser")
+    if module_test:
+        refund_ref = (
+            "T1" if source == "invocation only" else "T1/TestCheckout.test_refund"
+        )
         c.drop_case("E2")
-        c.case("E1", caused_by_pr="yes")
-        c.tests([invocation(), method(outcome="fail")])
+        c.case("E1", caused_by_pr="yes", test_refs=[refund_ref], title="Payment")
+        records = [invocation(), method(name="test_refund", outcome="fail")]
+        if source in ("different selected method", "duplicate prior case"):
+            sibling = (
+                "test_charge"
+                if source == "different selected method"
+                else "test_refund"
+            )
+            c.edit(
+                "e2e.json",
+                lambda e: e["cases"].append(
+                    dict(
+                        e["cases"][0],
+                        id="E3",
+                        test_refs=[f"T2/TestCheckout.{sibling}"],
+                        caused_by_pr="unknown",
+                    )
+                ),
+            )
+            records += [invocation("T2"), method("T2", name=sibling)]
+        c.tests(records)
         case_id = "E1"
     else:
         c.case("E2", finding=None)
@@ -2021,8 +2048,21 @@ def test_a_case_only_should_fix_is_compared_on_the_next_head(
         issue="wrong_result" if rerun == "fail" else None,
         caused_by_pr="yes" if rerun == "fail" else "unknown",
     )
-    if source == "module test":
-        c.tests([invocation(), method()])
+    if module_test:
+        c.drop_case("E3")
+        selection = (
+            "test_charge" if source == "different selected method" else "test_refund"
+        )
+        rerun_ref = (
+            "T7" if source == "invocation only" else f"T7/TestCheckout.{selection}"
+        )
+        c.case("E4", test_refs=[rerun_ref])
+        c.tests([invocation("T7"), method("T7", name=selection)])
+        if source == "duplicate current case":
+            c.edit(
+                "e2e.json",
+                lambda e: e["cases"].append(dict(e["cases"][0], id="E5")),
+            )
     c.edit(
         "findings.json", lambda f: f.update(previous={"head_sha": SHA, "findings": []})
     )

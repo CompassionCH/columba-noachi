@@ -258,8 +258,13 @@ def compare_cases(
     except (OSError, TypeError, ValueError, RecursionError):
         return ()
 
-    def key(case: dict[str, Any]) -> tuple:
-        # Case IDs are assigned afresh on each head.
+    def key(case: dict[str, Any]) -> tuple | None:
+        # Case and invocation IDs are local to a review. Compare the
+        # class and method selectors. The archive cannot establish what
+        # a bare invocation reference selected.
+        selectors = tuple(sorted(ref.partition("/")[2] for ref in case["test_refs"]))
+        if "" in selectors:
+            return None
         return (
             case["title"],
             case["kind"],
@@ -267,10 +272,11 @@ def compare_cases(
             case["code"],
             case["context"],
             tuple(sorted(case["modules"])),
+            selectors,
         )
 
     previous = [case for case in e2e["cases"] if case["id"] in ids]
-    counts = Counter(key(case) for case in previous)
+    counts = Counter(key(case) for case in e2e["cases"])
     reruns = defaultdict(list)
     for result in current:
         reruns[key(result.case)].append(result)
@@ -278,7 +284,7 @@ def compare_cases(
     for case in previous:
         match = key(case)
         status = "unconfirmed"
-        if counts[match] == 1 and len(reruns[match]) == 1:
+        if match is not None and counts[match] == 1 and len(reruns[match]) == 1:
             (result,) = reruns[match]
             if result.outcome == "pass":
                 status = "fixed"
