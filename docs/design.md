@@ -190,10 +190,12 @@ controller publishes whatever coherent result it last saved.
    generated for the review.
 10. **Publish** (FR5–FR7, FR10, FR12). The controller renders one `COMMENT`
     review (no model writes it): the verdict line and what the tests ran
-    on, the Before merging checklist, the findings (in full inline on diff
+    on, "Needs human attention" (or one line saying nothing is needed),
+    then "For the author's agent": the findings (in full inline on diff
     lines, collapsed under their line otherwise), coverage, and one
     collapsed block with the summary, the cases, the environment and the
-    expected impact (FR6, FR7). An
+    expected impact (FR6, FR7). Hidden markers end the body:
+    `<!-- columba:human=yes|no -->`, then the head marker. An
     unfinished review opens with "Unfinished review" and the stop in the
     controller's words, adds what was investigated and what is left, and
     has no verdict unless a Must fix. The check ends (success = no
@@ -212,9 +214,10 @@ controller publishes whatever coherent result it last saved.
 requested" for a Must fix, "Fixes recommended" for a Should fix, "No
 blocking issues" for suggestions only or none; a case that fails because
 of the PR and that no finding cites counts as a Should fix (Decisions Log
-2026-12-09). A Must fix gives its verdict whatever else is open, and so
-does, in a finished review, a case that fails because of the PR ("Fixes
-recommended" at least). Otherwise no verdict when coverage is incomplete, the review is unfinished, no database reached
+2026-12-09); a citing finding's severity applies to the case instead. A
+Must fix gives its verdict whatever else is open, and so does, in a
+finished review, a case that fails because of the PR whose own severity is
+Should fix ("Fixes recommended"). Otherwise no verdict when coverage is incomplete, the review is unfinished, no database reached
 `ready`, the stack was missing or half synced (`no_stack`, which keeps
 the changed modules' checks open), or a required check (the reviewer's
 declared ones, and the controller's own: a completed `pr` test run of

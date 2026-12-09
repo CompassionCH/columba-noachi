@@ -42,12 +42,14 @@ touches, in each company where it matters.
 It publishes one review, laid out for the merge decision. A plain verdict
 comes first (**Changes requested**, **Fixes recommended** or **No blocking
 issues**, from the most severe finding), with a line on what the tests ran
-on. Then **Before merging** lists what is left to a person, each item a
-decision, a deploy step or a manual test, and the findings follow, ranked
-**Must fix**, **Should fix** and **Suggestion**, in full on the lines they
-are about. A collapsed block holds the summary and the end-to-end tests,
-the failures this pull request causes first, and the last line says who
-did the work, what it cost and how long it took, for
+on. **Needs human attention** lists only what an agent cannot do: a
+decision, a deploy step, a manual test, a required check to rerun, or work
+an unfinished review left; when there is none, it says so in one line.
+**For the author's agent** follows: the findings, ranked **Must fix**,
+**Should fix** and **Suggestion**, in full on the lines they are about, and
+a collapsed block with the summary and the end-to-end tests, the failures
+this pull request causes first. The last line says who did the work, what
+it cost and how long it took, for
 example `Done by: Claude Opus 5.5 · high effort · Claude Code 2.1.332 ·
 1.84 $ · 13 min`. A new push gets a shorter review of what changed since the
 last one. If time or budget runs out, Columba still publishes what the

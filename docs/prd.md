@@ -51,11 +51,18 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 - **FR6** — The review opens with a plain-word verdict ("Changes
   requested", "Fixes recommended" or "No blocking issues") and the count of
   findings per level, then one line on what the end-to-end tests ran on,
-  where a problem of Columba's own environment is said once. Next comes
-  one "Before merging" checklist of what is left to a person, each item
-  tagged Decision, Deploy or Manual test, then the findings, one line each,
-  ranked Must fix, Should fix, Suggestion (the levels of the team's
-  `code-rules`). Each finding says what is wrong, why (the convention, rule
+  where a problem of Columba's own environment is said once (a database
+  is marked tested only when a case ran on it). Next comes "Needs human
+  attention", only what an agent cannot do, each item tagged Decision,
+  Deploy, Manual test, Required check (named, with what to rerun) or Not
+  done (an unfinished review's work left); when there is none, the single
+  line "Needs human attention: nothing." Code findings never go there.
+  Then "For the author's agent": the findings, one line each, ranked Must
+  fix, Should fix, Suggestion (the levels of the team's `code-rules`), a
+  case failing because of the PR that no finding cites among them as a
+  Should fix line, then the collapsed block of FR7. A hidden marker
+  `<!-- columba:human=yes|no -->`, just before the head marker, records
+  whether a person is needed. Each finding says what is wrong, why (the convention, rule
   or risk), and how to fix it, with file and line, in its inline comment
   (collapsed under its line when it is on no line of the diff). No emojis;
   no mentions, links or images produced by the model; the reviewer's
@@ -71,19 +78,21 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   (anonymized copy or scratch), code profile and company context; outcome
   (pass, fail, blocked) or "not applicable" with the reason; and which
   database state a result proved (the copy's or a fresh install's). What
-  was not tested, and why, is a Manual test item of the checklist (E7, ADR
-  0011).
+  was not tested, and why, is a Manual test item of the human section (E7,
+  ADR 0011).
 - **FR8** — The verdict follows the most severe finding: a Must fix gives
   "Changes requested", a Should fix "Fixes recommended", suggestions only
   or no finding "No blocking issues". A case that fails because of the PR
-  and that no finding cites counts as a Should fix. "Fixes recommended"
+  takes the severity of the most severe finding that cites it, Should fix
+  when none does. "Fixes recommended"
   and "No blocking issues" require full coverage and every required check
   answered: the controller's own (each changed module's own tests, or a
   browser case covering it) and those the reviewer declared at its static
   checkpoint, before their results existed; a declared check is never
   withdrawn. A Must fix is enough for "Changes requested", and in a
-  finished review a case that fails because of the PR is enough for
-  "Fixes recommended". If a required check is missing, blocked,
+  finished review a case that fails because of the PR, with Should fix as
+  its own severity, is enough for "Fixes recommended"; another finding's
+  severity never combines with it. If a required check is missing, blocked,
   interrupted or failed with an unknown cause, if no database was brought
   up, or if the review is unfinished, Columba publishes no verdict and says
   why. A failure the base comparison shows is not the PR's is reported and
@@ -398,6 +407,23 @@ from the code).
   maintainer).
 
 ## Decisions Log
+
+- 2026-12-09 — (Build) **A section for people, apart from what the
+  author's agent acts on.** Columba may one day merge pull requests
+  itself, and code fixes are mostly agents talking to agents, so the
+  maintainer refined the layout below: after the verdict and what was
+  tested, "Needs human attention" holds only what an agent cannot do
+  (decisions, deploy steps, manual tests, required checks to rerun, an
+  unfinished review's work left), or one line saying nothing is needed;
+  "For the author's agent" holds the findings and the collapsed block. A
+  Must fix never goes to the human section: the verdict line shows it. A
+  hidden `<!-- columba:human=yes|no -->` marker records the need, before
+  the head marker, which stays last. From the gate review: a failing case
+  takes only the severity of the findings that cite it; an archive with no
+  stored verdict is finalized by the rule it was posted under; a database
+  is marked tested only when a case ran on it; an older `human_needed` item
+  with an environment lead-in stays for a person when it asks for an
+  action; environment notes share one size allowance and are cut first.
 
 - 2026-12-09 — (Build) **The verdict follows the most severe finding,
   and the review is laid out for the merge decision.** Posted reviews
