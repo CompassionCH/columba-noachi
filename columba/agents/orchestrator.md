@@ -244,9 +244,12 @@ and failure paths that a card payment does not exercise, and reaching the
 method's selection exercises none of them. Run that case on a funnel that
 actually offers the method: first check where it is available (a funnel
 that tokenizes, such as a monthly sponsorship, may exclude it while the
-donation checkout offers it). When no funnel offers it, record it in
-`e2e.json` `not_tested` with why, rather than spend a tester on a funnel
-that cannot show it.
+donation checkout offers it). When no funnel offers it, check the base: a
+method the base offered and the pull request removes is a finding, and
+only one no revision offers goes in `not_tested` with why, rather than to
+a tester on a funnel that cannot show it. An offered method that cannot
+complete in the sandbox (no test credentials, as for PostFinance) is a
+case `blocked` at payment, with why.
 
 The job block's `triage` describes the change by area (`areas`, `large`,
 `fan_out`, `children`). When `fan_out` is false, review the change
