@@ -4134,27 +4134,45 @@ def test_a_stop_read_that_fails_once_does_not_end_the_review(caplog):
     assert "stop not read" in caplog.text and "database is locked" in caplog.text
 
 
-def test_only_consecutive_refused_reads_end_a_running_review():
-    should_stop = FlakyStop()
-    stop = running_monitor(should_stop)
-    for _ in range(3):  # streaks one short of the limit, a read between
-        should_stop.failing = True
-        for _ in range(launcher.STOP_READ_ATTEMPTS - 1):
-            assert stop.check() is None
-        should_stop.failing = False
+def test_refused_reads_under_five_minutes_never_end_a_running_review(caplog):
+    """A saturated disk can hold the database for minutes: however many
+    reads it refuses, a running review goes on until the time cap."""
+    clock = Clock()
+    should_stop = FlakyStop(failing=True)
+    stop = running_monitor(should_stop, clock)
+    while clock.now < launcher.STOP_UNREAD_MAX_SECONDS - 1.5:
         assert stop.check() is None
+        clock.sleep(1.5)  # a refused read's wait and the watcher's pause
+    assert should_stop.calls > 10 * launcher.STOP_READ_ATTEMPTS
+    warnings = [r for r in caplog.records if "stop not read" in r.getMessage()]
+    # at most once a minute
+    assert len(warnings) <= launcher.STOP_UNREAD_MAX_SECONDS / 60 + 1
+    should_stop.failing = False
+    assert stop.check() is None  # a read resets the cap
     should_stop.failing = True
-    for _ in range(launcher.STOP_READ_ATTEMPTS - 1):
-        assert stop.check() is None
+    clock.sleep(launcher.STOP_UNREAD_MAX_SECONDS - 1)
+    assert stop.check() is None
+
+
+def test_five_minutes_without_a_read_end_a_running_review():
+    clock = Clock()
+    should_stop = FlakyStop()
+    stop = running_monitor(should_stop, clock)
+    assert stop.check() is None  # read at t0
+    assert launcher.STOP_UNREAD_MAX_SECONDS == 300
+    should_stop.failing = True
+    clock.sleep(launcher.STOP_UNREAD_MAX_SECONDS - 1)
+    assert stop.check() is None
+    clock.sleep(1)
     with pytest.raises(sqlite3.OperationalError):
-        stop.check()  # the tenth in a row
+        stop.check()
 
 
 def test_the_error_that_ended_the_review_is_kept():
+    clock = Clock()
     should_stop = FlakyStop(failing=True)
-    stop = running_monitor(should_stop)
-    for _ in range(launcher.STOP_READ_ATTEMPTS - 1):
-        assert stop.check() is None
+    stop = running_monitor(should_stop, clock)
+    clock.sleep(launcher.STOP_UNREAD_MAX_SECONDS)
     with pytest.raises(sqlite3.OperationalError):
         stop.check()
     calls = should_stop.calls
@@ -4162,22 +4180,25 @@ def test_the_error_that_ended_the_review_is_kept():
     for _ in range(3):
         with pytest.raises(sqlite3.OperationalError):
             stop.check()
-    assert should_stop.calls == calls == launcher.STOP_READ_ATTEMPTS
+    assert should_stop.calls == calls == 1
 
 
-def test_a_running_review_goes_unread_for_a_bounded_time():
-    """Few refusals, each one waiting: STOP_UNREAD_MAX_SECONDS without a
-    successful read end the review all the same."""
+def test_the_deadline_needs_no_stop_read(remote, config, monkeypatch):
+    """Every stop read refused while the container runs (the cap set past
+    the deadline): the supervisor's hard deadline still ends the run."""
+    monkeypatch.setattr(launcher, "STOP_UNREAD_MAX_SECONDS", 10**9)
+    dirs = prepare(remote, config)
     clock = Clock()
-    should_stop = FlakyStop()
-    stop = running_monitor(should_stop, clock)
-    assert stop.check() is None  # read at t0
-    should_stop.failing = True
-    clock.sleep(launcher.STOP_UNREAD_MAX_SECONDS - 1)
-    assert stop.check() is None
-    clock.sleep(1)
-    with pytest.raises(sqlite3.OperationalError):
-        stop.check()
+    docker = FakeDocker(steps=[None] * 10_000)
+
+    def should_stop():
+        if docker.proc is not None:
+            raise sqlite3.OperationalError("database is locked")
+        return None
+
+    result = do_run(dirs, docker, clock, should_stop=should_stop)
+    assert result.error == "timeout"
+    assert clock.now >= 50 * 60
 
 
 def test_before_the_container_a_refused_read_is_no_stop_yet():
