@@ -49,7 +49,7 @@ from columba.controller.render import (
 )
 from columba.controller.report import STOP, Report
 from columba.controller.sanitize import plain_text, sanitize
-from columba.controller.state import State
+from columba.controller.state import BUSY_TIMEOUT_SECONDS, State
 from columba.schemas import SchemaError, read_findings_archive, validate_findings
 
 log = logging.getLogger(__name__)
@@ -167,7 +167,9 @@ def _query_reader(state: State) -> Query:
     uri = Path(filename).as_uri() + "?mode=ro"
 
     def read(sql: str, params: tuple[Any, ...]) -> sqlite3.Row | None:
-        with closing(sqlite3.connect(uri, uri=True)) as db:
+        with closing(
+            sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_SECONDS)
+        ) as db:
             db.row_factory = sqlite3.Row
             return db.execute(sql, params).fetchone()
 
