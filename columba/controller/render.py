@@ -1470,12 +1470,6 @@ def check_rows(report: Any) -> list[str]:
         check["id"]: check["what"]
         for check in report.notes.get("required_checks") or ()
     }
-    covered = {
-        module
-        for check in pending
-        if check.declared and report.declared[check.name].get("kind") == "test"
-        for module in report.declared[check.name].get("modules") or ()
-    }
     rows = []
     for check in pending:
         state = NO_RESULT_WORDS if check.state == "missing" else "no clear result"
@@ -1483,7 +1477,7 @@ def check_rows(report: Any) -> list[str]:
             what = descriptions.get(check.name)
             text = f"{check.name}" + (f": {_fit(what, 300)}" if what else "")
             rows.append(f"{text} — {state}; rerun it on the PR's code.")
-        elif check.name not in covered:
+        else:
             rows.append(
                 f"The module tests of {code_span(check.name)} — {state};"
                 " rerun them on the PR's code."

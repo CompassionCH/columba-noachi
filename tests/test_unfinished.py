@@ -239,8 +239,7 @@ def test_the_stored_decision_is_used(c):
 
 
 def test_the_required_checks_line_names_each_open_check_once(c):
-    """E7 acceptance: an open declared `test` check covers its modules' own
-    checks, and only a check with no result at all says so."""
+    """The declared check and each pending module suite have a rerun row."""
     c.edit(
         "notes.json",
         lambda n: n["required_checks"].append(
@@ -255,10 +254,12 @@ def test_the_required_checks_line_names_each_open_check_once(c):
     rows = check_rows(c.load())
     assert rows == [
         "R3: The accounting tests pass at the PR's code. — no result;"
-        " rerun it on the PR's code."
+        " rerun it on the PR's code.",
+        "The module tests of `account_compassion` — no result;"
+        " rerun them on the PR's code.",
     ]
     human = body(c.load()).split(AGENT)[0]
-    assert f"- **Required check** · {rows[0]}" in human
+    assert all(f"- **Required check** · {row}" in human for row in rows)
 
 
 def test_a_module_check_is_worded_as_its_module_tests(c):
@@ -266,6 +267,34 @@ def test_a_module_check_is_worded_as_its_module_tests(c):
         "The module tests of `account_compassion` — no result;"
         " rerun them on the PR's code."
     ]
+
+
+def test_unresolved_declared_check_lists_each_pending_module_suite(c):
+    c.tests([invocation(), method(outcome="skipped")])
+    modules = ["account_compassion", "website_compassion"]
+    c.edit(
+        "notes.json",
+        lambda n: n["required_checks"].append(
+            {
+                "id": "R3",
+                "modules": modules,
+                "kind": "test",
+                "what": "Run the payment regression suite.",
+            }
+        ),
+    )
+    c.case(
+        "E2",
+        required_check="R3",
+        modules=modules,
+        outcome="blocked",
+        issue=None,
+        caused_by_pr="unknown",
+    )
+    human = body(c.load()).split(AGENT)[0]
+    assert "R3: Run the payment regression suite. — no clear result" in human
+    for module in modules:
+        assert human.count(f"The module tests of `{module}` — no clear result") == 1
 
 
 # --- Decisions Log 2026-12-09: the hidden markers survive the new layout ------
