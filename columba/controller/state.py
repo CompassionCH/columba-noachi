@@ -12,6 +12,12 @@ from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
+# How long a connection waits for another one's lock before `database is
+# locked`. One process shares the file across the poll loop, the proxy and
+# the review workers, on a disk that a clone's CREATE DATABASE can saturate:
+# sqlite3's default 5 s was too short there (2026-12-09).
+BUSY_TIMEOUT_SECONDS = 30.0
+
 MIGRATIONS = [
     # 1: eligible heads (one review per head, FR1) and poll health (NFR4)
     """
@@ -269,7 +275,7 @@ class State:
     def __init__(self, path: Path | str):
         if str(path) != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS)
         self.db.row_factory = sqlite3.Row
         self._migrate()
 
@@ -338,7 +344,9 @@ class State:
         uri = Path(filename).as_uri() + "?mode=ro"
 
         def read(repo: str, pr: int, head_sha: str, kind: str) -> sqlite3.Row | None:
-            with closing(sqlite3.connect(uri, uri=True)) as db:
+            with closing(
+                sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_SECONDS)
+            ) as db:
                 db.row_factory = sqlite3.Row
                 return self._get_post(db, repo, pr, head_sha, kind)
 
