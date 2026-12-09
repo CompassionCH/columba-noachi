@@ -1442,18 +1442,23 @@ def tested_line(report: Any) -> str | None:
     if status["e2e"] in TESTED_NOTHING:
         return f"Tested on: nothing ({TESTED_NOTHING[status['e2e']]})."
     states = report.database_states()
-    # Astra gate, finding 3: a mark for a case that ran, not for readiness
     ran = {r.case["database"] for r in report.cases if r.outcome in ("pass", "fail")}
+    blocked = {
+        (r.case.get("reached") or {}).get("database", r.case["database"])
+        for r in report.cases
+        if r.outcome == "blocked"
+    }
     parts = []
     for name in sorted(states, key=lambda n: (n != "scratch", n)):
         state, reason = states[name]
         text = TESTED_DATABASES.get(name, name)
-        if state in ("ready", "data_only") and name not in ran:
+        if name in ran:
+            qualifier = " (queried only, never served)" if state == "data_only" else ""
+            parts.append(f"{text} ✓{qualifier}")
+        elif name in blocked:
+            parts.append(f"{text} (reached, blocked)")
+        elif state in ("ready", "data_only"):
             parts.append(f"{text} (not used)")
-        elif state == "ready":
-            parts.append(f"{text} ✓")
-        elif state == "data_only":
-            parts.append(f"{text} ✓ (queried only, never served)")
         else:
             why = TESTED_WHY.get(reason) or DATABASE_STATE_WORDS[state]
             parts.append(f"{text} ✗ ({why})")

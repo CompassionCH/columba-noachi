@@ -376,6 +376,7 @@ def test_every_live_body_ends_with_its_one_marker(c, tmp_path):
 
 
 def test_the_tested_line_says_a_columba_side_problem_once(c):
+    c.drop_case("E2")
     c.edit(
         "env-status.json",
         lambda s: s["databases"]["anon"].update(
@@ -481,7 +482,7 @@ def test_a_database_no_case_ran_on_is_not_used(c):
     """Astra gate, finding 3: the mark says a case ran there."""
     from columba.controller.render import tested_line
 
-    c.case("E2", database="scratch")
+    c.case("E2", database="scratch", reached={"database": "scratch", "website": "CH"})
     assert tested_line(c.load()) == (
         "Tested on: scratch database ✓ · anonymized copy (not used)."
     )
@@ -490,6 +491,27 @@ def test_a_database_no_case_ran_on_is_not_used(c):
     assert tested_line(c.load()) == (
         "Tested on: scratch database (not used) · anonymized copy (not used)."
     )
+
+
+@pytest.mark.parametrize(
+    ("reached", "expected"),
+    [
+        ("anon", "scratch database (not used) · anonymized copy (reached, blocked)"),
+        ("scratch", "scratch database (reached, blocked) · anonymized copy (not used)"),
+    ],
+)
+def test_tested_on_counts_the_database_a_blocked_browser_case_reached(
+    c, reached, expected
+):
+    c.drop_case("E1")
+    c.case(
+        "E2",
+        outcome="blocked",
+        issue=None,
+        caused_by_pr="unknown",
+        reached={"database": reached, "website": "CH"},
+    )
+    assert body(c.load()).splitlines()[1] == f"Tested on: {expected}."
 
 
 def test_a_failure_no_finding_cites_is_a_visible_line_for_the_agent(c):
