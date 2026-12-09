@@ -514,6 +514,24 @@ def test_tested_on_counts_the_database_a_blocked_browser_case_reached(
     assert body(c.load()).splitlines()[1] == f"Tested on: {expected}."
 
 
+@pytest.mark.parametrize(
+    ("refs", "records", "scratch_status"),
+    [
+        ([], [], "not used"),
+        (["T1/TestCheckout.test_amount"], [invocation()], "reached, blocked"),
+    ],
+)
+def test_tested_on_requires_evidence_for_a_blocked_module_test(
+    c, refs, records, scratch_status
+):
+    c.drop_case("E2")
+    c.case("E1", database="anon", outcome="blocked", test_refs=refs)
+    c.tests(records)
+    assert body(c.load()).splitlines()[1] == (
+        f"Tested on: scratch database ({scratch_status}) · anonymized copy (not used)."
+    )
+
+
 def test_a_failure_no_finding_cites_is_a_visible_line_for_the_agent(c):
     """Astra gate, finding 4."""
     c.no_must_fix()

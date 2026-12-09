@@ -1421,9 +1421,10 @@ def tested_line(report: Any) -> str | None:
     states = report.database_states()
     ran = {r.case["database"] for r in report.cases if r.outcome in ("pass", "fail")}
     blocked = {
-        (r.case.get("reached") or {}).get("database", r.case["database"])
+        database
         for r in report.cases
         if r.outcome == "blocked"
+        for database in report.case_databases_reached(r)
     }
     parts = []
     for name in sorted(states, key=lambda n: (n != "scratch", n)):
