@@ -79,9 +79,17 @@ AGENT_FILES = (
 CLEANUP_ATTEMPTS = 3
 CLEANUP_PAUSE_SECONDS = 2
 PROXY_TTL_MARGIN_MINUTES = 15
-# A stop read the state database refused (locked, I/O) is read again at the
-# next check; this many failures in a row end the review.
+# A stop read the state database refused (locked, I/O) is read again. Right
+# before the container is created or started, it is read again at once (a
+# pause between tries) until it succeeds, STOP_READ_ATTEMPTS tries in all:
+# at most about 10 x (1 s busy timeout + 0.5 s) = 15 s, then the review ends.
+# While the container runs, a refused read counts as no stop yet, until
+# STOP_READ_ATTEMPTS refusals in a row or STOP_UNREAD_MAX_SECONDS without a
+# successful read end the review (each read waits at most
+# state.STOP_READ_TIMEOUT_SECONDS).
 STOP_READ_ATTEMPTS = 10
+STOP_READ_PAUSE_SECONDS = 0.5
+STOP_UNREAD_MAX_SECONDS = 30.0
 # Story 3.2 D6: an installation token lives an hour; the run's is renewed
 # this often (a failed renewal is tried again a minute later).
 GITHUB_RENEW_SECONDS = 40 * 60
@@ -1492,9 +1500,19 @@ class _Ended:
 class _StopMonitor:
     """Keep observing stops while the supervisor is inside a blocking call."""
 
-    def __init__(self, should_stop: Callable[[], str | None] | None, docker: Any):
+    def __init__(
+        self,
+        should_stop: Callable[[], str | None] | None,
+        docker: Any,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ):
         self.should_stop = should_stop
         self.docker = docker
+        self._clock = clock
+        self._sleep = sleep
+        self._read_at = clock()  # the last successful read
         self._container_id: str | None = None
         self._lock = threading.Lock()
         self._done = threading.Event()
@@ -1526,34 +1544,55 @@ class _StopMonitor:
         with self._lock:
             self._container_id = container_id
 
-    def check(self, *, refresh: bool = True) -> _Ended | None:
+    def check(self, *, refresh: bool = True, confirmed: bool = False) -> _Ended | None:
+        """The stop, if one was read. `confirmed`: right before the container
+        is created or started, only a successful read lets it go on; a read
+        the state database refuses is tried again, STOP_READ_ATTEMPTS times
+        in all, then the review ends. Otherwise a refused read counts as no
+        stop yet (the 2026-12-09 failure): while the container runs, it ends
+        the review after STOP_READ_ATTEMPTS refusals in a row or
+        STOP_UNREAD_MAX_SECONDS without a successful read."""
         if self.should_stop is None:
             return None
         with self._lock:
             if self._error is not None:
                 raise self._error
-            if refresh and self._stopped is None:
+            if not refresh or self._stopped is not None:
+                return self._stopped
+            attempts = 0
+            while True:
                 try:
                     reason = self.should_stop()
                 except sqlite3.OperationalError as error:
-                    # a locked or slow state database: not a stop, and not
-                    # kept for the next check (the 2026-12-09 failure)
+                    attempts += 1
                     self._failed_reads += 1
-                    if self._failed_reads >= STOP_READ_ATTEMPTS:
+                    if self._failed_reads == 1:
+                        log.warning(
+                            "stop not read (%s: %s), read again",
+                            type(error).__name__,
+                            error,
+                        )
+                    if confirmed:
+                        if attempts >= STOP_READ_ATTEMPTS:
+                            self._error = error
+                            raise
+                        self._sleep(STOP_READ_PAUSE_SECONDS)
+                        continue
+                    if self._container_id is not None and (
+                        self._failed_reads >= STOP_READ_ATTEMPTS
+                        or self._clock() - self._read_at >= STOP_UNREAD_MAX_SECONDS
+                    ):
                         self._error = error
                         raise
-                    log.warning(
-                        "stop not read (%s: %s), read again next check",
-                        type(error).__name__,
-                        error,
-                    )
                     return None
                 except BaseException as error:
                     self._error = error
                     raise
-                self._failed_reads = 0
-                if reason is not None:
-                    self._stopped = _Ended("stopped", reason=reason)
+                break
+            self._failed_reads = 0
+            self._read_at = self._clock()
+            if reason is not None:
+                self._stopped = _Ended("stopped", reason=reason)
             return self._stopped
 
     def _watch(self) -> None:
@@ -2134,7 +2173,9 @@ def _supervise(
     runner reports goes to `on_session` as soon as it is read.
     `skip_progress`: a resumed session's earlier progress lines are not
     read again."""
-    if (ended := stop.check()) is not None:
+    # a successful stop read before create and before start (and the
+    # staging window): never a refused read taken for "no stop"
+    if (ended := stop.check(confirmed=True)) is not None:
         return ended
     try:
         containers.ids.append(docker.create(container_args(dirs), env))
@@ -2142,7 +2183,7 @@ def _supervise(
         return stop.check() or _Ended("create_failed")
     container_id = containers.ids[0]
     stop.track(container_id)
-    if (ended := stop.check()) is not None:
+    if (ended := stop.check(confirmed=True)) is not None:
         return ended
     try:
         # D7: the network joined between create and start, the staging
