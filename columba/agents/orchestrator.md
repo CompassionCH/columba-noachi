@@ -155,12 +155,12 @@ Apply the data rule above before every write to `findings.json`,
    known cause (`yes`, or `no` with its matched base failure); a failure of
    unknown cause keeps it unresolved even after a later pass, `blocked`
    does not resolve it, and neither does a note saying the failures are
-   accounted for. Run one base comparison per failure while time remains.
-   When both revisions fail for environmental reasons, stop retrying and
-   leave the check unresolved if their failures differ. When a check
-   cannot be settled, say why in `notes.json` `left`. Unless
-   the review has a `must_fix` or a failing case caused by the pull
-   request, an unresolved check leaves it without a verdict.
+   accounted for. Follow the base comparison rule in
+   `/columba/agents/reference/checks-and-tests.md` and explain unresolved
+   checks in `notes.json` `left`. With a check still open, the controller
+   gives a verdict only for a `must_fix` or, in a finished review, a
+   PR-caused failure graded `should_fix`. A failure takes the highest
+   level of the findings citing it and counts as `should_fix` when uncited.
 
 ## Long commands: never wait more than about 4 minutes in one call
 

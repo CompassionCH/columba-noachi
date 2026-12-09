@@ -30,13 +30,16 @@ whose `modules` include it.
 
 ## The base comparison
 
-For each failing test or case you attribute to the base, compare once.
-Run the same tests with `--code base` on the same database, or repeat the
-case with `code: base` and record the comparison in the case's `base`.
-Columba needs a matching failure to accept `caused_by_pr: no`. When both
-revisions fail for environmental reasons and their failures differ,
-record why the check is unresolved in `notes.json` `left` and stop
-retrying it.
+Run one base comparison per failure. On the same database, run the
+same tests with `--code base` or repeat the case with `code: base` and
+record the comparison in the case's `base`. Columba needs a matching
+failure to accept `caused_by_pr: no`. If a specific prerequisite that
+prevented a valid comparison has changed since the first base run, such
+as a browser service coming back up, make one targeted base rerun.
+Stop when environmental failures repeat under unchanged conditions. If
+the comparison leaves the cause unknown, including when the two
+revisions fail for different environmental reasons, record why the check
+is unresolved in `notes.json` `left`.
 
 ## Running tests
 
