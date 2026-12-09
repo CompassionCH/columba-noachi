@@ -2210,6 +2210,10 @@ def _supervise(
         if github is not None:
             github.renew(checked_at)
         live.round(checked_at - started)
+        # the deadline before the exit: an exit seen only after a stalled
+        # round (a busy stop read) is not on time
+        if clock() >= deadline:
+            return _Ended("timeout")
         code = containers.process.poll()
         steps = reader.read_new()
         if reader.session_id not in (None, reported):
