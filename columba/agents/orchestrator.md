@@ -302,13 +302,15 @@ on the same database); without it the cause stays unknown.
 
 ## Step 4: companions and deployment orders
 
-When the job block lists companions, or the deploy depends on the order of
-upgrades, ask what breaks when only one side is deployed, in each order,
-and reproduce the risky order. A clean upgrade proves little, because the
-hazard is usually at run time; a wrong order the upgrade refuses loudly is
-the safe outcome. Read `/columba/agents/reference/companions.md` before
-you try an order: it says how to exercise the half-deployed state and how
-to record the result.
+Read `/columba/agents/reference/companions.md` whenever the job block
+lists a companion, during your reading: read each companion at its SHA
+and judge the pair against the pull request's purpose, because a
+companion with no upgrade order to speak of (a setup script, a document)
+can still omit something the pull request depends on. When the deploy
+depends on the order of upgrades, ask what breaks when only one side is
+deployed, in each order, and reproduce the risky order. A clean upgrade
+proves little, because the hazard is usually at run time; a wrong order
+the upgrade refuses loudly is the safe outcome.
 
 ## Step 5: the browser
 

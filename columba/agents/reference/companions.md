@@ -1,7 +1,8 @@
 # Companions and deployment orders
 
-The orchestrator reads this when the job block lists companions, or when
-the pull request's deploy depends on the order of upgrades.
+The orchestrator reads this, during its reading, whenever the job block
+lists a companion pull request, and when the deploy depends on the order
+of upgrades.
 
 Read each companion at its SHA and judge the pair against the pull
 request's stated purpose. Then ask what breaks when only one side is
