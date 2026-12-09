@@ -1064,10 +1064,13 @@ class Scheduler:
                         self._finish(queue, job, None)
                     if foreground:
                         raise
+                    # the traceback too: the class name alone left the
+                    # first live failure undiagnosable
                     log.error(
                         "review worker failed for job %d (%s)",
                         job.id,
                         type(error).__name__,
+                        exc_info=error,
                     )
                     return None
                 except BaseException:  # Ctrl-C in the foreground: same rule
