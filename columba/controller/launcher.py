@@ -58,7 +58,7 @@ from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubError
 from columba.controller.jobs import Job
 from columba.controller.staging import Staging
-from columba.controller.state import State
+from columba.controller.state import STOP_READ_TIMEOUT_SECONDS, State
 from columba.schemas import (
     previous_review_head,
 )
@@ -293,7 +293,8 @@ class FinalSignals:
 
         from columba.controller.ledger import TokenStore
 
-        state = State(self.db_path)
+        # short: the supervisor's round asks again next round
+        state = State(self.db_path, timeout=STOP_READ_TIMEOUT_SECONDS)
         with closing(state.db):
             return bool(getattr(TokenStore(state), name)(review_id))
 
