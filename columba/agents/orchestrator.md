@@ -220,6 +220,16 @@ changed files of `/review/head/` when that file exists, `ruff`
 otherwise). Name Switzerland–Poland or Nordic only when you know the effect
 on that instance.
 
+When the pull request touches a payment, donation, sponsorship or checkout
+flow, read `/columba/agents/reference/payments.md` now, before your static
+checkpoint, because the required checks you declare there decide what gets
+tested. Declare a check for each standard question that applies, and for
+each payment method the change touches or puts a new input before, a case
+that pays with that method in the provider's test mode (BLIK on the PayU
+sandbox, for example): each method has its own redirect and failure paths
+that a card payment does not exercise. A method that cannot run in test
+mode goes in `e2e.json` `not_tested` with why.
+
 The job block's `triage` describes the change by area (`areas`, `large`,
 `fan_out`, `children`). When `fan_out` is false, review the change
 yourself; you may hand a clearly separate area to one `code-reviewer`
@@ -325,15 +335,9 @@ case it opens, each company context it can affect. Diagnose a tester's
 failure yourself (its log lines, `psql`, a shell script) before you
 attribute it.
 
-When the pull request touches a payment, donation, sponsorship or checkout
-flow, read `/columba/agents/reference/payments.md` and answer each
-standard question that applies, by reading and then with a case.
-
-When the pull request touches a payment method's code or flow, run a case
-that pays with that method in the provider's test mode (BLIK on the PayU
-sandbox, for example), because each method has its own redirect and
-failure paths that a card payment does not exercise. A method that cannot
-run in test mode goes in `e2e.json` `not_tested` with why.
+Brief a tester with each payment method your payment checks name, one
+scenario per method, so that no method is dropped between the plan and the
+browser.
 
 ## Output
 

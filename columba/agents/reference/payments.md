@@ -1,7 +1,8 @@
 # Standard questions for a payment, donation, sponsorship or checkout change
 
-The orchestrator reads this when the pull request touches a payment,
-donation, sponsorship or checkout flow. These flows carry donors' money and
+The orchestrator reads this during its static planning, before it declares
+its required checks, when the pull request touches a payment, donation,
+sponsorship or checkout flow. These flows carry donors' money and
 data on public pages, where a silent failure costs donations, and earlier
 reviews missed several of these questions. Answer each one that applies,
 by reading and then with a case.
