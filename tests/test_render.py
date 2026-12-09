@@ -79,7 +79,11 @@ NOTHING = "**Needs human attention:** nothing.\n\n"
     [
         ({}, (), NOTHING),
         (
-            {"human_needed": [{"reason": "Confirm the routing policy."}]},
+            {
+                "human_needed": [
+                    {"reason": "Confirm the routing policy.", "kind": "decision"}
+                ]
+            },
             (),
             "### Needs human attention\n\n"
             "- **Decision** · Confirm the routing policy.\n\n",
@@ -88,7 +92,7 @@ NOTHING = "**Needs human attention:** nothing.\n\n"
             {
                 "human_needed": [
                     {"reason": "Run -u crm on each database.", "kind": "deploy"},
-                    {"reason": "Confirm the routing policy."},
+                    {"reason": "Confirm the routing policy.", "kind": "decision"},
                     {"reason": "The copy is stale.", "kind": "environment"},
                     {"reason": "Review the public flow.", "kind": "decision"},
                 ],
@@ -129,63 +133,52 @@ def test_the_human_section_follows_the_verdict(extra, blockers, checklist):
     assert "could not reach a verdict" not in body
     human, agent = body.split("### For the author's agent")
     assert "The copy is stale." not in human
-    assert agent.count("The copy is stale.") == ("kind" in str(extra))
-    if "kind" in str(extra):
+    has_environment_note = any(
+        item.get("kind") == "environment" for item in extra.get("human_needed", [])
+    )
+    assert agent.count("The copy is stale.") == has_environment_note
+    if has_environment_note:
         assert agent.index("**Test environment**") < agent.index("The copy is stale.")
     assert "<summary>Summary</summary>\n\nSummary\n" in body
     assert "### Questions" not in body
 
 
-def test_legacy_lead_ins_tag_deploy_and_environment_items():
-    """A result written before `kind`: its lead-in places the item. An
-    environment lead-in counts only for a statement; an item that asks
-    someone to act stays for a person (Astra gate, finding 5)."""
-    asks = (
-        "Deployment condition of the review stack, not of the PR: the Swiss"
-        " override lacks an argument. Check that the deployed branches are in step."
-    )
-    data = result(
-        human_needed=[
-            {"reason": "Deploy note: restart and run -u crm together."},
-            {"reason": "Deployment condition of the review copy, not of the PR."},
-            {"reason": "Environment, not the change: the sandbox refuses orders."},
-            {"reason": asks},
-            {"reason": "Business rule change: confirm it."},
-        ]
-    )
-    body = render_review(data, Diff({}, ""))["body"]
-    human, agent = body.split("### For the author's agent")
-    assert "- **Deploy** · Restart and run -u crm together." in human
-    assert "- **Decision** · Business rule change: confirm it." in human
-    assert f"- **Deploy** · {sanitize(asks)}" in human
-    assert "review copy" not in human and "sandbox" not in human
-    assert "review copy" in agent and "sandbox" in agent  # never dropped
-
-
 @pytest.mark.parametrize(
-    "instruction",
+    ("reason", "text"),
     [
-        "Before merging, verify the deployed branches are in step.",
-        "Before merging verify the deployed branches are in step.",
-        "Once the stack is up, rerun the payment suite.",
-        "Please hold the deployment until the stack is up.",
+        (
+            "Deployment condition of the review stack: accounting is behind."
+            " Before merging, synchronize the deployed branches.",
+            None,
+        ),
+        ("Environment, not the change: the sandbox refuses orders.", None),
+        (
+            "Deployment condition of the review stack: test data was unavailable"
+            " in the review copy.",
+            None,
+        ),
+        ("Business rule change: confirm it.", None),
+        (
+            "Deploy note: restart and run -u crm together.",
+            "Restart and run -u crm together.",
+        ),
     ],
 )
-def test_legacy_environment_lead_in_keeps_deployment_instructions_visible(instruction):
-    reason = (
-        f"Deployment condition of the review stack: accounting is behind. {instruction}"
-    )
+def test_each_legacy_human_item_is_shown_as_deploy(reason, text):
     body = render_review(result(human_needed=[{"reason": reason}]), Diff({}, ""))[
         "body"
     ]
     human, agent = body.split("### For the author's agent")
-    assert f"- **Deploy** · {reason}" in human
+    assert f"- **Deploy** · {text or reason}" in human
     assert reason not in agent
     assert "<!-- columba:human=yes -->" in body
 
 
 def test_every_checklist_item_is_shown_when_the_review_fits():
-    reasons = [{"reason": f"Confirm policy {i}. " + "x" * 460} for i in range(8)]
+    reasons = [
+        {"reason": f"Confirm policy {i}. " + "x" * 460, "kind": "decision"}
+        for i in range(8)
+    ]
     review = render_review(result(human_needed=reasons), Diff({}, ""))
     assert all(
         f"- **Decision** · {item['reason']}" in review["body"] for item in reasons

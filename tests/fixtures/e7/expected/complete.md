@@ -3,8 +3,8 @@ Tested on: scratch database ✓ · anonymized copy ✓.
 
 ### Needs human attention
 
-- **Decision** · Changes the public donation flow.
 - **Decision** · `website_compassion/controllers/checkout.py:42`: Line 42 reads `amount = float(post.get('amount'))`. Is a donation below 10 CHF allowed for a one-off gift? docs/rules/donations.md gives the minimum only for sponsorships.
+- **Deploy** · Changes the public donation flow.
 - **Manual test** · BLIK payment — The PayU sandbox did not answer.
 - **Required check** · The module tests of `account_compassion` — no result; rerun them on the PR's code.
 

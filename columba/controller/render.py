@@ -717,40 +717,17 @@ HUMAN_TAGS = (
     ("left", "Not done"),
 )
 ENVIRONMENT_ALLOWANCE = 2400  # all environment notes together
-# Results written before `human_needed[].kind` existed: the reviewer's own
-# lead-in says what an item is. Only these few forms are recognized, and
-# an environment lead-in counts only for a statement: an item that also
-# asks someone to act stays for a person, as a deploy step.
-_LEGACY_ENVIRONMENT = re.compile(
-    r"deployment condition of the review\b|environment, not (?:the|this)\b", re.I
-)
-_LEGACY_DEPLOY = re.compile(r"deploy(?:ment)?(?: note| step)?\s*:\s*", re.I)
-_ASKS = re.compile(
-    r"(?:^|\n|[,.;:!?—]\s+)\s*"
-    r"(?:(?:before|after)\s+(?:the\s+)?(?:merg(?:e|ing)|deploy(?:ment|ing)?)\s+)?"
-    r"(?:please|check|confirm|make sure|ensure|verify|validate|review|test|"
-    r"run|re-?run|deploy|upgrade|restart|update|apply|wait|hold|merge|rebase|"
-    r"coordinate|do not|don't|(?:can|could|would) you)\b"
-    r"|\b(?:should|must|needs? to|has to|have to|required to)\b",
-    re.I,
-)
+_DEPLOY_NOTE = re.compile(r"deploy note\s*:\s*", re.I)
 
 
 def human_kind(item: dict[str, Any]) -> str:
-    """decision, deploy or environment: the item's `kind`, or for a result
-    written before it, its lead-in."""
-    kind = item.get("kind")
-    if kind in ("decision", "deploy", "environment"):
-        return kind
-    text = item["reason"]
-    if match := _LEGACY_ENVIRONMENT.match(text):
-        return "deploy" if _ASKS.search(text[match.end() :]) else "environment"
-    return "deploy" if _LEGACY_DEPLOY.match(text) else "decision"
+    """Keep legacy items in the human section unless explicitly classified."""
+    return item.get("kind", "deploy")
 
 
 def _human_text(item: dict[str, Any]) -> str:
     text = item["reason"]
-    if human_kind(item) == "deploy" and (match := _LEGACY_DEPLOY.match(text)):
+    if human_kind(item) == "deploy" and (match := _DEPLOY_NOTE.match(text)):
         rest = text[match.end() :]
         text = rest[:1].upper() + rest[1:] if rest else text
     return text
