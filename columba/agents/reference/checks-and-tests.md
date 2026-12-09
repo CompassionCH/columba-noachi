@@ -18,7 +18,7 @@ that matter rather than "the whole suite" when only some tests bear on the
 change, because a broad check rarely resolves. Add more later; a declared
 check is never withdrawn. Each case that answers a check names it in
 `required_check`. A check that cannot run is still reported, as a case with
-outcome `blocked`.
+outcome `blocked`; it stays unresolved.
 
 ## Columba's own check
 
