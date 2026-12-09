@@ -114,10 +114,10 @@ def test_only_attributed_failures_support_findings(orchestrator):
         "request."
     ) in orchestrator
     assert (
-        "For an unattributed failure, record what you observed in `human_needed`, "
-        "including any intermittency or suspected environment issue"
+        "For an unattributed failure, record what you observed in the case, "
+        "including any intermittency or suspected environment issue."
     ) in orchestrator
-    assert "When time allows, rerun it on a clean database" in orchestrator
+    assert "Run one base comparison per failure" in orchestrator
     assert (
         "A required check with an unattributed failure stays unresolved."
     ) in orchestrator

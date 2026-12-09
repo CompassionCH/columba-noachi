@@ -13,10 +13,10 @@ show. Declaring them before the results is what keeps the review honest:
 Columba keeps the session going while a declared check is unresolved, and
 the review reports each one.
 
-Declare them narrowly, one check per risk, naming the tests or the flow
-that matter rather than "the whole suite" when only some tests bear on the
-change, because a broad check rarely resolves. Add more later; a declared
-check is never withdrawn. Each case that answers a check names it in
+Declare one check per risk. Name the flow, test classes or methods that
+exercise the change, since unrelated failures can leave a whole-suite
+check unresolved. Add more checks later as needed and keep every check
+you declare. Each case that answers a check names it in
 `required_check`. A check that cannot run is still reported, as a case with
 outcome `blocked`; it stays unresolved.
 
@@ -30,22 +30,23 @@ whose `modules` include it.
 
 ## The base comparison
 
-A failure you attribute to something other than the pull request needs the
-base comparison: the same tests with `--code base` on the same database,
-or the same case run again at `code: base` and recorded in the case's
-`base`. Run it for every failing test or case you attribute to the base;
-without it the cause stays unknown and the check stays unresolved. A
-failure may come from the data (no available child, a setting of the copy),
-and this comparison is how you tell it from a real one.
+For each failing test or case you attribute to the base, compare once.
+Run the same tests with `--code base` on the same database, or repeat the
+case with `code: base` and record the comparison in the case's `base`.
+Columba needs a matching failure to accept `caused_by_pr: no`. When both
+revisions fail for environmental reasons and their failures differ,
+record why the check is unresolved in `notes.json` `left` and stop
+retrying it.
 
 ## Running tests
 
-- The changed modules' own tests (progress step "running the modules'
-  tests") run on a `scratch` installed with demo data
-  (`odoo-env fresh scratch -i <modules> --demo`):
-  `odoo-env test scratch --tags /<module>`. Odoo 18 runs both at-install
-  and post-install tests with or without `-u`/`-i`; add `-u <module>` only
-  when the database is not yet at the code you test.
+- Run the changed modules' relevant tests (progress step "running the
+  modules' tests") on a `scratch` installed with demo data
+  (`odoo-env fresh scratch -i <modules> --demo`). Use `odoo-env test scratch`
+  with `--tags` selecting the classes or methods that exercise the change.
+  Use `/<module>` when the change warrants the whole suite. Odoo 18 runs
+  both at-install and post-install tests with or without `-u`/`-i`. Add
+  `-u <module>` only when the database is not yet at the code you test.
 - The tours of dependents run on `anon` when it is `ready`, or on `scratch`
   after a `fresh -i` that names them. `triage.dependents` gives, for each
   changed module, the modules installed in production that depend on it

@@ -150,12 +150,12 @@ Apply the data rule above before every write to `findings.json`,
    known cause (`yes`, or `no` with its matched base failure); a failure of
    unknown cause keeps it unresolved even after a later pass, `blocked`
    does not resolve it, and neither does a note saying the failures are
-   accounted for. So run each missing base comparison while time remains.
-   When no further run can settle a check (the sandbox is unavailable, a
-   PR failure has no matching base failure), stop trying and say why in
-   `notes.json` `left`. Unless the review has a `must_fix` or a failing
-   case caused by the pull request, an unresolved check leaves it without
-   a verdict.
+   accounted for. Run one base comparison per failure while time remains.
+   When both revisions fail for environmental reasons, stop retrying and
+   leave the check unresolved if their failures differ. When a check
+   cannot be settled, say why in `notes.json` `left`. Unless
+   the review has a `must_fix` or a failing case caused by the pull
+   request, an unresolved check leaves it without a verdict.
 
 ## Long commands: never wait more than about 4 minutes in one call
 
@@ -298,11 +298,9 @@ review that blames the pull request for the copy's or the stack's
 condition sends the author after a problem they did not cause. Make a test
 or case failure a finding or use it to verify one only when you trace the
 failure to a line of the diff or a deploy order of the pull request. For an
-unattributed failure, record what you observed in `human_needed`,
-including any intermittency or suspected environment issue (a
-half-updated database, fixtures or timing). When time allows, rerun it on
-a clean database before concluding. A required check with an unattributed
-failure stays unresolved. A failure caused by the fixtures
+unattributed failure, record what you observed in the case, including
+any intermittency or suspected environment issue. A required check with
+an unattributed failure stays unresolved. A failure caused by the fixtures
 or the environment (a record the fixtures lack, a stack mismatch) never
 raises or lowers a finding's level: say it is the environment's, and level
 the finding from what the code does.
@@ -329,9 +327,10 @@ if it is confirmed, or say clearly in `why` that it is uncertain.
 Read `/columba/agents/reference/checks-and-tests.md` before you declare
 your required checks at the static checkpoint: how to declare them, the
 check Columba adds per changed module, how to run tests and tours, and how
-a case cites them. A failure you attribute to anything but the pull
-request needs the base comparison (the same tests or case at `--code base`
-on the same database); without it the cause stays unknown.
+a case cites them. Scope a required check to the test methods or flows
+that exercise the change so you can attribute any failures. A failure you
+attribute to anything but the pull request needs the base comparison;
+without it the cause stays unknown.
 
 ## Step 4: companions and deployment orders
 
