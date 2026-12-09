@@ -32,6 +32,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -78,6 +79,9 @@ AGENT_FILES = (
 CLEANUP_ATTEMPTS = 3
 CLEANUP_PAUSE_SECONDS = 2
 PROXY_TTL_MARGIN_MINUTES = 15
+# A stop read the state database refused (locked, I/O) is read again at the
+# next check; this many failures in a row end the review.
+STOP_READ_ATTEMPTS = 10
 # Story 3.2 D6: an installation token lives an hour; the run's is renewed
 # this often (a failed renewal is tried again a minute later).
 GITHUB_RENEW_SECONDS = 40 * 60
@@ -1497,6 +1501,7 @@ class _StopMonitor:
         self._watcher: threading.Thread | None = None
         self._stopped: _Ended | None = None
         self._error: BaseException | None = None
+        self._failed_reads = 0
 
     @contextmanager
     def active(self) -> Iterator[None]:
@@ -1530,9 +1535,23 @@ class _StopMonitor:
             if refresh and self._stopped is None:
                 try:
                     reason = self.should_stop()
+                except sqlite3.OperationalError as error:
+                    # a locked or slow state database: not a stop, and not
+                    # kept for the next check (the 2026-12-09 failure)
+                    self._failed_reads += 1
+                    if self._failed_reads >= STOP_READ_ATTEMPTS:
+                        self._error = error
+                        raise
+                    log.warning(
+                        "stop not read (%s: %s), read again next check",
+                        type(error).__name__,
+                        error,
+                    )
+                    return None
                 except BaseException as error:
                     self._error = error
                     raise
+                self._failed_reads = 0
                 if reason is not None:
                     self._stopped = _Ended("stopped", reason=reason)
             return self._stopped
