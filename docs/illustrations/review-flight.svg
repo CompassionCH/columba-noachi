@@ -1,122 +1,82 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="220" viewBox="0 0 800 220" role="img" aria-labelledby="title desc">
-  <title id="title">How a review runs</title>
-  <desc id="desc">Four stations along a blue river. A branch starts the review, an open diff stands for reading, a terminal runs checks, and a letter carries the findings back.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="160" viewBox="0 0 760 160" role="img" aria-labelledby="title desc">
+  <title id="title">From pull request to review</title>
+  <desc id="desc">An eligible push enters an isolated review. Columba reads the code, then runs the checks. The controller posts the review on GitHub.</desc>
   <style>
-    .edge { stroke: #152e54; stroke-width: 2.6; stroke-linejoin: round; stroke-linecap: round }
-    .rule { fill: none; stroke: #152e54; stroke-width: 2; stroke-linecap: round }
-    text { fill: #132d52; font: normal 26px Georgia, "Times New Roman", serif; text-anchor: middle }
+    .panel { fill: #f4f8fd; stroke: #cbd9e9 }
+    .grid { fill: #c8d9eb }
+    .enclosure { fill: #e9f2ff; stroke: #789ecb; stroke-dasharray: 4 4 }
+    .terminal { fill: #183459 }
+    .process { fill: #fff; stroke: #52749d; stroke-width: 1.5 }
+    .rail { fill: none; stroke: #7794b5; stroke-width: 2 }
+    .arrow { fill: #476e98 }
+    text { fill: #172f50; font: 600 23px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle }
+    .endpoint { fill: #fff }
+    .boundary-label { fill: #305a89; font: 600 17px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: start }
+    .activity { fill: none; stroke: #1688ff; stroke-width: 2.5; opacity: 0 }
+    .signal { fill: none; stroke: #0078ff; stroke-width: 4; stroke-linecap: round; stroke-dasharray: .035 1.1; opacity: 0 }
     @media (max-width: 520px) {
-      text { font-size: 32px }
+      text { font-size: 25px }
+      .boundary-label { font-size: 29px }
     }
-    .traveller { opacity: 0 }
     @media (prefers-reduced-motion: no-preference) {
-      .traveller { animation: follow 9s ease-in-out infinite }
+      .signal { animation: transit 5s ease-in-out infinite }
+      .activity { animation: engage 5s ease-in-out infinite }
+      #checks .activity { animation-delay: 1.4s }
     }
-    @keyframes follow {
-      0%, 10% { opacity: 0; stroke-dashoffset: 0 }
-      16%, 79% { opacity: 1 }
-      88%, 100% { opacity: 0; stroke-dashoffset: -0.968 }
+    @keyframes engage {
+      0%, 12%, 45%, 100% { opacity: 0 }
+      21%, 33% { opacity: 1 }
     }
-    .accent { fill: #1b74f7 }
-    .accent-line { stroke: #1b74f7 }
-    .horizon-stop { stop-color: #e0ebfc }
-    .ink { fill: #152e54 }
-    .ink-line { stroke: #152e54 }
-    .paper { fill: #fff }
-    .pulse-line { stroke: #005fe5 }
-    .ripple-line { stroke: #a4bddf }
-    .route-line { stroke: #5981b4 }
-    .side { fill: #9cbfec }
-    .side-line { stroke: #9cbfec }
-    .sky-stop { stop-color: #f4f8ff }
-    .water { fill: #ccdef6 }
+    @keyframes transit {
+      0% { opacity: 0; stroke-dashoffset: .035 }
+      5%, 74% { opacity: 1 }
+      80%, 100% { opacity: 0; stroke-dashoffset: -1 }
+    }
     @media (prefers-color-scheme: dark) {
-      .horizon-stop { stop-color: #1d3556 }
-      .pulse-line { stroke: #d0e5ff }
-      .ripple-line { stroke: #325273 }
-      .route-line { stroke: #719ac6 }
-      .sky-stop { stop-color: #111f37 }
-      .water { fill: #223f61 }
-      text { fill: #ecf4ff }
+      .panel { fill: #111f33; stroke: #334b68 }
+      .grid { fill: #324a66 }
+      .enclosure { fill: #172c46; stroke: #6288b2 }
+      .process { fill: #1d3654; stroke: #8eaccd }
+      .terminal { fill: #c5ddfb }
+      text { fill: #f4f8ff }
+      .endpoint { fill: #122946 }
+      .boundary-label { fill: #a9c9ed }
+      .arrow { fill: #a0bee0 }
+      .signal { stroke: #7ccaff }
     }
   </style>
   <defs>
-    <linearGradient id="ground" x2="0" y2="1">
-      <stop class="sky-stop"/><stop class="horizon-stop" offset="1"/>
-    </linearGradient>
-    <clipPath id="frame"><rect width="800" height="220" rx="14"/></clipPath>
-    <path id="course" pathLength="1" d="M-12 153C37 159 55 151 98 151C174 151 197 122 242 129S278 151 299 151C363 151 379 128 427 134S468 151 502 151C568 151 593 123 633 131S667 151 700 151C742 151 766 136 812 139"/>
-    <g id="waypoint"><circle class="paper route-line" r="5.4" stroke-width="2"/><circle class="accent" r="1.9"/></g>
+    <pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse"><circle class="grid" cx="6" cy="6" r=".85"/></pattern>
+    <path id="bus" pathLength="1" d="M145 91H602"/>
+    <path id="arrow" class="arrow" d="M-7-4.5L0 0l-7 4.5Z"/>
+    <path id="module" d="M0-24H152l10 10v38H10L0 14Z"/>
   </defs>
-  <g clip-path="url(#frame)">
-    <rect width="800" height="220" fill="url(#ground)"/>
-    <!-- The river continues the banner's near bank and its engraved cut lines. -->
-    <path class="water" d="M0 143C58 151 94 136 142 136C196 137 210 120 245 125S295 147 329 141C373 135 397 119 432 126S488 143 518 140C566 136 603 119 640 126S686 145 720 139C750 135 771 128 800 130V157C750 151 729 173 673 161S606 143 555 155C506 166 488 166 440 152S371 157 324 164C278 170 253 145 218 147S137 171 88 166C40 161 18 168 0 164Z"/>
-    <g class="ripple-line" fill="none" stroke-width="1.2" stroke-linecap="round">
-      <path d="M-5 160C47 166 71 151 115 156M131 150C171 145 194 130 224 130M198 148Q223 135 249 139M314 158C359 157 376 137 418 136M436 143Q467 151 482 151M528 153C560 151 583 133 615 132M602 145Q624 139 642 144M713 160C744 161 769 144 805 146"/>
-    </g>
-    <use class="route-line" href="#course" fill="none" stroke-width="1.7"/>
-    <use href="#course" class="pulse-line traveller" fill="none" stroke-width="3.5" stroke-dasharray=".032 1.1" stroke-linecap="round"/>
-
-    <!-- Each station owns its artwork, waypoint and label. Service names belong in the README. -->
-    <g id="push" transform="translate(98 0)">
-      <use href="#waypoint" y="151"/>
-      <g transform="translate(0 81) rotate(-9)" class="edge">
-        <!-- A freestanding enamel branch with raised white commit heads. -->
-        <path class="ink-line" d="M-24 34V-23M-23 13C-2 13 23 7 23-21" fill="none" stroke-width="13"/>
-        <path class="side-line" d="M-26 31V-25M-25 10C-2 10 20 3 20-23" fill="none" stroke-width="7"/>
-        <path class="accent-line" d="M-25 10C-2 10 20 3 20-23" fill="none" stroke-width="7"/>
-        <g class="side">
-          <ellipse cx="-23" cy="-24" rx="13" ry="13"/><ellipse cx="-23" cy="35" rx="13" ry="13"/><ellipse cx="23" cy="-24" rx="13" ry="13"/>
-        </g>
-        <g class="paper">
-          <circle cx="-26" cy="-27" r="12"/><circle cx="-26" cy="32" r="12"/><circle cx="20" cy="-27" r="12"/>
-        </g>
-        <g class="accent" stroke="none"><circle cx="-26" cy="-27" r="4"/><circle cx="20" cy="-27" r="4"/><circle cx="-26" cy="32" r="4"/></g>
-      </g>
-      <text y="197">Push</text>
-    </g>
-    <g id="read" transform="translate(299 0)">
-      <use href="#waypoint" y="151"/>
-      <g transform="translate(0 83) rotate(-8)" class="edge">
-        <!-- The facing pages make the before and after of a diff legible in silhouette. -->
-        <path class="accent" d="M-54-27Q-25-34-2-14Q16-34 50-31L55 28Q24 25 1 46Q-21 30-51 35Z"/>
-        <path class="side" d="M-50-31Q-24-37-2-19Q21-39 48-35L51 23Q23 22 0 41Q-20 26-48 30Z"/>
-        <path class="paper" d="M-47-38Q-21-39-2-23Q17-41 44-42L48 18Q21 18 0 36Q-17 21-45 22Z"/>
-        <path class="rule" d="M-2-23L0 36M-35-21Q-20-20-11-13M-34-13Q-22-12-15-7M9-18Q20-26 34-27M10 12Q20 5 31 3"/>
-        <path class="accent-line" d="M-36 2l13 4M12-3l14-6M19-13v14" fill="none" stroke-width="3.4"/>
-        <path class="accent" d="M25-39l8-2 2 13-5-2-4 5Z" stroke="none"/>
-      </g>
-      <text y="197">Read code</text>
-    </g>
-    <g id="checks" transform="translate(502 0)">
-      <use href="#waypoint" y="151"/>
-      <g transform="translate(0 82) rotate(-5)" class="edge">
-        <!-- A service-neutral test console. -->
-        <path class="side" d="M-43-34L-28-42L46-34V19L32 29L-43 20Z"/>
-        <path class="paper" d="M-43-34L32-26V29L-43 20Z"/>
-        <path class="ink" d="M-36-26L24-20V15L-36 9Z"/>
-        <path fill="none" stroke="#b6d9ff" stroke-width="3.4" d="M-26-16l8 7-8 5M-10 0l13 1"/>
-        <path class="rule" d="M32-26l14-8M37-15l5-4M37-10l5-4M37-5l5-4"/>
-        <path class="side" d="M-43 20l75 9 14-10-1 10-15 11-85-10v-6Z"/>
-        <path class="paper" d="M-43 20l75 9-2 6-85-11Z"/>
-        <path class="accent-line" fill="none" stroke-width="2.6" d="M10 21l8 1"/>
-      </g>
-      <text y="197">Run checks</text>
-    </g>
-    <g id="report" transform="translate(700 0)">
-      <use href="#waypoint" y="151"/>
-      <g transform="translate(0 84) rotate(7)" class="edge">
-        <path class="side" d="M-44-4L-1-36 42-7 39 34-44 37Z"/>
-        <path class="paper" d="M-33-42l58-6 8 61-62 6Z"/>
-        <path class="accent-line" fill="none" stroke-width="3.3" d="M-23-25l4 4 7-10"/>
-        <path class="rule" d="M-5-26l18-2M-21-11l35-4M-20-4l22-3"/>
-        <path class="side" d="M-44-5l43 20L42-7l-3 44-84 5Z"/>
-        <path class="paper" d="M-45 42l32-33 12 6 12-7 28 29Z"/>
-        <path class="rule" d="M-37 33l19-19M16 14l16 15"/>
-        <circle class="accent" cy="15" r="6" stroke="none"/>
-      </g>
-      <text y="197">Report back</text>
-    </g>
+  <rect class="panel" x=".5" y=".5" width="759" height="159" rx="12"/>
+  <rect x="1" y="1" width="758" height="158" rx="12" fill="url(#dots)"/>
+  <rect class="enclosure" x="170" y="23" width="420" height="113" rx="6"/>
+  <text class="boundary-label" x="190" y="49">Isolated review</text>
+  <use href="#bus" class="rail"/>
+  <use href="#bus" class="signal"/>
+  <use href="#arrow" transform="translate(189 91)"/>
+  <use href="#arrow" transform="translate(399 91)"/>
+  <use href="#arrow" transform="translate(601 91)"/>
+  <!-- Terminals mark the GitHub actions. The two chamfered nodes run inside the boundary. -->
+  <g id="push" transform="translate(20 91)">
+    <rect class="terminal" y="-24" width="125" height="48" rx="24"/>
+    <text class="endpoint" x="62.5" y="8">PR push</text>
+  </g>
+  <g id="read" transform="translate(191 91)">
+    <use href="#module" class="process"/>
+    <use href="#module" class="activity"/>
+    <text x="81" y="8">Read code</text>
+  </g>
+  <g id="checks" transform="translate(401 91)">
+    <use href="#module" class="process"/>
+    <use href="#module" class="activity"/>
+    <text x="81" y="8">Run checks</text>
+  </g>
+  <g id="report" transform="translate(603 91)">
+    <rect class="terminal" y="-24" width="145" height="48" rx="24"/>
+    <text class="endpoint" x="72.5" y="8">Post review</text>
   </g>
 </svg>

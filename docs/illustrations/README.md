@@ -1,8 +1,8 @@
-# Editing the README illustrations
+# Editing the README diagrams
 
-The SVGs in this folder are the source artwork. Edit them directly and reload the project README to see them in context.
+The SVGs are the source files. Edit a label or path directly and reload the project README to see it in context.
 
-- **[Review flight](review-flight.svg)** follows one pull request. Each station is a named group (`push`, `read`, `checks`, `report`) containing its drawing, waypoint, and text label. When another Compassion service gains checks, update the example under **How a review runs** in the project README. The console represents any test environment.
-- **[Review team](review-team.svg)** shows which specialists the orchestrator can call. Each role has a named group. The paths in `<defs>` connect the specialists and also carry the animated strokes, so editing a route moves its animation with it.
+- [Review workflow](review-flight.svg) keeps the stages in four named groups (`push`, `read`, `checks`, and `report`). The dashed boundary encloses the steps that run in isolation. The arrows carry a signal in review order. When another Compassion service gains checks, update the example under **How a review runs** in the project README.
+- [Review team](review-team.svg) gives each role a labeled node. The four face designs are in `<defs>` as `dove-face`, `owl-face`, `raven-face`, and `falcon-face`. Edit a face there to change the portrait inside its node. Each specialist’s connector also carries the animated request and return signal.
 
-Each file starts with its colors, type, and motion settings. Keep the labels visible in the still frame. After an edit, view the README at phone width, try light and dark appearance, and turn on reduced motion to check the still version. If the meaning changes, update both the SVG description and the image’s alt text in the project README.
+Colors, typography, and motion are in the style block at the top of each file. Check changes at phone width, in light and dark mode, and with reduced motion enabled. When a role or step changes, update the SVG description and the image’s alt text in the project README.
