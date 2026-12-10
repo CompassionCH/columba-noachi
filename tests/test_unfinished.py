@@ -777,3 +777,44 @@ def test_no_bot_typography_in_any_live_review(c, tmp_path):
         )
         for symbol in ("·", "—", "–", "✓", "✗"):
             assert symbol not in payload["body"], (name, symbol)
+
+
+# --- Astra gate 7: an independent action stays visible ---------------------------
+
+
+def test_an_entry_that_only_mentions_an_open_check_stays_its_own_item(c):
+    open_check(c)
+    c.edit(
+        "e2e.json",
+        lambda e: e.update(
+            not_tested=[
+                {
+                    "what": "Test a BLIK donation on the Poland website",
+                    "why": "The sandbox never answered.",
+                    "required_check": "R3",
+                },
+                {
+                    "what": "Test the refund email separately from R3",
+                    "why": "No mail catcher on the stack.",
+                },
+            ]
+        ),
+    )
+    human = human_part(body(c.load()))
+    assert "- Test a BLIK donation on the Poland website. The sandbox" in human
+    assert "- Test the refund email separately from R3. No mail catcher" in human
+
+
+def test_a_long_open_check_is_kept_whole_in_the_details(c):
+    what = (
+        "A BLIK donation completes on the Poland website and the donor"
+        " receives the thank-you letter in Polish with the amount and the date"
+        " of the gift, and the payment shows in the donor's portal history."
+        " Repeat with a recurring card on the sponsorship checkout and check"
+        " that the first monthly invoice is paid by the card token."
+    )
+    open_check(c)
+    c.edit("notes.json", lambda n: n["required_checks"][-1].update(what=what))
+    text = body(c.load())
+    assert "Repeat with a recurring card" not in human_part(text)
+    assert what in details_part(text)

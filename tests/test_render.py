@@ -881,3 +881,58 @@ def test_unfinished_review_reads_both_headline_forms():
     )
     assert not unfinished_review("**Changes requested** on `aaaaaaa` (1 must fix).")
     assert not unfinished_review("Agent text. This review is unfinished.")
+
+
+# --- Astra gate 7: nothing a person must read is lost --------------------------
+
+
+LONG_DECISION = (
+    "Decide whether the fallback may show stored names. The page is public."
+    " Every visitor who matches a partner by name fragments and zip would"
+    " then see that partner's first and last name, which the old page never"
+    " showed, so the call is a product one for the owner of the pages."
+    " Repeat the decision for the Polish site, whose privacy text differs."
+)
+
+
+def test_a_schema_valid_long_decision_is_kept_whole_after_escaping():
+    reason = "Decide whether " + "`a_b` and *c_d* " * 60
+    reason = reason[:990] + "end."
+    data = result(human_needed=[{"reason": reason, "kind": "decision"}])
+    validate_findings({**data, "schema_version": 6})
+    body = render_review(data, Diff({}, ""))["body"]
+    assert sanitize(reason) in body
+
+
+def test_shortened_human_text_survives_every_shorter_retry():
+    findings = [
+        finding(
+            title=f"Finding {i}",
+            line=i + 1,
+            what="w" * 1900,
+            why="y" * 1900,
+            fix="f" * 2900,
+        )
+        for i in range(12)
+    ]
+    data = result(
+        *findings, human_needed=[{"reason": LONG_DECISION, "kind": "decision"}]
+    )
+    body = render_review(data, Diff({}, ""), inline=False)["body"]
+    assert "shortened" in body  # a retry with shorter finding details
+    assert LONG_DECISION in body.split("### Findings")[1]
+
+
+def test_archived_prose_is_published_in_plain_typography():
+    data = result(
+        human_needed=[
+            {
+                "reason": "Decide whether to publish — payment is pending.",
+                "kind": "decision",
+            }
+        ],
+        summary="Card ✓ · BLIK ✗",
+    )
+    body = render_review(data, Diff({}, ""))["body"]
+    assert "- Decide whether to publish, payment is pending.\n" in body
+    assert plain(body)

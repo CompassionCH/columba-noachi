@@ -58,9 +58,10 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   legacy items without a kind), questions, required checks with no clear
   result (with what to rerun), what was not tested and an unfinished
   review's work left. A not-tested or left entry linked to an open
-  required check is one item with it. Agent text there is cut after a
-  whole sentence, never inside a word; the whole text goes to the
-  collapsed block. When there is nothing, the review shows "No human
+  required check is one item with it; an entry that only mentions a
+  check stays its own item. Agent text there is cut after a whole
+  sentence, never inside a word; the whole text goes to the collapsed
+  block, also when the review is shortened to fit. When there is nothing, the review shows "No human
   review needed before merge." Typed deployment instructions appear as
   plain bullets under "Deploy" immediately after the human section, with
   the heading shown only when steps exist. "Findings" groups the findings
@@ -75,7 +76,9 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   (collapsed under its line when it is on no line of the diff). The body,
   its collapsed blocks and its inline comments use plain typography: no
   emojis, middle dots, dashes as separators, check or cross marks, or bold
-  labels before text; no mentions, links or images produced by the model;
+  labels before text, also in the agent's and archived prose, which the
+  controller normalizes outside code spans and URLs; no mentions, links or
+  images produced by the model;
   the reviewer's summary never states the verdict.
 - **FR7** — The review ends with one collapsed "Agent details" block whose
   title counts the end-to-end checks by outcome and cause. It holds the
@@ -430,8 +433,13 @@ from the code).
   a whole sentence, and the whole text moves to the collapsed block. A
   `not_tested` or unfinished `left` entry may name the required check it
   leaves open (`required_check`); an entry linked to an open check, or one
-  written earlier whose text names exactly one open check, shows with it as
-  one item, and unlinked entries stay visible. An empty human section is
+  written earlier whose text opens with the check's id or names it at the
+  start of a parenthesis, shows with it as one item, and every other entry
+  stays visible (Astra gate 7). The whole text of what the human section
+  shortens stays in the collapsed block on every retry but the last resort.
+  The sanitizer turns dashes and middle dots used as separators into
+  commas, dashes in ranges and compounds into hyphens, and check and cross
+  marks into words, outside code spans and URLs. An empty human section is
   the line "No human review needed before merge." Findings are grouped
   under Must fix, Should fix and Suggestions. The collapsed block is titled
   "Agent details: N checks (...)" in plain words, its cases are plain

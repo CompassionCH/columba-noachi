@@ -465,6 +465,7 @@ def _fit(value: str, limit: int | None, render: Callable[[str], str] = sanitize)
 
 
 HUMAN_TEXT_LIMIT = 280  # characters of one agent text in the human section
+HUMAN_HARD_LIMIT = 1000  # a first sentence longer than this is cut
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`(\"'])")
 
 
@@ -481,7 +482,8 @@ def _cap(value: str, limit: int = HUMAN_TEXT_LIMIT) -> tuple[str, bool]:
         if len(candidate) > limit:
             break
         kept = candidate
-    return _fit(kept, 1000), kept != text
+    rendered = _fit(kept, HUMAN_HARD_LIMIT)
+    return rendered, kept != text or rendered != sanitize(kept)
 
 
 def _as_sentence(text: str) -> str:
@@ -827,17 +829,22 @@ class OpenCheck:
     what: str | None = None
 
 
-_CHECK_ID = re.compile(r"\bR[0-9]{1,3}\b")
+# An entry written before `required_check` is about a check when its `what`
+# opens with the check's id ("R5, completion of ...") or names it in a
+# parenthesis that starts with it ("... (R5 steps 6 and 7)").
+_SUBJECT_CHECK = re.compile(r"^(R[0-9]{1,3})\b|\((R[0-9]{1,3})\b")
 
 
 def _linked_check(entry: dict[str, Any], open_ids: Collection[str]) -> str | None:
     """The open declared check an entry leaves open: its `required_check`,
-    or, for an entry written before that field, the one open check its
-    `what` names."""
+    or, for an entry written before that field, the open check that is
+    plainly its subject (Astra gate 7: an entry that only mentions a check,
+    "test the refund email separately from R5", stays its own item)."""
     if "required_check" in entry:
         named = entry["required_check"]
         return named if named in open_ids else None
-    found = set(_CHECK_ID.findall(entry["what"])) & set(open_ids)
+    found = {a or b for a, b in _SUBJECT_CHECK.findall(entry["what"].strip())}
+    found &= set(open_ids)
     return found.pop() if len(found) == 1 else None
 
 
@@ -850,23 +857,34 @@ def _entry_text(entry: dict[str, Any]) -> tuple[str, bool]:
 
 
 def _entry_full(entry: dict[str, Any]) -> str:
-    return f"{_as_sentence(_fit(entry['what'], 500))} {_fit(entry['why'], 500)}"
+    return f"{_as_sentence(sanitize(entry['what']))} {sanitize(entry['why'])}"
 
 
 def check_row(check: OpenCheck) -> str:
     """An open required check alone, for the human section: what to rerun,
     without its id (Decisions Log 2026-12-10)."""
+    return _check_row(check)[0]
+
+
+def _check_full(check: OpenCheck) -> str:
+    return f"Required check {check.name}: {sanitize(check.what or '')}"
+
+
+def _check_row(check: OpenCheck) -> tuple[str, bool]:
+    """`check_row` and whether it shortened the check's description."""
     clear = check.state != "missing"
     verb, result = ("Rerun", "no clear result") if clear else ("Run", "no result")
     if not check.declared:
         return (
             f"{verb} the module tests of {code_span(check.name)} on the PR's"
             f" code; they have {result} yet."
-        )
+        ), False
     if check.what:
-        what, _ = _cap(check.what)
-        return f"{verb} on the PR's code the required check with {result} yet: {what}"
-    return f"{verb} required check {check.name} on the PR's code; it has {result} yet."
+        what, cut = _cap(check.what)
+        row = f"{verb} on the PR's code the required check with {result} yet: {what}"
+        return row, cut
+    row = f"{verb} required check {check.name} on the PR's code; it has {result} yet."
+    return row, False
 
 
 def _check_tail(check: OpenCheck) -> str:
@@ -898,11 +916,11 @@ def human_items(
     for item in findings.get("human_needed", []):
         if human_kind(item) in HUMAN_KINDS:
             text, cut = _cap(item["reason"])
-            add(text, cut, _fit(item["reason"], 1000))
+            add(text, cut, sanitize(item["reason"]))
     for item in findings.get("questions", []):
         text, cut = _cap(item["question"])
         where = _location(item, 120)
-        add(f"{where}: {text}", cut, f"{where}: {_fit(item['question'], 1000)}")
+        add(f"{where}: {text}", cut, f"{where}: {sanitize(item['question'])}")
     checks = list(checks)
     open_ids = [check.name for check in checks if check.declared]
     linked: dict[str, list[dict[str, Any]]] = {}
@@ -920,13 +938,12 @@ def human_items(
         text, cut = _entry_text(lead)
         rows.append(f"{text} {_check_tail(check)}")
         if check.what:
-            full.append(f"Required check {check.name}: {_fit(check.what, 500)}")
+            full.append(_check_full(check))
         full.extend(_entry_full(entry) for entry in entries if entry is not lead or cut)
-    rows.extend(
-        check_row(check)
-        for check in checks
-        if not (check.declared and check.name in linked)
-    )
+    for check in checks:
+        if not (check.declared and check.name in linked):
+            text, cut = _check_row(check)
+            add(text, cut, _check_full(check))
     for entries in unlinked:
         for entry in entries:
             text, cut = _entry_text(entry)
@@ -1226,14 +1243,14 @@ def render_review(
     notes = environment_notes(findings)
     human = human_items(findings)
 
-    def optional(environment: bool, compact: bool) -> list[str]:
+    def optional(environment: bool, compact: bool, full: bool) -> list[str]:
         return [
             *_coverage(findings, fan_out),
             *_collapsed(
                 AGENT_DETAILS,
                 [
                     _summary(findings),
-                    *(human_full(human) if environment else ()),
+                    *(human_full(human) if full else ()),
                     *impact,
                     *(_environment_part(notes) if environment else ()),
                 ],
@@ -1268,20 +1285,22 @@ def _fitted(
     *,
     headline: list[str],
     human: HumanItems,
-    optional: Callable[[bool, bool], list[str]],
+    optional: Callable[[bool, bool, bool], list[str]],
     footer: list[str],
     steps: tuple[_Limits, ...],
     extra: Callable[[bool], list[str]] | None = None,
 ) -> dict[str, Any]:
     """The body under GitHub's size limit: the full form first, then the
     environment notes cut (Astra gate, finding 7), then shorter and fewer
-    finding and case details, then the human and deploy sections' overflow cut."""
+    finding and case details, then the human and deploy sections' overflow
+    cut. The whole text of what the human section shortened stays in every
+    form but the last resort (Astra gate 7)."""
     sha = findings["head_sha"]
     marks = [human_marker(human.needed), review_marker(sha)]
     human_rows = [f"- {text}" for text in human.rows]
     deploy_rows = _deploy_rows(findings)
 
-    def build(limits: _Limits, environment: bool, limit: int | None):
+    def build(limits: _Limits, environment: bool, limit: int | None, full: bool):
         human_section = (
             _item_section(HUMAN_HEADING, human_rows, limit)
             if human.needed
@@ -1292,15 +1311,18 @@ def _fitted(
         )
         common = [*headline, *human_section, *deploy_section, FINDINGS_HEADING, ""]
         compact = limits == COMPACT
-        tail = [*optional(environment, compact), "", *footer, *marks]
+        tail = [*optional(environment, compact, full), "", *footer, *marks]
         return _assemble(
             findings, diff, common, tail, limits, extra(compact) if extra else ()
         )
 
     tries = [(steps[0], True, None), *((step, False, None) for step in steps)]
     tries.append((COMPACT, False, 2400))
-    for limits, environment, limit in tries:
-        payload = build(limits, environment, limit)
+    for limits, environment, limit, full in (
+        *((*attempt, True) for attempt in tries),
+        (COMPACT, False, 2400, False),
+    ):
+        payload = build(limits, environment, limit, full)
         if _wire_size(payload) < REQUEST_LIMIT:
             return payload
     # At most 100 rows, each with two 120-character fields, plus fixed sections.
@@ -1738,11 +1760,11 @@ def render_live_review(
             ]
         return failure_rows
 
-    def optional(environment: bool, compact: bool) -> list[str]:
+    def optional(environment: bool, compact: bool, full: bool) -> list[str]:
         details = [
             _summary(findings),
             *investigated,
-            *(human_full(human) if environment else ()),
+            *(human_full(human) if full else ()),
             "",
             *live_e2e_section(
                 report,
