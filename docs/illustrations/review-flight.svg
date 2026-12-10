@@ -1,82 +1,139 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="160" viewBox="0 0 760 160" role="img" aria-labelledby="title desc">
-  <title id="title">From pull request to review</title>
-  <desc id="desc">An eligible push enters an isolated review. Columba reads the code, then runs the checks. The controller posts the review on GitHub.</desc>
-  <style>
-    .panel { fill: #f4f8fd; stroke: #cbd9e9 }
-    .grid { fill: #c8d9eb }
-    .enclosure { fill: #e9f2ff; stroke: #789ecb; stroke-dasharray: 4 4 }
-    .terminal { fill: #183459 }
-    .process { fill: #fff; stroke: #52749d; stroke-width: 1.5 }
-    .rail { fill: none; stroke: #7794b5; stroke-width: 2 }
-    .arrow { fill: #476e98 }
-    text { fill: #172f50; font: 600 23px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle }
-    .endpoint { fill: #fff }
-    .boundary-label { fill: #305a89; font: 600 17px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: start }
-    .activity { fill: none; stroke: #1688ff; stroke-width: 2.5; opacity: 0 }
-    .signal { fill: none; stroke: #0078ff; stroke-width: 4; stroke-linecap: round; stroke-dasharray: .035 1.1; opacity: 0 }
-    @media (max-width: 520px) {
-      text { font-size: 25px }
-      .boundary-label { font-size: 29px }
-    }
-    @media (prefers-reduced-motion: no-preference) {
-      .signal { animation: transit 5s ease-in-out infinite }
-      .activity { animation: engage 5s ease-in-out infinite }
-      #checks .activity { animation-delay: 1.4s }
-    }
-    @keyframes engage {
-      0%, 12%, 45%, 100% { opacity: 0 }
-      21%, 33% { opacity: 1 }
-    }
-    @keyframes transit {
-      0% { opacity: 0; stroke-dashoffset: .035 }
-      5%, 74% { opacity: 1 }
-      80%, 100% { opacity: 0; stroke-dashoffset: -1 }
-    }
-    @media (prefers-color-scheme: dark) {
-      .panel { fill: #111f33; stroke: #334b68 }
-      .grid { fill: #324a66 }
-      .enclosure { fill: #172c46; stroke: #6288b2 }
-      .process { fill: #1d3654; stroke: #8eaccd }
-      .terminal { fill: #c5ddfb }
-      text { fill: #f4f8ff }
-      .endpoint { fill: #122946 }
-      .boundary-label { fill: #a9c9ed }
-      .arrow { fill: #a0bee0 }
-      .signal { stroke: #7ccaff }
-    }
-  </style>
-  <defs>
-    <pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse"><circle class="grid" cx="6" cy="6" r=".85"/></pattern>
-    <path id="bus" pathLength="1" d="M145 91H602"/>
-    <path id="arrow" class="arrow" d="M-7-4.5L0 0l-7 4.5Z"/>
-    <path id="module" d="M0-24H152l10 10v38H10L0 14Z"/>
-  </defs>
-  <rect class="panel" x=".5" y=".5" width="759" height="159" rx="12"/>
-  <rect x="1" y="1" width="758" height="158" rx="12" fill="url(#dots)"/>
-  <rect class="enclosure" x="170" y="23" width="420" height="113" rx="6"/>
-  <text class="boundary-label" x="190" y="49">Isolated review</text>
-  <use href="#bus" class="rail"/>
-  <use href="#bus" class="signal"/>
-  <use href="#arrow" transform="translate(189 91)"/>
-  <use href="#arrow" transform="translate(399 91)"/>
-  <use href="#arrow" transform="translate(601 91)"/>
-  <!-- Terminals mark the GitHub actions. The two chamfered nodes run inside the boundary. -->
-  <g id="push" transform="translate(20 91)">
-    <rect class="terminal" y="-24" width="125" height="48" rx="24"/>
-    <text class="endpoint" x="62.5" y="8">PR push</text>
-  </g>
-  <g id="read" transform="translate(191 91)">
-    <use href="#module" class="process"/>
-    <use href="#module" class="activity"/>
-    <text x="81" y="8">Read code</text>
-  </g>
-  <g id="checks" transform="translate(401 91)">
-    <use href="#module" class="process"/>
-    <use href="#module" class="activity"/>
-    <text x="81" y="8">Run checks</text>
-  </g>
-  <g id="report" transform="translate(603 91)">
-    <rect class="terminal" y="-24" width="145" height="48" rx="24"/>
-    <text class="endpoint" x="72.5" y="8">Post review</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="245" viewBox="0 0 900 245" role="img" aria-labelledby="title desc">
+<title id="title">How a review runs</title>
+<desc id="desc">Columba checks the push and budget, queues the commit, and merges the PR and its companions in a test checkout. It saves the static checkpoint before running the change on an anonymized copy and a fresh database. The controller checks the evidence and posts one GitHub review.</desc>
+<style>
+  .sky-start { stop-color: #fafcff }
+  .sky-end { stop-color: #e9f1ff }
+  .ink-start { stop-color: #173964 }
+  .ink-end { stop-color: #101f3e }
+  .sheet { fill: url(#sky) }
+  .edge { fill: none; stroke: #ccd9eb }
+  .ink { fill: url(#ink) }
+  .shoal { fill: #c7dbf8 }
+  .crest { fill: #1b74f7 }
+  .dots { fill: url(#screen) }
+  .etch { fill: none; stroke: #8cb8ef; stroke-width: .9; opacity: .55 }
+  .glint { fill: none; stroke: #bedfff; stroke-width: 1.7; opacity: 0;
+    stroke-linecap: round; stroke-dasharray: .07 1.2 }
+  .rule { fill: none; stroke: #d0dcec }
+  text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif }
+  .title, .hub { fill: #132b4f; font-size: 21px; font-weight: 640;
+    letter-spacing: -.55px }
+  .hub { fill: #fff; font: italic 26.5px Georgia, "Times New Roman", serif;
+    letter-spacing: -.65px }
+  .row-title { fill: #132b4f; font-size: 18px; font-weight: 640 }
+  .body { fill: #344d6d; font-size: 16px }
+  .prep { fill: #425b7b; font-size: 15px; font-weight: 520 }
+  .night-body { fill: #e2edfc; font-size: 16px }
+  .tag { fill: #345d90; font: 600 12px Menlo, Consolas, monospace;
+    letter-spacing: .8px }
+  .line { fill: none; stroke: #517fb9; stroke-width: 1.5; stroke-linecap: round }
+  .line[href="#setup"] { stroke: #9cb7d8; stroke-width: 1.15 }
+  .inlet { stroke: #98bef1 }
+  .light-text { fill: #f4f8ff }
+  .light-meta { fill: #c0d5f0 }
+  .station { fill: #f9fbff; stroke: #4677b6; stroke-width: 1.6 }
+  .core { fill: #1b74f7 }
+  .signal { fill: none; stroke: #166fee; stroke-width: 3; opacity: 0;
+    stroke-linecap: round; stroke-dasharray: .14 1.2 }
+  .signal.inlet { stroke: #b4e5ff }
+  .echo { fill: none; stroke: #5ea4ff; stroke-width: 1; opacity: 0;
+    transform-box: fill-box; transform-origin: center }
+  @media (prefers-reduced-motion: no-preference) {
+    .signal, .glint { animation: travel 9s ease-in-out infinite }
+    .echo { animation: arrive 9s ease-out infinite }
+  }
+  #still:target .signal, #still:target .glint, #still:target .echo {
+    animation: none; opacity: 0
+  }
+  @keyframes travel {
+    0% { opacity: 0; stroke-dashoffset: .14 }
+    2%, 10% { opacity: 1 }
+    13%, 100% { opacity: 0; stroke-dashoffset: -1 }
+  }
+  @keyframes arrive {
+    0% { opacity: 0; transform: scale(.85) }
+    1.5% { opacity: .75 }
+    12%, 100% { opacity: 0; transform: scale(2.1) }
+  }
+  @media (prefers-color-scheme: dark) {
+    .sky-start { stop-color: #14253b }
+    .sky-end { stop-color: #192e49 }
+    .shoal { fill: #2e4c74 }
+    .ink-start { stop-color: #163862 }
+    .ink-end { stop-color: #0b172e }
+    .edge, .rule { stroke: #374d69 }
+    .title, .row-title { fill: #f5f8ff }
+    .body { fill: #d2deef }
+    .prep, .tag { fill: #abc5e5 }
+    .line { stroke: #7e9fc9 }
+    .line[href="#setup"] { stroke: #667f9f }
+    .station { fill: #182b44; stroke: #99b8e0 }
+    .light-text { fill: #f4f8ff }
+    .light-meta { fill: #c0d5f0 }
+    .core, .signal { stroke: #a0caff }
+    .core { fill: #a0caff }
+  }
+</style>
+<defs>
+<linearGradient id="sky" x2="1" y2=".8"><stop class="sky-start"/><stop class="sky-end" offset="1"/></linearGradient>
+<linearGradient id="ink" x2="1" y2=".3"><stop class="ink-start"/><stop class="ink-end" offset="1"/></linearGradient>
+<pattern id="screen" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".7" fill="#85b9ff" opacity=".46"/></pattern>
+<clipPath id="frame"><rect width="900" height="245" rx="14"/></clipPath>
+</defs>
+<g id="still" clip-path="url(#frame)">
+<rect class="sheet" x="0" y="0" width="900" height="245" rx="0"/>
+<path class="shoal" d="M0 0H223C197 40 193 77 223 115C195 147 230 198 247 245H0Z"/>
+<path class="crest" d="M0 0H216C193 42 189 79 223 115C190 148 223 201 239 245H0Z"/>
+<path class="ink" d="M0 0H211C189 43 185 81 218 115C186 148 216 201 233 245H0Z"/>
+<path class="dots" d="M173 0H201C188 26 186 41 188 55C181 38 184 19 173 0Z"/>
+<path class="etch" d="M0 226C81 236 151 211 183 161Q195 137 211 119M0 233C73 242 131 225 163 193M42 239Q111 241 148 218"/>
+<path class="glint" d="M4 229C79 238 150 212 180 167Q199 131 218 115" pathLength="1" style="animation-delay:0s"/>
+<text class="hub" x="24" y="53">Verify push</text>
+<text class="hub" x="24" y="83">and budget</text>
+<text class="night-body" x="24" y="122">Queue the commit.</text>
+<text class="night-body" x="24" y="150">Merge the PR and</text>
+<text class="night-body" x="24" y="169">companions in a</text>
+<text class="night-body" x="24" y="188">test checkout.</text>
+<defs><path id="entry" pathLength="1" d="M218 115H248"/></defs>
+<use href="#entry" class="line"/>
+<use href="#entry" class="signal" style="animation-delay:1.15s"/>
+<circle class="station" cx="248" cy="115" r="4.2"/>
+<circle class="core" cx="248" cy="115" r="1.7"/>
+<circle class="echo" cx="248" cy="115" r="4.7" style="animation-delay:2.2s"/>
+<text class="row-title" x="261" y="121">Static checkpoint</text>
+<text class="body" x="261" y="147">Save findings and</text>
+<text class="body" x="261" y="166">required checks before</text>
+<text class="body" x="261" y="185">running the PR’s code.</text>
+<defs><path id="to-copy" pathLength="1" d="M418 115C443 115 433 63 460 63"/></defs>
+<use href="#to-copy" class="line"/>
+<use href="#to-copy" class="signal" style="animation-delay:2.6s"/>
+<defs><path id="to-fresh" pathLength="1" d="M418 115C443 115 433 171 460 171"/></defs>
+<use href="#to-fresh" class="line"/>
+<use href="#to-fresh" class="signal" style="animation-delay:2.6s"/>
+<circle class="station" cx="460" cy="63" r="4.2"/>
+<circle class="echo" cx="460" cy="63" r="4.7" style="animation-delay:3.65s"/>
+<text class="row-title" x="474" y="69">Anonymized copy</text>
+<text class="body" x="474" y="93">Does the existing</text>
+<text class="body" x="474" y="112">installation still work</text>
+<text class="body" x="474" y="131">after the upgrade?</text>
+<circle class="station" cx="460" cy="171" r="4.2"/>
+<circle class="echo" cx="460" cy="171" r="4.7" style="animation-delay:3.65s"/>
+<text class="row-title" x="474" y="177">Fresh database</text>
+<text class="body" x="474" y="201">Do the modules install</text>
+<text class="body" x="474" y="220">and pass tests from scratch?</text>
+<defs><path id="copy-result" pathLength="1" d="M636 63C683 63 656 115 702 115"/></defs>
+<use href="#copy-result" class="line"/>
+<use href="#copy-result" class="signal" style="animation-delay:4.8s"/>
+<defs><path id="fresh-result" pathLength="1" d="M636 171C683 171 656 115 702 115"/></defs>
+<use href="#fresh-result" class="line"/>
+<use href="#fresh-result" class="signal" style="animation-delay:4.8s"/>
+<circle class="station" cx="702" cy="115" r="4.2"/>
+<circle class="core" cx="702" cy="115" r="1.7"/>
+<circle class="echo" cx="702" cy="115" r="4.7" style="animation-delay:5.9s"/>
+<text class="row-title" x="715" y="121">One GitHub review</text>
+<text class="body" x="715" y="147">Verify the evidence,</text>
+<text class="body" x="715" y="166">then post the findings.</text>
+</g>
+<rect class="edge" x="0.5" y="0.5" width="899" height="244" rx="14"/>
 </svg>
