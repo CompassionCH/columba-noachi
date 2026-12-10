@@ -224,6 +224,10 @@ what your static checkpoint publishes if nothing else completes.
   a visitor controls, partner matching (a match can return a partner other
   than the visitor), record rules, and what a page shows to whoever holds
   its link or token.
+  When a public or portal page gains a prefill or fallback from a stored
+  personal record, declare the paired check before the static checkpoint
+  and use a separate invented owner on `scratch` whose stored value differs
+  from anything the viewer typed. The question is whose record the page shows.
 - Multi-company: company-dependent fields and their fallback (it is
   `ir.default`, not `default=`), `copy`, record rules, `company_id`
   domains, and which company `env.company` is for each kind of user on
@@ -413,6 +417,11 @@ Each file's `head_sha` is the job's `head_sha`. Write nothing else in
 `checkpoint/`) as they are. Read `/columba/agents/reference/output.md` before your
 first write of `findings.json` or `e2e.json`: it says how to write a
 finding, a question, a `human_needed` entry and a case.
+
+Apply the findings data rule to every publishable case field (`title`,
+`checked`, `outcome`), keeping copy-derived settings, absences and
+distributions in `/review/evidence/` and using an invented `scratch`
+fixture for any published upgrade claim.
 
 ### Levels
 

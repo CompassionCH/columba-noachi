@@ -129,6 +129,11 @@ validation removed or with `curl` on the same host and cookie).
 
 ## Report
 
+Apply the data rule to every publishable case field (`title`, `checked`,
+`outcome`), keeping copy-derived settings, absences and distributions in
+`/review/evidence/` and using an invented `scratch` fixture for any published
+upgrade claim.
+
 Mark one plain-text line per scenario as publishable. Give its id, the
 database alias (`anon` or `scratch`), the code profile, the website reached
 (CH, PL or none for the back office), and `pass`, `fail` or `blocked`.

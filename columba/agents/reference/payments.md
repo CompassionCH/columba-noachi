@@ -7,6 +7,7 @@ data on public pages, where a silent failure costs donations, and earlier
 reviews missed several of these questions. Answer each one that applies,
 by reading and then with a case.
 
+- Declare a paired check for whose record a new stored prefill or fallback shows.
 - Each required input, from the browser's check to the server's refusal: a
   value of spaces only; the browser's check bypassed (a forced post, a
   scripted submit); a page opened before the deploy posting the old field
