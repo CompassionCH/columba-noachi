@@ -189,17 +189,23 @@ controller publishes whatever coherent result it last saved.
    guard on every string the agent wrote, which also matches every secret
    generated for the review.
 10. **Publish** (FR5–FR7, FR10, FR12). The controller renders one `COMMENT`
-    review with the verdict line followed by "Human review needed before
-    merge" (or one line saying nothing is needed). A "Deploy" section
-    follows when there are typed deployment steps. Next comes
-    "Findings" (in full inline on diff
-    lines, collapsed under their line otherwise), coverage, and one
-    collapsed block with the summary, the cases, the environment and the
-    expected impact (FR6, FR7). The hidden
+    review in plain typography (Decisions Log 2026-12-10). It opens with
+    the verdict line, ``**Changes requested** on `<sha7>` (2 must fix, 1
+    suggestion).``, which on an unfinished review also says "This review is
+    unfinished." and gives the stop in the controller's words. A delta
+    review's "Since the last review" or the reason a head was reviewed in
+    full comes next when there is one. Then "Human review needed before
+    merge", plain bullets with one action each (or one line saying nothing
+    is needed); a not-tested or left entry linked to an open required check
+    is one item with it. A "Deploy" section follows when there are typed
+    deployment steps. Next comes "Findings", grouped by level (in full
+    inline on diff lines, collapsed under their line otherwise), coverage,
+    and one collapsed "Agent details" block with the summary, the whole
+    text of human items the section shortened, the cases, the environment
+    and the expected impact (FR6, FR7). The hidden
     `<!-- columba:human=yes|no -->` marker follows the human section's state,
     with the head marker last. An
-    unfinished review opens with "Unfinished review" and the stop in the
-    controller's words, adds what was investigated and what is left, and
+    unfinished review adds what was investigated and what is left, and
     has no verdict unless a Must fix. The check ends (success = no
     blocking issues, failure = changes requested, neutral = fixes
     recommended or no verdict);
