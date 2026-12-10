@@ -78,8 +78,10 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   it writes passes the identifier guard, which also matches exactly every
   secret the controller generated for the review, and a hit holds the
   result on the machine. Screenshots, logs and transcripts never reach
-  GitHub. A hold on names and addresses is required before the repository
-  goes public (ADR 0011).
+  GitHub. Before posting a review on a public PR, the controller must hold
+  it locally if its prose contains a personal name or postal address taken
+  from the anonymized copy. This check is still open
+  ([ADR 0011](adr/0011-one-live-review-session.md)).
 - **FR10** — If a review can't finish (time limit, budget, the month's
   funds, runaway guard, crash, an interruption it cannot resume from),
   Columba publishes it as an unfinished review from its last coherent
@@ -462,7 +464,8 @@ from the code).
   team are read, never run; the read-only GitHub token stays live during
   the session. Monthly budget at go-live: 250 USD; the per-review estimate
   comes from measured sessions. A hold on names and addresses from the
-  copy is not built now, but is required before the repository goes public.
+  copy was deferred. See FR9 and the 2026-12-10 amendment to ADR 0011
+  for the current publication requirement.
 - 2026-12-02 — (Build) **One live review session; no freeze.** The replay
   of three past pull requests showed that a reviewer who runs the code
   (scripts, the modules' tests, a real browser, on the anonymized copy and a
