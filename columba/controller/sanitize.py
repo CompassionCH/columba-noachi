@@ -190,31 +190,54 @@ def _literal(text: str) -> str:
     return MARKDOWN.sub(r"\\\1", escape(plain_typography(text), quote=False))
 
 
+def _escaped(text: str, at: int, since: int) -> bool:
+    """Whether an odd run of backslashes after `since` precedes `at`."""
+    before = text[since:at]
+    return (len(before) - len(before.rstrip("\\"))) % 2 == 1
+
+
 def sanitize(text: str, *, block: bool = False, table: bool = False) -> str:
+    """Untrusted text as safe Markdown. Code spans follow CommonMark: a
+    backslash-escaped backtick is a literal one and opens no span (Astra
+    gate 8); a span closes at the next run of as many backticks."""
     text = _neutralize(plain_text(text)).strip()
-    next_fence = _closing_fences(text)
+    runs = list(BACKTICKS.finditer(text))
+
+    def closer(after: int, size: int) -> re.Match[str] | None:
+        return next(
+            (run for run in runs if run.start() >= after and len(run[0]) == size),
+            None,
+        )
+
     output = []
     index = 0
     for match in TOKENS.finditer(text):
-        if match.start() < index:
+        start, end = match.span()
+        if start < index:
             continue
-        if match.start() > index:
-            output.append(_literal(text[index : match.start()]))
+        fence = match[0].startswith("`")
+        if fence and _escaped(text, start, index):
+            output.append(_literal(text[index : start - 1]) + "\\`")
+            index = start = start + 1
+            if start == end:
+                continue
+        if start > index:
+            output.append(_literal(text[index:start]))
         elif output and output[-1].endswith("`"):
             output.append(ZERO_WIDTH)
-        closing = next_fence.get(match.start())
+        closing = closer(end, end - start) if fence else None
         if closing is not None:
-            content = text[match.end() : closing.start()]
+            content = text[end : closing.start()]
             if content.startswith(" ") and content.endswith(" ") and content.strip():
                 content = content[1:-1]
             output.append(_code(content, table=table))
             index = closing.end()
-        elif match[0].startswith("`"):
-            output.append(_literal(match[0]))
-            index = match.end()
+        elif fence:
+            output.append(_literal(text[start:end]))
+            index = end
         else:
             output.append(_code(match[0], table=table))
-            index = match.end()
+            index = end
     output.append(_literal(text[index:]))
     result = "".join(output)
     if block and (match := BLOCK.match(result)):

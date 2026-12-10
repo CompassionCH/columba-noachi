@@ -92,3 +92,10 @@ def test_plain_typography_leaves_code_and_urls_alone():
     raw = "Run `a — b · c` then see https://example.test/a—b — done"
     assert sanitize(raw) == "Run `a — b · c` then see `https://example.test/a—b`, done"
     assert code_span("x — y") == "`x — y`"
+
+
+def test_an_escaped_backtick_never_shifts_a_code_span():
+    """Astra gate 8, CommonMark: a backslash-escaped backtick is a literal
+    backtick and opens no code span."""
+    assert sanitize("Type \\` then inspect `a—b`.") == "Type \\` then inspect `a—b`."
+    assert sanitize("Use \\`x\\` and `a—b`") == "Use \\`x\\` and `a—b`"
