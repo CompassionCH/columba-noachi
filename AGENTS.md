@@ -85,8 +85,8 @@ against them.
 
 ## Confidentiality
 
-The repo is shared across the organization and may become public. Keep
-infrastructure and production details out of tracked files: machine names,
+Treat this repository and its Git history as public. Keep sensitive information
+out of tracked files and commit messages. Examples include machine names,
 addresses, specs, network or backup layout, production database names,
 credentials, and which secrets a data copy holds. Write "the dedicated
 on-premises machine" and the like. Describe a weakness of an internal tool
