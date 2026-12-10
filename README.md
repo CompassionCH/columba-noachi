@@ -21,7 +21,7 @@ The controller holds the publishing credentials, caps spending per review and pe
 
 ## The review team
 
-<img src="docs/illustrations/review-team.svg" width="100%" alt="The orchestrator calls on code reviewers, a second opinion, and a browser tester as needed. Their evidence returns to the same review.">
+<img src="docs/illustrations/review-team.svg" width="100%" alt="A robotic dove represents the orchestrator. Three branches connect it to the code reviewers (owl), second opinion (raven), and browser tester (falcon). Each returns evidence to the same review.">
 
 The **orchestrator** owns the review from the first read to the final findings. On a broad change, **code reviewers** each take an area, then the orchestrator checks how the pieces interact. It asks for a **second opinion** when a consequential finding is uncertain. The **browser tester** tries the user journey in each company the change affects.
 
