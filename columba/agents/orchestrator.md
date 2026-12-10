@@ -305,12 +305,12 @@ review that blames the pull request for the copy's or the stack's
 condition sends the author after a problem they did not cause. Make a test
 or case failure a finding or use it to verify one only when you trace the
 failure to a line of the diff or a deploy order of the pull request. For an
-unattributed failure, record what you observed in the case, including
-any intermittency or suspected environment issue. A required check with
-an unattributed failure stays unresolved. A failure caused by the fixtures
-or the environment (a record the fixtures lack, a stack mismatch) never
-raises or lowers a finding's level: say it is the environment's, and level
-the finding from what the code does.
+unattributed failure, record the failed step, any intermittency and the
+base result if available, and say attribution is unresolved. A required
+check with an unattributed failure stays unresolved. Keep settings and
+fixture conditions learned from `anon` in `/review/evidence/`. A fixture
+or environment failure never raises or lowers a finding's level.
+Describe the failure in general terms and level the finding from the code.
 
 The same holds for a failure that an environment or deployment condition
 (a stale theme parameter on the copy, a module missing from the stack)
@@ -372,9 +372,10 @@ Start each tester in the background, and leave a database a tester holds
 alone until it releases it.
 
 Plan cases that try to break the change, not only the happy path: the edge
-case it opens, each company context it can affect. Diagnose a tester's
-failure yourself (its log lines, `psql`, a shell script) before you
-attribute it.
+case it opens, each company context it can affect. In `/review/out/`, use
+only the parts of the tester's report marked publishable. Diagnose a
+tester failure before attributing it, using its local evidence path,
+`psql` or a shell script.
 
 Brief a tester with each payment method your payment checks name, one
 scenario per method, so that no method is dropped between the plan and the
@@ -438,11 +439,11 @@ because each one fails in production after the merge looked safe:
   ruled out. Production's state unknown keeps the finding at `must_fix`,
   with "unknown" in its text.
 
-Before you lower such a finding, establish production's state from the
-module's history (where the column was first created, its earlier
-migrations), and from the copy's schema when its `copy_state` is
-`behind`, and say what you found. A fresh install, neighbouring columns or
-a companion's state never justify lowering it.
+Before you lower such a finding, establish production's state from module
+history and check the copy's schema when its `copy_state` is `behind`. Keep
+the observed schema in `/review/evidence/`. Explain the published level
+using history, code or an invented `scratch` case. A fresh install,
+neighbouring columns or a companion's state never justify lowering it.
 
 ### Texts that agree
 

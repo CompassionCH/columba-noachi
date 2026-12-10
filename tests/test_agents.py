@@ -114,8 +114,8 @@ def test_only_attributed_failures_support_findings(orchestrator):
         "request."
     ) in orchestrator
     assert (
-        "For an unattributed failure, record what you observed in the case, "
-        "including any intermittency or suspected environment issue."
+        "For an unattributed failure, record the failed step, any intermittency "
+        "and the base result if available, and say attribution is unresolved."
     ) in orchestrator
     assert "Run one base comparison per failure" in orchestrator
     assert (
@@ -192,7 +192,7 @@ def test_acceptance_lessons(orchestrator):
     )
     assert "another flow that handles money or donor data" in orchestrator
     assert "would fail on a column state production may hold" in orchestrator
-    assert "from the copy's schema when its `copy_state` is `behind`" in orchestrator
+    assert "check the copy's schema when its `copy_state` is `behind`" in orchestrator
     assert "is the expected result: record it as `pass`" in orchestrator
     assert "Only a wrong order that upgrades and then breaks a flow is a `fail`" in (
         orchestrator
