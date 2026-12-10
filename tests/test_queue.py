@@ -4,8 +4,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
+from errno import EIO
+from pathlib import Path
 from threading import Barrier, Event
 
 import pytest
@@ -167,14 +170,14 @@ def decide(job, position, cfg, *, approved):
 
 @pytest.fixture
 def schedulers(cfg, tmp_path, state):
-    cfg = replace(cfg, concurrency=2, state_dir=tmp_path)
+    cfg = replace(cfg, state_dir=tmp_path)
     file = tmp_path / "state.sqlite3"
     with ExitStack() as stack:
 
-        def make(start, *, approval=lambda job: True, money=month_position):
+        def make(start, *, approval=lambda job: True, money=month_position, slots=2):
             scheduler = Scheduler(
                 file,
-                cfg,
+                replace(cfg, concurrency=slots),
                 approval=approval,
                 month_position=money,
                 decide=decide,
@@ -1240,8 +1243,9 @@ def _before_issuance(error):
     ],
 )
 def test_a_launch_that_never_started_frees_its_slot(
-    state, cfg, schedulers, error, state_, reason
+    state, cfg, schedulers, worker_docker, error, state_, reason
 ):
+    worker_docker.unavailable = not isinstance(error, launcher.LaunchError)
     finished = run_to_end(state, cfg, schedulers, _raises(error))
     assert (finished.state, finished.reason) == (state_, reason)
 
@@ -1540,10 +1544,13 @@ def test_a_rerun_stores_the_current_base(state, cfg):
     assert load_job(state, job.id).base_sha == "d" * 40
 
 
-def test_a_failed_worker_logs_its_traceback(state, cfg, schedulers, caplog):
+def test_a_failed_worker_logs_its_traceback(
+    state, cfg, schedulers, worker_docker, caplog
+):
     """The 2026-12-09 go-live failure logged only `OperationalError`: the
     worker's error is logged with its message and traceback."""
     caplog.set_level("ERROR", logger="columba.controller.queue")
+    worker_docker.unavailable = True
     error = sqlite3.OperationalError("database is locked")
     finished = run_to_end(state, cfg, schedulers, _raises(error))
     assert (finished.state, finished.reason) == (JobState.RUNNING, "cleanup unresolved")
@@ -1574,3 +1581,149 @@ def test_checkpoint_inspection_leaves_sqlite_available_to_other_writers(
 
     scheduler.checkpoint = checkpoint
     assert [claim.id for claim in scheduler.tick().claimed] == [paused.id]
+
+
+@pytest.fixture
+def worker_docker(monkeypatch):
+    docker = RecoveryDocker()
+    monkeypatch.setattr(launcher, "Docker", lambda: docker)
+    monkeypatch.setattr(launcher, "CLEANUP_PAUSE_SECONDS", 0)
+    return docker
+
+
+def test_an_unspent_worker_crash_frees_the_only_slot(
+    state, cfg, tmp_path, schedulers, worker_docker
+):
+    queue = Queue(state)
+    first = queue.enqueue(HEAD, triage([], cfg))
+    second = queue.enqueue(replace(HEAD, number=13), triage([], cfg))
+    tokens = []
+
+    def start(claim, _):
+        if claim.id == first.id:
+            own = State(tmp_path / "state.sqlite3")
+            with closing(own.db):
+                tokens.append(
+                    TokenStore(own).issue(
+                        claim.review_id, budget_usd=2, ttl_seconds=100
+                    )
+                )
+            worker_docker.containers["owned"] = claim.review_id
+            raise RuntimeError("worker crashed")
+        return settled(claim, tmp_path)
+
+    scheduler = schedulers(start, slots=1)
+    assert [claim.id for claim in scheduler.tick().claimed] == [first.id]
+    eventually(scheduler.active, lambda active: active == 0)
+    retried = load_job(state, first.id)
+    assert (retried.state, retried.review_id, retried.budget_usd) == (
+        JobState.QUEUED,
+        None,
+        None,
+    )
+    assert retried.worker_retries == 1
+    assert worker_docker.removed == ["owned"]
+    assert TokenStore(state).lookup(tokens[0]) is None
+    assert [claim.id for claim in scheduler.tick().claimed] == [second.id]
+    eventually(scheduler.active, lambda active: active == 0)
+    assert load_job(state, second.id).state == JobState.DONE
+
+
+@pytest.mark.parametrize(
+    "restart", ["none", "between retries", "after unknown cleanup"]
+)
+def test_worker_crashes_allow_only_two_retries(
+    state, cfg, schedulers, worker_docker, restart
+):
+    job = Queue(state).enqueue(HEAD, triage([], cfg))
+
+    def crash(*_):
+        raise RuntimeError("worker crashed")
+
+    scheduler = schedulers(crash, slots=1)
+    for retries in (1, 2):
+        assert [claim.id for claim in scheduler.tick().claimed] == [job.id]
+        eventually(scheduler.active, lambda active: active == 0)
+        queued = load_job(state, job.id)
+        assert (queued.state, queued.worker_retries) == (JobState.QUEUED, retries)
+        if retries == 1 and restart == "between retries":
+            scheduler.close()
+            scheduler = schedulers(crash, slots=1)
+            scheduler.recover()
+
+    worker_docker.unavailable = restart == "after unknown cleanup"
+    assert [claim.id for claim in scheduler.tick().claimed] == [job.id]
+    eventually(scheduler.active, lambda active: active == 0)
+    if worker_docker.unavailable:
+        stuck = load_job(state, job.id)
+        assert (stuck.state, stuck.reason) == (JobState.RUNNING, "cleanup unresolved")
+        scheduler.close()
+        worker_docker.unavailable = False
+        scheduler = schedulers(crash, slots=1)
+        scheduler.recover()
+    failed = load_job(state, job.id)
+    assert (failed.state, failed.worker_retries) == (JobState.FAILED, 2)
+    assert "worker retry limit reached" in failed.reason
+    assert scheduler.tick().claimed == []
+
+
+@pytest.mark.parametrize(
+    "obstacle", ["spent", "pending post", "hold", "findings", "verdict", "stop", "EIO"]
+)
+def test_worker_crash_with_uncertain_or_unsafe_retry_keeps_the_claim(
+    state, cfg, tmp_path, schedulers, worker_docker, monkeypatch, obstacle
+):
+    job = Queue(state).enqueue(HEAD, triage([], cfg), rerun=1)
+    directory = tmp_path / "findings" / job.repo / str(job.pr) / f"{job.head_sha}~r1"
+    tokens = []
+    if obstacle in {"hold", "findings", "verdict"}:
+        filename = {
+            "hold": "held/findings.json",
+            "findings": "findings.json",
+            "verdict": "verdict.json",
+        }[obstacle]
+        record = directory / filename
+        record.parent.mkdir(parents=True)
+        record.write_text("{}")
+    if obstacle == "EIO":
+        directory.mkdir(parents=True)
+        iterdir = Path.iterdir
+
+        def unreadable(path):
+            if path == directory:
+                raise OSError(EIO, "archive read failed")
+            return iterdir(path)
+
+        monkeypatch.setattr(Path, "iterdir", unreadable)
+
+    def crash(claim, _):
+        own = State(tmp_path / "state.sqlite3")
+        with closing(own.db):
+            tokens.append(
+                TokenStore(own).issue(claim.review_id, budget_usd=2, ttl_seconds=100)
+            )
+            if obstacle == "spent":
+                Ledger(own).start_call(claim.review_id, "messages")
+            elif obstacle == "pending post":
+                own.save_post(
+                    job.repo,
+                    job.pr,
+                    job.head_sha,
+                    "review",
+                    None,
+                    datetime.now(UTC),
+                    rerun=job.reruns,
+                )
+            elif obstacle == "stop":
+                Queue(own).cancel_closed(set(), job.repo)
+        raise RuntimeError("worker crashed")
+
+    scheduler = schedulers(crash, slots=1)
+    (claim,) = scheduler.tick().claimed
+    eventually(scheduler.active, lambda active: active == 0)
+    stop = "cancelled:PR closed" if obstacle == "stop" else None
+    assert load_job(state, job.id) == replace(
+        claim, reason="cleanup unresolved", stop_reason=stop
+    )
+    assert TokenStore(state).lookup(tokens[0]) is not None
+    assert scheduler.tick().claimed == []
