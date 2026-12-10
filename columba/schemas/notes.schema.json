@@ -33,7 +33,8 @@
         "required": ["what", "why"],
         "properties": {
           "what": {"type": "string", "minLength": 1, "maxLength": 500},
-          "why": {"type": "string", "minLength": 1, "maxLength": 500}
+          "why": {"type": "string", "minLength": 1, "maxLength": 500},
+          "required_check": {"type": "string", "pattern": "^R[0-9]{1,3}$", "description": "The declared required check (R<n>) this work would settle, if any; the review then shows the entry and the check as one item."}
         }
       }
     },

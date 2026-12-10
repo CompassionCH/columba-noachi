@@ -427,3 +427,21 @@ def test_human_needed_kind_is_optional_and_closed():
     data["human_needed"][0]["kind"] = "other"
     with pytest.raises(SchemaError, match="human_needed/0"):
         validate_findings(data)
+
+
+def test_not_tested_and_left_may_name_the_check_they_leave_open():
+    """Decisions Log 2026-12-10: an entry linked to an open required check
+    is shown with it as one item."""
+    e2e = load("e2e-sample.json")
+    validate_e2e(e2e)  # written before the link: still read
+    e2e["not_tested"][0]["required_check"] = "R1"
+    validate_e2e(e2e)
+    notes = load("notes-sample.json")
+    notes["left"][0]["required_check"] = "R2"
+    validate_notes(notes)
+    e2e["not_tested"][0]["required_check"] = "E1"
+    with pytest.raises(SchemaError, match="not_tested/0"):
+        validate_e2e(e2e)
+    notes["left"][0]["required_check"] = "R"
+    with pytest.raises(SchemaError, match="left/0"):
+        validate_notes(notes)

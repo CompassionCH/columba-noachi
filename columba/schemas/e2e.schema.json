@@ -59,6 +59,11 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 500
+          },
+          "required_check": {
+            "description": "The declared required check (R<n>) this entry leaves open, if any; the review then shows the entry and the check as one item.",
+            "type": "string",
+            "pattern": "^R[0-9]{1,3}$"
           }
         }
       }
