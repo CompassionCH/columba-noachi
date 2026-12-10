@@ -205,7 +205,7 @@ def test_controller_reasons_come_first_and_the_models_stay():
     validate_findings(found)
 
 
-def test_controller_reasons_render_in_the_human_review_block():
+def test_controller_reasons_render_in_the_human_section():
     triage_json = changed("payment_stripe/models/payment_provider.py")
     findings = rules.add_human_needed(
         result(human_needed=[{"reason": "Check the refund flow."}]),
@@ -215,12 +215,11 @@ def test_controller_reasons_render_in_the_human_review_block():
     body = render_review(findings, Diff({}, ""))["body"]
     headline, rest = body.split("\n\n", 1)
     # the flag does not change the verdict
-    assert headline == "**Columba review of `aaaaaaa`: No blocking issues**"
+    assert headline == "**No blocking issues** on `aaaaaaa`."
     assert rest.startswith(
-        "**Human review needed before merge:**\n"
+        "### Human review needed before merge\n\n"
         "- The PR changes payment provider code.\n"
         "- Check the refund flow.\n\n"
-        "Summary"
     )
 
 

@@ -390,20 +390,85 @@ def test_a_browser_case_that_reached_another_database_is_blocked(c):
 # --- the verdict rule (D4, D5; C9's fixtures) ----------------------------------------
 
 
-def test_a_must_fix_or_a_failure_caused_by_the_pr_requests_changes(c):
+def test_a_must_fix_requests_changes_and_a_failure_caused_by_the_pr_is_a_fix(c):
+    """Decisions Log 2026-12-09: the verdict follows the most severe
+    finding; a case failing because of the PR gives a verdict whatever
+    else is open, as before, now "Fixes recommended"."""
     assert decide(c.load()).verdict == Verdict.CHANGES_REQUESTED
     c.no_must_fix()
     c.only_module()
-    assert decide(c.load()).verdict == Verdict.CHANGES_REQUESTED  # E2, yes
+    assert decide(c.load()).verdict == Verdict.FIXES_RECOMMENDED  # E2, yes
 
 
 def complete_verdict(c):
-    """No blocking finding, E2 a passing browser case, one changed module:
+    """Suggestions only, E2 a passing browser case, one changed module:
     "No blocking issues" until a test changes one thing."""
     c.no_must_fix()
+    c.edit(
+        "findings.json",
+        lambda f: f.update(
+            findings=[i for i in f["findings"] if i["level"] == "suggestion"]
+        ),
+    )
     c.only_module()
     c.case("E2", outcome="pass", issue=None, caused_by_pr="unknown")
     c.edit("findings.json", lambda f: f["coverage"][0].update(status="reviewed"))
+
+
+def should_fix(c):
+    """A Should fix finding read from the code, citing no case."""
+
+    def add(findings):
+        findings["findings"].append(
+            {
+                "level": "should_fix",
+                "title": "Missing translation wrapper",
+                "path": "website_compassion/controllers/checkout.py",
+                "line": 50,
+                "what": "The message is a plain string.",
+                "why": "User-facing strings are translated.",
+                "fix": "Wrap it in _().",
+                "verified": {"state": "read", "how": None, "cases": []},
+            }
+        )
+
+    c.edit("findings.json", add)
+
+
+def test_a_should_fix_only_recommends_fixes(c):
+    complete_verdict(c)
+    should_fix(c)
+    assert decide(c.load()).verdict == Verdict.FIXES_RECOMMENDED
+
+
+def test_a_should_fix_alone_does_not_override_an_open_check(c):
+    """Like "No blocking issues", "Fixes recommended" from a finding read
+    in the code needs every required check answered."""
+    complete_verdict(c)
+    should_fix(c)
+    c.drop_case("E2")
+    decision = decide(c.load())
+    assert decision.verdict is None
+    assert Reason.E2E_REQUIRED_CHECK_MISSING in reasons(decision)
+
+
+def test_a_failure_caused_by_the_pr_no_finding_cites_counts_as_a_should_fix(c):
+    complete_verdict(c)
+    c.case("E2", outcome="fail", issue="wrong_result", caused_by_pr="yes")
+    assert decide(c.load()).verdict == Verdict.FIXES_RECOMMENDED
+
+
+def test_a_failure_caused_by_the_pr_cited_by_a_suggestion_follows_it(c):
+    """A finding cites the case: its severity rules, here a suggestion."""
+    complete_verdict(c)
+    c.case("E2", outcome="fail", issue="wrong_result", caused_by_pr="yes")
+    c.edit(
+        "findings.json",
+        lambda f: f["findings"][0].update(
+            verified={"state": "reproduced", "how": "browser", "cases": ["E2"]}
+        ),
+    )
+    assert decide(c.load()).verdict == Verdict.NO_BLOCKING_ISSUES
 
 
 def test_the_complete_case_has_no_blocking_issues(c):
@@ -958,3 +1023,48 @@ def test_the_orchestrator_is_told_a_case_cites_only_its_own_state():
     text = " ".join(prompt.split())
     assert "name only invocations run on the case's own database" in text
     assert "never as a reference of the PR's case" in text
+
+
+def test_one_findings_failure_never_combines_with_anothers_severity(c):
+    """Astra gate, finding 1: a Suggestion cites the only failure the PR
+    causes, a separate Should fix is read in the code, and R3 has no
+    result: no verdict. Cited by the Should fix instead, the failure gives
+    "Fixes recommended" despite R3."""
+    complete_verdict(c)
+    c.case("E2", outcome="fail", issue="wrong_result", caused_by_pr="yes")
+    c.edit(
+        "findings.json",
+        lambda f: f["findings"][0].update(
+            verified={"state": "reproduced", "how": "browser", "cases": ["E2"]}
+        ),
+    )
+    should_fix(c)
+    c.edit(
+        "notes.json",
+        lambda n: n["required_checks"].append(
+            {
+                "id": "R3",
+                "modules": ["website_compassion"],
+                "kind": "browser",
+                "what": "The receipt.",
+            }
+        ),
+    )
+    decision = decide(c.load())
+    assert decision.verdict is None
+    assert Reason.E2E_REQUIRED_CHECK_MISSING in reasons(decision)
+
+    def cite_from_the_should_fix(findings):
+        findings["findings"][0]["verified"] = {
+            "state": "read",
+            "how": None,
+            "cases": [],
+        }
+        findings["findings"][-1]["verified"] = {
+            "state": "reproduced",
+            "how": "browser",
+            "cases": ["E2"],
+        }
+
+    c.edit("findings.json", cite_from_the_should_fix)
+    assert decide(c.load()).verdict == Verdict.FIXES_RECOMMENDED

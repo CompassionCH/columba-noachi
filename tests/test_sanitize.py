@@ -64,3 +64,45 @@ def test_shortcut_reference_links_leave_just_the_label():
 def test_markdown_like_code_and_paths_keep_their_literal_square_brackets():
     assert sanitize("Use `items[0](value)`") == "Use `items[0](value)`"
     assert code_span("src/[x](1).py") == "`src/[x](1).py`"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "Decide whether to publish — payment is pending.",
+            "Decide whether to publish, payment is pending.",
+        ),
+        ("Manual test – BLIK payment", "Manual test, BLIK payment"),
+        ("Card · BLIK · PostFinance", "Card, BLIK, PostFinance"),
+        ("the sandbox—not the PR—failed", "the sandbox, not the PR, failed"),
+        ("Card payment ✓, BLIK ✗", "Card payment passed, BLIK failed"),
+        ("lines 113–118 of a well-known file", "lines 113-118 of a well-known file"),
+        ("Switzerland–Poland instance", "Switzerland-Poland instance"),
+        ("lines 113-118, a pre-existing bug", "lines 113-118, a pre-existing bug"),
+    ],
+)
+def test_sanitize_writes_prose_in_plain_typography(raw, expected):
+    """Decisions Log 2026-12-10, FR6: agent and archived prose loses
+    bot separators and status marks; hyphens and ranges stay."""
+    assert sanitize(raw) == expected
+
+
+def test_plain_typography_leaves_code_and_urls_alone():
+    raw = "Run `a — b · c` then see https://example.test/a—b — done"
+    assert sanitize(raw) == "Run `a — b · c` then see `https://example.test/a—b`, done"
+    assert code_span("x — y") == "`x — y`"
+
+
+def test_an_escaped_backtick_never_shifts_a_code_span():
+    """Astra gate 8, CommonMark: a backslash-escaped backtick is a literal
+    backtick and opens no code span."""
+    assert sanitize("Type \\` then inspect `a—b`.") == "Type \\` then inspect `a—b`."
+    assert sanitize("Use \\`x\\` and `a—b`") == "Use \\`x\\` and `a—b`"
+
+
+def test_an_escaped_backtick_after_a_url_never_shifts_a_code_span():
+    """Astra gate 9: code spans are found before URLs."""
+    text = sanitize("Visit https://example.test/path\\` then inspect `a—b`.")
+    assert text.endswith(" then inspect `a—b`.")
+    assert "`https://example.test/path`" in text

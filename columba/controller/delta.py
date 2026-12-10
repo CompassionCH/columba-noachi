@@ -9,6 +9,7 @@ After the run, areas the delta leaves alone keep the previous review's
 from __future__ import annotations
 
 import json
+from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,14 +20,18 @@ import httpx
 from columba.config import Config
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHub, GitHubError
+from columba.schemas import validate_e2e
 
 if TYPE_CHECKING:
     from columba.controller.publisher import Publisher
+    from columba.controller.report import CaseResult, Report
     from columba.controller.state import State
 
 # Where the container reads the previous review's findings (D3).
 PREVIOUS_DIR = "/review/previous"
 PREVIOUS_FINDINGS = f"{PREVIOUS_DIR}/findings.json"
+UNCITED_CASES = "uncited-cases.json"
+METHOD_FAILURES = ("fail", "error")
 
 # Why a head with a previous review is reviewed in full (D2).
 HISTORY_REWRITTEN = "history_rewritten"  # diverged or behind: a force-push
@@ -215,6 +220,122 @@ class Since:
 
     head_sha: str
     full_reason: str | None = None
+    cases: tuple[tuple[str, str], ...] = ()  # prior case ID and delta status
+
+
+def failed_case_methods(report: Report, result: CaseResult) -> list[str] | None:
+    """Archive the failed identities, [] for a methodless case, or None."""
+    outcomes = report.case_method_outcomes(result)
+    if outcomes is None:
+        return None
+    failed = sorted(
+        method for method, outcome in outcomes.items() if outcome in METHOD_FAILURES
+    )
+    if result.case["kind"] == "test" or result.case["test_refs"]:
+        return failed or None
+    return []
+
+
+def _case_status(result: CaseResult, current: Report, failed: Any) -> str:
+    outcomes = current.case_method_outcomes(result)
+    if outcomes is None or not isinstance(failed, list):
+        return "unconfirmed"
+    if result.case["kind"] == "test" or result.case["test_refs"]:
+        if not failed or not all(isinstance(method, str) for method in failed):
+            return "unconfirmed"
+        rerun = [outcomes.get(method) for method in failed]
+        if None in rerun:
+            return "unconfirmed"
+        if result.outcome == "pass" and all(outcome == "pass" for outcome in rerun):
+            return "fixed"
+        if (
+            result.outcome == "fail"
+            and result.cause == "yes"
+            and any(outcome in METHOD_FAILURES for outcome in rerun)
+        ):
+            return "still_present"
+        return "unconfirmed"
+    if not failed:
+        if result.outcome == "pass":
+            return "fixed"
+        if result.outcome == "fail" and result.cause == "yes":
+            return "still_present"
+    return "unconfirmed"
+
+
+def compare_cases(
+    directory: Path, archive: dict[str, Any], current: Report
+) -> tuple[tuple[str, str], ...]:
+    """Compare published case-only failures with the same checks on the new head."""
+    try:
+        e2e = json.loads((directory / "e2e.json").read_bytes())
+        validate_e2e(e2e)
+    except (OSError, ValueError, RecursionError):
+        return ()
+    if e2e["head_sha"] != archive["head_sha"]:
+        return ()
+    try:
+        evidence = json.loads((directory / UNCITED_CASES).read_bytes())
+        # Archives written before method evidence contain only a list of IDs.
+        if not isinstance(evidence, (dict, list)):
+            return ()
+        ids = set(evidence)
+    except FileNotFoundError:
+        # Older archives kept only the agent's outcomes. Test records are
+        # needed to confirm a module test failure. Browser reach is recorded.
+        cited = {
+            case_id
+            for finding in archive["findings"]
+            for case_id in (finding.get("verified") or {}).get("cases", ())
+        }
+        evidence = None
+        ids = {
+            case["id"]
+            for case in e2e["cases"]
+            if case["id"] not in cited
+            and case["kind"] != "test"
+            and case["outcome"] == "fail"
+            and case["caused_by_pr"] == "yes"
+            and (
+                case["kind"] != "browser"
+                or (case.get("reached") or {}).get("database") == case["database"]
+            )
+        }
+    except (OSError, TypeError, ValueError, RecursionError):
+        return ()
+
+    def key(case: dict[str, Any]) -> tuple | None:
+        # Case and invocation IDs are local to a review. Compare the
+        # class and method selectors. The archive cannot establish what
+        # a bare invocation reference selected.
+        selectors = tuple(sorted(ref.partition("/")[2] for ref in case["test_refs"]))
+        if "" in selectors:
+            return None
+        return (
+            case["title"],
+            case["kind"],
+            case["database"],
+            case["code"],
+            case["context"],
+            tuple(sorted(case["modules"])),
+            selectors,
+        )
+
+    previous = [case for case in e2e["cases"] if case["id"] in ids]
+    counts = Counter(key(case) for case in e2e["cases"])
+    reruns = defaultdict(list)
+    for result in current.cases:
+        reruns[key(result.case)].append(result)
+    rows = []
+    for case in previous:
+        match = key(case)
+        status = "unconfirmed"
+        if match is not None and counts[match] == 1 and len(reruns[match]) == 1:
+            (result,) = reruns[match]
+            failed = evidence.get(case["id"]) if isinstance(evidence, dict) else []
+            status = _case_status(result, current, failed)
+        rows.append((case["id"], status))
+    return tuple(rows)
 
 
 def since(triage: dict[str, Any] | None) -> Since | None:

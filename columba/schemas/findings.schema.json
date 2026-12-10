@@ -77,11 +77,15 @@
     },
     "human_needed": {
       "type": "array",
+      "description": "Review notes filed by kind. Decision asks for a business or product call under Human review needed before merge. Deploy gives steps for whoever deploys under Deploy. Environment describes a Columba test environment problem in the collapsed test environment details. Legacy entries without a kind appear under Human review needed before merge.",
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["reason"],
-        "properties": {"reason": {"type": "string", "minLength": 1, "maxLength": 1000}}
+        "properties": {
+          "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+          "kind": {"enum": ["decision", "deploy", "environment"]}
+        }
       }
     },
     "questions": {

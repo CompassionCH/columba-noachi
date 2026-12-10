@@ -10,7 +10,6 @@ MARKER = re.compile(r"<!--\s*columba:.*?(?:-->|$)", re.DOTALL)
 REFERENCE = re.compile(r"^[ \t]*\[((?:\\.|[^\\\]\n])+)\]:[^\n]*", re.MULTILINE)
 SHORTCODE = re.compile(r"(?<=:)(?=[a-zA-Z0-9_+-]+:)")
 BACKTICKS = re.compile(r"`+")
-TOKENS = re.compile(r"(?:https?://|www\.)[^\s<>`]+|`+", re.IGNORECASE)
 MARKDOWN = re.compile(r"([\\*_\[\]~|`])")
 BLOCK = re.compile(r"^(?:([#=+\-])|([0-9]{1,9})([.)])(?= ))")
 
@@ -73,17 +72,6 @@ def _bracket_pairs(text: str) -> dict[int, int]:
     return pairs
 
 
-def _closing_fences(text: str) -> dict[int, re.Match[str]]:
-    closings = {}
-    seen = {}
-    for fence in reversed(list(BACKTICKS.finditer(text))):
-        size = len(fence[0])
-        if size in seen:
-            closings[fence.start()] = seen[size]
-        seen[size] = fence
-    return closings
-
-
 def _reference_key(label: str) -> str:
     return " ".join(label.split()).casefold()
 
@@ -92,7 +80,7 @@ def _link_labels(text: str) -> str:
     references = {_reference_key(match[1]) for match in REFERENCE.finditer(text)}
     text = REFERENCE.sub("", text)
     pairs = _bracket_pairs(text)
-    code_ends = _closing_fences(text)
+    code_ends = {start: end for start, _, _, end in code_spans(text)}
     skip = {}
     output = []
     index = 0
@@ -101,9 +89,9 @@ def _link_labels(text: str) -> str:
         if index in skip:
             index = skip[index]
             continue
-        if fence := code_ends.get(index):
-            output.append(text[index : fence.end()])
-            index = fence.end()
+        if (end := code_ends.get(index)) is not None:
+            output.append(text[index:end])
+            index = end
             continue
         if char == "\\" and index + 1 < len(text):
             output.append(text[index : index + 2])
@@ -160,36 +148,110 @@ def code_span(text: str, *, table: bool = False) -> str:
     return _code(_neutralize(plain_text(text, strip_links=False)), table=table)
 
 
+# Decisions Log 2026-12-10 (FR6): prose is published in plain typography.
+# A dash between digits or letters is a range or a compound and becomes a
+# hyphen; a dash or middle dot used as a separator becomes a comma; a check
+# or cross mark becomes the word. Code spans and URLs are not prose.
+STATUS_MARKS = {"\u2713": "passed", "\u2717": "failed"}
+_JOINING_DASH = re.compile(r"(?<=[^\W_])[\u2013\u2014](?=[^\W_])")
+_SEPARATOR = re.compile(r"\s*(?:[\u2013\u2014]+|\u00b7)\s*")
+_COMMAS = re.compile(r"(?:\s*,)+")
+
+
+def _joining_dash(match: re.Match[str]) -> str:
+    """113–118 and Switzerland–Poland take a hyphen; word—word a comma."""
+    after_digit = match.string[match.start() - 1].isdigit()
+    return "-" if after_digit or match[0] == "\u2013" else ", "
+
+
+def plain_typography(text: str) -> str:
+    for mark, word in STATUS_MARKS.items():
+        text = text.replace(mark, word)
+    text = _JOINING_DASH.sub(_joining_dash, text)
+    if not _SEPARATOR.search(text):
+        return text
+    text = _SEPARATOR.sub(", ", text)
+    return _COMMAS.sub(",", text)
+
+
 def _literal(text: str) -> str:
-    return MARKDOWN.sub(r"\\\1", escape(text, quote=False))
+    return MARKDOWN.sub(r"\\\1", escape(plain_typography(text), quote=False))
+
+
+_SPECIAL = re.compile(r"[\\`]")
+_PROSE_TOKEN = re.compile(
+    r"\\.|(?:https?://|www\.)[^\s<>`\\]+", re.IGNORECASE | re.DOTALL
+)
+URL = re.compile(r"(?:https?://|www\.)[^\s<>`\\]+", re.IGNORECASE)
+
+
+def code_spans(text: str) -> list[tuple[int, int, int, int]]:
+    """The code spans of `text` by CommonMark's rules, each as (opening
+    fence start, content start, content end, closing fence end): outside
+    code a backslash escapes the next character, so an escaped backtick
+    opens nothing; a run of backticks opens a span closed by the next run
+    of exactly as many; a run without one is literal (Astra gates 8, 9)."""
+    spans = []
+    index, size = 0, len(text)
+    while (special := _SPECIAL.search(text, index)) is not None:
+        index = special.start()
+        if text[index] == "\\":
+            index += 2
+            continue
+        run_end = index
+        while run_end < size and text[run_end] == "`":
+            run_end += 1
+        closing = next(
+            (
+                run
+                for run in BACKTICKS.finditer(text, run_end)
+                if len(run[0]) == run_end - index
+            ),
+            None,
+        )
+        if closing is None:
+            index = run_end
+            continue
+        spans.append((index, run_end, closing.start(), closing.end()))
+        index = closing.end()
+    return spans
 
 
 def sanitize(text: str, *, block: bool = False, table: bool = False) -> str:
+    """Untrusted text as safe Markdown. Code spans are found first, over
+    the whole text (`code_spans`); URLs only in the prose between them."""
     text = _neutralize(plain_text(text)).strip()
-    next_fence = _closing_fences(text)
-    output = []
-    index = 0
-    for match in TOKENS.finditer(text):
-        if match.start() < index:
-            continue
-        if match.start() > index:
-            output.append(_literal(text[index : match.start()]))
-        elif output and output[-1].endswith("`"):
+    output: list[str] = []
+
+    def code(content: str) -> None:
+        if output and output[-1].endswith("`"):
             output.append(ZERO_WIDTH)
-        closing = next_fence.get(match.start())
-        if closing is not None:
-            content = text[match.end() : closing.start()]
-            if content.startswith(" ") and content.endswith(" ") and content.strip():
-                content = content[1:-1]
-            output.append(_code(content, table=table))
-            index = closing.end()
-        elif match[0].startswith("`"):
-            output.append(_literal(match[0]))
+        output.append(_code(content, table=table))
+
+    def prose(segment: str) -> None:
+        index = 0
+        for match in _PROSE_TOKEN.finditer(segment):
+            if match[0].startswith("\\") and match[0] != "\\`":
+                continue  # an escaped character other than a backtick: prose
+            if match.start() > index:
+                output.append(_literal(segment[index : match.start()]))
+            if match[0] == "\\`":  # an escaped backtick
+                output.append("\\`")
+            else:
+                code(match[0])
             index = match.end()
-        else:
-            output.append(_code(match[0], table=table))
-            index = match.end()
-    output.append(_literal(text[index:]))
+        if index < len(segment):
+            output.append(_literal(segment[index:]))
+
+    index = 0
+    for start, content_start, content_end, end in code_spans(text):
+        prose(text[index:start])
+        content = text[content_start:content_end]
+        if content.startswith(" ") and content.endswith(" ") and content.strip():
+            content = content[1:-1]
+        code(content)
+        index = end
+    prose(text[index:])
     result = "".join(output)
     if block and (match := BLOCK.match(result)):
         escape_at = match.start(3) if match[3] else 0

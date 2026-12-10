@@ -48,25 +48,66 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 - **FR5** — Columba publishes one final `COMMENT` review per completed head.
   It never approves, never uses GitHub's "request changes" state, and never
   merges; the pilot branch already requires one human approval to merge.
-- **FR6** — The review opens with a plain-word verdict ("No blocking issues"
-  or "Changes requested"), then findings ranked Must fix, Should fix,
-  Suggestion (the levels of the team's `code-rules`). Each finding says what is wrong, why (the
-  convention, rule or risk), and how to fix it, with file and line. No emojis;
-  no mentions, links or images produced by the model.
-- **FR7** — The review ends with an E2E section: head SHA; the environment
-  (each database's state, the anonymized copy's age and copy state, the
-  companion PRs at their pinned commits and the deploy orders tried); each
-  case with its kind (test, browser, shell, script, upgrade, deploy order),
+- **FR6** — The review opens with one plain verdict line: the verdict
+  ("Changes requested", "Fixes recommended" or "No blocking issues", or
+  "No verdict" and why) on the short head SHA, with the count of findings
+  per level; an unfinished review says so and why on the same line. A delta
+  review's "Since the last review" or the reason for a full review may
+  follow it. "Human review needed before merge" lists what needs a person
+  as plain bullets, one action each and without tags: decisions (with
+  legacy items without a kind), questions, required checks with no clear
+  result (with what to rerun), what was not tested and an unfinished
+  review's work left. A not-tested or left entry linked to an open
+  required check through its `required_check` is one item with it; any
+  other entry stays its own item. Agent text there is cut after a whole
+  sentence, never inside a word; the whole text goes to the collapsed
+  block, also when the review is shortened to fit. Shortening to fit
+  GitHub's size limit cuts human items only when they alone exceed it. When there is nothing, the review shows "No human
+  review needed before merge." Typed deployment instructions appear as
+  plain bullets under "Deploy" immediately after the human section, with
+  the heading shown only when steps exist. "Findings" groups the findings
+  under Must fix, Should fix and Suggestions (the levels of the team's
+  `code-rules`, empty groups left out), one plain bullet each with its
+  file and lines, a case failing because of the PR that no finding cites
+  among the Should fix, then the collapsed block of FR7. A hidden marker
+  `<!-- columba:human=yes|no -->`, just before the head marker, records
+  whether the human section has items. Deployment alone leaves the marker
+  at `no`. Each finding says what is wrong, why (the convention, rule
+  or risk), and how to fix it, with file and line, in its inline comment
+  (collapsed under its line when it is on no line of the diff). The body,
+  its collapsed blocks and its inline comments use plain typography: no
+  emojis, middle dots, dashes as separators, check or cross marks, or bold
+  labels before text, also in the agent's and archived prose, which the
+  controller normalizes outside code spans and URLs; no mentions, links or
+  images produced by the model;
+  the reviewer's summary never states the verdict.
+- **FR7** — The review ends with one collapsed "Agent details" block whose
+  title counts the end-to-end checks by outcome and cause. It holds the
+  reviewer's summary; the whole text of human items the human section
+  shortened or merged; the cases failing because of the PR, in full with
+  their steps; the other cases, one plain sentence each where the data
+  allows; the environment (head SHA, each database's state, the anonymized
+  copy's age and copy state, the companion PRs at their pinned commits and
+  the deploy orders tried); and the expected impact per instance. Each case
+  gives its kind (test, browser, shell, script, upgrade, deploy order),
   database (anonymized copy or scratch), code profile and company context;
-  outcome (pass, fail, blocked) or "not applicable" with the reason; which
-  database state a result proved (the copy's or a fresh install's); and what
-  was not tested, and why (E7, ADR 0011).
-- **FR8** — "No blocking issues" requires full coverage and every
-  required check answered: the controller's own (each changed module's own
-  tests, or a browser case covering it) and those the reviewer declared at
-  its static checkpoint, before their results existed; a declared check is
-  never withdrawn. A Must fix, or a case that fails because of the PR, is
-  enough for "Changes requested". If a required check is missing, blocked,
+  outcome (pass, fail, blocked) or "not applicable" with the reason; and
+  which database state a result proved (the copy's or a fresh install's).
+  What was not tested, and why, is an item of the human section (E7, ADR
+  0011).
+- **FR8** — The verdict follows the most severe finding: a Must fix gives
+  "Changes requested", a Should fix "Fixes recommended", suggestions only
+  or no finding "No blocking issues". A case that fails because of the PR
+  takes the severity of the most severe finding that cites it, Should fix
+  when none does. "Fixes recommended"
+  and "No blocking issues" require full coverage and every required check
+  answered: the controller's own (each changed module's own tests, or a
+  browser case covering it) and those the reviewer declared at its static
+  checkpoint, before their results existed; a declared check is never
+  withdrawn. A Must fix is enough for "Changes requested", and in a
+  finished review a case that fails because of the PR, with Should fix as
+  its own severity, is enough for "Fixes recommended"; another finding's
+  severity never combines with it. If a required check is missing, blocked,
   interrupted or failed with an unknown cause, if no database was brought
   up, or if the review is unfinished, Columba publishes no verdict and says
   why. A failure the base comparison shows is not the PR's is reported and
@@ -381,6 +422,82 @@ from the code).
   maintainer).
 
 ## Decisions Log
+
+- 2026-12-10 — (Build) **A review a person can read in one pass.** The
+  maintainer found the reviews too long and hard to digest and approved a
+  proposal with two rewritten reviews. The verdict line becomes one plain
+  sentence, ``**Changes requested** on `<sha7>` (2 must fix, 2
+  suggestions).``, with an unfinished review's note and stop after it on
+  the same line; a delta's "Since the last review" or the reason for a full
+  review may sit between it and the human section. Human items are plain
+  bullets with one action each and no tags; agent text there is cut after
+  a whole sentence, and the whole text moves to the collapsed block. A
+  `not_tested` or unfinished `left` entry may name the required check it
+  leaves open (`required_check`); an entry linked to an open check shows
+  with it as one item, and every other entry, including older ones without
+  the field, stays visible (Astra gates 7 and 8). A human text that fits
+  is shown as written; a longer one is cut at a sentence end outside code.
+  To fit GitHub's size limit the controller applies one ordered list of
+  shrink steps while the payload is still too large: environment notes,
+  finding and case details, the deploy section, the collapsed block down
+  to the whole text of what the human section shortened, that text, the
+  finding lines but the Must fix ones, the deploy section to what is
+  left, the Must fix lines, and only then human items, when they alone
+  exceed the limit (Astra gates 9 and 10). Every truncation goes through
+  one helper that cuts after a whole word and never inside a code span.
+  The sanitizer turns dashes and middle dots used as separators into
+  commas, dashes in ranges and compounds into hyphens, and check and cross
+  marks into words, outside code spans and URLs. It finds code spans
+  first by CommonMark's rules (a backslash-escaped backtick opens none),
+  then URLs in the prose between them. An empty human section is
+  the line "No human review needed before merge." Findings are grouped
+  under Must fix, Should fix and Suggestions. The collapsed block is titled
+  "Agent details: N checks (...)" in plain words, its cases are plain
+  sentences, and the whole body, its collapsed blocks and the inline
+  comments drop middle dots, dashes as separators, check and cross marks
+  and bold labels before text; the footer separates its parts with commas.
+  What is reported, the verdict rule, the data rules and the hidden markers
+  are unchanged; `unfinished_review` reads both the new verdict line and
+  the headline posted before.
+
+- 2026-12-09 — (Build, layout revised 2026-12-10) **Human review,
+  deployment and findings.** After the verdict, "Human review needed
+  before merge" holds decisions, manual tests, required checks to rerun
+  and unfinished work, or one line saying nothing is needed. Legacy
+  `human_needed` items without a kind stay there with the Review tag.
+  Agents often deploy, so typed deployment instructions appear as plain
+  bullets under "Deploy" when present. "Findings" follows with the findings
+  and collapsed blocks, which hold the test environment details. The hidden
+  `<!-- columba:human=yes|no -->` marker records whether the human section
+  has items and sits before the head marker at the end. A failing case
+  takes the severity of the findings that cite it. An archive with no
+  stored verdict is finalized by the rule it was posted under. Environment
+  notes share one size allowance and are cut first when fitting the review.
+
+- 2026-12-09 — (Build) **The verdict follows the most severe finding,
+  and the review is laid out for the merge decision.** Posted reviews
+  said "Changes requested" while the reviewer's summary said no issue was
+  blocking: the controller requested changes for any case failing because
+  of the PR, the reviewer judged by severity. The maintainer decided that
+  the verdict follows the most severe finding: Must fix gives "Changes
+  requested", Should fix only "Fixes recommended", suggestions only or
+  none "No blocking issues". A case failing because of the PR that no
+  finding cites counts as a Should fix; in a finished review such a case
+  still gives a verdict while a check is open, now "Fixes recommended".
+  The other outcomes without a verdict are unchanged. The check run
+  fails only on "Changes requested"; "Fixes recommended" ends it neutral,
+  like no verdict, its title telling them apart. The controller owns the
+  verdict: the reviewer's summary never states one. The body, in order:
+  the verdict line with the count per level and one line on what the
+  tests ran on (a problem of Columba's environment is said there once);
+  one "Before merging" checklist, merging the old "Human review needed"
+  and "Still for a human tester" lists, each item tagged Decision, Deploy
+  (`human_needed` by its new `kind`) or Manual test (`not_tested`), and
+  `human_needed` of kind `environment` moved to the environment's
+  details; the findings, one line each; one collapsed block titled with
+  the case counts, holding the summary, the cases failing because of the
+  PR in full, the other cases in one line each, the environment and the
+  expected impact. The footer and every hidden marker are unchanged.
 
 - 2026-12-08 — (Build) **Go-live on compassion-website: every eligible PR,
   250 USD a month.** The maintainer lifted the listed-PRs rule. A repo's

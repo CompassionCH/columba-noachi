@@ -581,7 +581,7 @@ def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
         )
 
     fake.on("POST", REVIEWS, create)
-    done_by = "Done by: Claude Sonnet 5.5 · high effort · Claude Code 2.1.330 · 0.08 $"
+    done_by = "Done by: Claude Sonnet 5.5, high effort, Claude Code 2.1.330, 0.08 $"
     assert pub.publish_review(
         head, result(finding(start_line=42, line=43)), secrets=(), done_by=done_by
     ) == (Outcome.PUBLISHED)
@@ -595,19 +595,19 @@ def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
             "start_line": 42,
             "start_side": "RIGHT",
             "body": (
-                "**Must fix: Unvalidated amount**\n\nWhat happened "
-                "Why it matters\n\n**Fix:** Validate the amount"
+                "**Unvalidated amount** (must fix)\n\nWhat happened "
+                "Why it matters\n\nFix: Validate the amount"
             ),
         }
     ]
     assert (
-        "- **Must fix** · Unvalidated amount (`checkout.py:42-43`)"
+        "#### Must fix\n\n- Unvalidated amount (`checkout.py:42-43`)."
         in attempts[0]["body"]
     )
     assert "What happened" not in attempts[0]["body"]
     assert not attempts[1].get("comments")
-    assert "**Fix:** Validate the amount" in attempts[1]["body"]
-    assert all(attempt["body"].splitlines()[-2] == done_by for attempt in attempts)
+    assert "Fix: Validate the amount" in attempts[1]["body"]
+    assert all(attempt["body"].splitlines()[-3] == done_by for attempt in attempts)
     assert pub.review_url(head) == URL
 
 
@@ -1251,6 +1251,28 @@ def test_confirmed_check_completion_survives_stale_github_reads(setup, fake):
     assert check["conclusion"] == "success"
 
 
+@pytest.mark.parametrize(
+    ("verdict", "conclusion", "title"),
+    [
+        (Verdict.NO_BLOCKING_ISSUES, "success", "No blocking issues"),
+        (Verdict.FIXES_RECOMMENDED, "neutral", "Fixes recommended"),
+        (Verdict.CHANGES_REQUESTED, "failure", "Changes requested"),
+    ],
+)
+def test_each_verdict_ends_the_check_with_its_conclusion(
+    setup, verdict, conclusion, title
+):
+    """Decisions Log 2026-12-09: only a Must fix fails the check."""
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    pub.finish(head, verdict, None)
+    check = remote.checks[0]
+    assert (check["status"], check["conclusion"]) == ("completed", conclusion)
+    assert check["output"]["title"] == title
+
+
 def test_unconfirmed_check_finish_retries_its_original_payload(setup, fake):
     _, _, remote = setup
     head = PullHead.from_api("site", pr_data())
@@ -1892,9 +1914,10 @@ def test_a_live_review_archives_notes_e2e_and_stop_beside_its_findings(
         else (archive / "review.md").read_text()
     )
     assert body.startswith(
-        "**Columba review of `aaaaaaa`: Unfinished review · Changes requested**"
+        "**Changes requested** on `aaaaaaa` (1 must fix, 1 should fix, 1"
+        " suggestion). This review is unfinished."
     )
-    assert "### What is left" in body
+    assert "- The BLIK payment method. " in body.split("### Findings")[0]
 
 
 def test_a_generated_secret_in_a_live_result_holds_it(setup, fake, tmp_path):
@@ -1911,6 +1934,184 @@ def test_a_generated_secret_in_a_live_result_holds_it(setup, fake, tmp_path):
     )
     assert remote.reviews[1] == []
     assert pub.held_record(head)
+
+
+@pytest.mark.parametrize("final_what", ["Verify the minimum amount.", None])
+def test_required_check_uses_only_guarded_checkpoint_wording(
+    setup, tmp_path, final_what
+):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    c = _live_report(tmp_path)
+    c.drop_case("E2")
+    records = c.lines("required.jsonl")
+    records[0]["what"] = "Run the check for reader@hidden.test."
+    c.write_lines("required.jsonl", records)
+    notes = c.read("notes.json")
+    if final_what is None:
+        notes["required_checks"].pop(0)
+    else:
+        notes["required_checks"][0]["what"] = final_what
+    c.write("notes.json", notes)
+
+    report = c.load()
+    assert pub.publish_review(head, report.findings, secrets=(), report=report) == (
+        Outcome.PUBLISHED
+    )
+    body = remote.reviews[1][0]["body"]
+    assert "hidden.test" not in body
+    row = (
+        f"- Run on the PR's code the required check with no result yet: {final_what}"
+        if final_what
+        else "- Run required check R1 on the PR's code; it has no result yet."
+    )
+    assert row in body
+
+
+@pytest.mark.parametrize(
+    ("source", "rerun", "delta_text"),
+    [
+        ("browser", "pass", "1 fixed"),
+        ("browser", "fail", "1 still present"),
+        ("browser", "blocked", "1 end-to-end failure unconfirmed"),
+        ("legacy browser", "pass", "1 fixed"),
+        ("module test", "pass", "1 fixed"),
+        ("class selector", "pass", "1 end-to-end failure unconfirmed"),
+        ("different module", "pass", "1 end-to-end failure unconfirmed"),
+        ("ambiguous method", "pass", "1 end-to-end failure unconfirmed"),
+        ("duplicate invocation", "pass", "1 end-to-end failure unconfirmed"),
+        ("legacy test archive", "pass", "1 end-to-end failure unconfirmed"),
+        ("both failed methods pass", "pass", "1 fixed"),
+        ("one failed method passes", "pass", "1 end-to-end failure unconfirmed"),
+        ("different selected method", "pass", "1 end-to-end failure unconfirmed"),
+        ("duplicate prior case", "pass", "1 end-to-end failure unconfirmed"),
+        ("duplicate current case", "pass", "1 end-to-end failure unconfirmed"),
+        ("invocation only", "pass", "1 end-to-end failure unconfirmed"),
+    ],
+)
+def test_a_case_only_should_fix_is_compared_on_the_next_head(
+    setup, fake, tmp_path, source, rerun, delta_text
+):
+    from tests.test_report import invocation, method
+
+    cfg, _, remote = setup
+    pub = publisher(setup)
+    first = PullHead.from_api("site", pr_data())
+    pub.start(first, 1)
+    c = _live_report(tmp_path)
+    module_test = source not in ("browser", "legacy browser")
+    two_failures = source in ("both failed methods pass", "one failed method passes")
+    if module_test:
+        refund_ref = {"invocation only": "T1", "class selector": "T1/TestCheckout"}.get(
+            source, "T1/TestCheckout.test_refund"
+        )
+        c.drop_case("E2")
+        refs = [refund_ref]
+        records = [invocation(), method(name="test_refund", outcome="fail")]
+        if two_failures:
+            refs.append("T1/TestCheckout.test_charge")
+            records.append(method(name="test_charge", outcome="fail"))
+        c.case("E1", caused_by_pr="yes", test_refs=refs, title="Payment")
+        if source in ("different selected method", "duplicate prior case"):
+            sibling = (
+                "test_charge"
+                if source == "different selected method"
+                else "test_refund"
+            )
+            c.edit(
+                "e2e.json",
+                lambda e: e["cases"].append(
+                    dict(
+                        e["cases"][0],
+                        id="E3",
+                        test_refs=[f"T2/TestCheckout.{sibling}"],
+                        caused_by_pr="unknown",
+                    )
+                ),
+            )
+            records += [invocation("T2"), method("T2", name=sibling)]
+        c.tests(records)
+        case_id = "E1"
+    else:
+        c.case("E2", finding=None)
+        case_id = "E2"
+    c.edit("findings.json", lambda f: f.update(findings=[]))
+    report = c.load()
+    assert pub.publish_review(first, report.findings, secrets=(), report=report) == (
+        Outcome.PUBLISHED
+    )
+    assert remote.reviews[1][0]["body"].splitlines()[0].endswith("(1 should fix).")
+    uncited = cfg.state_dir / "findings" / "site" / "1" / SHA / "uncited-cases.json"
+    if source == "legacy browser":
+        uncited.unlink()
+    elif source == "legacy test archive":
+        uncited.write_text('["E1"]\n')
+
+    current = pr_data(sha="c" * 40)
+    fake.on("GET", PR, current)
+    second = PullHead.from_api("site", current)
+    fake.on(
+        "GET",
+        f"/repos/acme/site/commits/{second.head_sha}/check-runs",
+        {"check_runs": remote.checks},
+    )
+    pub.start(second, 1)
+    c.retarget(second.head_sha)
+    c.case(
+        case_id,
+        id="E4",
+        outcome=rerun,
+        issue="wrong_result" if rerun == "fail" else None,
+        caused_by_pr="yes" if rerun == "fail" else "unknown",
+    )
+    if module_test:
+        c.drop_case("E3")
+        selection = (
+            "test_charge"
+            if source in ("different selected method", "class selector")
+            else "test_refund"
+        )
+        rerun_ref = {"invocation only": "T7", "class selector": "T7/TestCheckout"}.get(
+            source, f"T7/TestCheckout.{selection}"
+        )
+        refs = [rerun_ref]
+        module = (
+            "other_module" if source == "different module" else "website_compassion"
+        )
+        records = [invocation("T7"), method("T7", name=selection, module=module)]
+        if source == "ambiguous method":
+            records.append(method("T7", name=selection, module="other_module"))
+        if source == "duplicate invocation":
+            records.append(invocation("T7"))
+        if two_failures:
+            refs.append("T7/TestCheckout.test_charge")
+            module = "other_module" if source == "one failed method passes" else module
+            records.append(method("T7", name="test_charge", module=module))
+        c.case("E4", test_refs=refs)
+        c.tests(records)
+        if source == "duplicate current case":
+            c.edit(
+                "e2e.json",
+                lambda e: e["cases"].append(dict(e["cases"][0], id="E5")),
+            )
+    c.edit(
+        "findings.json", lambda f: f.update(previous={"head_sha": SHA, "findings": []})
+    )
+    report = c.load()
+    assert (
+        pub.publish_review(
+            second, report.findings, secrets=(), report=report, since=Since(SHA)
+        )
+        == Outcome.PUBLISHED
+    )
+    delta_line = next(
+        line
+        for line in remote.reviews[1][-1]["body"].splitlines()
+        if "Since the last review" in line
+    )
+    assert delta_text in delta_line
 
 
 # --- story 7.6 D11: a fresh review of an unfinished head ----------------------

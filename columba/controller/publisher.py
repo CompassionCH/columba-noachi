@@ -10,7 +10,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import closing, contextmanager, suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import cached_property, partial
@@ -23,7 +23,12 @@ from uuid import uuid4
 import httpx
 
 from columba.config import Config, GuardConfig
-from columba.controller.delta import Since
+from columba.controller.delta import (
+    UNCITED_CASES,
+    Since,
+    compare_cases,
+    failed_case_methods,
+)
 from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
@@ -45,6 +50,7 @@ from columba.controller.render import (
     started_body,
     started_is_final,
     started_marker,
+    uncited_failures,
     unfinished_review,
     verdict_title,
 )
@@ -57,6 +63,16 @@ log = logging.getLogger(__name__)
 
 CHECK_NAME = "Columba review"
 VERDICT_FILE = "verdict.json"
+# The check run's conclusion per verdict. Decisions Log 2026-12-09: only
+# a Must fix fails the check; "Fixes recommended" blocks nothing, but it
+# is no clean pass either, so it is neutral, like no verdict (the check's
+# title tells them apart).
+CHECK_CONCLUSIONS: dict[Verdict | None, str] = {
+    Verdict.NO_BLOCKING_ISSUES: "success",
+    Verdict.FIXES_RECOMMENDED: "neutral",
+    Verdict.CHANGES_REQUESTED: "failure",
+    None: "neutral",
+}
 PENDING_WINDOW = timedelta(minutes=10)
 PROGRESS_INTERVAL = 10.0
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+")
@@ -193,6 +209,14 @@ def _query_reader(state: State) -> Query:
             return db.execute(sql, params).fetchone()
 
     return read
+
+
+def review_marker_pattern(head_sha: str) -> re.Pattern[str]:
+    """A posted review of this head, its rerun in group 1: the marker ends
+    the body (`review_history`)."""
+    return re.compile(
+        rf"<!-- columba:head={re.escape(head_sha)}(?: rerun=([1-9][0-9]*))? -->\Z"
+    )
 
 
 def _with_review_marker(payload: Payload, sha: str, marker: str) -> Payload:
@@ -860,10 +884,7 @@ class Publisher:
     def review_history(self, head: PullHead) -> tuple[int, int | None]:
         """Return the highest finished rerun and its post ID. Without a
         finished review, return the next unused rerun and no post ID."""
-        marker = re.compile(
-            rf"<!-- columba:head={re.escape(head.head_sha)}"
-            r"(?: rerun=([1-9][0-9]*))? -->\Z"
-        )
+        marker = review_marker_pattern(head.head_sha)
         highest = -1
         finished: tuple[int, int] | None = None
         with self._locked():
@@ -1155,11 +1176,7 @@ class Publisher:
         state = self._read_check_state(head, recover_id=True)
         if not state.completed and state.pending_finish is None:
             title = verdict_title(verdict, reason)
-            conclusion = {
-                Verdict.NO_BLOCKING_ISSUES: "success",
-                Verdict.CHANGES_REQUESTED: "failure",
-                None: "neutral",
-            }[verdict]
+            conclusion = CHECK_CONCLUSIONS[verdict]
             state.pending_finish = {
                 **_check_update("completed", title, title),
                 "conclusion": conclusion,
@@ -1291,6 +1308,12 @@ class Publisher:
             ):
                 if data is not None:
                     _write_file(directory / name, json.dumps(data, indent=2) + "\n")
+            if not held and report.e2e is not None:
+                evidence = {
+                    result.id: failed_case_methods(report, result)
+                    for result in uncited_failures(report, findings)
+                }
+                _write_file(directory / UNCITED_CASES, json.dumps(evidence) + "\n")
 
     def _review_status(self, head: PullHead) -> Outcome | None:
         if not self.may_write(head.repo, head.number):
@@ -1480,6 +1503,13 @@ class Publisher:
                     or Outcome.HELD
                 )
 
+            if report is not None and archive is not None and since is not None:
+                previous_dir = self._findings_directory_of(
+                    _key_of(head.repo, head.number, since.head_sha)
+                )
+                since = replace(
+                    since, cases=compare_cases(previous_dir, archive, report)
+                )
             payload = self._render(
                 head,
                 findings,
