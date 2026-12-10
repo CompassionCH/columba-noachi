@@ -5,9 +5,17 @@
 
 # Columba Noachi
 
-Columba is Compassion Switzerland’s automated pull request reviewer. It reads the code against the team’s own rules, runs the checks the change calls for, and brings the evidence back to GitHub. The name is Latin for *Noah’s dove*.
+<sub>*Latin for "Noah's dove"*</sub>
 
-Our team went from 65 pull requests in August 2026 to 142 in October. AI coding agents could write changes faster than we could review them. I built Columba to help us keep up with a reviewer that knows our stack. — Noé Berdoz
+In the well-known Bible story, after the flood, Noah sent a dove out over
+the water, and the bird came back with a leaf, so Noah knew the land was
+dry. Columba Noachi has the same purpose. It is sent into each proposed code
+change, across our ocean of code, to see whether it is safe, and it comes
+back with what it found before anyone merges.
+
+> Our team went from 65 pull requests in August 2026 to 142 in October. AI coding agents could write changes faster than we could review them. I built Columba to help us keep up with a reviewer that knows our stack.
+>
+> _Noé Berdoz_
 
 ## How a review runs
 
