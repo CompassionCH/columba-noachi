@@ -1018,3 +1018,49 @@ def test_a_cut_human_bullet_keeps_the_code_it_shows():
     human = body.split("### Findings")[0]
     assert "`message == 'Done.  Next'`" in human
     assert "- Check that `message == 'Done.  Next'` is shown." in human
+
+
+# --- Astra gate 10: human rows that fit stay whole; no cut inside code ---------
+
+
+def test_a_cut_never_falls_inside_a_code_span():
+    from columba.controller.render import _fit
+
+    title = "Field " + "word " * 21 + "`x = a—b and c` is renamed"
+    for limit in range(100, 150):
+        out = _fit(title, limit)
+        assert "a, b" not in out and ", b" not in out, limit
+        assert out.count("`") % 2 == 0, limit
+
+
+def test_findings_collapse_before_any_human_row_is_cut():
+    """Astra gate 10: 60 decisions that fit alone stay whole beside 20
+    findings; the findings list is collapsed first."""
+    decisions = [
+        {
+            "reason": f"Decide on policy {i:02} " + "and its wording " * 59 + "now.",
+            "kind": "decision",
+        }
+        for i in range(60)
+    ]
+    findings = [
+        finding(
+            level="must_fix" if i < 3 else "should_fix",
+            title=f"Finding {i:02} " + "word " * 20 + "`x = a—b and c` is renamed",
+            line=i + 1,
+            what="w" * 900,
+            why="y" * 900,
+            fix="f" * 900,
+        )
+        for i in range(20)
+    ]
+    data = result(*findings, human_needed=decisions)
+    validate_findings(data)
+    review = render_review(data, Diff({}, ""))
+    body = review["body"]
+    assert len(json.dumps(review, ensure_ascii=False, separators=(",", ":"))) < 60_000
+    human = body.split("### Findings")[0]
+    assert all(f"- Decide on policy {i:02} " in human for i in range(60))
+    assert "more items omitted" not in human
+    assert "findings left out to fit GitHub's size limit" in body
+    assert "a, b" not in body

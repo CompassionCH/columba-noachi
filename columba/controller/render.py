@@ -438,27 +438,48 @@ def _wire_size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
 
-def _fit(value: str, limit: int | None, render: Callable[[str], str] = sanitize) -> str:
-    """`value` rendered within `limit`, cut after a whole word when it can
-    be (Decisions Log 2026-12-10: no word is cut in half)."""
+def _fit(
+    value: str,
+    limit: int | None,
+    render: Callable[[str], str] = sanitize,
+    *,
+    code: bool = False,
+) -> str:
+    """`value` rendered within `limit`: the one truncation helper. A cut
+    falls after a whole word when it can (Decisions Log 2026-12-10) and
+    never inside a code span, but before it (Astra gate 10), so a shortened
+    text keeps its code as code. `code`: `render` makes the whole value one
+    code span (a path), which has no spans of its own to respect."""
     full = render(value)
     if limit is None or _wire_size(full) - 2 <= limit:
         return full
+    spans = () if code else code_spans(value)
+
+    def outside(cut: int) -> int:
+        for start, _, _, end in spans:
+            if start < cut < end:
+                return start
+        return cut
+
+    def shortened(cut: int) -> str:
+        return render(value[:cut].rstrip() + "…")
+
     best = render("…")
     length = 0
     low, high = 0, len(value) - 1
     while low <= high:
         middle = (low + high) // 2
-        candidate = render(value[:middle].rstrip() + "…")
+        cut = outside(middle)
+        candidate = shortened(cut)
         if _wire_size(candidate) - 2 <= limit:
-            best, length = candidate, middle
+            best, length = candidate, cut
             low = middle + 1
         else:
             high = middle - 1
     if 0 < length < len(value) and not value[length].isspace():
-        space = max(value.rfind(" ", 0, length), value.rfind("\n", 0, length))
+        space = outside(max(value.rfind(" ", 0, length), value.rfind("\n", 0, length)))
         if space > length // 2:
-            whole = render(value[:space].rstrip() + "…")
+            whole = shortened(space)
             if _wire_size(whole) - 2 <= limit:
                 best = whole
     return best
@@ -511,8 +532,8 @@ def _location(item: dict[str, Any], limit: int | None) -> str:
         return code_span(value + suffix)
 
     if limit is not None and _wire_size(with_line("…")) - 2 > limit:
-        return _fit(path + suffix, limit, code_span)
-    return _fit(path, limit, with_line)
+        return _fit(path + suffix, limit, code_span, code=True)
+    return _fit(path, limit, with_line, code=True)
 
 
 def finding_paragraph(item: dict[str, Any], render: Callable[[str], str]) -> str:
@@ -536,7 +557,7 @@ def _coverage_row(
         name += f" ({', '.join(grouped)})"
     paths = area.get("files", []) if files else []
     listed = [
-        _fit(file, 100, lambda value: code_span(value, table=True))
+        _fit(file, 100, lambda value: code_span(value, table=True), code=True)
         for file in paths[:8]
     ]
     if len(paths) > len(listed):
@@ -729,7 +750,7 @@ def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
         title = _fit(item["title"].rstrip().rstrip("."), 120)
         row = f"- {labels[item['status']]}: {title}"
         if item.get("path"):
-            row += f" ({_fit(item['path'], 120, code_span)})"
+            row += f" ({_fit(item['path'], 120, code_span, code=True)})"
         row += "."
         remaining -= _wire_size(row)
         if remaining < 0:
@@ -1148,18 +1169,25 @@ def _assemble(
     optional: list[str],
     limits: _Limits,
     should: Iterable[str] = (),
+    keep: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Decisions Log 2026-12-10: the findings under one heading per level,
     a plain bullet each. `should`: rows of the Should fix group after its
-    findings (a failing case no finding cites)."""
+    findings (a failing case no finding cites). `keep`: the levels still
+    listed when the review must shrink further (Astra gate 10); the others
+    are counted in one line."""
     lines = common.copy()
     comments = []
     should = list(should)
     omitted_suggestions = omitted_should_details = omitted_must_details = 0
+    left_out = 0
     for level, label in LEVELS:
         items = [item for item in findings["findings"] if item["level"] == level]
         extra = should if level == "should_fix" else []
         if not items and not extra:
+            continue
+        if keep is not None and level not in keep:
+            left_out += len(items) + len(extra)
             continue
         if level == "suggestion" and not limits.suggestions:
             omitted_suggestions = len(items)
@@ -1199,6 +1227,12 @@ def _assemble(
         lines.extend((*extra, ""))
     if limits.detail is not None:
         lines.extend(("", "Details shortened to fit GitHub's size limit."))
+    if left_out:
+        more = " more" if keep else ""
+        noun = "finding" if left_out == 1 else "findings"
+        lines.extend(
+            ("", f"{left_out}{more} {noun} left out to fit GitHub's size limit.")
+        )
     for count, label in (
         (omitted_suggestions, "suggestions"),
         (omitted_should_details, "should-fix details"),
@@ -1290,9 +1324,10 @@ def _fitted(
     (Astra gates 7 to 9): the environment notes, then shorter and fewer
     finding and case details, then the deploy section to 2,400 characters,
     then the collapsed block down to the whole text of what the human
-    section shortened, then that text, then the deploy section to what is
-    left. Human items come last, and are cut only when they alone exceed
-    the limit."""
+    section shortened, then that text, then every finding line but the
+    Must fix ones, then the deploy section to what is left, then the Must
+    fix lines. Human items come last, and are cut only when they alone
+    exceed the limit."""
     sha = findings["head_sha"]
     marks = [human_marker(human.needed), review_marker(sha)]
     human_rows = [f"- {text}" for text in human.rows]
@@ -1305,6 +1340,7 @@ def _fitted(
         full: bool,
         details: bool,
         human_cut: int | None,
+        keep: Collection[str] | None,
     ) -> dict[str, Any]:
         human_section = (
             _item_section(HUMAN_HEADING, human_rows, human_cut)
@@ -1324,7 +1360,13 @@ def _fitted(
             collapsible = _collapsed(AGENT_DETAILS, human_full(human)) if full else []
         tail = [*collapsible, "", *footer, *marks]
         return _assemble(
-            findings, diff, common, tail, limits, extra(compact) if extra else ()
+            findings,
+            diff,
+            common,
+            tail,
+            limits,
+            extra(compact) if extra else (),
+            keep,
         )
 
     def room(key: str) -> dict[str, int]:
@@ -1339,6 +1381,7 @@ def _fitted(
         "full": True,
         "details": True,
         "human_cut": None,
+        "keep": None,
     }
     shrink: list[Callable[[], dict[str, Any]]] = [
         lambda: {},
@@ -1347,7 +1390,9 @@ def _fitted(
         lambda: {"deploy_cut": 2400},
         lambda: {"details": False},
         lambda: {"full": False},
+        lambda: {"keep": ("must_fix",)},  # findings also live inline
         lambda: room("deploy_cut"),
+        lambda: {"keep": ()},
         lambda: room("human_cut"),  # the human items alone exceed the limit
     ]
     for step in shrink:

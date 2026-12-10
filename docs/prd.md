@@ -441,8 +441,10 @@ from the code).
   shrink steps while the payload is still too large: environment notes,
   finding and case details, the deploy section, the collapsed block down
   to the whole text of what the human section shortened, that text, the
-  deploy section to what is left, and only then human items, when they
-  alone exceed the limit (Astra gate 9).
+  finding lines but the Must fix ones, the deploy section to what is
+  left, the Must fix lines, and only then human items, when they alone
+  exceed the limit (Astra gates 9 and 10). Every truncation goes through
+  one helper that cuts after a whole word and never inside a code span.
   The sanitizer turns dashes and middle dots used as separators into
   commas, dashes in ranges and compounds into hyphens, and check and cross
   marks into words, outside code spans and URLs. It finds code spans
