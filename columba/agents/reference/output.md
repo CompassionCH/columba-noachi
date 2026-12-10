@@ -57,18 +57,20 @@ details. When the author or their agent can fix an issue in code, write a
 finding at the appropriate level. Columba adds its own reasons for changes
 to critical paths.
 
-A person reads every `decision` entry and every `not_tested` and `left`
-entry before the merge, so write each as one action: start with a verb
-(test, check, rerun, decide) and give at most one short reason Columba
-could not settle it. Only a product decision, a changed or at-risk flow
-Columba could not exercise, and an unresolved check need a person; leave
-out integrations the change does not touch, even when they lack test
-credentials. When a `not_tested` or `left` entry leaves a declared required
-check open, set its `required_check` to that check's id, and the review
-shows the two as one item. The review also shows finding titles and
-required checks' `what`, so keep internal ids (`R1`, `E8`), `odoo-env`
-flags such as `--code pr` and status phrases such as "no clear result" out
-of all these texts.
+A person reads every `decision` and `not_tested` entry before the merge,
+and every `left` entry when the review is unfinished (a finished review
+shows no `left`), so write each as one action: start with a verb (test,
+check, rerun, decide) and give at most one short reason Columba could not
+settle it. Only a product decision, a changed or at-risk flow Columba could
+not exercise, and an unresolved check need a person; leave out
+integrations the change does not touch, even when they lack test
+credentials. Put a manual check a person must still see after a finished
+run in `not_tested`, not only in `left`. When a `not_tested` or `left`
+entry leaves a declared required check open, set its `required_check` to
+that check's id, and the review shows the two as one item. The review also
+shows finding titles and required checks' `what`, so keep internal ids
+(`R1`, `E8`), `odoo-env` flags such as `--code pr` and status phrases such
+as "no clear result" out of all these texts.
 
 ## Cases
 

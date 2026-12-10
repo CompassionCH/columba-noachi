@@ -236,6 +236,8 @@ def test_texts_a_person_reads_are_short_actions_in_plain_typography(orchestrator
     """Decisions Log 2026-12-10: the review layout's human section and
     findings read in one pass."""
     assert "write each as one action: start with a verb" in orchestrator
+    assert "a finished review shows no `left`" in orchestrator
+    assert "after a finished run in `not_tested`" in orchestrator
     assert "set its `required_check` to that check's id" in orchestrator
     assert "keep internal ids (`R1`, `E8`)" in orchestrator
     assert "one sentence of under about 20 words, without the path" in orchestrator
