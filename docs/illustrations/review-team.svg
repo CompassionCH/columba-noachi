@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="260" viewBox="0 0 800 260" role="img" aria-labelledby="title desc">
+  <title id="title">The review team</title>
+  <desc id="desc">A compass marks the orchestrator. Three branches represent code reviewers, an independent second opinion and a browser tester. Each returns evidence to the orchestrator's review.</desc>
+  <style>
+    .edge { stroke: #152e54; stroke-width: 2.4; stroke-linejoin: round; stroke-linecap: round }
+    .rule { fill: none; stroke: #152e54; stroke-width: 2; stroke-linecap: round }
+    .route { fill: none; stroke: #7194bf; stroke-width: 1.8 }
+    text { fill: #132d52; font: normal 26px Georgia, "Times New Roman", serif }
+    @media (max-width: 520px) {
+      text { font-size: 32px }
+    }
+    .signal { fill: none; stroke: #005fe5; stroke-width: 3.5; stroke-linecap: round; stroke-dasharray: .08 1.15; opacity: 0 }
+    @media (prefers-reduced-motion: no-preference) {
+      .signal { animation: trace 10s ease-in-out infinite }
+      .opinion { animation-delay: 2.5s }
+      .browser { animation-delay: 5s }
+    }
+    @keyframes trace {
+      0% { opacity: 0; stroke-dashoffset: 0 }
+      4%, 25% { opacity: 1 }
+      31%, 100% { opacity: 0; stroke-dashoffset: -.92 }
+    }
+    .accent { fill: #1b74f7 }
+    .accent-line { stroke: #1b74f7 }
+    .contour-line { stroke: #cdddf2 }
+    .horizon-stop { stop-color: #e5effe }
+    .ink { fill: #152e54 }
+    .paper { fill: #fff }
+    .route-line { stroke: #7194bf }
+    .side { fill: #a2c4ee }
+    .sky-stop { stop-color: #f6f9ff }
+    .water { fill: #e1ebfa }
+    @media (prefers-color-scheme: dark) {
+      .contour-line { stroke: #2b4464 }
+      .horizon-stop { stop-color: #1d3556 }
+      .route-line { stroke: #719ac6 }
+      .sky-stop { stop-color: #111f37 }
+      .water { fill: #213b5c }
+      text { fill: #ecf4ff }
+      .route { stroke: #719ac6 }
+      .signal { stroke: #d0e5ff }
+    }
+  </style>
+  <defs>
+    <linearGradient id="sea" x2="1" y2="1">
+      <stop class="sky-stop"/><stop class="horizon-stop" offset="1"/>
+    </linearGradient>
+    <clipPath id="frame"><rect width="800" height="260" rx="14"/></clipPath>
+    <!-- Each branch breaks at the role label and rejoins on the right. -->
+    <path id="code-route" pathLength="1" d="M179 122C221 122 214 55 262 55H282 M560 55C599 55 583 122 621 122"/>
+    <path id="opinion-route" pathLength="1" d="M179 122H282 M560 122H621"/>
+    <path id="browser-route" pathLength="1" d="M179 122C221 122 214 189 262 189H282 M560 189C599 189 583 122 621 122"/>
+    <g id="junction"><circle class="paper route-line" r="4.8" stroke-width="1.8"/></g>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="800" height="260" fill="url(#sea)"/>
+    <!-- Chart contours along the two banks leave the center clear for the branches. -->
+    <path class="water" d="M0 202C43 186 60 206 91 219S165 254 237 241S301 249 331 260H0ZM643 0C675 24 700 53 746 47S790 55 800 58V0Z"/>
+    <g class="contour-line" fill="none" stroke-width="1.2">
+      <path d="M-12 193C37 175 66 197 98 211S171 245 229 232S292 235 333 253M-12 207C32 190 59 205 91 220S161 252 221 242S285 240 320 260M-12 221C37 198 64 224 101 238S175 263 227 250M-12 239C35 214 65 240 108 252"/>
+      <path d="M630-10C679 15 696 64 745 57S791 62 811 66M653-6C691 19 703 51 746 46S789 49 808 55M677-6C702 13 714 41 751 36S789 38 807 44"/>
+    </g>
+    <g class="route">
+      <path d="M139 122H179M621 122H658"/>
+      <use href="#code-route"/><use href="#opinion-route"/><use href="#browser-route"/>
+    </g>
+    <use href="#code-route" class="signal"/>
+    <use href="#opinion-route" class="signal opinion"/>
+    <use href="#browser-route" class="signal browser"/>
+    <use href="#junction" x="179" y="122"/><use href="#junction" x="621" y="122"/>
+
+    <g id="orchestrator" transform="translate(101 116)">
+      <!-- A compass rose with a raised rim, engraved bearings and a blue needle. -->
+      <g class="edge" transform="rotate(12)">
+        <circle class="side" cy="-47" r="6"/>
+        <circle class="side" cy="4" r="40"/>
+        <circle class="paper" r="40"/>
+        <circle class="paper" r="34.5" stroke-width="1.2"/>
+        <g class="rule" stroke-width="1.2">
+          <path d="M0-32v5M0 27v5M-32 0h5M27 0h5M-23-23l4 4M19 19l4 4M23-23l-4 4M-19 19l-4 4"/>
+        </g>
+        <g transform="rotate(20)">
+          <path class="side" d="M0 29l-8-27L0-29 9 1Z"/>
+          <path class="accent" d="M-8 2L0-29 9 1 0 6Z"/>
+          <path class="paper" stroke="none" d="M0-21L1-1l-5 2Z"/>
+          <circle class="ink" r="3.5"/>
+        </g>
+      </g>
+      <text y="79" text-anchor="middle">Orchestrator</text>
+    </g>
+
+    <!-- Each specialist owns an icon and a plain text label. -->
+    <g id="code-reviewers" transform="translate(300 55)">
+      <g class="edge" transform="rotate(-7)">
+        <path class="side" d="M-16-12l25-4 8 26-26 5Z"/>
+        <rect class="paper" x="-18" y="-16" width="30" height="27" rx="2"/>
+        <path class="rule" d="M-12-3l4-4M-12-3l4 3M5-4L1-7M5-4L1-1"/>
+        <path class="accent-line" stroke-width="2.4" d="M-5 1l4-10"/>
+      </g>
+      <text x="31" y="9">Code reviewers</text>
+    </g>
+    <g id="second-opinion" transform="translate(300 122)">
+      <g class="edge" transform="rotate(-10)">
+        <path class="side" d="M-15-5H8V9H-5l-6 5V9h-4Z"/>
+        <path class="paper" d="M-7-15h24V1h-5v6L5 1H-7Z"/>
+        <path class="accent-line" fill="none" stroke-width="2.6" d="M-1-7l3 3 7-6"/>
+      </g>
+      <text x="31" y="9">Second opinion</text>
+    </g>
+    <g id="browser-tester" transform="translate(300 189)">
+      <g class="edge" transform="rotate(-5)">
+        <rect class="paper" x="-18" y="-14" width="33" height="25" rx="2"/>
+        <path class="rule" d="M-17-7h31"/>
+        <circle class="accent" cx="-12" cy="-10.5" r="1.2" stroke="none"/>
+        <path class="side" d="M1-2l14 9-6 1-3 6Z"/>
+      </g>
+      <text x="31" y="9">Browser tester</text>
+    </g>
+    <g id="evidence" transform="translate(698 116)">
+      <!-- A bound set of findings. -->
+      <g class="edge" transform="rotate(7)">
+        <path class="side" d="M-30-30l51-8 14 67-51 9Z"/>
+        <path class="paper" d="M-31-36l55-3 3 66-55 5Z"/>
+        <path class="side" d="M-31-36l9-1 3 68-9 1Z"/>
+        <path class="accent" d="M7-38l9-1 1 18-5-3-4 4Z"/>
+        <path class="accent-line" fill="none" stroke-width="2.5" d="M-12-15l3 3 6-7M-11 0l3 3 6-7"/>
+        <path class="rule" d="M1-14l7-.5M2 1l12-1M-10 15l25-2"/>
+      </g>
+      <text y="79" text-anchor="middle">Evidence</text>
+    </g>
+  </g>
+</svg>
