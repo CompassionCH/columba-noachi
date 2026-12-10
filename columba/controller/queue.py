@@ -31,6 +31,7 @@ from columba.controller.jobs import (
     load_jobs,
 )
 from columba.controller.ledger import TokenStore, usd
+from columba.controller.publisher import publication_archive_exists
 from columba.controller.state import STOP_READ_TIMEOUT_SECONDS, State
 from columba.controller.triage import Triage, TriageIncomplete
 
@@ -48,6 +49,8 @@ _UNRESOLVED = frozenset(
 )
 _INCOMPLETE_REASON = "incomplete_reason"
 NO_TRIAGE = "no verified triage"
+_WORKER_RETRY_LIMIT = 2
+_WORKER_RETRY_EXHAUSTED = "worker retry limit reached"
 
 
 def _verified(job: Job) -> bool:
@@ -466,6 +469,17 @@ class Queue:
         ).fetchone()
         return call is not None or TokenStore(self.state).exhausted(job.review_id)
 
+    def _worker_retry_candidate(self, claim: Job) -> Job | None:
+        job = self._current_claim(claim)
+        if job is None or job.stop_reason is not None or self._has_spent(job):
+            return None
+        post = self.state.get_post(
+            job.repo, job.pr, job.head_sha, "review", rerun=job.reruns
+        )
+        if post is not None:
+            return None
+        return job
+
     def _finish_stop(self, job: Job, warning: str | None = None) -> bool:
         if job.stop_reason is None:
             return False
@@ -820,6 +834,10 @@ class Scheduler:
                             queue._set_state(
                                 job, JobState.PAUSED, "interrupted after spending"
                             )
+                        elif job.worker_retries >= _WORKER_RETRY_LIMIT:
+                            queue._set_state(
+                                job, JobState.FAILED, _WORKER_RETRY_EXHAUSTED
+                            )
                         else:
                             queue._requeue(job)
 
@@ -1082,8 +1100,12 @@ class Scheduler:
                     ):
                         # nothing was issued: no cleanup to wait for (AC7)
                         self._finish_unlaunched(queue, job, error)
-                    else:
-                        # cleanup unconfirmed: the claim stays for recovery
+                    elif (
+                        foreground
+                        or isinstance(error, launcher.LaunchError)
+                        or not self._retry_failed_worker(queue, job, error)
+                    ):
+                        # The claim stays for startup recovery.
                         self._finish(queue, job, None)
                     if foreground:
                         raise
@@ -1104,6 +1126,33 @@ class Scheduler:
         finally:
             with self._guard:
                 self._workers.pop(job.review_id, None)
+
+    def _retry_failed_worker(self, queue: Queue, claim: Job, error: Exception) -> bool:
+        assert claim.review_id is not None
+        try:
+            job = queue._worker_retry_candidate(claim)
+            if job is None or publication_archive_exists(self.cfg.state_dir, job):
+                return False
+            problem = launcher.remove_review_containers(
+                launcher.Docker(), claim.review_id
+            )
+            if problem is not None:
+                return False
+            # Recheck the ledger, post and stop with the write lock held.
+            with _write(queue.state):
+                job = queue._worker_retry_candidate(claim)
+                if job is None:
+                    return False
+                TokenStore(queue.state).revoke(claim.review_id)
+                if job.worker_retries >= _WORKER_RETRY_LIMIT:
+                    reason = f"{_WORKER_RETRY_EXHAUSTED} ({type(error).__name__})"
+                    queue._set_state(job, JobState.FAILED, reason)
+                else:
+                    queue._requeue(job, worker_retries=job.worker_retries + 1)
+        except Exception:
+            log.warning("job %d: worker retry check failed", claim.id, exc_info=True)
+            return False
+        return True
 
     def _read_stop(self, job_id: int) -> str | None:
         # short: the stop monitor reads it again (launcher.STOP_READ_ATTEMPTS)

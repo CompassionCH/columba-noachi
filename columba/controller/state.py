@@ -271,6 +271,8 @@ MIGRATIONS = [
         note    TEXT
     );
     """,
+    # 18: retries granted after an unexpected background worker exception.
+    "ALTER TABLE jobs ADD COLUMN worker_retries INTEGER NOT NULL DEFAULT 0;",
 ]
 
 
