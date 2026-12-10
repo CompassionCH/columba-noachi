@@ -5,75 +5,35 @@
 
 # Columba Noachi
 
-<sub>*Latin for "Noah's dove"*</sub>
+Columba is Compassion Switzerland’s automated pull request reviewer. It reads the code against the team’s own rules, runs the checks the change calls for, and brings the evidence back to GitHub. The name is Latin for *Noah’s dove*.
 
-In the well-known Bible story, after the flood, Noah sent a dove out over
-the water, and the bird came back with a leaf, so Noah knew the land was
-dry. Columba Noachi has the same purpose. It is sent into each proposed code
-change, across our ocean of code, to see whether it is safe, and it comes
-back with what it found before anyone merges.
+Our team went from 65 pull requests in August 2026 to 142 in October. AI coding agents could write changes faster than we could review them. I built Columba to help us keep up with a reviewer that knows our stack. — Noé Berdoz
 
-## Why it exists
+## How a review runs
 
-Our GitHub organization opened 65 pull requests in August 2026, 101 in
-September and 142 in October. Most of that growth came from AI coding agents,
-which write changes much faster than people can review them, so review became
-our bottleneck. Greptile helped, but its quota runs out quickly, and a generic
-reviewer doesn't know our Odoo stack, our two instances or how we work.
+**Live since 8 December 2026** on `compassion-website`. Columba picks up open, non-draft pull requests targeting `18.0` when the author and whoever pushed the latest commit both belong to the `compassion-odoo-contributors` team.
 
-So I built Columba, an always-on reviewer made for Compassion Switzerland.
+<img src="docs/illustrations/review-flight.svg" width="100%" alt="An eligible push starts a review. Columba reads the change, runs the relevant checks, and posts one review on GitHub.">
 
-*Noé Berdoz*
+Take a change to the donation form. Columba reads it alongside any companion pull requests, records its first findings, then tries the affected flow. Today that means Odoo 18. Each review gets an isolated environment with an anonymized database copy for upgrades and a fresh database for installs and tests. A browser can follow the donor through checkout using sandbox payments.
 
-## What it does on a pull request
+The controller holds the publishing credentials, caps spending per review and per month, and checks the report for private data before posting.
 
-When a team member opens a pull request or pushes to one, Columba posts a
-short comment to say it has started. It reviews the change in an isolated
-container with Claude Code, the way a senior Odoo 18 developer would, and
-follows the team's own rules: each repository's agent docs, its ADRs and the
-team's code rules. The reviewer gets the pull request merged into its base,
-the pull requests in other repositories it ships with, and two databases of
-its own: an anonymized copy of production and an empty one. It reads the
-code first and notes what it found, then runs it: it upgrades the copy, runs
-the modules' tests and the tours that matter, tries migrations and deploy
-orders, and has an agent drive a real browser through the flows the change
-touches, in each company where it matters.
+## The review team
 
-It publishes one review. A plain verdict comes first, then
-**Human review needed before merge** when a person must decide something,
-then the findings ranked **Must fix**, **Should fix** and **Suggestion** on the lines
-they are about. The end-to-end section says what ran and what came out, and
-the last line says who did the work, what it cost and how long it took, for
-example `Done by: Claude Opus 5.5 · high effort · Claude Code 2.1.332 ·
-1.84 $ · 13 min`. A new push gets a shorter review of what changed since the
-last one. If time or budget runs out, Columba still publishes what the
-reviewer had found, marked as an unfinished review with what is left.
+<img src="docs/illustrations/review-team.svg" width="100%" alt="The orchestrator calls on code reviewers, a second opinion, and a browser tester as needed. Their evidence returns to the same review.">
 
-Columba never approves and never merges: people stay in charge.
+The **orchestrator** owns the review from the first read to the final findings. On a broad change, **code reviewers** each take an area, then the orchestrator checks how the pieces interact. It asks for a **second opinion** when a consequential finding is uncertain. The **browser tester** tries the user journey in each company the change affects.
 
-## Safe by design
+## What comes back to GitHub
 
-Columba reviews pull requests from team members only, and runs code only
-from a branch whose latest push came from a team member. The review agents
-hold no key that could post on GitHub or spend money freely: every model
-call goes through a metering proxy that keeps each review within its budget
-and the whole system within a monthly budget. Real credentials never enter
-the review container, payments run only in their providers' test systems,
-and nothing derived from the anonymized data ever reaches GitHub.
+One review gives the verdict, ranks findings on the changed lines, and records which checks ran. Here’s an illustrative excerpt for the donation form.
 
-## Where it stands
+### Changes requested
 
-Columba reviews code, follows a pull request from push to push, and tests
-it end to end on the anonymized copy, with staging Connect, PayU's sandbox
-and both companies. A review aims to finish within an hour and stops at
-two. Since 2026-12-08 it reviews every eligible pull request on
-`compassion-website`.
+- **Must fix** · Preserve the donor’s choice when redisplaying the form after a validation error.
+- **Browser check** · Selected *Monthly*, left a required field empty, and submitted. The form reopened with *One-time* selected.
 
-## For maintainers
+A new push gets a review of what changed. If time or budget runs out, Columba posts its findings so far and says what remains unchecked. A person decides whether to approve and merge.
 
-[`docs/operations.md`](docs/operations.md) explains how to set it up, run it
-and look inside. The requirements, design and decisions live in
-[`docs/prd.md`](docs/prd.md), [`docs/design.md`](docs/design.md) and
-[`docs/adr/`](docs/adr/), and the build stories in
-[`docs/stories/`](docs/stories/). AI agents working here
-start with [`AGENTS.md`](AGENTS.md).
+[Operations](docs/operations.md) · [System design](docs/design.md) · [Requirements](docs/prd.md) · [Decisions](docs/adr/) · [Build stories](docs/stories/) · [Contributor instructions](AGENTS.md)
