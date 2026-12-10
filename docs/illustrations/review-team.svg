@@ -1,133 +1,127 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="268" viewBox="0 0 760 268" role="img" aria-labelledby="title desc">
-  <title id="title">The review team</title>
-  <desc id="desc">The orchestrator, a mechanical dove with an antenna, calls specialists as needed. An owl represents code reviewers, a monocular raven gives a second opinion, and a falcon with a visor tests the browser flow. Each returns evidence to the orchestrator.</desc>
-  <style>
-    .panel { fill: #f4f8fd; stroke: #cbd9e9 }
-    .grid { fill: #c8d9eb }
-    .hub { fill: #183459 }
-    .node { fill: #fff; stroke: #829bb8; stroke-width: 1.4 }
-    .rail { fill: none; stroke: #6e90b6; stroke-width: 2 }
-    .port { fill: #fff; stroke: #4973a4; stroke-width: 2 }
-    text { fill: #172f50; font: 600 23px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle }
-    .condition { fill: #426186; font-size: 19px; font-weight: 500; text-anchor: start }
-    .hub-name { fill: #fff; font-size: 26px; text-anchor: start }
-    .armor { fill: #e9f3ff; stroke: #173251; stroke-width: 2.1; stroke-linejoin: round }
-    .plate { fill: #a9c4e1 }
-    .visor { fill: #172f50 }
-    .blue { fill: #267af3 }
-    .lens { fill: #61e0ee }
-    .lamp { fill: #ffbe56 }
-    .rim { fill: none; stroke: #7396bd; stroke-width: 1.5 }
-    .antenna { fill: none; stroke: #a7c7ef; stroke-width: 3.1; stroke-linecap: round }
-    .signal { fill: none; stroke: #087dff; stroke-width: 3.8; stroke-linecap: round; stroke-dasharray: .10 1.2; opacity: 0 }
-    @media (max-width: 520px) {
-      text { font-size: 25px }
-      .condition { font-size: 24px }
-    }
-    @media (prefers-reduced-motion: no-preference) {
-      .signal { animation: exchange 9s ease-in-out infinite }
-      .opinion { animation-delay: 2.8s }
-      .browser { animation-delay: 5.6s }
-      .optic { animation: scan 9s ease-in-out infinite }
-      #raven-face .optic { animation-delay: 2.8s }
-      #falcon-face .optic { animation-delay: 5.6s }
-    }
-    @keyframes scan {
-      0%, 12%, 23%, 100% { opacity: .78 }
-      15%, 19% { opacity: 1 }
-    }
-    @keyframes exchange {
-      0%, 33%, 100% { opacity: 0; stroke-dashoffset: .1 }
-      3%, 29% { opacity: 1 }
-      15%, 18% { opacity: 1; stroke-dashoffset: -.99 }
-    }
-    @media (prefers-color-scheme: dark) {
-      .panel { fill: #111f33; stroke: #334b68 }
-      .grid { fill: #324a66 }
-      .hub { fill: #254769 }
-      .node { fill: #1b3049; stroke: #7796b7 }
-      .rail { stroke: #8ba9c9 }
-      .condition { fill: #bfd5ed }
-      .port { fill: #182b44; stroke: #add2f8 }
-      text { fill: #f4f8ff }
-      .signal { stroke: #7ccaff }
-    }
-  </style>
-  <defs>
-    <pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse"><circle class="grid" cx="6" cy="6" r=".85"/></pattern>
-    <path id="card" class="node" d="M-99 0H92l9 9v83l-9 9H-101V2Z"/>
-    <circle id="port" class="port" r="3.5"/>
-    <!-- Signal paths run from the hub to each socket and are traced back on the return. -->
-    <path id="code-route" pathLength="1" d="M380 84V104Q380 112 372 112H133Q124 112 124 121V145"/>
-    <path id="opinion-route" pathLength="1" d="M380 84V145"/>
-    <path id="browser-route" pathLength="1" d="M380 84V104Q380 112 388 112H627Q636 112 636 121V145"/>
-
-    <!-- Dove: swept crest, short bill and radio aerial. -->
-    <g id="dove-face">
-      <path class="antenna" d="M-10-17l-5-12h-7"/>
-      <circle class="lens" cx="-23" cy="-29" r="3.8"/>
-      <path class="armor" d="M-27-16l13 4 9-9 15 1 14 10 1 9 12 6-17 3-8 13-16 6-16-6-5-15-8-6 13-1Z"/>
-      <path class="plate" d="M-23-10l15 7 13 1 11 7-8 12-12 4-13-5-4-10 11 3-4-7Z"/>
-      <path class="visor" d="M-9-10l15-6 16 8 2 9-14 3-13-6Z"/>
-      <path class="lens" d="M4-9l13 2 2 4-12-1Z"/>
-      <path class="blue" d="M21 0l14 5-15 2-5 7 1-9Z"/>
-      <circle class="visor" cx="-9" cy="11" r="4.5"/><circle class="plate" cx="-9" cy="11" r="2"/>
-    </g>
-    <!-- Owl: paired optical housings and a split brow. -->
-    <g id="owl-face">
-      <path class="armor" d="M-31-22l17 7 14-5 14 5 17-7-3 18-3 15-13 11-12 5-12-5-13-11-3-15Z"/>
-      <path class="plate" d="M-25 5l14 3 11 11 11-11 14-3-6 12L0 25l-19-8Z"/>
-      <path class="visor" d="M-27-12l18 2 9 5 9-5 18-2-2 16-10 8-12-2-3-4-3 4-12 2-10-8Z"/>
-      <g fill="#bed8f4"><circle cx="-13" cy="0" r="9"/><circle cx="13" cy="0" r="9"/></g>
-      <g class="visor"><circle cx="-13" cy="0" r="6.8"/><circle cx="13" cy="0" r="6.8"/></g>
-      <g class="lens optic"><circle cx="-13" cy="0" r="3.7"/><circle cx="13" cy="0" r="3.7"/></g>
-      <path class="blue" d="M-6 9l6-4 6 4-6 10Z"/>
-    </g>
-    <!-- Raven: a long bill with one independent, amber optical sensor. -->
-    <g id="raven-face">
-      <path class="armor" d="M-35 9l8-16 13-6 7-9 17-2 16 9 4 11-5 9 5 5-11-1-2 9-12 5-15-9-5-10Z"/>
-      <path class="plate" d="M4-19l14 5 7 10-4 11-6 1-3 9-7 3-12-7 7-11Z"/>
-      <path class="visor" d="M-35 9l9-16 18-4 2 8-10 6Z"/>
-      <path class="blue" d="M-32 6l12-7 11-1-6 4Z"/>
-      <circle class="visor" cx="1" cy="-4" r="14"/>
-      <circle class="rim" cx="1" cy="-4" r="10.4"/>
-      <circle class="lamp optic" cx="1" cy="-4" r="6.3"/><circle fill="#fff3cb" cx="-.8" cy="-6" r="2.2"/>
-      <path class="visor" d="M14-9l9 4-2 5-8-1Z"/>
-    </g>
-    <!-- Falcon: a panoramic visor, swept cheek plates and a hooked beak. -->
-    <g id="falcon-face">
-      <path class="armor" d="M-31-19l14 2 10-7h14l10 7 14-2-3 14 5 4-9 3-5 14-10 3-9 8-9-8-10-3-5-14-9-3 5-4Z"/>
-      <path class="plate" d="M-27-4l14 7 7 5 6 8 6-8 7-5 14-7-5 10-9 4-4 7-9 6-9-6-4-7-9-4Z"/>
-      <path class="visor" d="M-27-13l18 3 9 3 9-3 18-3-5 14-15 5L0 3l-7 3-15-5Z"/>
-      <path class="lens optic" d="M-20-7l14 3 6 2 6-2 14-3-3 5L0 2l-17-4Z"/>
-      <path class="blue" d="M-6 7l6-5 7 5-1 7-7 8 1-8Z"/>
-      <path class="rim" d="M-6-17h12"/>
-    </g>
-  </defs>
-  <rect class="panel" x=".5" y=".5" width="759" height="267" rx="12"/>
-  <rect x="1" y="1" width="758" height="266" rx="12" fill="url(#dots)"/>
-  <g class="rail"><use href="#code-route"/><use href="#opinion-route"/><use href="#browser-route"/></g>
-  <use class="signal" href="#code-route"/><use class="signal opinion" href="#opinion-route"/><use class="signal browser" href="#browser-route"/>
-  <text class="condition" x="397" y="106">As needed</text>
-  <g id="orchestrator" transform="translate(380 51)">
-    <path class="hub" d="M-130-33H118l12 12v42l-12 12h-248Z"/>
-    <use href="#dove-face" transform="translate(-87 1)"/>
-    <text class="hub-name" x="-37" y="9">Orchestrator</text>
-    <use href="#port" y="33"/>
-  </g>
-  <g id="code-reviewers" transform="translate(124 145)">
-    <use href="#card"/><use href="#port"/>
-    <use href="#owl-face" transform="translate(0 39)"/>
-    <text y="85">Code reviewers</text>
-  </g>
-  <g id="second-opinion" transform="translate(380 145)">
-    <use href="#card"/><use href="#port"/>
-    <use href="#raven-face" transform="translate(2 39)"/>
-    <text y="85">Second opinion</text>
-  </g>
-  <g id="browser-tester" transform="translate(636 145)">
-    <use href="#card"/><use href="#port"/>
-    <use href="#falcon-face" transform="translate(0 39)"/>
-    <text y="85">Browser tester</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="244" viewBox="0 0 900 244" role="img" aria-labelledby="title desc">
+<title id="title">How the orchestrator delegates</title>
+<desc id="desc">One orchestrator calls specialists through Claude Code’s Task tool. Each specialist returns a finding or evidence to the same review.</desc>
+<style>
+  .sky-start { stop-color: #fafcff }
+  .sky-end { stop-color: #e9f1ff }
+  .ink-start { stop-color: #173964 }
+  .ink-end { stop-color: #101f3e }
+  .sheet { fill: url(#sky) }
+  .edge { fill: none; stroke: #ccd9eb }
+  .ink { fill: url(#ink) }
+  .shoal { fill: #c7dbf8 }
+  .crest { fill: #1b74f7 }
+  .dots { fill: url(#screen) }
+  .etch { fill: none; stroke: #8cb8ef; stroke-width: .9; opacity: .55 }
+  .glint { fill: none; stroke: #bedfff; stroke-width: 1.7; opacity: 0;
+    stroke-linecap: round; stroke-dasharray: .07 1.2 }
+  .rule { fill: none; stroke: #d0dcec }
+  text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif }
+  .title, .hub { fill: #132b4f; font-size: 21px; font-weight: 640;
+    letter-spacing: -.55px }
+  .hub { fill: #fff; font: italic 26.5px Georgia, "Times New Roman", serif;
+    letter-spacing: -.65px }
+  .row-title { fill: #132b4f; font-size: 18px; font-weight: 640 }
+  .body { fill: #344d6d; font-size: 16px }
+  .prep { fill: #425b7b; font-size: 15px; font-weight: 520 }
+  .night-body { fill: #e2edfc; font-size: 16px }
+  .tag { fill: #345d90; font: 600 12px Menlo, Consolas, monospace;
+    letter-spacing: .8px }
+  .line { fill: none; stroke: #517fb9; stroke-width: 1.5; stroke-linecap: round }
+  .line[href="#setup"] { stroke: #9cb7d8; stroke-width: 1.15 }
+  .inlet { stroke: #98bef1 }
+  .light-text { fill: #f4f8ff }
+  .light-meta { fill: #c0d5f0 }
+  .station { fill: #f9fbff; stroke: #4677b6; stroke-width: 1.6 }
+  .core { fill: #1b74f7 }
+  .signal { fill: none; stroke: #166fee; stroke-width: 3; opacity: 0;
+    stroke-linecap: round; stroke-dasharray: .14 1.2 }
+  .signal.inlet { stroke: #b4e5ff }
+  .echo { fill: none; stroke: #5ea4ff; stroke-width: 1; opacity: 0;
+    transform-box: fill-box; transform-origin: center }
+  @media (prefers-reduced-motion: no-preference) {
+    .signal, .glint { animation: travel 9s ease-in-out infinite }
+    .echo { animation: arrive 9s ease-out infinite }
+  }
+  #still:target .signal, #still:target .glint, #still:target .echo {
+    animation: none; opacity: 0
+  }
+  @keyframes travel {
+    0% { opacity: 0; stroke-dashoffset: .14 }
+    2%, 10% { opacity: 1 }
+    13%, 100% { opacity: 0; stroke-dashoffset: -1 }
+  }
+  @keyframes arrive {
+    0% { opacity: 0; transform: scale(.85) }
+    1.5% { opacity: .75 }
+    12%, 100% { opacity: 0; transform: scale(2.1) }
+  }
+  @media (prefers-color-scheme: dark) {
+    .sky-start { stop-color: #14253b }
+    .sky-end { stop-color: #192e49 }
+    .shoal { fill: #2e4c74 }
+    .ink-start { stop-color: #163862 }
+    .ink-end { stop-color: #0b172e }
+    .edge, .rule { stroke: #374d69 }
+    .title, .row-title { fill: #f5f8ff }
+    .body { fill: #d2deef }
+    .prep, .tag { fill: #abc5e5 }
+    .line { stroke: #7e9fc9 }
+    .line[href="#setup"] { stroke: #667f9f }
+    .station { fill: #182b44; stroke: #99b8e0 }
+    .light-text { fill: #f4f8ff }
+    .light-meta { fill: #c0d5f0 }
+    .core, .signal { stroke: #a0caff }
+    .core { fill: #a0caff }
+  }
+</style>
+<defs>
+<linearGradient id="sky" x2="1" y2=".8"><stop class="sky-start"/><stop class="sky-end" offset="1"/></linearGradient>
+<linearGradient id="ink" x2="1" y2=".3"><stop class="ink-start"/><stop class="ink-end" offset="1"/></linearGradient>
+<pattern id="screen" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".7" fill="#85b9ff" opacity=".46"/></pattern>
+<clipPath id="frame"><rect width="900" height="244" rx="14"/></clipPath>
+</defs>
+<g id="still" clip-path="url(#frame)">
+<rect class="sheet" x="0" y="0" width="900" height="244" rx="0"/>
+<g transform="scale(1 1.0)">
+<path class="shoal" d="M0 0H260C229 43 287 70 261 123S238 194 271 244H0Z"/>
+<path class="crest" d="M0 0H252C220 42 280 74 253 123S232 193 264 244H0Z"/>
+<path class="ink" d="M0 0H247C215 43 273 74 246 124S228 195 257 244H0Z"/>
+<path class="dots" d="M222 0H241C220 38 260 69 250 98C248 60 217 38 222 0Z"/>
+<path class="etch" d="M225 0C209 35 244 59 246 88M233 2C219 38 251 63 252 81M238 133C217 169 218 196 234 223M236 154Q220 193 247 235"/>
+<path class="glint" d="M233 4C213 43 259 69 249 107S213 182 245 235" pathLength="1" style="animation-delay:0.95s"/>
+</g>
+<text class="hub" x="27" y="47">Orchestrator</text>
+<text class="body" x="286" y="45">Calls specialists through Claude Code’s Task tool.</text>
+<text class="tag light-meta" x="65" y="91">SPECIALIST</text>
+<text class="tag" x="286" y="91">WHEN CALLED</text>
+<text class="tag" x="618" y="91">RETURNS TO ORCHESTRATOR</text>
+<defs><path id="call-0" pathLength="1" d="M38 61V109Q38 118 52 118"/></defs>
+<use href="#call-0" class="line inlet"/>
+<use href="#call-0" class="signal inlet" style="animation-delay:0.0s"/>
+<circle class="station" cx="52" cy="118" r="4.2"/>
+<circle class="echo" cx="52" cy="118" r="4.7" style="animation-delay:1.08s"/>
+<text class="row-title light-text" x="66" y="124">Code reviewer</text>
+<text class="body" x="286" y="124">One per area group, in parallel</text>
+<text class="body" x="618" y="124">Findings on changed lines</text>
+<path class="rule" d="M286 143H873"/>
+<defs><path id="call-1" pathLength="1" d="M38 61V157Q38 166 52 166"/></defs>
+<use href="#call-1" class="line inlet"/>
+<use href="#call-1" class="signal inlet" style="animation-delay:2.25s"/>
+<circle class="station" cx="52" cy="166" r="4.2"/>
+<circle class="echo" cx="52" cy="166" r="4.7" style="animation-delay:3.33s"/>
+<text class="row-title light-text" x="66" y="172">Second opinion</text>
+<text class="body" x="286" y="172">A consequential finding is uncertain</text>
+<text class="body" x="618" y="172">Confirmed, refuted or uncertain</text>
+<path class="rule" d="M286 191H873"/>
+<defs><path id="call-2" pathLength="1" d="M38 61V205Q38 214 52 214"/></defs>
+<use href="#call-2" class="line inlet"/>
+<use href="#call-2" class="signal inlet" style="animation-delay:4.5s"/>
+<circle class="station" cx="52" cy="214" r="4.2"/>
+<circle class="echo" cx="52" cy="214" r="4.7" style="animation-delay:5.58s"/>
+<text class="row-title light-text" x="66" y="220">Browser tester</text>
+<text class="body" x="286" y="220">One per database, up to two at once</text>
+<text class="body" x="618" y="220">Observed behavior and evidence</text>
+</g>
+<rect class="edge" x="0.5" y="0.5" width="899" height="243" rx="14"/>
 </svg>

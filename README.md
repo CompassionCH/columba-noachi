@@ -11,19 +11,34 @@ Our team went from 65 pull requests in August 2026 to 142 in October. AI coding 
 
 ## How a review runs
 
-**Live since 8 December 2026** on `compassion-website`. Columba picks up open, non-draft pull requests targeting `18.0` when the author and whoever pushed the latest commit both belong to the `compassion-odoo-contributors` team.
+**Live since 8 December 2026** on `compassion-website`. Columba picks up open, non-draft pull requests targeting `18.0` when the author and whoever pushed the latest commit both belong to the `compassion-odoo-contributors` team. Related changes in other repositories are called *companion PRs*.
 
-<img src="docs/illustrations/review-flight.svg" width="100%" alt="An eligible push starts a review. Columba reads the change, runs the relevant checks, and posts one review on GitHub.">
+<picture>
+  <source media="(max-width: 600px) and (prefers-reduced-motion: reduce)" srcset="docs/illustrations/review-flight-phone.svg#still">
+  <source media="(max-width: 600px)" srcset="docs/illustrations/review-flight-phone.svg">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/illustrations/review-flight.svg#still">
+  <img src="docs/illustrations/review-flight.svg" width="100%" alt="Columba verifies the push and budget, queues the commit, and merges the PR and its companions in a test checkout. It saves findings and required checks at the static checkpoint, then tests the upgrade on an anonymized copy and the installation on a fresh database. The controller verifies the evidence and posts one GitHub review.">
+</picture>
 
-Take a change to the donation form. Columba reads it alongside any companion pull requests, records its first findings, then tries the affected flow. Today that means Odoo 18. Each review gets an isolated environment with an anonymized database copy for upgrades and a fresh database for installs and tests. A browser can follow the donor through checkout using sandbox payments.
-
-The controller holds the publishing credentials, caps spending per review and per month, and checks the report for private data before posting.
+Columba can merge a donation-form change and its linked payment-addon change into their respective bases, then try the combined checkout in Odoo 18 with sandbox payments. The controller holds the publishing credentials and caps spending per review and per month. After publication it removes the container and drops both working databases.
 
 ## The review team
 
-<img src="docs/illustrations/review-team.svg" width="100%" alt="A robotic dove represents the orchestrator. Three branches connect it to the code reviewers (owl), second opinion (raven), and browser tester (falcon). Each returns evidence to the same review.">
+<picture>
+  <source media="(max-width: 600px) and (prefers-reduced-motion: reduce)" srcset="docs/illustrations/review-team-phone.svg#still">
+  <source media="(max-width: 600px)" srcset="docs/illustrations/review-team-phone.svg">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/illustrations/review-team.svg#still">
+  <img src="docs/illustrations/review-team.svg" width="100%" alt="One orchestrator uses the Task tool to delegate to code reviewers by area group, seek a second opinion on a consequential finding, or run a browser tester on each database. Each specialist returns its evidence to the orchestrator.">
+</picture>
 
-The **orchestrator** owns the review from the first read to the final findings. On a broad change, **code reviewers** each take an area, then the orchestrator checks how the pieces interact. It asks for a **second opinion** when a consequential finding is uncertain. The **browser tester** tries the user journey in each company the change affects.
+<details>
+<summary>How delegation works</summary>
+
+The orchestrator usually reads a small change itself. An area is a top-level directory, usually an Odoo module. Files at the repository root form their own area. At three or more top-level areas or over 1,500 changed lines, it launches one code reviewer per area group and reads alongside them. Areas under 30 changed lines join a neighbor. For example, modules with 80, 60 and 12 changed lines produce two parallel reviewers. Each receives the files and the base and head commits.
+
+A second opinion gets the disputed finding and its evidence. A browser tester gets a database, company context, scenario steps, and expected behavior. It uses `odoo-env` and `agent-browser` and runs the scenarios for its database in sequence. The orchestrator combines the replies, checks how the affected areas interact, and investigates failures.
+
+</details>
 
 ## What comes back to GitHub
 
