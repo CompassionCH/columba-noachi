@@ -99,3 +99,10 @@ def test_an_escaped_backtick_never_shifts_a_code_span():
     backtick and opens no code span."""
     assert sanitize("Type \\` then inspect `a—b`.") == "Type \\` then inspect `a—b`."
     assert sanitize("Use \\`x\\` and `a—b`") == "Use \\`x\\` and `a—b`"
+
+
+def test_an_escaped_backtick_after_a_url_never_shifts_a_code_span():
+    """Astra gate 9: code spans are found before URLs."""
+    text = sanitize("Visit https://example.test/path\\` then inspect `a—b`.")
+    assert text.endswith(" then inspect `a—b`.")
+    assert "`https://example.test/path`" in text
