@@ -160,8 +160,34 @@ def code_span(text: str, *, table: bool = False) -> str:
     return _code(_neutralize(plain_text(text, strip_links=False)), table=table)
 
 
+# Decisions Log 2026-12-10 (FR6): prose is published in plain typography.
+# A dash between digits or letters is a range or a compound and becomes a
+# hyphen; a dash or middle dot used as a separator becomes a comma; a check
+# or cross mark becomes the word. Code spans and URLs are not prose.
+STATUS_MARKS = {"\u2713": "passed", "\u2717": "failed"}
+_JOINING_DASH = re.compile(r"(?<=[^\W_])[\u2013\u2014](?=[^\W_])")
+_SEPARATOR = re.compile(r"\s*(?:[\u2013\u2014]+|\u00b7)\s*")
+_COMMAS = re.compile(r"(?:\s*,)+")
+
+
+def _joining_dash(match: re.Match[str]) -> str:
+    """113–118 and Switzerland–Poland take a hyphen; word—word a comma."""
+    after_digit = match.string[match.start() - 1].isdigit()
+    return "-" if after_digit or match[0] == "\u2013" else ", "
+
+
+def plain_typography(text: str) -> str:
+    for mark, word in STATUS_MARKS.items():
+        text = text.replace(mark, word)
+    text = _JOINING_DASH.sub(_joining_dash, text)
+    if not _SEPARATOR.search(text):
+        return text
+    text = _SEPARATOR.sub(", ", text)
+    return _COMMAS.sub(",", text)
+
+
 def _literal(text: str) -> str:
-    return MARKDOWN.sub(r"\\\1", escape(text, quote=False))
+    return MARKDOWN.sub(r"\\\1", escape(plain_typography(text), quote=False))
 
 
 def sanitize(text: str, *, block: bool = False, table: bool = False) -> str:
