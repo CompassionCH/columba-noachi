@@ -468,7 +468,9 @@ run time, silently) and what that costs.
 
 Write plain text with backticks for code names, fields and parameters (no
 emojis, `@` mentions, links, images or HTML): the texts become a GitHub
-review. Anything you cannot do goes in `coverage` (`partial` or
+review. Use plain words and punctuation in every field, without middle
+dots, dashes as separators, check or cross marks, or bold labels such as
+`**Manual test:**`. Anything you cannot do goes in `coverage` (`partial` or
 `not_reviewed` with a note), `notes.json` `left` or `e2e.json`
 `not_tested`, with why.
 

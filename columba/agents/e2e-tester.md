@@ -134,9 +134,11 @@ Apply the data rule to every publishable case field (`title`, `checked`,
 `/review/evidence/` and using an invented `scratch` fixture for any published
 upgrade claim.
 
-Mark one plain-text line per scenario as publishable. Give its id, the
-database alias (`anon` or `scratch`), the code profile, the website reached
-(CH, PL or none for the back office), and `pass`, `fail` or `blocked`.
+Mark one plain-text line per scenario as publishable, in plain words and
+punctuation (no middle dots, dashes as separators or check marks). Give its
+id, the database alias (`anon` or `scratch`), the code profile, the website
+reached (CH, PL or none for the back office), and `pass`, `fail` or
+`blocked`.
 For a failure, include the step number, a publishable description and the
 issue category (`crash`, `wrong_result`, `stuck`, `layout`, `console_error`,
 `access`, `slow` or `other`). For a blocked scenario, give the step if

@@ -230,3 +230,15 @@ def test_no_agent_waits_past_the_prompt_cache():
     assert "Never wait more than about 4 minutes in one call" in tester
     assert "`run_in_background`" in tester
     assert "every 3 to 4 minutes" in tester
+
+
+def test_texts_a_person_reads_are_short_actions_in_plain_typography(orchestrator):
+    """Decisions Log 2026-12-10: the review layout's human section and
+    findings read in one pass."""
+    assert "write each as one action: start with a verb" in orchestrator
+    assert "set its `required_check` to that check's id" in orchestrator
+    assert "keep internal ids (`R1`, `E8`)" in orchestrator
+    assert "one sentence of under about 20 words, without the path" in orchestrator
+    assert "each companion as `owner/repo#number`" in orchestrator
+    assert "without middle dots, dashes as separators" in orchestrator
+    assert "no middle dots, dashes as separators" in text("e2e-tester")
