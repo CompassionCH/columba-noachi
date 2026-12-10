@@ -30,7 +30,7 @@ from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubApp, Role, role_scopes
 from columba.controller.launcher import LaunchError, PRMoved
 from columba.runner import QUIET_ENV
-from tests.conftest import BASE_CONFIG
+from tests.conftest import BASE_CONFIG, orchestrator_instructions
 from tests.test_github import _expiry
 
 SAMPLE = json.loads(
@@ -1607,6 +1607,8 @@ def test_the_agent_prompts_ship_inside_the_package(tmp_path):
     names = set(zipfile.ZipFile(wheel).namelist())
     for agent in ("orchestrator", "code-reviewer", "second-opinion"):
         assert f"columba/agents/{agent}.md" in names
+    for reference in launcher.REFERENCE_FILES:
+        assert f"columba/agents/{reference}" in names
 
 
 def test_timeout_kills_the_container_by_id(remote, config, app):
@@ -1939,7 +1941,7 @@ def test_a_reviewing_step_shows_only_a_triage_area():
 
 def test_the_orchestrator_names_the_fan_out_step_and_triage_keys():
     """Story 3.1: the cross-area pass's step, and the triage keys it uses."""
-    prompt = (launcher.AGENTS_DIR / "orchestrator.md").read_text()
+    prompt = orchestrator_instructions()
     assert "`cross_area`" in prompt
     shown = "checking how the areas interact"
     assert launcher.progress_label("cross_area") == shown
@@ -1949,7 +1951,7 @@ def test_the_orchestrator_names_the_fan_out_step_and_triage_keys():
 
 def test_the_orchestrator_names_the_story_5_4_triage_keys_once():
     """Story 5.4 D6: the affected flows' keys, each named once."""
-    prompt = (launcher.AGENTS_DIR / "orchestrator.md").read_text()
+    prompt = orchestrator_instructions()
     for key in ("dependents", "tests_changed", "tour_edits"):
         assert prompt.count(f"`triage.{key}`") == 1
 

@@ -15,7 +15,7 @@ from columba.controller.diff import Diff
 from columba.controller.render import render_review
 from columba.controller.triage import triage
 from columba.schemas import validate_findings
-from tests.conftest import BASE_CONFIG
+from tests.conftest import BASE_CONFIG, orchestrator_instructions
 from tests.test_launcher import git
 from tests.test_render import result
 
@@ -322,15 +322,15 @@ def test_line_counts_come_from_the_base_checkouts_git_objects(tmp_path):
 
 
 def test_the_orchestrator_names_agent_docs_and_rules_reviewer_conditionally():
-    text = ORCHESTRATOR.read_text()
+    text = " ".join(ORCHESTRATOR.read_text().split())
     assert "`triage.agent_docs`" in text
     assert "`triage.agent_docs_changed`" in text
-    assert "**code under review**" in text
-    assert "If the agents available to you include one named `rules-reviewer`" in (
-        text.replace("\n", " ")
-    )
-    assert "If no such agent is listed, skip this step." in text.replace("\n", " ")
-    assert "quotes that line" in text
+    assert "are code under review" in text
+    assert (
+        "When an agent named `rules-reviewer` (or `<plugin>:rules-reviewer`) is "
+        "available, run it"
+    ) in text
+    assert "quotes that line" in " ".join(orchestrator_instructions().split())
 
 
 # --- config --------------------------------------------------------------------

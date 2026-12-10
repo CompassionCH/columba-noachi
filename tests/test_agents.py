@@ -13,6 +13,7 @@ import pytest
 from columba import contexts, runner, session
 from columba.controller import launcher
 from columba.runner import odoo_env
+from tests.conftest import orchestrator_instructions
 
 AGENTS = launcher.AGENTS_DIR
 DATA_RULE = "Never copy a value read from a database"
@@ -24,7 +25,20 @@ def text(name: str) -> str:
 
 @pytest.fixture(scope="module")
 def orchestrator():
-    return text("orchestrator")
+    """The main prompt and its reference files, whitespace collapsed."""
+    return " ".join(orchestrator_instructions().split())
+
+
+def test_every_reference_file_ships_and_is_pointed_to():
+    """The orchestrator reads its reference files on demand: each one the
+    launcher checks exists, and the main prompt names it by its path in the
+    container, where the agents directory is mounted."""
+    main = (AGENTS / "orchestrator.md").read_text()
+    for name in launcher.REFERENCE_FILES:
+        assert (AGENTS / name).is_file(), name
+        assert f"`/columba/agents/{name}`" in main, name
+    shipped = {p.relative_to(AGENTS).as_posix() for p in AGENTS.glob("reference/*")}
+    assert shipped == set(launcher.REFERENCE_FILES)
 
 
 def test_the_orchestrator_names_every_odoo_env_command(orchestrator):
@@ -100,10 +114,10 @@ def test_only_attributed_failures_support_findings(orchestrator):
         "request."
     ) in orchestrator
     assert (
-        "For an unattributed failure, record what you observed in `human_needed`, "
-        "including any intermittency or suspected environment issue"
+        "For an unattributed failure, record the failed step, any intermittency "
+        "and the base result if available, and say attribution is unresolved."
     ) in orchestrator
-    assert "When time allows, rerun it on a clean database" in orchestrator
+    assert "Run one base comparison per failure" in orchestrator
     assert (
         "A required check with an unattributed failure stays unresolved."
     ) in orchestrator
@@ -164,7 +178,7 @@ def test_holds_never_stall_the_bring_up(orchestrator):
 def test_acceptance_lessons(orchestrator):
     """E7 acceptance: the companion's GitHub state, the two must-fix
     hazards, coherent texts and the payment methods' coverage."""
-    assert "Never call a companion merged unless its `github_state` is `merged`" in (
+    assert "Call a companion merged only when its `github_state` is `merged`" in (
         orchestrator
     )
     assert "Two hazards are `must_fix` whatever the companion's `github_state`" in (
@@ -178,7 +192,7 @@ def test_acceptance_lessons(orchestrator):
     )
     assert "another flow that handles money or donor data" in orchestrator
     assert "would fail on a column state production may hold" in orchestrator
-    assert "from the copy's schema when its `copy_state` is `behind`" in orchestrator
+    assert "check the copy's schema when its `copy_state` is `behind`" in orchestrator
     assert "is the expected result: record it as `pass`" in orchestrator
     assert "Only a wrong order that upgrades and then breaks a flow is a `fail`" in (
         orchestrator
@@ -186,7 +200,10 @@ def test_acceptance_lessons(orchestrator):
     assert "`null` means no trial merge was tried (see `reason`), never a" in (
         orchestrator
     )
-    assert 'never write "no blocking issue"' in orchestrator
+    assert (
+        'keep verdicts, severity judgments such as "no blocking issue" '
+        'or "no must-fix issue", and whether the PR can merge out of the summary.'
+    ) in orchestrator
     assert "say which order fails and how" in orchestrator
     assert "Run a case for each method the pull request touches" in orchestrator
     assert "never raises or lowers a finding's level" in orchestrator
@@ -213,3 +230,17 @@ def test_no_agent_waits_past_the_prompt_cache():
     assert "Never wait more than about 4 minutes in one call" in tester
     assert "`run_in_background`" in tester
     assert "every 3 to 4 minutes" in tester
+
+
+def test_texts_a_person_reads_are_short_actions_in_plain_typography(orchestrator):
+    """Decisions Log 2026-12-10: the review layout's human section and
+    findings read in one pass."""
+    assert "write each as one action: start with a verb" in orchestrator
+    assert "a finished review shows no `left`" in orchestrator
+    assert "after a finished run in `not_tested`" in orchestrator
+    assert "set its `required_check` to that check's id" in orchestrator
+    assert "keep internal ids (`R1`, `E8`)" in orchestrator
+    assert "one sentence of under about 20 words, without the path" in orchestrator
+    assert "each companion as `owner/repo#number`" in orchestrator
+    assert "without middle dots, dashes as separators" in orchestrator
+    assert "no middle dots, dashes as separators" in text("e2e-tester")

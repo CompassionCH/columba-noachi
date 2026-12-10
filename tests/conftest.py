@@ -28,6 +28,15 @@ BASE_CONFIG: dict[str, Any] = {
 }
 
 
+def orchestrator_instructions() -> str:
+    """The orchestrator's prompt followed by the reference files it reads on
+    demand: together, what the orchestrator is told."""
+    from columba.controller import launcher
+
+    names = ("orchestrator.md", *launcher.REFERENCE_FILES)
+    return "\n".join((launcher.AGENTS_DIR / name).read_text() for name in names)
+
+
 @pytest.fixture
 def cfg(tmp_path):
     return config.parse(

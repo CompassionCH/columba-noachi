@@ -19,6 +19,7 @@ from claude_agent_sdk import ResultMessage, SystemMessage
 from columba import runner
 from columba.controller.launcher import AGENTS_DIR
 from columba.runner import Job, Paths
+from tests.conftest import orchestrator_instructions
 
 HEAD = "a" * 40
 BASE = "b" * 40
@@ -240,7 +241,10 @@ def test_agents_come_from_the_agent_files_with_their_models(job, paths):
 
 def test_reviewer_prompts_ask_for_concise_actionable_findings(job, paths):
     options = runner.build_options(job, paths, context7=False)
-    orchestrator = options.system_prompt["append"]
+    # the orchestrator's finding rules live in a reference file it reads
+    # before its first write of findings.json
+    orchestrator = orchestrator_instructions()
+    assert "reference/output.md" in options.system_prompt["append"]
     reviewer = options.agents["code-reviewer"].prompt
     assert "`summary` in one or two sentences" in " ".join(orchestrator.split())
     for instructions in (orchestrator, reviewer):
