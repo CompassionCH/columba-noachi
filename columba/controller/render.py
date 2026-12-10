@@ -19,7 +19,7 @@ from columba.controller.delta import (
     Since,
 )
 from columba.controller.diff import Diff
-from columba.controller.sanitize import code_span, sanitize
+from columba.controller.sanitize import code_span, code_spans, sanitize
 from columba.controller.triage import ROOT_AREA
 from columba.session import E2E_REASON_TEXTS, UNFINISHED_HEADING, stop_text
 
@@ -470,18 +470,24 @@ _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`(\"'])")
 
 
 def _cap(value: str, limit: int = HUMAN_TEXT_LIMIT) -> tuple[str, bool]:
-    """Decisions Log 2026-12-10: an agent text for a person, rendered with
-    as many whole sentences as fit in `limit` characters (the first always),
-    and whether any was left out; the whole text then goes to the agent
-    details."""
+    """Decisions Log 2026-12-10: an agent text for a person, and whether
+    any of it was left out (its whole text then goes to the agent details).
+    A text that fits in `limit` characters is rendered as written; a longer
+    one is sliced at the last sentence end outside code that keeps it within
+    `limit` (the first sentence always), never re-joined (Astra gate 9)."""
     text = value.strip()
-    sentences = _SENTENCE_END.split(text)
-    kept = sentences[0]
-    for sentence in sentences[1:]:
-        candidate = f"{kept} {sentence}"
-        if len(candidate) > limit:
-            break
-        kept = candidate
+    if len(text) <= limit:
+        kept = text
+    else:
+        code = code_spans(text)
+        ends = [
+            match.start()
+            for match in _SENTENCE_END.finditer(text)
+            if not any(start <= match.start() < end for start, _, _, end in code)
+        ]
+        fitting = [end for end in ends if end <= limit]
+        cut_at = fitting[-1] if fitting else (ends[0] if ends else len(text))
+        kept = text[:cut_at]
     rendered = _fit(kept, HUMAN_HARD_LIMIT)
     return rendered, kept != text or rendered != sanitize(kept)
 
@@ -1279,14 +1285,14 @@ def _fitted(
     steps: tuple[_Limits, ...],
     extra: Callable[[bool], list[str]] | None = None,
 ) -> dict[str, Any]:
-    """The body under GitHub's size limit: the full form first, then the
-    environment notes cut (Astra gate, finding 7), then shorter and fewer
-    finding and case details. Astra gate 8: every human item stays visible
-    on every retry. When the shortest findings still do not fit, the
-    collapsed block keeps only the whole text of what the human section
-    shortened, and the deploy section's overflow is cut; the last resort
-    drops that text too. Only human items that alone exceed the limit are
-    ever cut."""
+    """The body under GitHub's size limit, by one ordered list of shrink
+    steps, each applied only while the whole payload is still too large
+    (Astra gates 7 to 9): the environment notes, then shorter and fewer
+    finding and case details, then the deploy section to 2,400 characters,
+    then the collapsed block down to the whole text of what the human
+    section shortened, then that text, then the deploy section to what is
+    left. Human items come last, and are cut only when they alone exceed
+    the limit."""
     sha = findings["head_sha"]
     marks = [human_marker(human.needed), review_marker(sha)]
     human_rows = [f"- {text}" for text in human.rows]
@@ -1295,18 +1301,20 @@ def _fitted(
     def build(
         limits: _Limits,
         environment: bool,
-        cut: int | None,
+        deploy_cut: int | None,
         full: bool,
-        details: bool = True,
-        human_cut: int | None = None,
-    ):
+        details: bool,
+        human_cut: int | None,
+    ) -> dict[str, Any]:
         human_section = (
             _item_section(HUMAN_HEADING, human_rows, human_cut)
             if human.needed
             else [HUMAN_NOTHING, ""]
         )
         deploy_section = (
-            _item_section(DEPLOY_HEADING, deploy_rows, cut) if deploy_rows else []
+            _item_section(DEPLOY_HEADING, deploy_rows, deploy_cut)
+            if deploy_rows
+            else []
         )
         common = [*headline, *human_section, *deploy_section, FINDINGS_HEADING, ""]
         compact = limits == COMPACT
@@ -1319,15 +1327,32 @@ def _fitted(
             findings, diff, common, tail, limits, extra(compact) if extra else ()
         )
 
-    tries = [
-        (steps[0], True, None, True),
-        *((step, False, None, True) for step in steps),
-        (COMPACT, False, 2400, True, False),
-        (COMPACT, False, 2400, False, False),
-        (COMPACT, False, 2400, False, False, 2400),  # human items alone too big
+    def room(key: str) -> dict[str, int]:
+        """The cut that gives `key`'s section what the rest leaves."""
+        rest = _wire_size(build(**{**state, key: 0}))
+        return {key: max(REQUEST_LIMIT - rest - 200, 0)}
+
+    state: dict[str, Any] = {
+        "limits": steps[0],
+        "environment": True,
+        "deploy_cut": None,
+        "full": True,
+        "details": True,
+        "human_cut": None,
+    }
+    shrink: list[Callable[[], dict[str, Any]]] = [
+        lambda: {},
+        lambda: {"environment": False},
+        *(lambda step=step: {"limits": step} for step in steps[1:]),
+        lambda: {"deploy_cut": 2400},
+        lambda: {"details": False},
+        lambda: {"full": False},
+        lambda: room("deploy_cut"),
+        lambda: room("human_cut"),  # the human items alone exceed the limit
     ]
-    for attempt in tries:
-        payload = build(*attempt)
+    for step in shrink:
+        state.update(step())
+        payload = build(**state)
         if _wire_size(payload) < REQUEST_LIMIT:
             return payload
     # At most 100 rows, each with two 120-character fields, plus fixed sections.

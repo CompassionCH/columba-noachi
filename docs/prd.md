@@ -61,8 +61,8 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   required check through its `required_check` is one item with it; any
   other entry stays its own item. Agent text there is cut after a whole
   sentence, never inside a word; the whole text goes to the collapsed
-  block, also when the review is shortened to fit. No shortening to fit
-  GitHub's size limit removes a human item. When there is nothing, the review shows "No human
+  block, also when the review is shortened to fit. Shortening to fit
+  GitHub's size limit cuts human items only when they alone exceed it. When there is nothing, the review shows "No human
   review needed before merge." Typed deployment instructions appear as
   plain bullets under "Deploy" immediately after the human section, with
   the heading shown only when steps exist. "Findings" groups the findings
@@ -435,14 +435,19 @@ from the code).
   `not_tested` or unfinished `left` entry may name the required check it
   leaves open (`required_check`); an entry linked to an open check shows
   with it as one item, and every other entry, including older ones without
-  the field, stays visible (Astra gates 7 and 8). No retry to fit GitHub's
-  size limit removes a human item: finding and case details shrink first,
-  then the collapsed block keeps only the whole text of what the human
-  section shortened, and the last resort drops that text too.
+  the field, stays visible (Astra gates 7 and 8). A human text that fits
+  is shown as written; a longer one is cut at a sentence end outside code.
+  To fit GitHub's size limit the controller applies one ordered list of
+  shrink steps while the payload is still too large: environment notes,
+  finding and case details, the deploy section, the collapsed block down
+  to the whole text of what the human section shortened, that text, the
+  deploy section to what is left, and only then human items, when they
+  alone exceed the limit (Astra gate 9).
   The sanitizer turns dashes and middle dots used as separators into
   commas, dashes in ranges and compounds into hyphens, and check and cross
-  marks into words, outside code spans and URLs; a backslash-escaped
-  backtick opens no code span. An empty human section is
+  marks into words, outside code spans and URLs. It finds code spans
+  first by CommonMark's rules (a backslash-escaped backtick opens none),
+  then URLs in the prose between them. An empty human section is
   the line "No human review needed before merge." Findings are grouped
   under Must fix, Should fix and Suggestions. The collapsed block is titled
   "Agent details: N checks (...)" in plain words, its cases are plain

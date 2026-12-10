@@ -968,3 +968,53 @@ def test_no_retry_drops_a_visible_human_action():
     assert all(f"- Decide on policy {i} and" in human for i in range(57))
     assert "- Decide whether refunds are emailed to donors" in human
     assert "#### Must fix" in body
+
+
+def test_deploy_steps_never_push_out_human_items_that_fit():
+    """Astra gate 9: 60 decisions that fit beside a finding stay visible
+    when two deploy steps are added; deploy and collapsible parts shrink
+    first."""
+    decisions = [
+        {
+            "reason": f"Decide on policy {i:02} " + "and its wording " * 59 + "now.",
+            "kind": "decision",
+        }
+        for i in range(60)
+    ]
+    deploy = [
+        {"reason": f"Upgrade database {i} with the companion. " * 20, "kind": "deploy"}
+        for i in range(2)
+    ]
+    alone = render_review(result(finding(), human_needed=decisions), Diff({}, ""))
+    assert all(f"- Decide on policy {i:02} " in alone["body"] for i in range(60))
+    review = render_review(
+        result(finding(), human_needed=decisions + deploy), Diff({}, "")
+    )
+    body = review["body"]
+    assert len(json.dumps(review, ensure_ascii=False, separators=(",", ":"))) < 60_000
+    human = body.split("### Findings")[0].split("### Deploy")[0]
+    assert all(f"- Decide on policy {i:02} " in human for i in range(60))
+    assert "more items omitted" not in human
+
+
+def test_a_human_bullet_that_fits_is_never_rewritten():
+    """Astra gate 9: whitespace inside code survives."""
+    reason = "Check that `message == 'Done.  Next'` is shown. It is new."
+    body = render_review(
+        result(human_needed=[{"reason": reason, "kind": "decision"}]), Diff({}, "")
+    )["body"]
+    human = body.split("### Findings")[0]
+    assert "- Check that `message == 'Done.  Next'` is shown. It is new.\n" in human
+    assert "Human review items in full" not in body
+
+
+def test_a_cut_human_bullet_keeps_the_code_it_shows():
+    reason = (
+        "Check that `message == 'Done.  Next'` is shown. " + "It is new. " * 40
+    ).strip()
+    body = render_review(
+        result(human_needed=[{"reason": reason, "kind": "decision"}]), Diff({}, "")
+    )["body"]
+    human = body.split("### Findings")[0]
+    assert "`message == 'Done.  Next'`" in human
+    assert "- Check that `message == 'Done.  Next'` is shown." in human
