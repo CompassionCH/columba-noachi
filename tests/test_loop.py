@@ -2444,7 +2444,7 @@ def test_critical_paths_and_changed_agent_docs_ask_for_a_human(h):
     headline, body = review["body"].split("\n\n", 1)
     assert headline == "**Columba review of `aaaaaaa`: No blocking issues**"
     assert body.startswith(
-        "### Needs human attention\n\n"
+        "### Human review needed before merge\n\n"
         "- **Decision** · The PR changes the repo's agent instructions: `AGENTS.md`.\n"
         "- **Decision** · The PR changes access rules.\n"
         "- **Decision** · Confirm who may read claims.\n"
@@ -2484,7 +2484,7 @@ def test_a_recorded_tour_edit_asks_for_a_human_after_the_agent_docs(h):
     (review,) = h.world.reviews[1]
     _, body = review["body"].split("\n\n", 1)
     assert body.startswith(
-        "### Needs human attention\n\n"
+        "### Human review needed before merge\n\n"
         "- **Decision** · The PR changes the repo's agent instructions: `AGENTS.md`.\n"
         "- **Decision** · The pull request changes the steps of an existing tour"
         " test (`site/static/tests/tours/flow.js`). A tour that passes may no"
@@ -2503,7 +2503,7 @@ def test_a_question_that_points_nowhere_is_dropped_and_logged(h, caplog):
     (review,) = h.world.reviews[1]
     body = review["body"]
     assert "Who owns it?" not in body
-    assert "**Needs human attention:** nothing." in body
+    assert "**Human review needed before merge:** nothing." in body
     assert "### Coverage" not in body
     assert body.startswith("**Columba review of `aaaaaaa`: No blocking issues**")
     assert "dropped 1 question(s) that name no line" in caplog.text

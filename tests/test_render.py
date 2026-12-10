@@ -71,7 +71,7 @@ def test_neutral_headline_gives_a_fixed_reason():
     )
 
 
-NOTHING = "**Needs human attention:** nothing.\n\n"
+NOTHING = "**Human review needed before merge:** nothing.\n\n"
 
 
 @pytest.mark.parametrize(
@@ -85,7 +85,7 @@ NOTHING = "**Needs human attention:** nothing.\n\n"
                 ]
             },
             (),
-            "### Needs human attention\n\n"
+            "### Human review needed before merge\n\n"
             "- **Decision** · Confirm the routing policy.\n\n",
         ),
         (
@@ -101,11 +101,12 @@ NOTHING = "**Needs human attention:** nothing.\n\n"
                 ],
             },
             ("missing",),
-            "### Needs human attention\n\n"
+            "### Human review needed before merge\n\n"
             "- **Decision** · Confirm the routing policy.\n"
             "- **Decision** · Review the public flow.\n"
-            "- **Decision** · `checkout.py:42`: Who owns it?\n"
-            "- **Deploy** · Run -u crm on each database.\n\n",
+            "- **Decision** · `checkout.py:42`: Who owns it?\n\n"
+            "### Deploy\n\n"
+            "- Run -u crm on each database.\n\n",
         ),
         (
             {
@@ -114,63 +115,54 @@ NOTHING = "**Needs human attention:** nothing.\n\n"
                 ]
             },
             (),
-            "### Needs human attention\n\n"
+            "### Human review needed before merge\n\n"
             "- **Decision** · `checkout.py:42`: Who owns it?\n\n",
         ),
         ({"status": "partial"}, (), NOTHING),
     ],
 )
 def test_the_human_section_follows_the_verdict(extra, blockers, checklist):
-    """Decisions Log 2026-12-09: the human section, tagged by where each
-    item comes from, or one line when nothing needs a person; then the
-    author's agent's section, the summary in its collapsed block. An
-    environment note goes to the test environment's part, never dropped
-    (Astra gate, finding 5)."""
+    """The human callout comes first, then any deploy steps and the findings.
+    Environment notes appear with the test environment in the collapsed block."""
     review = render_review(result(**extra), Diff({}, ""), blockers=blockers)
     _, body = review["body"].split("\n\n", 1)
-    assert body.startswith(checklist + "### For the author's agent\n\n")
-    assert body.count("### Needs human attention") == (checklist != NOTHING)
+    assert body.startswith(checklist + "### Findings\n\n")
+    assert body.count("### Human review needed before merge") == (checklist != NOTHING)
     assert "could not reach a verdict" not in body
-    human, agent = body.split("### For the author's agent")
-    assert "The copy is stale." not in human
+    before_findings, findings = body.split("### Findings")
+    assert "The copy is stale." not in before_findings
     has_environment_note = any(
         item.get("kind") == "environment" for item in extra.get("human_needed", [])
     )
-    assert agent.count("The copy is stale.") == has_environment_note
+    assert findings.count("The copy is stale.") == has_environment_note
     if has_environment_note:
-        assert agent.index("**Test environment**") < agent.index("The copy is stale.")
+        assert findings.index("**Test environment**") < findings.index(
+            "The copy is stale."
+        )
     assert "<summary>Summary</summary>\n\nSummary\n" in body
     assert "### Questions" not in body
 
 
 @pytest.mark.parametrize(
-    ("reason", "text"),
+    "reason",
     [
-        (
-            "Deployment condition of the review stack: accounting is behind."
-            " Before merging, synchronize the deployed branches.",
-            None,
-        ),
-        ("Environment, not the change: the sandbox refuses orders.", None),
-        (
-            "Deployment condition of the review stack: test data was unavailable"
-            " in the review copy.",
-            None,
-        ),
-        ("Business rule change: confirm it.", None),
-        (
-            "Deploy note: restart and run -u crm together.",
-            "Restart and run -u crm together.",
-        ),
+        "Deployment condition of the review stack: accounting is behind."
+        " Before merging, synchronize the deployed branches.",
+        "Environment, not the change: the sandbox refuses orders.",
+        "Deployment condition of the review stack: test data was unavailable"
+        " in the review copy.",
+        "Business rule change: confirm it.",
+        "Deploy note: restart and run -u crm together.",
     ],
 )
-def test_each_legacy_human_item_is_shown_as_deploy(reason, text):
+def test_each_legacy_human_item_is_tagged_review(reason):
     body = render_review(result(human_needed=[{"reason": reason}]), Diff({}, ""))[
         "body"
     ]
-    human, agent = body.split("### For the author's agent")
-    assert f"- **Deploy** · {text or reason}" in human
-    assert reason not in agent
+    human, findings = body.split("### Findings")
+    assert f"- **Review** · {reason}" in human
+    assert "### Deploy" not in body
+    assert reason not in findings
     assert "<!-- columba:human=yes -->" in body
 
 
@@ -194,6 +186,18 @@ def test_checklist_overflow_keeps_the_reason_for_no_verdict():
     assert review["body"].startswith(
         "**Columba review of `aaaaaaa`: No verdict: coverage incomplete**"
     )
+
+
+def test_deploy_overflow_keeps_the_review_within_the_publication_limit():
+    steps = [
+        {"reason": f"Upgrade database {i}. " + "x" * 460, "kind": "deploy"}
+        for i in range(250)
+    ]
+    review = render_review(result(human_needed=steps), Diff({}, ""))
+    assert len(json.dumps(review, ensure_ascii=False, separators=(",", ":"))) < 60_000
+    assert f"{NOTHING}### Deploy\n\n- Upgrade database 0." in review["body"]
+    assert "more items omitted." in review["body"]
+    assert "<!-- columba:human=no -->" in review["body"]
 
 
 def test_final_markdown_uses_controller_structure_and_only_the_real_marker():
@@ -272,8 +276,8 @@ def test_archived_website_review_has_a_compact_index_and_inline_details():
         " · 1 must fix · 1 should fix · 1 suggestion\n"
     )
     assert (
-        body.index("### Needs human attention")
-        < body.index("### For the author's agent")
+        body.index("### Human review needed before merge")
+        < body.index("### Findings")
         < body.index(index)
         < body.index("<details>\n<summary>Summary</summary>")
         < body.index(sanitize(data["summary"], block=True))

@@ -326,15 +326,6 @@ class Report:
             return MET
         return UNRESOLVED if browser or skipped else MISSING
 
-    def case_databases_reached(self, result: CaseResult) -> set[str]:
-        """Databases evidenced by the case's browser reach or test invocations."""
-        reached = (result.case.get("reached") or {}).get("database")
-        databases = {reached} if reached else set()
-        for ref in result.case["test_refs"]:
-            if invocation := self.invocations.get(_ref_invocation(ref)):
-                databases.add(invocation.record["database"])
-        return databases
-
     def database_states(self) -> dict[str, tuple[str, str | None]]:
         """Each database's state and reason, from env-status.json (C3)."""
         if self.env_status is None:

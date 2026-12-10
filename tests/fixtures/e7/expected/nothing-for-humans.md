@@ -1,9 +1,8 @@
 **Columba review of `0123456`: Fixes recommended** · 1 should fix · 1 suggestion
-Tested on: scratch database ✓ · anonymized copy ✓.
 
-**Needs human attention:** nothing.
+**Human review needed before merge:** nothing.
 
-### For the author's agent
+### Findings
 
 - **Should fix** · Missing translation wrapper (`website_compassion/controllers/checkout.py:50-51`)
 

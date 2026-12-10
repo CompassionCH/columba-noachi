@@ -1916,7 +1916,7 @@ def test_a_live_review_archives_notes_e2e_and_stop_beside_its_findings(
     assert body.startswith(
         "**Columba review of `aaaaaaa`: Unfinished review · Changes requested**"
     )
-    assert "- **Not done** · " in body.split("### For the author's agent")[0]
+    assert "- **Not done** · " in body.split("### Findings")[0]
 
 
 def test_a_generated_secret_in_a_live_result_holds_it(setup, fake, tmp_path):

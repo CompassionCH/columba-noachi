@@ -217,9 +217,9 @@ def test_controller_reasons_render_in_the_human_section():
     # the flag does not change the verdict
     assert headline == "**Columba review of `aaaaaaa`: No blocking issues**"
     assert rest.startswith(
-        "### Needs human attention\n\n"
+        "### Human review needed before merge\n\n"
         "- **Decision** · The PR changes payment provider code.\n"
-        "- **Deploy** · Check the refund flow.\n\n"
+        "- **Review** · Check the refund flow.\n\n"
     )
 
 

@@ -700,18 +700,16 @@ def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
     ]
 
 
-# Decisions Log 2026-12-09: the review has a section for people, apart
-# from what the author's agent acts on. "Needs human attention" holds only
-# what an agent cannot do, each item tagged by where it comes from: the
-# reviewer's `human_needed` (by its `kind`) and `questions`, e2e.json's
-# `not_tested`, the required checks without a clear result, and an
-# unfinished review's notes `left`. Code findings never go there.
-HUMAN_HEADING = "### Needs human attention"
-HUMAN_NOTHING = "**Needs human attention:** nothing."
-AGENT_HEADING = "### For the author's agent"
+# The human section records what needs a person's review before merge.
+# Typed deployment steps have their own section for whoever deploys.
+# Legacy entries without a kind stay visible to reviewers.
+HUMAN_HEADING = "### Human review needed before merge"
+HUMAN_NOTHING = "**Human review needed before merge:** nothing."
+DEPLOY_HEADING = "### Deploy"
+FINDINGS_HEADING = "### Findings"
 HUMAN_TAGS = (
     ("decision", "Decision"),
-    ("deploy", "Deploy"),
+    ("review", "Review"),
     ("manual_test", "Manual test"),
     ("check", "Required check"),
     ("left", "Not done"),
@@ -722,15 +720,22 @@ _DEPLOY_NOTE = re.compile(r"deploy note\s*:\s*", re.I)
 
 def human_kind(item: dict[str, Any]) -> str:
     """Keep legacy items in the human section unless explicitly classified."""
-    return item.get("kind", "deploy")
+    return item.get("kind", "review")
 
 
-def _human_text(item: dict[str, Any]) -> str:
-    text = item["reason"]
-    if human_kind(item) == "deploy" and (match := _DEPLOY_NOTE.match(text)):
+def _deploy_text(text: str) -> str:
+    if match := _DEPLOY_NOTE.match(text):
         rest = text[match.end() :]
         text = rest[:1].upper() + rest[1:] if rest else text
     return text
+
+
+def _deploy_rows(findings: dict[str, Any]) -> list[str]:
+    return [
+        f"- {_fit(_deploy_text(item['reason']), 1000)}"
+        for item in findings.get("human_needed", [])
+        if human_kind(item) == "deploy"
+    ]
 
 
 def environment_notes(findings: dict[str, Any]) -> list[str]:
@@ -779,8 +784,8 @@ def human_items(
     items: dict[str, list[str]] = {tag: [] for tag, _ in HUMAN_TAGS}
     for item in findings.get("human_needed", []):
         kind = human_kind(item)
-        if kind != "environment":
-            items[kind].append(_fit(_human_text(item), 1000))
+        if kind in items:
+            items[kind].append(_fit(item["reason"], 1000))
     items["decision"].extend(
         f"{_location(item, 120)}: {_fit(item['question'], 1000)}"
         for item in findings.get("questions", [])
@@ -813,13 +818,8 @@ def human_attention(body: str) -> bool | None:
     return None if not found else found[-1] == "yes"
 
 
-def _human_section(items: HumanItems, *, limit: int | None = None) -> list[str]:
-    """The section for people, one line per item; a single line when
-    nothing needs a person."""
-    if not items.needed:
-        return [HUMAN_NOTHING, ""]
-    rows = [f"- **{label}** · {text}" for label, text in items.rows]
-    lines = [HUMAN_HEADING, ""]
+def _item_section(heading: str, rows: list[str], limit: int | None) -> list[str]:
+    lines = [heading, ""]
     remaining = limit
     for index, row in enumerate(rows):
         if remaining is not None:
@@ -1104,12 +1104,22 @@ def _fitted(
 ) -> dict[str, Any]:
     """The body under GitHub's size limit: the full form first, then the
     environment notes cut (Astra gate, finding 7), then shorter and fewer
-    finding and case details, then the human section's overflow cut."""
+    finding and case details, then the human and deploy sections' overflow cut."""
     sha = findings["head_sha"]
     marks = [human_marker(human.needed), review_marker(sha)]
+    human_rows = [f"- **{label}** · {text}" for label, text in human.rows]
+    deploy_rows = _deploy_rows(findings)
 
     def build(limits: _Limits, environment: bool, limit: int | None):
-        common = [*headline, *_human_section(human, limit=limit), AGENT_HEADING, ""]
+        human_section = (
+            _item_section(HUMAN_HEADING, human_rows, limit)
+            if human.needed
+            else [HUMAN_NOTHING, ""]
+        )
+        deploy_section = (
+            _item_section(DEPLOY_HEADING, deploy_rows, limit) if deploy_rows else []
+        )
+        common = [*headline, *human_section, *deploy_section, FINDINGS_HEADING, ""]
         compact = limits == COMPACT
         tail = [*optional(environment, compact), "", *footer, *marks]
         return _assemble(
@@ -1194,7 +1204,7 @@ NO_RESULT_WORDS = "no result"
 PROGRESS_WORDS = {"done": "done", "partial": "partial", "started": "started"}
 NOTES_ONLY_SUMMARY = (
     "The review stopped before it wrote its findings. What it investigated"
-    " follows; what is left is listed under Needs human attention."
+    " follows; what is left is listed under Human review needed before merge."
 )
 
 
@@ -1390,57 +1400,6 @@ CAUSE_COUNT_WORDS = {
     "unknown": "cause unknown",
     "no": "not caused by this PR",
 }
-TESTED_DATABASES = {"scratch": "scratch database", "anon": "anonymized copy"}
-_OUTSIDE = "a Columba-side problem, not this PR's"
-TESTED_WHY = {
-    "template_missing": f"no anonymized template: {_OUTSIDE}",
-    "template_too_old": f"its template is too old: {_OUTSIDE}",
-    "base_step_failed": f"not brought up: {_OUTSIDE}",
-    "stack_failed": "not installed at the stack's pins: a stack problem, not this PR's",
-    "pr_step_failed": "this PR's upgrade or install failed",
-    "ahead": "it already holds a later version of a changed module",
-    "replay": "a replay only queries it",
-}
-TESTED_NOTHING = {
-    "merge_conflict": (
-        "this PR does not merge cleanly into its base: merge or rebase it and push"
-    ),
-    "no_stack": f"Columba's Odoo stack is missing or incomplete: {_OUTSIDE}",
-    "disabled": "the end-to-end tests are turned off in Columba's configuration",
-}
-
-
-def tested_line(report: Any) -> str | None:
-    """Decisions Log 2026-12-09: one line on what the tests ran on, where
-    a problem of Columba's environment is said once."""
-    status = report.env_status
-    if status is None:
-        return None
-    if status["e2e"] in TESTED_NOTHING:
-        return f"Tested on: nothing ({TESTED_NOTHING[status['e2e']]})."
-    states = report.database_states()
-    ran = {r.case["database"] for r in report.cases if r.outcome in ("pass", "fail")}
-    blocked = {
-        database
-        for r in report.cases
-        if r.outcome == "blocked"
-        for database in report.case_databases_reached(r)
-    }
-    parts = []
-    for name in sorted(states, key=lambda n: (n != "scratch", n)):
-        state, reason = states[name]
-        text = TESTED_DATABASES.get(name, name)
-        if name in ran:
-            qualifier = " (queried only, never served)" if state == "data_only" else ""
-            parts.append(f"{text} ✓{qualifier}")
-        elif name in blocked:
-            parts.append(f"{text} (reached, blocked)")
-        elif state in ("ready", "data_only"):
-            parts.append(f"{text} (not used)")
-        else:
-            why = TESTED_WHY.get(reason) or DATABASE_STATE_WORDS[state]
-            parts.append(f"{text} ✗ ({why})")
-    return f"Tested on: {' · '.join(parts)}." if parts else None
 
 
 def check_rows(report: Any) -> list[str]:
@@ -1586,11 +1545,9 @@ def render_live_review(
             head.extend((f"No verdict: {reason_text(reason)}.", ""))
     else:
         label = verdict_title(decision.verdict, reason)
-    tested = tested_line(report)
     uncited = uncited_failures(report, findings)
     headline = [
         _verdict_line(sha, label, findings, len(uncited)),
-        *([tested] if tested else []),
         "",
         *head,
         *_since(findings, since),

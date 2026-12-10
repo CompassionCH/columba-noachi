@@ -1,17 +1,16 @@
 **Columba review of `0123456`: Unfinished review**
-Tested on: scratch database ✗ (not installed) · anonymized copy ✗ (not installed).
 
 **Unfinished review.** The review reached its 120-minute limit.
 
 No verdict: coverage incomplete; the review is unfinished; no test database could be brought up to the PR's code; a required check has no result.
 
-### Needs human attention
+### Human review needed before merge
 
 - **Required check** · The module tests of `account_compassion` — no result; rerun them on the PR's code.
 - **Required check** · The module tests of `website_compassion` — no result; rerun them on the PR's code.
 - **Not done** · The BLIK payment method — The PayU sandbox did not answer within the session.
 
-### For the author's agent
+### Findings
 
 ### Coverage
 | Area | Status | Files |
@@ -21,7 +20,7 @@ No verdict: coverage incomplete; the review is unfinished; no test database coul
 <details>
 <summary>End-to-end tests: no case ran</summary>
 
-The review stopped before it wrote its findings. What it investigated follows; what is left is listed under Needs human attention.
+The review stopped before it wrote its findings. What it investigated follows; what is left is listed under Human review needed before merge.
 
 ### What was investigated
 - website\_compassion (done): Read the checkout controller and its callers; traced the amount from the form to the invoice line.

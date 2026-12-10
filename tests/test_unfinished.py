@@ -13,9 +13,7 @@ import pytest
 
 from columba.controller.diff import Diff
 from columba.controller.render import (
-    AGENT_HEADING as AGENT,
-)
-from columba.controller.render import (
+    FINDINGS_HEADING,
     HUMAN_HEADING,
     NO_CASE_YET,
     check_rows,
@@ -67,7 +65,7 @@ def test_each_stop_reason_has_its_heading_and_text(c, stop):
     )
     assert f"**{UNFINISHED_HEADING}.** {stop_text(stop, 120)}" in text
     assert "### What was investigated" in text and "### What is left" not in text
-    assert "- **Not done** · The BLIK payment method" in text.split(AGENT)[0]
+    assert "- **Not done** · The BLIK payment method" in text.split(FINDINGS_HEADING)[0]
     golden(f"unfinished-{stop}", text)
 
 
@@ -86,9 +84,9 @@ def test_the_notes_only_review(tmp_path):
     text = body(report, TRIAGE)
     assert "| website\\_compassion | not_reviewed |" in text
     assert NO_CASE_YET in text
-    agent = text.split(AGENT)[1]
+    agent = text.split(FINDINGS_HEADING)[1]
     assert "- **" not in agent  # no finding
-    human = text.split(AGENT)[0]
+    human = text.split(FINDINGS_HEADING)[0]
     assert "- **Not done** · The BLIK payment method" in human  # Astra 6
     assert "- **Required check** · The module tests of `website_compassion`" in human
     golden("notes-only", text)
@@ -258,7 +256,7 @@ def test_the_required_checks_line_names_each_open_check_once(c):
         "The module tests of `account_compassion` — no result;"
         " rerun them on the PR's code.",
     ]
-    human = body(c.load()).split(AGENT)[0]
+    human = body(c.load()).split(FINDINGS_HEADING)[0]
     assert all(f"- **Required check** · {row}" in human for row in rows)
 
 
@@ -291,7 +289,7 @@ def test_unresolved_declared_check_lists_each_pending_module_suite(c):
         issue=None,
         caused_by_pr="unknown",
     )
-    human = body(c.load()).split(AGENT)[0]
+    human = body(c.load()).split(FINDINGS_HEADING)[0]
     assert "R3: Run the payment regression suite. — no clear result" in human
     for module in modules:
         assert human.count(f"The module tests of `{module}` — no clear result") == 1
@@ -375,7 +373,7 @@ def test_every_live_body_ends_with_its_one_marker(c, tmp_path):
 # --- Decisions Log 2026-12-09: the layout of a live review ----------------------
 
 
-def test_the_tested_line_says_a_columba_side_problem_once(c):
+def test_environment_details_stay_in_the_collapsed_block(c):
     c.drop_case("E2")
     c.edit(
         "env-status.json",
@@ -390,27 +388,22 @@ def test_the_tested_line_says_a_columba_side_problem_once(c):
         ),
     )
     text = body(c.load())
-    assert text.split("\n")[1] == (
-        "Tested on: scratch database ✓ · anonymized copy ✗ (not brought up:"
-        " a Columba-side problem, not this PR's)."
-    )
-    checklist = text.split(AGENT)[0]
-    assert "catch-up" not in checklist
-    details = text.split("<details>\n")[1]
+    assert text.splitlines()[1:4] == ["", HUMAN_HEADING, ""]
+    assert "Tested on:" not in text
+    visible, details = text.split("<details>\n", 1)
+    assert "catch-up" not in visible
+    assert "Databases:" not in visible
+    assert "it could not be brought up to the base branch" in details
     assert details.count("The copy's catch-up fails upstream.") == 1
     assert details.index("**Test environment**") < details.index("catch-up")
 
 
-def test_without_e2e_the_tested_line_says_why(c):
+def test_without_e2e_the_collapsed_block_says_why(c):
     c.edit("env-status.json", lambda s: s.update(e2e="merge_conflict"))
-    report = c.load()
-    from columba.controller.render import e2e_counts, tested_line
-
-    assert tested_line(report) == (
-        "Tested on: nothing (this PR does not merge cleanly into its base:"
-        " merge or rebase it and push)."
-    )
-    assert e2e_counts(report) == "End-to-end tests: did not run"
+    visible, details = body(c.load()).split("<details>\n", 1)
+    assert "Tested on:" not in visible
+    assert details.startswith("<summary>End-to-end tests: did not run</summary>")
+    assert "does not merge cleanly" in details
 
 
 def test_cases_are_counted_and_failures_caused_by_the_pr_come_first(c):
@@ -433,7 +426,7 @@ def test_what_was_not_tested_is_a_manual_test_before_merging(c):
     text = body(c.load())
     assert (
         "- **Manual test** · BLIK payment — The PayU sandbox did not answer."
-        in (text.split(AGENT)[0])
+        in (text.split(FINDINGS_HEADING)[0])
     )
     assert "Still for a human tester" not in text
     assert text.count("BLIK payment") == 1
@@ -466,77 +459,51 @@ def test_a_review_with_nothing_for_humans_says_so_in_one_line(c):
     nothing_for_humans(c)
     text = body(c.load())
     assert text.startswith("**Columba review of `0123456`: Fixes recommended**")
-    assert f"\n\n{HUMAN_NOTHING}\n\n{AGENT}\n\n" in text
+    assert f"\n\n{HUMAN_NOTHING}\n\n{FINDINGS_HEADING}\n\n" in text
     assert HUMAN_HEADING not in text
     assert human_attention(text) is False
     golden("nothing-for-humans", text)
 
 
+def test_a_deploy_only_review_does_not_need_a_human(c):
+    from columba.controller.render import HUMAN_NOTHING, human_attention
+
+    nothing_for_humans(c)
+    c.edit(
+        "findings.json",
+        lambda f: f.update(
+            human_needed=[
+                {
+                    "kind": "deploy",
+                    "reason": "Deploy note: upgrade the companion first.",
+                },
+                {"kind": "deploy", "reason": "Restart after the upgrade succeeds."},
+            ]
+        ),
+    )
+    text = body(c.load())
+    assert (
+        f"\n\n{HUMAN_NOTHING}\n\n"
+        "### Deploy\n\n"
+        "- Upgrade the companion first.\n"
+        "- Restart after the upgrade succeeds.\n\n"
+        f"{FINDINGS_HEADING}\n\n"
+    ) in text
+    assert HUMAN_HEADING not in text
+    assert human_attention(text) is False
+
+
 def test_a_must_fix_never_goes_to_the_human_section(c):
     text = body(c.load())
-    human, agent = text.split(AGENT)
+    human, agent = text.split(FINDINGS_HEADING)
     assert "Must fix" not in human and "- **Must fix** ·" in agent
 
 
-def test_a_database_no_case_ran_on_is_not_used(c):
-    """Astra gate, finding 3: the mark says a case ran there."""
-    from columba.controller.render import tested_line
-
-    c.case("E2", database="scratch", reached={"database": "scratch", "website": "CH"})
-    assert tested_line(c.load()) == (
-        "Tested on: scratch database ✓ · anonymized copy (not used)."
-    )
-    c.edit("e2e.json", lambda e: e.update(cases=[]))
-    c.stop("time_limit", "time")
-    assert tested_line(c.load()) == (
-        "Tested on: scratch database (not used) · anonymized copy (not used)."
-    )
-
-
-@pytest.mark.parametrize(
-    ("reached", "expected"),
-    [
-        ("anon", "scratch database (not used) · anonymized copy (reached, blocked)"),
-        ("scratch", "scratch database (reached, blocked) · anonymized copy (not used)"),
-    ],
-)
-def test_tested_on_counts_the_database_a_blocked_browser_case_reached(
-    c, reached, expected
-):
-    c.drop_case("E1")
-    c.case(
-        "E2",
-        outcome="blocked",
-        issue=None,
-        caused_by_pr="unknown",
-        reached={"database": reached, "website": "CH"},
-    )
-    assert body(c.load()).splitlines()[1] == f"Tested on: {expected}."
-
-
-@pytest.mark.parametrize(
-    ("refs", "records", "scratch_status"),
-    [
-        ([], [], "not used"),
-        (["T1/TestCheckout.test_amount"], [invocation()], "reached, blocked"),
-    ],
-)
-def test_tested_on_requires_evidence_for_a_blocked_module_test(
-    c, refs, records, scratch_status
-):
-    c.drop_case("E2")
-    c.case("E1", database="anon", outcome="blocked", test_refs=refs)
-    c.tests(records)
-    assert body(c.load()).splitlines()[1] == (
-        f"Tested on: scratch database ({scratch_status}) · anonymized copy (not used)."
-    )
-
-
-def test_a_failure_no_finding_cites_is_a_visible_line_for_the_agent(c):
+def test_a_failure_no_finding_cites_is_a_visible_line_in_findings(c):
     """Astra gate, finding 4."""
     c.no_must_fix()
     text = body(c.load())
-    agent = text.split(AGENT)[1].split("<details>\n")[0]
+    agent = text.split(FINDINGS_HEADING)[1].split("<details>\n")[0]
     assert (
         "- **Should fix** · Case E2 fails because of this PR and no finding names"
         " it: A negative amount posted past the browser's check" in agent
