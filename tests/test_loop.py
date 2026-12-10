@@ -1320,10 +1320,11 @@ def test_dry_run_publishes_a_listed_pr_to_local_files(h):
     assert h.world.writes() == []
 
 
-def test_readme_describes_the_human_review_callout_and_attribution():
-    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
-    assert "**Human review needed before merge**" in readme
-    assert "Done by: Claude Opus 5.5 · high effort · Claude Code" in readme
+def test_review_format_story_describes_the_human_review_callout_and_attribution():
+    root = Path(__file__).resolve().parents[1]
+    story = (root / "docs/stories/1.7-review-format.md").read_text()
+    assert "**Human review needed before merge:**" in story
+    assert "Done by: Claude Sonnet 5.5 · high effort · Claude Code" in story
 
 
 @pytest.mark.parametrize("mode", ["live", "dry-run"])
