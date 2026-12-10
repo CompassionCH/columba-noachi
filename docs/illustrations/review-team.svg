@@ -9,6 +9,7 @@
     .rail { fill: none; stroke: #6e90b6; stroke-width: 2 }
     .port { fill: #fff; stroke: #4973a4; stroke-width: 2 }
     text { fill: #172f50; font: 600 23px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; text-anchor: middle }
+    .condition { fill: #426186; font-size: 19px; font-weight: 500; text-anchor: start }
     .hub-name { fill: #fff; font-size: 26px; text-anchor: start }
     .armor { fill: #e9f3ff; stroke: #173251; stroke-width: 2.1; stroke-linejoin: round }
     .plate { fill: #a9c4e1 }
@@ -21,6 +22,7 @@
     .signal { fill: none; stroke: #087dff; stroke-width: 3.8; stroke-linecap: round; stroke-dasharray: .10 1.2; opacity: 0 }
     @media (max-width: 520px) {
       text { font-size: 25px }
+      .condition { font-size: 24px }
     }
     @media (prefers-reduced-motion: no-preference) {
       .signal { animation: exchange 9s ease-in-out infinite }
@@ -45,6 +47,7 @@
       .hub { fill: #254769 }
       .node { fill: #1b3049; stroke: #7796b7 }
       .rail { stroke: #8ba9c9 }
+      .condition { fill: #bfd5ed }
       .port { fill: #182b44; stroke: #add2f8 }
       text { fill: #f4f8ff }
       .signal { stroke: #7ccaff }
@@ -105,6 +108,7 @@
   <rect x="1" y="1" width="758" height="266" rx="12" fill="url(#dots)"/>
   <g class="rail"><use href="#code-route"/><use href="#opinion-route"/><use href="#browser-route"/></g>
   <use class="signal" href="#code-route"/><use class="signal opinion" href="#opinion-route"/><use class="signal browser" href="#browser-route"/>
+  <text class="condition" x="397" y="106">As needed</text>
   <g id="orchestrator" transform="translate(380 51)">
     <path class="hub" d="M-130-33H118l12 12v42l-12 12h-248Z"/>
     <use href="#dove-face" transform="translate(-87 1)"/>
