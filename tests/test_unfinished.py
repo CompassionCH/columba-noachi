@@ -702,26 +702,25 @@ def test_a_manual_test_linked_to_an_open_check_is_one_item(c):
     assert "A BLIK donation completes on the Poland website." in details
 
 
-def test_a_legacy_entry_naming_an_open_check_is_merged_with_it(c):
+def test_an_entry_without_a_link_never_merges_with_an_open_check(c):
+    """Astra gate 8: only an explicit `required_check` merges; an entry
+    written before that field stays its own item, whatever its text names."""
     open_check(c, "R5")
-    c.edit(
-        "e2e.json",
-        lambda e: e.update(
-            not_tested=[
-                {
-                    "what": "Completion of the BLIK donation (R5 steps 6 and 7)",
-                    "why": "The sandbox never answered.",
-                }
-            ]
-        ),
-    )
+    entries = [
+        {
+            "what": "Completion of the BLIK donation (R5 steps 6 and 7)",
+            "why": "The sandbox never answered.",
+        },
+        {
+            "what": "Test the refund email separately (R5 covers checkout only)",
+            "why": "No mail catcher on the stack.",
+        },
+    ]
+    c.edit("e2e.json", lambda e: e.update(not_tested=entries))
     human = human_part(body(c.load()))
-    assert human.count("BLIK") == 1
-    assert (
-        "- Completion of the BLIK donation (R5 steps 6 and 7). The sandbox never"
-        " answered. This required check has no clear result yet; rerun it on the"
-        " PR's code.\n"
-    ) in human
+    assert "- Completion of the BLIK donation (R5 steps 6 and 7). The sandbox" in human
+    assert "- Test the refund email separately (R5 covers checkout only). No" in human
+    assert "- Rerun on the PR's code the required check with no clear result" in human
 
 
 def test_an_open_check_alone_says_what_to_rerun_without_its_id(c):

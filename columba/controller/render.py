@@ -829,23 +829,12 @@ class OpenCheck:
     what: str | None = None
 
 
-# An entry written before `required_check` is about a check when its `what`
-# opens with the check's id ("R5, completion of ...") or names it in a
-# parenthesis that starts with it ("... (R5 steps 6 and 7)").
-_SUBJECT_CHECK = re.compile(r"^(R[0-9]{1,3})\b|\((R[0-9]{1,3})\b")
-
-
 def _linked_check(entry: dict[str, Any], open_ids: Collection[str]) -> str | None:
-    """The open declared check an entry leaves open: its `required_check`,
-    or, for an entry written before that field, the open check that is
-    plainly its subject (Astra gate 7: an entry that only mentions a check,
-    "test the refund email separately from R5", stays its own item)."""
-    if "required_check" in entry:
-        named = entry["required_check"]
-        return named if named in open_ids else None
-    found = {a or b for a, b in _SUBJECT_CHECK.findall(entry["what"].strip())}
-    found &= set(open_ids)
-    return found.pop() if len(found) == 1 else None
+    """The open declared check an entry names in its `required_check`.
+    Astra gate 8: never guessed from the text, so an entry written before
+    that field stays its own item."""
+    named = entry.get("required_check")
+    return named if named in open_ids else None
 
 
 def _entry_text(entry: dict[str, Any]) -> tuple[str, bool]:
@@ -1292,37 +1281,53 @@ def _fitted(
 ) -> dict[str, Any]:
     """The body under GitHub's size limit: the full form first, then the
     environment notes cut (Astra gate, finding 7), then shorter and fewer
-    finding and case details, then the human and deploy sections' overflow
-    cut. The whole text of what the human section shortened stays in every
-    form but the last resort (Astra gate 7)."""
+    finding and case details. Astra gate 8: every human item stays visible
+    on every retry. When the shortest findings still do not fit, the
+    collapsed block keeps only the whole text of what the human section
+    shortened, and the deploy section's overflow is cut; the last resort
+    drops that text too. Only human items that alone exceed the limit are
+    ever cut."""
     sha = findings["head_sha"]
     marks = [human_marker(human.needed), review_marker(sha)]
     human_rows = [f"- {text}" for text in human.rows]
     deploy_rows = _deploy_rows(findings)
 
-    def build(limits: _Limits, environment: bool, limit: int | None, full: bool):
+    def build(
+        limits: _Limits,
+        environment: bool,
+        cut: int | None,
+        full: bool,
+        details: bool = True,
+        human_cut: int | None = None,
+    ):
         human_section = (
-            _item_section(HUMAN_HEADING, human_rows, limit)
+            _item_section(HUMAN_HEADING, human_rows, human_cut)
             if human.needed
             else [HUMAN_NOTHING, ""]
         )
         deploy_section = (
-            _item_section(DEPLOY_HEADING, deploy_rows, limit) if deploy_rows else []
+            _item_section(DEPLOY_HEADING, deploy_rows, cut) if deploy_rows else []
         )
         common = [*headline, *human_section, *deploy_section, FINDINGS_HEADING, ""]
         compact = limits == COMPACT
-        tail = [*optional(environment, compact, full), "", *footer, *marks]
+        if details:
+            collapsible = optional(environment, compact, full)
+        else:
+            collapsible = _collapsed(AGENT_DETAILS, human_full(human)) if full else []
+        tail = [*collapsible, "", *footer, *marks]
         return _assemble(
             findings, diff, common, tail, limits, extra(compact) if extra else ()
         )
 
-    tries = [(steps[0], True, None), *((step, False, None) for step in steps)]
-    tries.append((COMPACT, False, 2400))
-    for limits, environment, limit, full in (
-        *((*attempt, True) for attempt in tries),
-        (COMPACT, False, 2400, False),
-    ):
-        payload = build(limits, environment, limit, full)
+    tries = [
+        (steps[0], True, None, True),
+        *((step, False, None, True) for step in steps),
+        (COMPACT, False, 2400, True, False),
+        (COMPACT, False, 2400, False, False),
+        (COMPACT, False, 2400, False, False, 2400),  # human items alone too big
+    ]
+    for attempt in tries:
+        payload = build(*attempt)
         if _wire_size(payload) < REQUEST_LIMIT:
             return payload
     # At most 100 rows, each with two 120-character fields, plus fixed sections.

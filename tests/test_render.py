@@ -176,10 +176,11 @@ def test_every_checklist_item_is_shown_when_the_review_fits():
 
 
 def test_checklist_overflow_keeps_the_reason_for_no_verdict():
-    flags = [{"reason": f"Confirm policy {i}. " + "x" * 460} for i in range(250)]
+    flags = [{"reason": f"Confirm policy {i}. Then " + "x" * 460} for i in range(250)]
     review = render_review(result(human_needed=flags, status="partial"), Diff({}, ""))
     assert len(json.dumps(review, ensure_ascii=False, separators=(",", ":"))) < 60_000
-    assert "more items omitted." in review["body"]
+    assert "more items omitted." not in review["body"]  # Astra gate 8
+    assert all(f"- Confirm policy {i}.\n" in review["body"] for i in range(250))
     assert review["body"].startswith(
         "**No verdict** on `aaaaaaa`: coverage incomplete."
     )
@@ -936,3 +937,34 @@ def test_archived_prose_is_published_in_plain_typography():
     body = render_review(data, Diff({}, ""))["body"]
     assert "- Decide whether to publish, payment is pending.\n" in body
     assert plain(body)
+
+
+def test_no_retry_drops_a_visible_human_action():
+    """Astra gate 8: 58 schema-valid decisions whose whole text does not
+    fit beside them; every decision stays visible, the last one too."""
+    decisions = [
+        {
+            "reason": f"Decide on policy {i} " + "and its wording " * 50 + "now."
+            " " + "Then confirm the details with the owner " * 4 + "today.",
+            "kind": "decision",
+        }
+        for i in range(57)
+    ]
+    decisions.append(
+        {
+            "reason": "Decide whether refunds are emailed "
+            + "to donors " * 70
+            + "now. Then tell support.",
+            "kind": "decision",
+        }
+    )
+    data = result(finding(), human_needed=decisions)
+    validate_findings(data)
+    review = render_review(data, Diff({}, ""))
+    body = review["body"]
+    assert len(json.dumps(review, ensure_ascii=False, separators=(",", ":"))) < 60_000
+    assert "more items omitted" not in body
+    human = body.split("### Findings")[0]
+    assert all(f"- Decide on policy {i} and" in human for i in range(57))
+    assert "- Decide whether refunds are emailed to donors" in human
+    assert "#### Must fix" in body
