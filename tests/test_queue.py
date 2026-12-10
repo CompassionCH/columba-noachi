@@ -1550,3 +1550,27 @@ def test_a_failed_worker_logs_its_traceback(state, cfg, schedulers, caplog):
     (record,) = [r for r in caplog.records if "review worker failed" in r.getMessage()]
     assert record.exc_info is not None and record.exc_info[1] is error
     assert "database is locked" in caplog.text
+
+
+def test_checkpoint_inspection_leaves_sqlite_available_to_other_writers(
+    state, cfg, tmp_path, schedulers
+):
+    from columba.controller import resume
+
+    paused = run_to_end(
+        state,
+        cfg,
+        schedulers,
+        lambda claim: Ending(JobState.PAUSED, result=settled(claim, tmp_path)),
+    )
+    scheduler = schedulers(lambda job, _: settled(job, tmp_path))
+
+    def checkpoint(job):
+        # The scan may have to read large checkpoint files off a busy disk.
+        other = State(tmp_path / "state.sqlite3", timeout=0)
+        with closing(other.db):
+            other.start_poll()
+        return resume.START_OVER
+
+    scheduler.checkpoint = checkpoint
+    assert [claim.id for claim in scheduler.tick().claimed] == [paused.id]
