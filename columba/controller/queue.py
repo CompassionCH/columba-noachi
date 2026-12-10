@@ -31,6 +31,7 @@ from columba.controller.jobs import (
     load_jobs,
 )
 from columba.controller.ledger import TokenStore, usd
+from columba.controller.publisher import publication_archive_exists
 from columba.controller.state import STOP_READ_TIMEOUT_SECONDS, State
 from columba.controller.triage import Triage, TriageIncomplete
 
@@ -48,6 +49,8 @@ _UNRESOLVED = frozenset(
 )
 _INCOMPLETE_REASON = "incomplete_reason"
 NO_TRIAGE = "no verified triage"
+_WORKER_RETRY_LIMIT = 2
+_WORKER_RETRY_EXHAUSTED = "worker retry limit reached"
 
 
 def _verified(job: Job) -> bool:
@@ -466,6 +469,17 @@ class Queue:
         ).fetchone()
         return call is not None or TokenStore(self.state).exhausted(job.review_id)
 
+    def _worker_retry_candidate(self, claim: Job) -> Job | None:
+        job = self._current_claim(claim)
+        if job is None or job.stop_reason is not None or self._has_spent(job):
+            return None
+        post = self.state.get_post(
+            job.repo, job.pr, job.head_sha, "review", rerun=job.reruns
+        )
+        if post is not None:
+            return None
+        return job
+
     def _finish_stop(self, job: Job, warning: str | None = None) -> bool:
         if job.stop_reason is None:
             return False
@@ -721,8 +735,8 @@ class Scheduler:
         # the audit row of a gate approval a claim relied on (FR34), written
         # in the claim's own transaction
         self.record_approval = record_approval
-        # where an interrupted review resumes from (story 3.2), read from
-        # its review directory inside the claim's transaction
+        # Where an interrupted review resumes from (story 3.2), read from
+        # its review directory before the claim's transaction.
         self.checkpoint = checkpoint or (lambda job: resumes.checkpoint(job, cfg))
         # recovery revokes the GitHub token an abandoned attempt left behind
         self.revoke_github = revoke_github
@@ -820,6 +834,10 @@ class Scheduler:
                             queue._set_state(
                                 job, JobState.PAUSED, "interrupted after spending"
                             )
+                        elif job.worker_retries >= _WORKER_RETRY_LIMIT:
+                            queue._set_state(
+                                job, JobState.FAILED, _WORKER_RETRY_EXHAUSTED
+                            )
                         else:
                             queue._requeue(job)
 
@@ -828,25 +846,35 @@ class Scheduler:
             self._lock_scheduler()
             state = State(self.state_path)
         with closing(state.db):
-            approvals = []
+            candidates = []
+            running = state.db.execute(
+                "SELECT count(*) FROM jobs WHERE state = ?", (JobState.RUNNING,)
+            ).fetchone()[0]
+            tokens = TokenStore(state)
             for job in load_jobs(state, _CANDIDATES):
                 if not self.claimable(job):
                     continue
                 if job.state == JobState.PAUSED:
                     # a resume needs no gate approval: decide() is not called
-                    approvals.append((job, False))
+                    if (
+                        running < self.cfg.concurrency
+                        and job.review_id is not None
+                        and job.budget_usd is not None
+                        and not tokens.exhausted(job.review_id)
+                    ):
+                        candidates.append((job, self.checkpoint(job)))
                     continue
                 try:
                     approved = self.approval(job)
                 except Exception:
                     approved = False
-                approvals.append((job, approved))
+                candidates.append((job, approved))
 
             with self._guard:
                 self._lock_scheduler()
                 if self.shutting_down():  # it came during the approval reads
                     return TickResult([], [])
-                result = self._claim(Queue(state), approvals)
+                result = self._claim(Queue(state), candidates)
                 started = []
                 for job in result.claimed:
                     assert job.review_id is not None
@@ -865,7 +893,11 @@ class Scheduler:
                         self._finish(Queue(state), job, thread_failed=True)
             return TickResult(started, result.waits)
 
-    def _claim(self, queue: Queue, approvals: list[tuple[Job, bool]]) -> TickResult:
+    def _claim(
+        self,
+        queue: Queue,
+        candidates: list[tuple[Job, bool | resumes.Checkpoint]],
+    ) -> TickResult:
         state = queue.state
         result = TickResult([], [])
         with _write(state):
@@ -874,13 +906,17 @@ class Scheduler:
             running = state.db.execute(
                 "SELECT count(*) FROM jobs WHERE state = ?", (JobState.RUNNING,)
             ).fetchone()[0]
-            for snapshot, approved in approvals:
+            for snapshot, evidence in candidates:
                 job = load_job(state, snapshot.id)
                 if job is None or job != snapshot:
                     continue
-                if job.state == JobState.PAUSED:
+                if isinstance(evidence, resumes.Checkpoint):
                     claimed, position = self._resume(
-                        queue, job, position, free=running < self.cfg.concurrency
+                        queue,
+                        job,
+                        position,
+                        evidence,
+                        free=running < self.cfg.concurrency,
                     )
                     if claimed is not None:
                         result.claimed.append(claimed)
@@ -892,7 +928,7 @@ class Scheduler:
                     if job.reason != NO_TRIAGE:
                         queue._set_state(job, JobState.QUEUED, NO_TRIAGE)
                     continue
-                decision = self.decide(job, position, self.cfg, approved=approved)
+                decision = self.decide(job, position, self.cfg, approved=evidence)
                 kind = decision.kind
                 if isinstance(kind, Enum):
                     kind = kind.name
@@ -905,9 +941,9 @@ class Scheduler:
                     raise ValueError("invalid admission decision")
                 elif running < self.cfg.concurrency:
                     if self.record_approval is not None and self._relied_on(
-                        job, position, approved
+                        job, position, evidence
                     ):
-                        self.record_approval(state, approved)
+                        self.record_approval(state, evidence)
                     review_id = launcher.new_review_id(job, now, secrets.token_hex(4))
                     queue._set_state(
                         job,
@@ -930,7 +966,13 @@ class Scheduler:
         return result
 
     def _resume(
-        self, queue: Queue, job: Job, position: Position, *, free: bool
+        self,
+        queue: Queue,
+        job: Job,
+        position: Position,
+        point: resumes.Checkpoint,
+        *,
+        free: bool,
     ) -> tuple[Job | None, Position]:
         """Story 3.2 D2: claim an interrupted review again, inside the
         claim's transaction, keeping its review id and its ceiling. Returns
@@ -945,7 +987,6 @@ class Scheduler:
             return None, position
         if not free:
             return None, position  # a resume waits for a slot like any job
-        point = self.checkpoint(job)
         remainder = resumes.remainder_usd(state.db, job)
         enough = remainder >= max(resumes.one_call_usd(self.cfg), usd("0.01"))
         # as a first admission: up to the room's last cent
@@ -1059,8 +1100,12 @@ class Scheduler:
                     ):
                         # nothing was issued: no cleanup to wait for (AC7)
                         self._finish_unlaunched(queue, job, error)
-                    else:
-                        # cleanup unconfirmed: the claim stays for recovery
+                    elif (
+                        foreground
+                        or isinstance(error, launcher.LaunchError)
+                        or not self._retry_failed_worker(queue, job, error)
+                    ):
+                        # The claim stays for startup recovery.
                         self._finish(queue, job, None)
                     if foreground:
                         raise
@@ -1081,6 +1126,33 @@ class Scheduler:
         finally:
             with self._guard:
                 self._workers.pop(job.review_id, None)
+
+    def _retry_failed_worker(self, queue: Queue, claim: Job, error: Exception) -> bool:
+        assert claim.review_id is not None
+        try:
+            job = queue._worker_retry_candidate(claim)
+            if job is None or publication_archive_exists(self.cfg.state_dir, job):
+                return False
+            problem = launcher.remove_review_containers(
+                launcher.Docker(), claim.review_id
+            )
+            if problem is not None:
+                return False
+            # Recheck the ledger, post and stop with the write lock held.
+            with _write(queue.state):
+                job = queue._worker_retry_candidate(claim)
+                if job is None:
+                    return False
+                TokenStore(queue.state).revoke(claim.review_id)
+                if job.worker_retries >= _WORKER_RETRY_LIMIT:
+                    reason = f"{_WORKER_RETRY_EXHAUSTED} ({type(error).__name__})"
+                    queue._set_state(job, JobState.FAILED, reason)
+                else:
+                    queue._requeue(job, worker_retries=job.worker_retries + 1)
+        except Exception:
+            log.warning("job %d: worker retry check failed", claim.id, exc_info=True)
+            return False
+        return True
 
     def _read_stop(self, job_id: int) -> str | None:
         # short: the stop monitor reads it again (launcher.STOP_READ_ATTEMPTS)

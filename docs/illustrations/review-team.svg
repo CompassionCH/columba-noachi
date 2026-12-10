@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="244" viewBox="0 0 900 244" role="img" aria-labelledby="title desc">
+<title id="title">How the orchestrator delegates</title>
+<desc id="desc">One orchestrator calls specialists through Claude Code’s Task tool. Each specialist returns a finding or evidence to the same review.</desc>
+<style>
+  .sky-start { stop-color: #fafcff }
+  .sky-end { stop-color: #e9f1ff }
+  .ink-start { stop-color: #173964 }
+  .ink-end { stop-color: #101f3e }
+  .sheet { fill: url(#sky) }
+  .edge { fill: none; stroke: #ccd9eb }
+  .ink { fill: url(#ink) }
+  .shoal { fill: #c7dbf8 }
+  .crest { fill: #1b74f7 }
+  .dots { fill: url(#screen) }
+  .etch { fill: none; stroke: #8cb8ef; stroke-width: .9; opacity: .55 }
+  .glint { fill: none; stroke: #bedfff; stroke-width: 1.7; opacity: 0;
+    stroke-linecap: round; stroke-dasharray: .07 1.2 }
+  .rule { fill: none; stroke: #d0dcec }
+  text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif }
+  .title, .hub { fill: #132b4f; font-size: 21px; font-weight: 640;
+    letter-spacing: -.55px }
+  .hub { fill: #fff; font: italic 26.5px Georgia, "Times New Roman", serif;
+    letter-spacing: -.65px }
+  .row-title { fill: #132b4f; font-size: 18px; font-weight: 640 }
+  .body { fill: #344d6d; font-size: 16px }
+  .prep { fill: #425b7b; font-size: 15px; font-weight: 520 }
+  .night-body { fill: #e2edfc; font-size: 16px }
+  .tag { fill: #345d90; font: 600 12px Menlo, Consolas, monospace;
+    letter-spacing: .8px }
+  .line { fill: none; stroke: #517fb9; stroke-width: 1.5; stroke-linecap: round }
+  .line[href="#setup"] { stroke: #9cb7d8; stroke-width: 1.15 }
+  .inlet { stroke: #98bef1 }
+  .light-text { fill: #f4f8ff }
+  .light-meta { fill: #c0d5f0 }
+  .station { fill: #f9fbff; stroke: #4677b6; stroke-width: 1.6 }
+  .core { fill: #1b74f7 }
+  .signal { fill: none; stroke: #166fee; stroke-width: 3; opacity: 0;
+    stroke-linecap: round; stroke-dasharray: .14 1.2 }
+  .signal.inlet { stroke: #b4e5ff }
+  .echo { fill: none; stroke: #5ea4ff; stroke-width: 1; opacity: 0;
+    transform-box: fill-box; transform-origin: center }
+  @media (prefers-reduced-motion: no-preference) {
+    .signal, .glint { animation: travel 9s ease-in-out infinite }
+    .echo { animation: arrive 9s ease-out infinite }
+  }
+  #still:target .signal, #still:target .glint, #still:target .echo {
+    animation: none; opacity: 0
+  }
+  @keyframes travel {
+    0% { opacity: 0; stroke-dashoffset: .14 }
+    2%, 10% { opacity: 1 }
+    13%, 100% { opacity: 0; stroke-dashoffset: -1 }
+  }
+  @keyframes arrive {
+    0% { opacity: 0; transform: scale(.85) }
+    1.5% { opacity: .75 }
+    12%, 100% { opacity: 0; transform: scale(2.1) }
+  }
+  @media (prefers-color-scheme: dark) {
+    .sky-start { stop-color: #14253b }
+    .sky-end { stop-color: #192e49 }
+    .shoal { fill: #2e4c74 }
+    .ink-start { stop-color: #163862 }
+    .ink-end { stop-color: #0b172e }
+    .edge, .rule { stroke: #374d69 }
+    .title, .row-title { fill: #f5f8ff }
+    .body { fill: #d2deef }
+    .prep, .tag { fill: #abc5e5 }
+    .line { stroke: #7e9fc9 }
+    .line[href="#setup"] { stroke: #667f9f }
+    .station { fill: #182b44; stroke: #99b8e0 }
+    .light-text { fill: #f4f8ff }
+    .light-meta { fill: #c0d5f0 }
+    .core, .signal { stroke: #a0caff }
+    .core { fill: #a0caff }
+  }
+</style>
+<defs>
+<linearGradient id="sky" x2="1" y2=".8"><stop class="sky-start"/><stop class="sky-end" offset="1"/></linearGradient>
+<linearGradient id="ink" x2="1" y2=".3"><stop class="ink-start"/><stop class="ink-end" offset="1"/></linearGradient>
+<pattern id="screen" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".7" fill="#85b9ff" opacity=".46"/></pattern>
+<clipPath id="frame"><rect width="900" height="244" rx="14"/></clipPath>
+</defs>
+<g id="still" clip-path="url(#frame)">
+<rect class="sheet" x="0" y="0" width="900" height="244" rx="0"/>
+<g transform="scale(1 1.0)">
+<path class="shoal" d="M0 0H260C229 43 287 70 261 123S238 194 271 244H0Z"/>
+<path class="crest" d="M0 0H252C220 42 280 74 253 123S232 193 264 244H0Z"/>
+<path class="ink" d="M0 0H247C215 43 273 74 246 124S228 195 257 244H0Z"/>
+<path class="dots" d="M222 0H241C220 38 260 69 250 98C248 60 217 38 222 0Z"/>
+<path class="etch" d="M225 0C209 35 244 59 246 88M233 2C219 38 251 63 252 81M238 133C217 169 218 196 234 223M236 154Q220 193 247 235"/>
+<path class="glint" d="M233 4C213 43 259 69 249 107S213 182 245 235" pathLength="1" style="animation-delay:0.95s"/>
+</g>
+<text class="hub" x="27" y="47">Orchestrator</text>
+<text class="body" x="286" y="45">Calls specialists through Claude Code’s Task tool.</text>
+<text class="tag light-meta" x="65" y="91">SPECIALIST</text>
+<text class="tag" x="286" y="91">WHEN CALLED</text>
+<text class="tag" x="618" y="91">RETURNS TO ORCHESTRATOR</text>
+<defs><path id="call-0" pathLength="1" d="M38 61V109Q38 118 52 118"/></defs>
+<use href="#call-0" class="line inlet"/>
+<use href="#call-0" class="signal inlet" style="animation-delay:0.0s"/>
+<circle class="station" cx="52" cy="118" r="4.2"/>
+<circle class="echo" cx="52" cy="118" r="4.7" style="animation-delay:1.08s"/>
+<text class="row-title light-text" x="66" y="124">Code reviewer</text>
+<text class="body" x="286" y="124">One per area group, in parallel</text>
+<text class="body" x="618" y="124">Findings on changed lines</text>
+<path class="rule" d="M286 143H873"/>
+<defs><path id="call-1" pathLength="1" d="M38 61V157Q38 166 52 166"/></defs>
+<use href="#call-1" class="line inlet"/>
+<use href="#call-1" class="signal inlet" style="animation-delay:2.25s"/>
+<circle class="station" cx="52" cy="166" r="4.2"/>
+<circle class="echo" cx="52" cy="166" r="4.7" style="animation-delay:3.33s"/>
+<text class="row-title light-text" x="66" y="172">Second opinion</text>
+<text class="body" x="286" y="172">A consequential finding is uncertain</text>
+<text class="body" x="618" y="172">Confirmed, refuted or uncertain</text>
+<path class="rule" d="M286 191H873"/>
+<defs><path id="call-2" pathLength="1" d="M38 61V205Q38 214 52 214"/></defs>
+<use href="#call-2" class="line inlet"/>
+<use href="#call-2" class="signal inlet" style="animation-delay:4.5s"/>
+<circle class="station" cx="52" cy="214" r="4.2"/>
+<circle class="echo" cx="52" cy="214" r="4.7" style="animation-delay:5.58s"/>
+<text class="row-title light-text" x="66" y="220">Browser tester</text>
+<text class="body" x="286" y="220">One per database, up to two at once</text>
+<text class="body" x="618" y="220">Observed behavior and evidence</text>
+</g>
+<rect class="edge" x="0.5" y="0.5" width="899" height="243" rx="14"/>
+</svg>

@@ -1,4 +1,8 @@
 import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from textwrap import dedent
 
 from columba.controller.state import BUSY_TIMEOUT_SECONDS, MIGRATIONS, State
 
@@ -92,6 +96,49 @@ def test_migration_14_carries_existing_posts(tmp_path):
     state = State(path)
     row = state.get_post("r", 1, "a", "review")
     assert (row["state"], row["github_id"]) == ("done", 7)
+
+
+def test_migration_18_restarts_after_interruption(tmp_path):
+    path = tmp_path / "s.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("\n".join(MIGRATIONS[:17]))
+        db.execute("PRAGMA user_version = 17")
+        db.execute(
+            "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
+            " estimate_usd, changed_lines, triage_json, enqueued_at)"
+            " VALUES ('site', 1, 'a', 'b', 'alice', 'running', 1, 1, '{}', 'now')"
+        )
+        db.commit()
+
+    # Stop before SQLite writes the version, without letting Python clean up.
+    upgrade = dedent("""\
+        import os
+        import sqlite3
+        import sys
+
+        from columba.controller.state import State
+
+        connect = sqlite3.connect
+
+        def interrupt_version_write(statement):
+            if " ".join(statement.split()).rstrip(";") == "PRAGMA user_version = 18":
+                os._exit(42)
+
+        def connect_with_interrupt(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(interrupt_version_write)
+            return db
+
+        sqlite3.connect = connect_with_interrupt
+        State(sys.argv[1])
+        """)
+    result = subprocess.run([sys.executable, "-c", upgrade, str(path)], timeout=10)
+    assert result.returncode == 42
+
+    with closing(State(path).db) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 18
+        row = db.execute("SELECT state, worker_retries FROM jobs").fetchone()
+        assert tuple(row) == ("running", 0)
 
 
 def test_connections_wait_for_a_busy_database(tmp_path):

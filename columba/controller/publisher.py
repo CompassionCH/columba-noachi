@@ -33,6 +33,7 @@ from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
 from columba.controller.guard import scan
+from columba.controller.jobs import Job
 from columba.controller.render import (
     SHA,
     Decision,
@@ -169,6 +170,24 @@ def _key_of(repo: str, pr: int, sha: str) -> HeadKey:
     ):
         raise ValueError("invalid publication head")
     return (repo, pr, sha)
+
+
+def publication_archive_exists(root: Path, job: Job) -> bool:
+    """Check the current rerun's archives. An unreadable archive raises."""
+    repo, pr, sha = _key_of(job.repo, job.pr, job.head_sha)
+    name = f"{sha}~r{job.reruns}" if job.reruns else sha
+    for kind in ("findings", "dry-run"):
+        directory = root / kind / repo / str(pr) / name
+        try:
+            directory.lstat()
+        except FileNotFoundError:
+            continue
+        if any(
+            entry.name in {"findings.json", VERDICT_FILE, "held", "review.json"}
+            for entry in directory.iterdir()
+        ):
+            return True
+    return False
 
 
 Query = Callable[[str, tuple[Any, ...]], "sqlite3.Row | None"]

@@ -75,6 +75,7 @@ class Job:
     # Milestone 2 (V4): its review was published unfinished (a rerun may
     # reopen it), whatever its reason's text says.
     published_unfinished: bool = False
+    worker_retries: int = 0
 
     @classmethod
     def from_row(cls, row: Any) -> Job:
@@ -105,6 +106,7 @@ class Job:
             reruns=int(row["reruns"]),
             rerun_comment_id=row["rerun_comment_id"],
             published_unfinished=bool(row["published_unfinished"]),
+            worker_retries=int(row["worker_retries"]),
         )
 
 
