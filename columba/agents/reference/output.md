@@ -44,12 +44,13 @@ the question, and names the base branch's doc that is silent or ambiguous
 on the point when there is one. Columba drops a question whose file or line
 does not exist.
 
-Use `human_needed` only for issues an agent cannot resolve. Give each
-entry a `kind` of `decision` for a business or product call, `deploy` for
-a deployment step a person must take, or `environment` for a problem of
-Columba's test environment independent of the PR. The controller shows
-`environment` entries with the test environment details. When the author
-or their agent can fix an issue in code, write a finding at the appropriate
+Give each `human_needed` entry a `kind`. Use `decision` for a business
+or product call a person must make. Use `deploy` for instructions to whoever
+deploys, whether an agent or a person. State the steps in the order they
+should be carried out and say when they apply. Use `environment` for a
+problem of Columba's test environment independent of the PR. The controller
+shows those entries with the test environment details. When the author or
+their agent can fix an issue in code, write a finding at the appropriate
 level. Columba adds its own reasons for changes to critical paths.
 
 ## Cases
