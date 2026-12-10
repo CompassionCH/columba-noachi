@@ -295,7 +295,12 @@ class State:
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         for number, script in enumerate(MIGRATIONS[version:], start=version + 1):
             with self.db:
-                self.db.executescript(script)
+                if number == 18:
+                    # Keep the column and version together if startup is interrupted.
+                    self.db.execute("BEGIN IMMEDIATE")
+                    self.db.execute(script)
+                else:
+                    self.db.executescript(script)
                 self.db.execute(f"PRAGMA user_version = {number}")
 
     def record_head(self, repo: str, pr: int, head_sha: str, author: str) -> bool:
