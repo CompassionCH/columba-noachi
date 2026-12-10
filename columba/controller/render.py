@@ -274,13 +274,21 @@ def review_marker(sha: str, rerun: int = 0, *, sample: bool = False) -> str:
     return f"<!-- columba:head={sha}{suffix} -->"
 
 
+# Decisions Log 2026-12-10: the controller's sentence after the verdict of
+# an unfinished review, which `unfinished_review` reads back.
+UNFINISHED_NOTE = "This review is unfinished."
+_HEADLINE = re.compile(r"\*\*[A-Z][^*\n]*\*\* on `[0-9a-f]{7}`")
+
+
 def unfinished_review(body: str) -> bool:
     """Whether a posted review's headline (`render_review`) says it is
-    unfinished."""
+    unfinished: the verdict line with its unfinished note, or the headline
+    posted before 2026-12-10, `**Columba review of `<sha7>`: Unfinished
+    review...**`."""
     headline = body.split("\n", 1)[0]
-    return headline.startswith("**Columba review of ") and (
-        f": {UNFINISHED_HEADING}" in headline
-    )
+    if headline.startswith("**Columba review of "):
+        return f": {UNFINISHED_HEADING}" in headline
+    return bool(_HEADLINE.match(headline)) and f" {UNFINISHED_NOTE}" in headline
 
 
 def _model_name(model: str) -> str:
@@ -300,8 +308,8 @@ def done_by_line(
 ) -> str:
     names = _fit(" + ".join(_model_name(model) for model in models), 2000)
     harness = f"Claude Code {version}" if version else "Claude Code"
-    line = f"Done by: {names} · {effort} effort · {harness} · {cost}"
-    return f"{line} · {wall}" if wall else line
+    line = f"Done by: {names}, {effort} effort, {harness}, {cost}"
+    return f"{line}, {wall}" if wall else line
 
 
 def duration_text(seconds: float) -> str:
@@ -431,20 +439,54 @@ def _wire_size(value: Any) -> int:
 
 
 def _fit(value: str, limit: int | None, render: Callable[[str], str] = sanitize) -> str:
+    """`value` rendered within `limit`, cut after a whole word when it can
+    be (Decisions Log 2026-12-10: no word is cut in half)."""
     full = render(value)
     if limit is None or _wire_size(full) - 2 <= limit:
         return full
     best = render("…")
+    length = 0
     low, high = 0, len(value) - 1
     while low <= high:
         middle = (low + high) // 2
         candidate = render(value[:middle].rstrip() + "…")
         if _wire_size(candidate) - 2 <= limit:
-            best = candidate
+            best, length = candidate, middle
             low = middle + 1
         else:
             high = middle - 1
+    if 0 < length < len(value) and not value[length].isspace():
+        space = max(value.rfind(" ", 0, length), value.rfind("\n", 0, length))
+        if space > length // 2:
+            whole = render(value[:space].rstrip() + "…")
+            if _wire_size(whole) - 2 <= limit:
+                best = whole
     return best
+
+
+HUMAN_TEXT_LIMIT = 280  # characters of one agent text in the human section
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`(\"'])")
+
+
+def _cap(value: str, limit: int = HUMAN_TEXT_LIMIT) -> tuple[str, bool]:
+    """Decisions Log 2026-12-10: an agent text for a person, rendered with
+    as many whole sentences as fit in `limit` characters (the first always),
+    and whether any was left out; the whole text then goes to the agent
+    details."""
+    text = value.strip()
+    sentences = _SENTENCE_END.split(text)
+    kept = sentences[0]
+    for sentence in sentences[1:]:
+        candidate = f"{kept} {sentence}"
+        if len(candidate) > limit:
+            break
+        kept = candidate
+    return _fit(kept, 1000), kept != text
+
+
+def _as_sentence(text: str) -> str:
+    """A rendered text ending with its full stop."""
+    return text if text.endswith((".", "!", "?", "…")) else f"{text}."
 
 
 def _location(item: dict[str, Any], limit: int | None) -> str:
@@ -472,7 +514,7 @@ def finding_paragraph(item: dict[str, Any], render: Callable[[str], str]) -> str
 def _details(item: dict[str, Any], limit: int | None) -> tuple[str, str]:
     return (
         finding_paragraph(item, partial(_fit, limit=limit)),
-        f"**Fix:** {_fit(item['fix'], limit)}",
+        f"Fix: {_fit(item['fix'], limit)}",
     )
 
 
@@ -494,7 +536,7 @@ def _coverage_row(
     text = _fit(area.get("note", ""), 240, table_text) if note else ""
     contents = ", ".join(listed)
     if text:
-        contents += (" — " if contents else "") + text
+        contents += ("; " if contents else "") + text
     return f"| {_fit(name, 120, table_text)} | {area['status']} | {contents} |"
 
 
@@ -610,7 +652,7 @@ def _impact(findings: dict[str, Any]) -> list[str]:
     entries = findings.get("impact")
     if not entries:
         return []
-    instances = {"ch_pl": "Switzerland–Poland", "nordic": "Nordic"}
+    instances = {"ch_pl": "Switzerland and Poland", "nordic": "Nordic"}
     expected = {
         "affected": "Affected",
         "not_affected": "Not affected",
@@ -650,7 +692,7 @@ def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
         text = FULL_REVIEW_TEXT.get(
             since.full_reason, FULL_REVIEW_TEXT[HISTORY_REWRITTEN]
         )
-        return [f"Full review: {text.format(sha=sha)}.", ""]
+        return [f"Reviewed in full because {text.format(sha=sha)}.", ""]
     previous = [
         *((findings.get("previous") or {}).get("findings") or ()),
         *(
@@ -662,7 +704,7 @@ def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
         f"{sum(item['status'] == status for item in previous)} {words}"
         for status, words, _ in PREVIOUS_STATUSES
     )
-    line = f"**Since the last review ({sha}):** {counts}."
+    line = f"Since the last review of {sha}: {counts}."
     unconfirmed = sum(status == "unconfirmed" for _, status in since.cases)
     if unconfirmed:
         noun = "failure" if unconfirmed == 1 else "failures"
@@ -676,9 +718,11 @@ def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
     rows = []
     remaining = PREVIOUS_ALLOWANCE
     for index, item in enumerate(previous):
-        row = f"- {labels[item['status']]} · {_fit(item['title'], 120)}"
+        title = _fit(item["title"].rstrip().rstrip("."), 120)
+        row = f"- {labels[item['status']]}: {title}"
         if item.get("path"):
             row += f" ({_fit(item['path'], 120, code_span)})"
+        row += "."
         remaining -= _wire_size(row)
         if remaining < 0:
             rows.append(f"- {len(previous) - index} more omitted.")
@@ -702,18 +746,14 @@ def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
 
 # The human section records what needs a person's review before merge.
 # Typed deployment steps have their own section for whoever deploys.
-# Legacy entries without a kind stay visible to reviewers.
+# Legacy entries without a kind stay visible to reviewers. Decisions Log
+# 2026-12-10: plain bullets, one action each, no tag.
 HUMAN_HEADING = "### Human review needed before merge"
-HUMAN_NOTHING = "**Human review needed before merge:** nothing."
+HUMAN_NOTHING = "No human review needed before merge."
+HUMAN_FULL_HEADING = "**Human review items in full**"
 DEPLOY_HEADING = "### Deploy"
 FINDINGS_HEADING = "### Findings"
-HUMAN_TAGS = (
-    ("decision", "Decision"),
-    ("review", "Review"),
-    ("manual_test", "Manual test"),
-    ("check", "Required check"),
-    ("left", "Not done"),
-)
+HUMAN_KINDS = ("decision", "review")  # human_needed kinds of the section
 ENVIRONMENT_ALLOWANCE = 2400  # all environment notes together
 _DEPLOY_NOTE = re.compile(r"deploy note\s*:\s*", re.I)
 
@@ -765,41 +805,140 @@ def _environment_part(notes: list[str]) -> list[str]:
 
 @dataclass(frozen=True)
 class HumanItems:
-    """What only a person can do, by tag (`HUMAN_TAGS`)."""
+    """What only a person can do, one action per row; `full`: the whole
+    text of what the rows shortened or merged, for the agent details."""
 
-    rows: tuple[tuple[str, str], ...]
+    rows: tuple[str, ...]
+    full: tuple[str, ...] = ()
 
     @property
     def needed(self) -> bool:
         return bool(self.rows)
 
 
+@dataclass(frozen=True)
+class OpenCheck:
+    """A required check without a clear result (`report.Check`), with the
+    reviewer's description of a declared one."""
+
+    name: str
+    declared: bool
+    state: str  # missing | unresolved
+    what: str | None = None
+
+
+_CHECK_ID = re.compile(r"\bR[0-9]{1,3}\b")
+
+
+def _linked_check(entry: dict[str, Any], open_ids: Collection[str]) -> str | None:
+    """The open declared check an entry leaves open: its `required_check`,
+    or, for an entry written before that field, the one open check its
+    `what` names."""
+    if "required_check" in entry:
+        named = entry["required_check"]
+        return named if named in open_ids else None
+    found = set(_CHECK_ID.findall(entry["what"])) & set(open_ids)
+    return found.pop() if len(found) == 1 else None
+
+
+def _entry_text(entry: dict[str, Any]) -> tuple[str, bool]:
+    """A not-tested or left entry for a person: what, then why, each cut
+    by sentence."""
+    what, cut_what = _cap(entry["what"])
+    why, cut_why = _cap(entry["why"])
+    return f"{_as_sentence(what)} {why}", cut_what or cut_why
+
+
+def _entry_full(entry: dict[str, Any]) -> str:
+    return f"{_as_sentence(_fit(entry['what'], 500))} {_fit(entry['why'], 500)}"
+
+
+def check_row(check: OpenCheck) -> str:
+    """An open required check alone, for the human section: what to rerun,
+    without its id (Decisions Log 2026-12-10)."""
+    clear = check.state != "missing"
+    verb, result = ("Rerun", "no clear result") if clear else ("Run", "no result")
+    if not check.declared:
+        return (
+            f"{verb} the module tests of {code_span(check.name)} on the PR's"
+            f" code; they have {result} yet."
+        )
+    if check.what:
+        what, _ = _cap(check.what)
+        return f"{verb} on the PR's code the required check with {result} yet: {what}"
+    return f"{verb} required check {check.name} on the PR's code; it has {result} yet."
+
+
+def _check_tail(check: OpenCheck) -> str:
+    if check.state == "missing":
+        return "This required check has no result yet; run it on the PR's code."
+    return "This required check has no clear result yet; rerun it on the PR's code."
+
+
 def human_items(
     findings: dict[str, Any],
     *,
     not_tested: Iterable[dict[str, Any]] = (),
-    checks: Iterable[str] = (),
+    checks: Iterable[OpenCheck] = (),
     left: Iterable[dict[str, Any]] = (),
 ) -> HumanItems:
-    items: dict[str, list[str]] = {tag: [] for tag, _ in HUMAN_TAGS}
+    """Decisions (and legacy items without a kind), questions, the open
+    required checks, then what was not tested and what is left. A
+    not-tested or left entry linked to an open declared check is one item
+    with it (Astra gate 6); each text is cut by sentence, its whole text
+    kept in `full`."""
+    rows: list[str] = []
+    full: list[str] = []
+
+    def add(text: str, cut: bool, whole: str) -> None:
+        rows.append(text)
+        if cut:
+            full.append(whole)
+
     for item in findings.get("human_needed", []):
-        kind = human_kind(item)
-        if kind in items:
-            items[kind].append(_fit(item["reason"], 1000))
-    items["decision"].extend(
-        f"{_location(item, 120)}: {_fit(item['question'], 1000)}"
-        for item in findings.get("questions", [])
+        if human_kind(item) in HUMAN_KINDS:
+            text, cut = _cap(item["reason"])
+            add(text, cut, _fit(item["reason"], 1000))
+    for item in findings.get("questions", []):
+        text, cut = _cap(item["question"])
+        where = _location(item, 120)
+        add(f"{where}: {text}", cut, f"{where}: {_fit(item['question'], 1000)}")
+    checks = list(checks)
+    open_ids = [check.name for check in checks if check.declared]
+    linked: dict[str, list[dict[str, Any]]] = {}
+    unlinked: list[list[dict[str, Any]]] = [[], []]
+    for index, entries in enumerate((not_tested, left)):
+        for entry in entries:
+            if (check_id := _linked_check(entry, open_ids)) is not None:
+                linked.setdefault(check_id, []).append(entry)
+            else:
+                unlinked[index].append(entry)
+    for check in checks:
+        if not (entries := linked.get(check.name if check.declared else "")):
+            continue
+        lead = entries[0]  # what was not tested, before what is left
+        text, cut = _entry_text(lead)
+        rows.append(f"{text} {_check_tail(check)}")
+        if check.what:
+            full.append(f"Required check {check.name}: {_fit(check.what, 500)}")
+        full.extend(_entry_full(entry) for entry in entries if entry is not lead or cut)
+    rows.extend(
+        check_row(check)
+        for check in checks
+        if not (check.declared and check.name in linked)
     )
-    items["manual_test"].extend(
-        f"{_fit(item['what'], 200)} — {_fit(item['why'], 300)}" for item in not_tested
-    )
-    items["check"].extend(checks)
-    items["left"].extend(
-        f"{_fit(item['what'], 300)} — {_fit(item['why'], 300)}" for item in left
-    )
-    return HumanItems(
-        tuple((label, text) for tag, label in HUMAN_TAGS for text in items[tag])
-    )
+    for entries in unlinked:
+        for entry in entries:
+            text, cut = _entry_text(entry)
+            add(text, cut, _entry_full(entry))
+    return HumanItems(tuple(rows), tuple(full))
+
+
+def human_full(human: HumanItems) -> list[str]:
+    """The agent details' copy of what the human section shortened."""
+    if not human.full:
+        return []
+    return ["", HUMAN_FULL_HEADING, "", *(f"- {text}" for text in human.full)]
 
 
 def human_marker(needed: bool) -> str:
@@ -852,7 +991,6 @@ def _optional(
     return rows
 
 
-OUTCOME_MARKS = {"pass": "✓", "fail": "✗"}
 OUTCOME_WORDS = {
     "pass": "passed",
     "fail": "failed",
@@ -901,10 +1039,11 @@ def _age(days: float | None) -> str:
 
 
 DETAILS_SUMMARY = "Details and fix"
+AGENT_DETAILS = "Agent details"  # the collapsed block's title
 
 
 def severity_counts(items: Iterable[dict[str, Any]], extra_should: int = 0) -> str:
-    """ "1 must fix · 2 suggestions": the findings per severity, for the
+    """ "1 must fix, 2 suggestions": the findings per severity, for the
     verdict line, `extra_should` failing cases no finding cites counted as
     Should fix; empty without findings."""
     levels = [item["level"] for item in items] + ["should_fix"] * extra_should
@@ -916,17 +1055,38 @@ def severity_counts(items: Iterable[dict[str, Any]], extra_should: int = 0) -> s
     ):
         if count := levels.count(level):
             parts.append(f"{count} {singular if count == 1 else plural}")
-    return " · ".join(parts)
+    return ", ".join(parts)
 
 
 def _verdict_line(
-    sha: str, label: str, findings: dict[str, Any], extra_should: int = 0
+    sha: str,
+    decision: Decision,
+    findings: dict[str, Any],
+    extra_should: int = 0,
+    stop: str | None = None,
 ) -> str:
-    """The headline: `unfinished_review` and the publisher read its first
-    part, `**Columba review of `<sha7>`: <label>**`."""
-    line = f"**Columba review of `{sha[:7]}`: {label}**"
+    """Decisions Log 2026-12-10: the headline, one plain sentence,
+    `**Changes requested** on `<sha7>` (1 must fix, 2 suggestions).`; with
+    no verdict, its reasons after a colon. `stop`: an unfinished review's
+    stop text, after `UNFINISHED_NOTE` (which `unfinished_review` reads);
+    its "unfinished" reason is then not repeated."""
+    reason = decision.reason
+    if decision.verdict is not None:
+        title, why = verdict_title(decision.verdict), ""
+    else:
+        if reason is None:
+            raise ValueError("a verdict or a controller reason is required")
+        reasons = reason if isinstance(reason, tuple) else (reason,)
+        if stop is not None:
+            reasons = tuple(item for item in reasons if item != Reason.UNFINISHED)
+        title = "No verdict"
+        why = f": {reason_text(reasons)}" if reasons else ""
+    line = f"**{title}** on `{sha[:7]}`"
     if counts := severity_counts(findings["findings"], extra_should):
-        line += f" · {counts}"
+        line += f" ({counts})"
+    line += f"{why}."
+    if stop is not None:
+        line += f" {UNFINISHED_NOTE} {stop}"
     return line
 
 
@@ -962,33 +1122,42 @@ class _Limits:
 COMPACT = _Limits(120, 0, 0, suggestions=False, should_details=False)
 
 
+FINDING_GROUPS = {
+    "must_fix": "Must fix",
+    "should_fix": "Should fix",
+    "suggestion": "Suggestions",
+}
+
+
 def _assemble(
     findings: dict[str, Any],
     diff: Diff,
     common: list[str],
     optional: list[str],
     limits: _Limits,
-    extra: Iterable[str] = (),
+    should: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """`extra`: lines after the findings (a failing case no finding
-    cites)."""
+    """Decisions Log 2026-12-10: the findings under one heading per level,
+    a plain bullet each. `should`: rows of the Should fix group after its
+    findings (a failing case no finding cites)."""
     lines = common.copy()
     comments = []
+    should = list(should)
     omitted_suggestions = omitted_should_details = omitted_must_details = 0
     for level, label in LEVELS:
         items = [item for item in findings["findings"] if item["level"] == level]
-        if not items:
+        extra = should if level == "should_fix" else []
+        if not items and not extra:
             continue
         if level == "suggestion" and not limits.suggestions:
             omitted_suggestions = len(items)
             continue
+        lines.extend((f"#### {FINDING_GROUPS[level]}", ""))
         for item in items:
-            title = _fit(item["title"], limits.location)
-            if item.get("area") == CROSS_AREA:
-                title = f"Cross-area · {title}"
-            lines.append(
-                f"- **{label}** · {title} ({_location(item, limits.location)})"
-            )
+            title = _fit(item["title"].rstrip().rstrip("."), limits.location)
+            cross = item.get("area") == CROSS_AREA
+            where = _location(item, limits.location)
+            lines.append(f"- {title} ({where}{', cross-area' if cross else ''}).")
             detail = limits.detail != 0 and (
                 level != "should_fix" or limits.should_details
             )
@@ -998,8 +1167,9 @@ def _assemble(
                 and len(comments) < limits.inline
                 and diff.commentable(path, line, start)
             ):
+                kind = label.lower() + (", cross-area" if cross else "")
                 body = "\n\n".join(
-                    (f"**{label}: {title}**", *_details(item, limits.detail))
+                    (f"**{title}** ({kind})", *_details(item, limits.detail))
                 )
                 comment = {"path": path, "line": line, "side": "RIGHT", "body": body}
                 if start is not None and start != line:
@@ -1014,7 +1184,7 @@ def _assemble(
                 omitted_should_details += 1
             else:
                 omitted_must_details += 1
-    lines.extend(extra)
+        lines.extend((*extra, ""))
     if limits.detail is not None:
         lines.extend(("", "Details shortened to fit GitHub's size limit."))
     for count, label in (
@@ -1023,7 +1193,7 @@ def _assemble(
         (omitted_must_details, "must-fix details"),
     ):
         if count:
-            lines.append(f"- {count} {label} omitted.")
+            lines.extend(("", f"{count} {label} omitted to fit GitHub's size limit."))
     lines.extend(optional)
     # one blank line between blocks: a block left out leaves no gap
     lines = [line for i, line in enumerate(lines) if line or (i and lines[i - 1] != "")]
@@ -1051,18 +1221,19 @@ def render_review(
     sha = findings["head_sha"]
     if decision is None:
         decision = decide(findings, blockers)
-    label = verdict_title(decision.verdict, decision.reason)
-    headline = [_verdict_line(sha, label, findings), "", *_since(findings, since)]
+    headline = [_verdict_line(sha, decision, findings), "", *_since(findings, since)]
     impact = _impact(findings)
     notes = environment_notes(findings)
+    human = human_items(findings)
 
     def optional(environment: bool, compact: bool) -> list[str]:
         return [
             *_coverage(findings, fan_out),
             *_collapsed(
-                "Summary and expected impact" if impact else "Summary",
+                AGENT_DETAILS,
                 [
                     _summary(findings),
+                    *(human_full(human) if environment else ()),
                     *impact,
                     *(_environment_part(notes) if environment else ()),
                 ],
@@ -1084,7 +1255,7 @@ def render_review(
         findings,
         diff,
         headline=headline,
-        human=human_items(findings),
+        human=human,
         optional=optional,
         footer=[*([done_by] if done_by else [])],
         steps=steps,
@@ -1107,7 +1278,7 @@ def _fitted(
     finding and case details, then the human and deploy sections' overflow cut."""
     sha = findings["head_sha"]
     marks = [human_marker(human.needed), review_marker(sha)]
-    human_rows = [f"- **{label}** · {text}" for label, text in human.rows]
+    human_rows = [f"- {text}" for text in human.rows]
     deploy_rows = _deploy_rows(findings)
 
     def build(limits: _Limits, environment: bool, limit: int | None):
@@ -1334,9 +1505,10 @@ def _companion_lines(report: Any, org: str) -> list[str]:
 def _live_case_line(result: Any, *, short: bool = False) -> str:
     """A case, in full (its title, outcome and what was checked, step by
     step); `short`: a case that leaves nothing to fix in this PR, its
-    `checked` shortened, and left out for a pass."""
+    `checked` shortened, and left out for a pass. Decisions Log 2026-12-10:
+    plain sentences, `- <title> (<id>, <kind> on <database>, code `<code>`):
+    <outcome>. <checked>`."""
     case = result.case
-    mark = OUTCOME_MARKS.get(case["outcome"], "–")
     where = f"{CASE_KIND_WORDS[case['kind']]} on {DATABASE_NAMES[case['database']]}"
     where += f", code `{case['code']}`"
     if case["context"] in CONTEXT_LABELS:
@@ -1350,8 +1522,8 @@ def _live_case_line(result: Any, *, short: bool = False) -> str:
         detail += f", {CAUSE_WORDS[result.cause]}"
     if result.derived:
         detail += f" ({DERIVED_TEXT})"
-    title = _fit(case["title"], 200)
-    line = f"- {mark} {case['id']} · {where} · {title}: {detail}."
+    title = _fit(case["title"].rstrip().rstrip("."), 200)
+    line = f"- {title} ({case['id']}, {where}): {detail}."
     if short and case["outcome"] == "pass":
         return line
     return f"{line} {_fit(case['checked'], SHORT_CHECKED if short else 500)}"
@@ -1372,59 +1544,64 @@ def _case_group(result: Any) -> str:
 
 
 def e2e_counts(report: Any) -> str:
-    """The collapsed block's summary: "End-to-end tests: 4 passed · 2
-    failed, caused by this PR · 1 blocked"."""
+    """The collapsed block's summary (Decisions Log 2026-12-10): "Agent
+    details: 4 checks (2 passed, 1 failed because of this PR, 1
+    blocked)"."""
     status = report.env_status
     if status is not None and status["e2e"] != "runs":
-        return "End-to-end tests: did not run"
+        return f"{AGENT_DETAILS}: the end-to-end tests did not run"
     counted: dict[str, int] = {}
     for result in report.cases:
         if result.outcome == "fail":
-            key = f"failed, {CAUSE_COUNT_WORDS[result.cause]}"
+            key = f"failed {CAUSE_COUNT_WORDS[result.cause]}"
         else:
             key = OUTCOME_WORDS[result.outcome]
         counted[key] = counted.get(key, 0) + 1
     if not counted:
-        return "End-to-end tests: no case ran"
+        return f"{AGENT_DETAILS}: no end-to-end check ran"
     order = [
         "passed",
-        *(f"failed, {CAUSE_COUNT_WORDS[c]}" for c in ("yes", "unknown", "no")),
+        *(f"failed {CAUSE_COUNT_WORDS[c]}" for c in ("yes", "unknown", "no")),
         *(OUTCOME_WORDS[o] for o in ("blocked", "skipped", "not_run", "missing")),
     ]
     parts = [f"{counted[key]} {key}" for key in order if key in counted]
-    return f"End-to-end tests: {' · '.join(parts)}"
+    total = len(report.cases)
+    noun = "check" if total == 1 else "checks"
+    return f"{AGENT_DETAILS}: {total} {noun} ({', '.join(parts)})"
 
 
 CAUSE_COUNT_WORDS = {
-    "yes": "caused by this PR",
-    "unknown": "cause unknown",
-    "no": "not caused by this PR",
+    "yes": "because of this PR",
+    "unknown": "for an unknown reason",
+    "no": "on the base too",
 }
 
 
-def check_rows(report: Any) -> list[str]:
-    """The required checks without a clear result, for the human section:
-    each named, with what to rerun (Astra gate, finding 4)."""
-    pending = [check for check in report.checks() if check.state != "met"]
+def open_checks(report: Any) -> list[OpenCheck]:
+    """The required checks without a clear result, each with the
+    reviewer's description of a declared one (Astra gate, finding 4)."""
     # The publication guard scans checkpoint prose. The append-only log
     # keeps the requirement even if its description changes or is removed.
     descriptions = {
         check["id"]: check["what"]
         for check in report.notes.get("required_checks") or ()
     }
-    rows = []
-    for check in pending:
-        state = NO_RESULT_WORDS if check.state == "missing" else "no clear result"
-        if check.declared:
-            what = descriptions.get(check.name)
-            text = f"{check.name}" + (f": {_fit(what, 300)}" if what else "")
-            rows.append(f"{text} — {state}; rerun it on the PR's code.")
-        else:
-            rows.append(
-                f"The module tests of {code_span(check.name)} — {state};"
-                " rerun them on the PR's code."
-            )
-    return rows
+    return [
+        OpenCheck(
+            check.name,
+            check.declared,
+            check.state,
+            descriptions.get(check.name) if check.declared else None,
+        )
+        for check in report.checks()
+        if check.state != "met"
+    ]
+
+
+def check_rows(report: Any) -> list[str]:
+    """The open required checks alone, for the human section: what to
+    rerun on the PR's code."""
+    return [check_row(check) for check in open_checks(report)]
 
 
 def live_e2e_section(
@@ -1479,17 +1656,14 @@ def live_e2e_section(
     return lines
 
 
-def unfinished(report: Any) -> tuple[list[str], list[str]]:
-    """D7: the unfinished review's head (its heading and stop text) and
-    what it investigated. Empty for a complete review. What is left goes to
-    the human section (Astra gate, finding 6)."""
+def unfinished(report: Any) -> tuple[str | None, list[str]]:
+    """D7: the unfinished review's stop, in the controller's words, for
+    its verdict line, and what it investigated. None and empty for a
+    complete review. What is left goes to the human section (Astra gate,
+    finding 6)."""
     if not report.unfinished:
-        return [], []
-    head = [
-        f"**{UNFINISHED_HEADING}.** "
-        + stop_text(report.stop or "session_failed", report.minutes),
-        "",
-    ]
+        return None, []
+    stop = stop_text(report.stop or "session_failed", report.minutes)
     notes = report.notes
     investigated = _optional(
         "What was investigated",
@@ -1499,7 +1673,7 @@ def unfinished(report: Any) -> tuple[list[str], list[str]]:
             f" {_fit(item['did'], 500)}"
         ),
     )
-    return head, investigated
+    return stop, investigated
 
 
 def notes_only_findings(report: Any, triage: dict[str, Any] | None) -> dict[str, Any]:
@@ -1535,33 +1709,23 @@ def render_live_review(
     sha = findings["head_sha"]
     if decision is None:
         decision = decide_live(report, findings)
-    reason = decision.reason
-    head, investigated = unfinished(report)
-    if report.unfinished:
-        label = UNFINISHED_HEADING
-        if decision.verdict is not None:
-            label += f" · {verdict_title(decision.verdict)}"
-        elif reason is not None:  # the headline names no reason here
-            head.extend((f"No verdict: {reason_text(reason)}.", ""))
-    else:
-        label = verdict_title(decision.verdict, reason)
+    stop, investigated = unfinished(report)
     uncited = uncited_failures(report, findings)
     headline = [
-        _verdict_line(sha, label, findings, len(uncited)),
+        _verdict_line(sha, decision, findings, len(uncited), stop),
         "",
-        *head,
         *_since(findings, since),
     ]
     human = human_items(
         findings,
         not_tested=(report.e2e or {}).get("not_tested", ()),
-        checks=check_rows(report),
+        checks=open_checks(report),
         left=report.notes["left"] if report.unfinished else (),
     )
     failure_rows = [
-        f"- **Should fix** · Case {result.id} fails because of this PR and no"
-        f" finding names it: {_fit(result.case['title'], 120)} (its steps are in"
-        " the end-to-end block below)"
+        f"- Case {result.id} fails because of this PR and no finding names it:"
+        f" {_fit(result.case['title'].rstrip().rstrip('.'), 120)} (its steps are"
+        " in the agent details below)."
         for result in uncited
     ]
     notes = environment_notes(findings)
@@ -1569,8 +1733,8 @@ def render_live_review(
     def extra(compact: bool) -> list[str]:
         if compact and len(uncited) > 1:
             return [
-                f"- **Should fix** · {len(uncited)} cases fail because of this PR"
-                " and have no corresponding finding. See End-to-end tests below."
+                f"- {len(uncited)} cases fail because of this PR and no finding"
+                " names them; their steps are in the agent details below."
             ]
         return failure_rows
 
@@ -1578,6 +1742,7 @@ def render_live_review(
         details = [
             _summary(findings),
             *investigated,
+            *(human_full(human) if environment else ()),
             "",
             *live_e2e_section(
                 report,

@@ -1,37 +1,42 @@
-**Columba review of `0123456`: Fixes recommended** · 1 should fix · 1 suggestion
+**Fixes recommended** on `0123456` (1 should fix, 1 suggestion).
 
-**Human review needed before merge:** nothing.
+No human review needed before merge.
 
 ### Findings
 
-- **Should fix** · Missing translation wrapper (`website_compassion/controllers/checkout.py:50-51`)
+#### Should fix
+
+- Missing translation wrapper (`website_compassion/controllers/checkout.py:50-51`).
 
   <details><summary>Details and fix</summary>
 
   The error message is a plain string. User-facing strings must be wrapped in \_() so they can be translated.
 
-  **Fix:** Wrap the message in self.env.\_(...).
+  Fix: Wrap the message in self.env.\_(...).
 
   </details>
-- **Suggestion** · Name the minimum amount (PR)
+
+#### Suggestions
+
+- Name the minimum amount (PR).
 
   <details><summary>Details and fix</summary>
 
   The minimum amount 10 appears in two places. A named constant keeps them in sync.
 
-  **Fix:** Define MIN\_DONATION once at module level.
+  Fix: Define MIN\_DONATION once at module level.
 
   </details>
 
 <details>
-<summary>End-to-end tests: 2 passed</summary>
+<summary>Agent details: 2 checks (2 passed)</summary>
 
 Adds a donation amount check to the checkout controller. One blocking problem: the new check trusts a value the visitor controls.
 
 **Other cases**
 
-- ✓ E1 · module tests on the scratch database, code `pr` · website\_compassion's own tests: passed.
-- ✓ E2 · browser check on the anonymized copy, code `pr`, both companies, Switzerland active · A negative amount posted past the browser's check: passed.
+- website\_compassion's own tests (E1, module tests on the scratch database, code `pr`): passed.
+- A negative amount posted past the browser's check (E2, browser check on the anonymized copy, code `pr`, both companies, Switzerland active): passed.
 
 **Test environment**
 
@@ -45,7 +50,7 @@ Deploy orders tried: this pull request first; companions first.
 
 | Instance | Expected | Why |
 |---|---|---|
-| Switzerland–Poland | Affected | The template includes the module that serves the donation flow. |
+| Switzerland and Poland | Affected | The template includes the module that serves the donation flow. |
 | Nordic | Unknown | The Nordic manifests reference the module, and its installation is unconfirmed. |
 
 </details>

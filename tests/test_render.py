@@ -67,11 +67,11 @@ def test_verdict_prioritizes_must_fix_then_blockers_and_coverage():
 def test_neutral_headline_gives_a_fixed_reason():
     review = render_review(result(status="partial"), Diff({}, ""))
     assert review["body"].startswith(
-        f"**Columba review of `aaaaaaa`: No verdict: {Reason.COVERAGE_INCOMPLETE}**"
+        f"**No verdict** on `aaaaaaa`: {Reason.COVERAGE_INCOMPLETE}."
     )
 
 
-NOTHING = "**Human review needed before merge:** nothing.\n\n"
+NOTHING = "No human review needed before merge.\n\n"
 
 
 @pytest.mark.parametrize(
@@ -85,8 +85,7 @@ NOTHING = "**Human review needed before merge:** nothing.\n\n"
                 ]
             },
             (),
-            "### Human review needed before merge\n\n"
-            "- **Decision** · Confirm the routing policy.\n\n",
+            "### Human review needed before merge\n\n- Confirm the routing policy.\n\n",
         ),
         (
             {
@@ -102,9 +101,9 @@ NOTHING = "**Human review needed before merge:** nothing.\n\n"
             },
             ("missing",),
             "### Human review needed before merge\n\n"
-            "- **Decision** · Confirm the routing policy.\n"
-            "- **Decision** · Review the public flow.\n"
-            "- **Decision** · `checkout.py:42`: Who owns it?\n\n"
+            "- Confirm the routing policy.\n"
+            "- Review the public flow.\n"
+            "- `checkout.py:42`: Who owns it?\n\n"
             "### Deploy\n\n"
             "- Run -u crm on each database.\n\n",
         ),
@@ -116,7 +115,7 @@ NOTHING = "**Human review needed before merge:** nothing.\n\n"
             },
             (),
             "### Human review needed before merge\n\n"
-            "- **Decision** · `checkout.py:42`: Who owns it?\n\n",
+            "- `checkout.py:42`: Who owns it?\n\n",
         ),
         ({"status": "partial"}, (), NOTHING),
     ],
@@ -139,7 +138,7 @@ def test_the_human_section_follows_the_verdict(extra, blockers, checklist):
         assert findings.index("**Test environment**") < findings.index(
             "The copy is stale."
         )
-    assert "<summary>Summary</summary>\n\nSummary\n" in body
+    assert "<summary>Agent details</summary>\n\nSummary\n" in body
     assert "### Questions" not in body
 
 
@@ -155,12 +154,12 @@ def test_the_human_section_follows_the_verdict(extra, blockers, checklist):
         "Deploy note: restart and run -u crm together.",
     ],
 )
-def test_each_legacy_human_item_is_tagged_review(reason):
+def test_each_legacy_human_item_stays_in_the_human_section(reason):
     body = render_review(result(human_needed=[{"reason": reason}]), Diff({}, ""))[
         "body"
     ]
     human, findings = body.split("### Findings")
-    assert f"- **Review** · {reason}" in human
+    assert f"- {reason}\n" in human
     assert "### Deploy" not in body
     assert reason not in findings
     assert "<!-- columba:human=yes -->" in body
@@ -168,13 +167,11 @@ def test_each_legacy_human_item_is_tagged_review(reason):
 
 def test_every_checklist_item_is_shown_when_the_review_fits():
     reasons = [
-        {"reason": f"Confirm policy {i}. " + "x" * 460, "kind": "decision"}
+        {"reason": f"Confirm policy {i}, " + "x" * 300, "kind": "decision"}
         for i in range(8)
     ]
     review = render_review(result(human_needed=reasons), Diff({}, ""))
-    assert all(
-        f"- **Decision** · {item['reason']}" in review["body"] for item in reasons
-    )
+    assert all(f"- {item['reason']}\n" in review["body"] for item in reasons)
     assert review["body"].count("<!-- columba:human=yes -->") == 1
 
 
@@ -184,7 +181,7 @@ def test_checklist_overflow_keeps_the_reason_for_no_verdict():
     assert len(json.dumps(review, ensure_ascii=False, separators=(",", ":"))) < 60_000
     assert "more items omitted." in review["body"]
     assert review["body"].startswith(
-        "**Columba review of `aaaaaaa`: No verdict: coverage incomplete**"
+        "**No verdict** on `aaaaaaa`: coverage incomplete."
     )
 
 
@@ -259,27 +256,28 @@ def test_archived_website_review_has_a_compact_index_and_inline_details():
     validate_findings(data)
     path = "website_crm_request/models/crm_claim.py"
 
-    done_by = "Done by: Claude Sonnet 5.5 · high effort · Claude Code 2.1.330 · 0.08 $"
+    done_by = "Done by: Claude Sonnet 5.5, high effort, Claude Code 2.1.330, 0.08 $"
     review = render_review(data, Diff({path: (range(14, 18),)}, ""), done_by=done_by)
 
     body = review["body"]
     index = (
-        "- **Must fix** · Anonymous visitors can choose the responsible user "
-        "of a request "
-        f"(`{path}:14-17`)\n"
-        rf"- **Should fix** · Non-numeric assign\_to raises ValueError (`{path}:16`)"
-        "\n"
-        f"- **Suggestion** · No test for the new behaviour (`{path}:17`)"
+        "#### Must fix\n\n"
+        "- Anonymous visitors can choose the responsible user of a request"
+        f" (`{path}:14-17`).\n\n"
+        "#### Should fix\n\n"
+        rf"- Non-numeric assign\_to raises ValueError (`{path}:16`)."
+        "\n\n"
+        "#### Suggestions\n\n"
+        f"- No test for the new behaviour (`{path}:17`)."
     )
     assert body.startswith(
-        "**Columba review of `eadbdb1`: Changes requested**"
-        " · 1 must fix · 1 should fix · 1 suggestion\n"
+        "**Changes requested** on `eadbdb1` (1 must fix, 1 should fix, 1 suggestion).\n"
     )
     assert (
         body.index("### Human review needed before merge")
         < body.index("### Findings")
         < body.index(index)
-        < body.index("<details>\n<summary>Summary</summary>")
+        < body.index("<details>\n<summary>Agent details</summary>")
         < body.index(sanitize(data["summary"], block=True))
         < body.index(done_by)
         < body.index("<!-- columba:head=")
@@ -291,7 +289,7 @@ def test_archived_website_review_has_a_compact_index_and_inline_details():
         assert what not in body
         assert why not in body
         assert fix not in body
-        assert f"\n\n{what} {why}\n\n**Fix:** {fix}" in comment["body"]
+        assert f"\n\n{what} {why}\n\nFix: {fix}" in comment["body"]
     for text in (
         "see the inline comment",
         "### Coverage",
@@ -316,12 +314,12 @@ def test_review_body_keeps_unanchored_details_and_incomplete_coverage():
     body = review["body"]
     assert "comments" not in review
     assert (
-        "- **Must fix** · Validate the amount (`checkout.py:80`)\n\n"
+        "- Validate the amount (`checkout.py:80`).\n\n"
         "  <details><summary>Details and fix</summary>\n\n"
-        "  What happened Why it matters\n\n  **Fix:** Validate the amount\n\n"
+        "  What happened Why it matters\n\n  Fix: Validate the amount\n\n"
         "  </details>"
     ) in body
-    assert body.index("**Fix:**") < body.index("### Coverage")
+    assert body.index("Fix:") < body.index("### Coverage")
     assert "| Partial area | partial |" in body
     assert "| Skipped area | not_reviewed |" in body
     assert "Reviewed area" not in body
@@ -588,8 +586,8 @@ def test_a_grouped_coverage_entry_states_its_note_once():
     ]
     body = render_review(result(coverage=coverage), Diff({}, ""), fan_out=True)["body"]
     assert body.count("Long note about all three areas.") == 1
-    assert "| b | reviewed | `b/y.py` — Same note as `a`. |" in body
-    assert "| c | reviewed | `c/z.py` — Same note as `a`. |" in body
+    assert "| b | reviewed | `b/y.py`; Same note as `a`. |" in body
+    assert "| c | reviewed | `c/z.py`; Same note as `a`. |" in body
 
 
 def test_a_pointer_yields_when_another_entry_holds_the_first_area():
@@ -622,9 +620,7 @@ def test_a_fanned_out_review_of_more_than_five_areas_collapses_its_coverage():
         "| Area | Status | Files |\n|---|---|---|\n| module\\_0 | reviewed |  |"
     ) in body
     assert "| stock | not_reviewed | not reported by the review |\n\n</details>" in body
-    assert body.startswith(
-        "**Columba review of `aaaaaaa`: No verdict: coverage incomplete**"
-    )
+    assert body.startswith("**No verdict** on `aaaaaaa`: coverage incomplete.")
 
 
 def test_cross_area_findings_are_labelled():
@@ -633,8 +629,11 @@ def test_cross_area_findings_are_labelled():
         finding(title="Plain", level="should_fix", area="sale"),
     )
     body = render_review(data, Diff({}, ""))["body"]
-    assert "- **Must fix** · Cross-area · Field renamed in sale" in body
-    assert "- **Should fix** · Plain (" in body
+    assert (
+        "- Field renamed in sale, still read in crm (`checkout.py:42`, cross-area)."
+        in body
+    )
+    assert "- Plain (`checkout.py:42`).\n" in body
 
 
 # Story 3.3 D6: the previous review
@@ -667,15 +666,15 @@ def test_a_delta_review_counts_the_previous_findings_under_the_headline():
     validate_findings(data)
     body = render_review(data, Diff({}, ""), since=Since("e" * 40))["body"]
     lines = body.splitlines()
-    assert lines[0].startswith("**Columba review of `aaaaaaa`")
+    assert lines[0].startswith("**Changes requested** on `aaaaaaa`")
     assert lines[2] == (
-        "**Since the last review (`eeeeeee`):** 1 fixed, 1 still present,"
+        "Since the last review of `eeeeeee`: 1 fixed, 1 still present,"
         " 1 no longer applicable. Re-checked in full: sale."
     )
     assert lines[3:6] == [
-        "- Fixed · Finding 0 (`m/f0.py`)",
-        "- Still present · Finding 1 (`m/f1.py`)",
-        "- No longer applicable · Finding 2 (`m/f2.py`)",
+        "- Fixed: Finding 0 (`m/f0.py`).",
+        "- Still present: Finding 1 (`m/f1.py`).",
+        "- No longer applicable: Finding 2 (`m/f2.py`).",
     ]
     assert "previous findings</summary>" not in body
 
@@ -700,7 +699,7 @@ def test_a_full_review_after_a_previous_one_says_why(reason, text):
     from columba.controller.delta import Since
 
     body = render_review(result(), Diff({}, ""), since=Since("e" * 40, reason))["body"]
-    assert body.splitlines()[2] == f"Full review: {text}."
+    assert body.splitlines()[2] == f"Reviewed in full because {text}."
     assert "Since the last review" not in render_review(result(), Diff({}, ""))["body"]
 
 
@@ -724,8 +723,161 @@ def test_expected_impact_follows_findings_and_escapes_table_prose():
     body = render_review(findings, Diff({}, ""))["body"]
     assert body.index("Unvalidated amount") < body.index("Expected impact")
     assert "Expected impact (untested)" in body
-    assert "| Switzerland–Poland | Unknown | Inventory unavailable. |" in body
+    assert "| Switzerland and Poland | Unknown | Inventory unavailable. |" in body
     assert "| Nordic | Affected | Manifests include `a\\|b`." in body
     assert "@reviewer" not in body
     for empty in (result(), {**findings, "impact": []}):
         assert "Expected impact" not in render_review(empty, Diff({}, ""))["body"]
+
+
+# --- Decisions Log 2026-12-10: a review a person can read in one pass ---------
+
+BOT_TYPOGRAPHY = ("·", "—", "–", "✓", "✗")
+
+
+def plain(text: str) -> bool:
+    return not any(symbol in text for symbol in BOT_TYPOGRAPHY)
+
+
+def test_the_verdict_line_is_one_plain_sentence():
+    data = result(
+        finding(),
+        finding(level="suggestion", title="Name it"),
+        finding(level="suggestion", title="Test it"),
+    )
+    body = render_review(data, Diff({}, ""))["body"]
+    assert body.splitlines()[0] == (
+        "**Changes requested** on `aaaaaaa` (1 must fix, 2 suggestions)."
+    )
+    assert render_review(result(), Diff({}, ""))["body"].splitlines()[0] == (
+        "**No blocking issues** on `aaaaaaa`."
+    )
+
+
+def test_without_a_verdict_the_line_says_why():
+    body = render_review(result(status="partial"), Diff({}, ""))["body"]
+    assert body.splitlines()[0] == "**No verdict** on `aaaaaaa`: coverage incomplete."
+
+
+def test_findings_are_grouped_by_level_with_plain_bullets():
+    data = result(
+        finding(title="Unvalidated amount"),
+        finding(level="suggestion", title="Name the minimum.", line=50),
+    )
+    body = render_review(data, Diff({}, ""), inline=False)["body"]
+    findings = body.split("### Findings\n\n", 1)[1]
+    assert findings.startswith(
+        "#### Must fix\n\n- Unvalidated amount (`checkout.py:42`).\n"
+    )
+    assert "#### Suggestions\n\n- Name the minimum (`checkout.py:50`).\n" in findings
+    assert "#### Should fix" not in body
+    assert "**Must fix**" not in body
+
+
+def test_an_inline_comment_has_no_bold_labels():
+    review = render_review(
+        result(finding()), Diff({"checkout.py": (range(42, 43),)}, "")
+    )
+    (comment,) = review["comments"]
+    assert comment["body"] == (
+        "**Unvalidated amount** (must fix)\n\nWhat happened Why it matters\n\n"
+        "Fix: Validate the amount"
+    )
+
+
+def test_an_empty_human_section_is_one_plain_line():
+    from columba.controller.render import HUMAN_NOTHING
+
+    assert HUMAN_NOTHING == "No human review needed before merge."
+    body = render_review(result(), Diff({}, ""))["body"]
+    assert body.split("\n\n")[1] == HUMAN_NOTHING
+    assert body.endswith(f"<!-- columba:human=no -->\n<!-- columba:head={SHA} -->")
+
+
+def test_human_items_are_plain_bullets_without_tags():
+    data = result(
+        human_needed=[
+            {
+                "reason": "Decide whether one-off gifts may go below 10 CHF.",
+                "kind": "decision",
+            },
+            {"reason": "Check the refund flow."},  # legacy, no kind
+        ]
+    )
+    human = render_review(data, Diff({}, ""))["body"].split("### Findings")[0]
+    assert (
+        "### Human review needed before merge\n\n"
+        "- Decide whether one-off gifts may go below 10 CHF.\n"
+        "- Check the refund flow.\n"
+    ) in human
+    assert "**" not in human.split("\n", 1)[1]
+
+
+def test_long_human_text_is_cut_by_sentence_and_kept_whole_in_the_details():
+    long = (
+        "Decide whether the fallback may show stored names. The page is public."
+        " Every visitor who matches a partner by name fragments and zip would"
+        " then see that partner's first and last name, which the old page never"
+        " showed, and the team's privacy rules say nothing about this case yet,"
+        " so the call is a product one that someone who owns the sponsorship"
+        " pages, the privacy policy and the support answers must make."
+    )
+    body = render_review(
+        result(human_needed=[{"reason": long, "kind": "decision"}]), Diff({}, "")
+    )["body"]
+    human, rest = body.split("### Findings")
+    assert (
+        "- Decide whether the fallback may show stored names. The page is public.\n"
+        in human
+    )
+    assert "…" not in human and "zip" not in human
+    details = rest.split("<details>", 1)[1]
+    assert long in details
+
+
+def test_no_bot_typography_anywhere_in_a_posted_review():
+    from columba.controller.delta import Since
+    from columba.controller.render import done_by_line
+
+    archive = (
+        Path(__file__).with_name("fixtures") / "compassion-website-456-findings.json"
+    )
+    data = json.loads(archive.read_text())
+    data["findings"][0]["area"] = "cross-area"
+    data["coverage"] = [
+        {"area": "a", "status": "partial", "files": ["a/x.py"], "note": "No time."}
+    ]
+    data["impact"] = [
+        {"instance": "ch_pl", "expected": "affected", "why": "Installed."}
+    ]
+    done_by = done_by_line(["claude-opus-5-5"], "high", "2.1", "0.08 $", "14 min")
+    assert (
+        done_by
+        == "Done by: Claude Opus 5.5, high effort, Claude Code 2.1, 0.08 $, 14 min"
+    )
+    path = "website_crm_request/models/crm_claim.py"
+    review = render_review(
+        data,
+        Diff({path: (range(14, 18),)}, ""),
+        done_by=done_by,
+        since=Since("e" * 40),
+    )
+    assert plain(review["body"])
+    assert all(plain(comment["body"]) for comment in review["comments"])
+    assert "| Switzerland and Poland | Affected | Installed. |" in review["body"]
+    assert "| a | partial | `a/x.py`; No time. |" in review["body"]
+
+
+def test_unfinished_review_reads_both_headline_forms():
+    from columba.controller.render import unfinished_review
+
+    assert unfinished_review(
+        "**Columba review of `aaaaaaa`: Unfinished review · Changes requested**"
+    )
+    assert not unfinished_review("**Columba review of `aaaaaaa`: Changes requested**")
+    assert unfinished_review(
+        "**Changes requested** on `aaaaaaa` (1 must fix). This review is unfinished."
+        " The review reached its 120-minute limit.\n\nrest"
+    )
+    assert not unfinished_review("**Changes requested** on `aaaaaaa` (1 must fix).")
+    assert not unfinished_review("Agent text. This review is unfinished.")

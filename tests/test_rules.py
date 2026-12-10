@@ -215,11 +215,11 @@ def test_controller_reasons_render_in_the_human_section():
     body = render_review(findings, Diff({}, ""))["body"]
     headline, rest = body.split("\n\n", 1)
     # the flag does not change the verdict
-    assert headline == "**Columba review of `aaaaaaa`: No blocking issues**"
+    assert headline == "**No blocking issues** on `aaaaaaa`."
     assert rest.startswith(
         "### Human review needed before merge\n\n"
-        "- **Decision** · The PR changes payment provider code.\n"
-        "- **Review** · Check the refund flow.\n\n"
+        "- The PR changes payment provider code.\n"
+        "- Check the refund flow.\n\n"
     )
 
 

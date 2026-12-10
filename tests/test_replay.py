@@ -213,7 +213,7 @@ def test_a_merged_pr_replays_at_one_of_its_commits(
     out = config.state_dir / "replay/site/7" / history.first_sha
     assert f"Replay written: {out}" in capsys.readouterr().out
     body = (out / "review.md").read_text()
-    assert f"Columba review of `{history.first_sha[:7]}`" in body
+    assert f"** on `{history.first_sha[:7]}`" in body.split("\n")[0]
     # D5: the inline comments' text is in the body, under its file:line
     assert "website_compassion/controllers/checkout.py:42" in body
     assert "The amount comes straight from the form" in body
@@ -483,7 +483,7 @@ class LiveLaunches(Launches):
     ("stop", "outcome", "heading"),
     [
         (None, "ok", "Changes requested"),
-        ("time_limit", "error", "Unfinished review · Changes requested"),
+        ("time_limit", "error", "Changes requested"),
     ],
 )
 def test_a_live_replay_writes_the_live_format(
@@ -500,10 +500,9 @@ def test_a_live_replay_writes_the_live_format(
     assert replay(config, app, launches, history.first_sha) == 0
     out = config.state_dir / "replay/site/7" / history.first_sha
     body = (out / "review.md").read_text()
-    assert body.startswith(
-        f"**Columba review of `{history.first_sha[:7]}`: {heading}**"
-    )
-    assert "<summary>End-to-end tests: " in body
+    assert body.startswith(f"**{heading}** on `{history.first_sha[:7]}`")
+    assert ("This review is unfinished." in body.split("\n")[0]) == bool(stop)
+    assert "<summary>Agent details: " in body
     assert "Deploy orders tried:" in body
     assert (out / "notes.json").is_file() and (out / "stop.json").is_file()
     # milestone 2 E3: the attempt records the verdict rests on go with it

@@ -1323,8 +1323,8 @@ def test_dry_run_publishes_a_listed_pr_to_local_files(h):
 def test_review_format_story_describes_the_human_review_callout_and_attribution():
     root = Path(__file__).resolve().parents[1]
     story = (root / "docs/stories/1.7-review-format.md").read_text()
-    assert "**Human review needed before merge:**" in story
-    assert "Done by: Claude Sonnet 5.5 · high effort · Claude Code" in story
+    assert "No human review needed before merge." in story
+    assert "Done by: Claude Sonnet 5.5, high effort, Claude Code" in story
 
 
 @pytest.mark.parametrize("mode", ["live", "dry-run"])
@@ -1334,7 +1334,7 @@ def test_review_format_story_describes_the_human_review_callout_and_attribution(
         (
             [("claude-sonnet-5-5", "settled", 0.08)],
             {"effort": "low", "claude_code_version": "2.1.330"},
-            "Claude Sonnet 5.5 · low effort · Claude Code 2.1.330 · 0.08 $",
+            "Claude Sonnet 5.5, low effort, Claude Code 2.1.330, 0.08 $",
         ),
         (
             [
@@ -1344,14 +1344,14 @@ def test_review_format_story_describes_the_human_review_callout_and_attribution(
                 ("claude-sonnet-5-5", "settled", 0.01),
             ],
             {"effort": "xhigh", "claude_code_version": "2.1.330"},
-            "Claude Sonnet 5.5 + Claude Opus 5.5 · xhigh effort · Claude Code 2.1.330"
-            " · 0.10 $",
+            "Claude Sonnet 5.5 + Claude Opus 5.5, xhigh effort, Claude Code 2.1.330"
+            ", 0.10 $",
         ),
-        ([], None, "sonnet · medium effort · Claude Code · 0.00 $"),
+        ([], None, "sonnet, medium effort, Claude Code, 0.00 $"),
         (
             [("alternate-model", "settled", 0.003)],
             {"effort": "max"},
-            "alternate-model · max effort · Claude Code · under 0.01 $",
+            "alternate-model, max effort, Claude Code, under 0.01 $",
         ),
         (
             [
@@ -1359,12 +1359,12 @@ def test_review_format_story_describes_the_human_review_callout_and_attribution(
                 ("claude-haiku-5-5", "incomplete", 0.023),
             ],
             {"effort": "high", "claude_code_version": "2.1.330"},
-            "Claude Opus 5.5 · high effort · Claude Code 2.1.330 · at most 0.11 $",
+            "Claude Opus 5.5, high effort, Claude Code 2.1.330, at most 0.11 $",
         ),
         (
             [("claude-haiku-5-5", "incomplete", 0)],
             {},
-            "sonnet · medium effort · Claude Code · at most 0.00 $",
+            "sonnet, medium effort, Claude Code, at most 0.00 $",
         ),
         (
             [
@@ -1373,7 +1373,7 @@ def test_review_format_story_describes_the_human_review_callout_and_attribution(
                 ("untrusted\nmetadata", "settled", 0),
             ],
             {"effort": "arbitrary text", "claude_code_version": "2.1.330\nuntrusted"},
-            "Claude Sonnet 5.5 · medium effort · Claude Code · at most 0.09 $",
+            "Claude Sonnet 5.5, medium effort, Claude Code, at most 0.09 $",
         ),
     ],
 )
@@ -1422,7 +1422,7 @@ def test_published_review_credits_its_metered_calls_and_recorded_run(
     assert human == "<!-- columba:human=no -->"
     assert marker == f"<!-- columba:head={SHA} -->"
     # D5 (story 2.6): the wall time from claim to publication ends the line
-    assert re.fullmatch(re.escape(f"Done by: {expected} · ") + r"[0-9]+ s", done_by)
+    assert re.fullmatch(re.escape(f"Done by: {expected}, ") + r"[0-9]+ s", done_by)
 
 
 @pytest.mark.parametrize("confirmed", [True, False], ids=["confirmed", "fallback"])
@@ -1459,7 +1459,7 @@ def test_done_by_credits_only_models_confirmed_by_a_settled_response(h, confirme
 
     (review,) = h.world.reviews[1]
     expected = "Claude Sonnet 5.5" if confirmed else "sonnet"
-    assert review["body"].splitlines()[-3].startswith(f"Done by: {expected} · ")
+    assert review["body"].splitlines()[-3].startswith(f"Done by: {expected}, ")
 
 
 def test_done_by_includes_a_reservation_still_pending_at_publication(h):
@@ -1482,7 +1482,7 @@ def test_done_by_includes_a_reservation_still_pending_at_publication(h):
     assert (
         review["body"]
         .splitlines()[-3]
-        .startswith("Done by: sonnet · high effort · Claude Code · at most 0.12 $ · ")
+        .startswith("Done by: sonnet, high effort, Claude Code, at most 0.12 $, ")
     )
 
     state = State(h.cfg.db_path)
@@ -2282,7 +2282,7 @@ def test_phase_rows_and_the_wall_time(h):
     ]
     assert (found[0][1], found[0][2]) == (job.enqueued_at, job.started_at)
     (review,) = h.world.reviews[1]
-    assert re.search(r" · [0-9]+ s$", review["body"].splitlines()[-3])
+    assert re.search(r", [0-9]+ s$", review["body"].splitlines()[-3])
 
 
 @kills
@@ -2388,9 +2388,7 @@ def test_a_triage_area_the_review_left_out_is_published_as_not_reviewed(h):
     assert h.controller().run(once=True) == 0
     (review,) = h.world.reviews[1]
     body = review["body"]
-    assert body.startswith(
-        "**Columba review of `aaaaaaa`: No verdict: coverage incomplete**"
-    )
+    assert body.startswith("**No verdict** on `aaaaaaa`: coverage incomplete.")
     assert "| (root) | not_reviewed | not reported by the review |" in body
     assert "| checkout |" not in body  # no fan-out: incomplete areas only
     archived = h.cfg.state_dir / "findings" / "site" / "1" / SHA / "findings.json"
@@ -2416,7 +2414,7 @@ def test_a_fanned_out_review_publishes_coverage_for_every_area(h):
     assert len(h.launches.calls[0]["triage"]["children"]) == 3
     (review,) = h.world.reviews[1]
     body = review["body"]
-    assert body.startswith("**Columba review of `aaaaaaa`: No blocking issues**")
+    assert body.startswith("**No blocking issues** on `aaaaaaa`.")
     for name in ("crm", "sale", "stock"):
         assert f"| {name} | reviewed |" in body
 
@@ -2442,12 +2440,12 @@ def test_critical_paths_and_changed_agent_docs_ask_for_a_human(h):
     assert h.job(1).triage["agent_docs_changed"] == ["AGENTS.md"]
     (review,) = h.world.reviews[1]
     headline, body = review["body"].split("\n\n", 1)
-    assert headline == "**Columba review of `aaaaaaa`: No blocking issues**"
+    assert headline == "**No blocking issues** on `aaaaaaa`."
     assert body.startswith(
         "### Human review needed before merge\n\n"
-        "- **Decision** · The PR changes the repo's agent instructions: `AGENTS.md`.\n"
-        "- **Decision** · The PR changes access rules.\n"
-        "- **Decision** · Confirm who may read claims.\n"
+        "- The PR changes the repo's agent instructions: `AGENTS.md`.\n"
+        "- The PR changes access rules.\n"
+        "- Confirm who may read claims.\n"
     )
 
 
@@ -2485,8 +2483,8 @@ def test_a_recorded_tour_edit_asks_for_a_human_after_the_agent_docs(h):
     _, body = review["body"].split("\n\n", 1)
     assert body.startswith(
         "### Human review needed before merge\n\n"
-        "- **Decision** · The PR changes the repo's agent instructions: `AGENTS.md`.\n"
-        "- **Decision** · The pull request changes the steps of an existing tour"
+        "- The PR changes the repo's agent instructions: `AGENTS.md`.\n"
+        "- The pull request changes the steps of an existing tour"
         " test (`site/static/tests/tours/flow.js`). A tour that passes may no"
         " longer test what it did.\n"
     )
@@ -2503,9 +2501,9 @@ def test_a_question_that_points_nowhere_is_dropped_and_logged(h, caplog):
     (review,) = h.world.reviews[1]
     body = review["body"]
     assert "Who owns it?" not in body
-    assert "**Human review needed before merge:** nothing." in body
+    assert "No human review needed before merge." in body
     assert "### Coverage" not in body
-    assert body.startswith("**Columba review of `aaaaaaa`: No blocking issues**")
+    assert body.startswith("**No blocking issues** on `aaaaaaa`.")
     assert "dropped 1 question(s) that name no line" in caplog.text
 
 
@@ -2594,7 +2592,7 @@ def test_a_second_head_is_launched_as_a_delta_with_the_first_findings(h, omit_st
     )
     body = h.world.reviews[1][1]["body"]
     assert (
-        "**Since the last review (`aaaaaaa`):** 1 fixed, 1 still present,"
+        "Since the last review of `aaaaaaa`: 1 fixed, 1 still present,"
         " 0 no longer applicable. Re-checked in full: sale."
     ) in body
     carried = json.loads((archive / NEW / "findings.json").read_text())["coverage"]
@@ -2634,7 +2632,7 @@ def test_an_empty_delta_completes_coverage_before_the_verdict(h, prior_status):
         assert "No blocking issues" in headline
     else:
         assert coverage["status"] == "not_reviewed"
-        assert "No verdict: coverage incomplete" in headline
+        assert "No verdict** on `ccccccc`: coverage incomplete" in headline
 
 
 def test_a_rewritten_history_gets_a_full_review_that_says_so(h):
@@ -2655,7 +2653,7 @@ def test_a_rewritten_history_gets_a_full_review_that_says_so(h):
     assert h.launches.calls[1]["previous_findings"] is None
     body = h.world.reviews[1][1]["body"]
     assert body.splitlines()[2] == (
-        "Full review: the branch history was rewritten since `aaaaaaa`."
+        "Reviewed in full because the branch history was rewritten since `aaaaaaa`."
     )
 
 
@@ -2701,8 +2699,8 @@ def test_a_live_result_publishes_and_stores_its_verdict(h):
         job = h.job(1)
         assert (job.state, job.reason) == (JobState.DONE, None)
         (review,) = h.world.reviews[1]
-        assert review["body"].startswith("**Columba review of `aaaaaaa`: Changes")
-        assert "<summary>End-to-end tests: " in review["body"]
+        assert review["body"].startswith("**Changes requested** on `aaaaaaa`")
+        assert "<summary>Agent details: " in review["body"]
         verdict = h.tmp_path / "frozen" / job.review_id / "verdict.json"
         assert json.loads(verdict.read_text())["verdict"] == "changes_requested"
     finally:
@@ -2718,7 +2716,7 @@ def test_a_stopped_live_result_publishes_unfinished(h, stop):
         assert (h.job(1).state, h.job(1).reason) == (JobState.DONE, UNFINISHED)
         assert h.job(1).published_unfinished  # milestone 2, V4
         (review,) = h.world.reviews[1]
-        assert "Unfinished review" in review["body"]
+        assert "This review is unfinished." in review["body"].split("\n")[0]
     finally:
         c.close()
 
@@ -2732,8 +2730,8 @@ def test_a_latched_live_run_with_a_checkpoint_publishes_unfinished(h):
         assert (h.job(1).state, h.job(1).reason) == (JobState.DONE, UNFINISHED)
         (review,) = h.world.reviews[1]
         assert (
-            "**Unfinished review.** The review reached its spending limit."
-            in (review["body"])
+            "This review is unfinished. The review reached its spending limit."
+            in (review["body"].split("\n")[0])
         )
     finally:
         c.close()
@@ -3006,7 +3004,7 @@ def test_a_budget_stop_says_funds_when_the_month_cut_the_grant(
     try:
         cycle(c)
         (review,) = h.world.reviews[1]
-        assert "Unfinished review" in review["body"]
+        assert "This review is unfinished." in review["body"].split("\n")[0]
         assert text in review["body"]
     finally:
         c.close()

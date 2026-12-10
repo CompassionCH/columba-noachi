@@ -581,7 +581,7 @@ def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
         )
 
     fake.on("POST", REVIEWS, create)
-    done_by = "Done by: Claude Sonnet 5.5 · high effort · Claude Code 2.1.330 · 0.08 $"
+    done_by = "Done by: Claude Sonnet 5.5, high effort, Claude Code 2.1.330, 0.08 $"
     assert pub.publish_review(
         head, result(finding(start_line=42, line=43)), secrets=(), done_by=done_by
     ) == (Outcome.PUBLISHED)
@@ -595,18 +595,18 @@ def test_review_uses_paginated_right_side_ranges_and_retries_422(setup, fake):
             "start_line": 42,
             "start_side": "RIGHT",
             "body": (
-                "**Must fix: Unvalidated amount**\n\nWhat happened "
-                "Why it matters\n\n**Fix:** Validate the amount"
+                "**Unvalidated amount** (must fix)\n\nWhat happened "
+                "Why it matters\n\nFix: Validate the amount"
             ),
         }
     ]
     assert (
-        "- **Must fix** · Unvalidated amount (`checkout.py:42-43`)"
+        "#### Must fix\n\n- Unvalidated amount (`checkout.py:42-43`)."
         in attempts[0]["body"]
     )
     assert "What happened" not in attempts[0]["body"]
     assert not attempts[1].get("comments")
-    assert "**Fix:** Validate the amount" in attempts[1]["body"]
+    assert "Fix: Validate the amount" in attempts[1]["body"]
     assert all(attempt["body"].splitlines()[-3] == done_by for attempt in attempts)
     assert pub.review_url(head) == URL
 
@@ -1914,9 +1914,10 @@ def test_a_live_review_archives_notes_e2e_and_stop_beside_its_findings(
         else (archive / "review.md").read_text()
     )
     assert body.startswith(
-        "**Columba review of `aaaaaaa`: Unfinished review · Changes requested**"
+        "**Changes requested** on `aaaaaaa` (1 must fix, 1 should fix, 1"
+        " suggestion). This review is unfinished."
     )
-    assert "- **Not done** · " in body.split("### Findings")[0]
+    assert "- The BLIK payment method. " in body.split("### Findings")[0]
 
 
 def test_a_generated_secret_in_a_live_result_holds_it(setup, fake, tmp_path):
@@ -1961,8 +1962,12 @@ def test_required_check_uses_only_guarded_checkpoint_wording(
     )
     body = remote.reviews[1][0]["body"]
     assert "hidden.test" not in body
-    description = f"R1: {final_what}" if final_what else "R1"
-    assert f"**Required check** · {description} — no result" in body
+    row = (
+        f"- Run on the PR's code the required check with no result yet: {final_what}"
+        if final_what
+        else "- Run required check R1 on the PR's code; it has no result yet."
+    )
+    assert row in body
 
 
 @pytest.mark.parametrize(
@@ -2037,7 +2042,7 @@ def test_a_case_only_should_fix_is_compared_on_the_next_head(
     assert pub.publish_review(first, report.findings, secrets=(), report=report) == (
         Outcome.PUBLISHED
     )
-    assert remote.reviews[1][0]["body"].splitlines()[0].endswith("· 1 should fix")
+    assert remote.reviews[1][0]["body"].splitlines()[0].endswith("(1 should fix).")
     uncited = cfg.state_dir / "findings" / "site" / "1" / SHA / "uncited-cases.json"
     if source == "legacy browser":
         uncited.unlink()
