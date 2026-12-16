@@ -425,6 +425,24 @@ from the code).
 
 ## Decisions Log
 
+- 2026-12-16 — (Build) **After the first live week (E8).** Decided from the
+  first 13 live reviews and the push history of 68 PRs. A review starts 20
+  minutes after the last push of its branch, and once it has run for 10
+  minutes a newer push that builds on it no longer stops it: it finishes
+  for its own commit and says that newer commits exist. It is made against
+  the tip of the base branch, pinned for the whole review; a PR in conflict
+  with it is read without tests and says so. The stack is refreshed by the
+  controller twice a day, beside the current one, and an environment that
+  fails opens an alert issue. A failure the records show on the base too no
+  longer blocks the verdict; a later pass still never clears a failure. The
+  reviewer gets the PR's description, the team's answers in Columba's
+  threads (as data, after its own reading) and its previous findings after
+  a rebase. A review whose text holds a name or an address from the copy is
+  held (FR9). Considered and left out: carrying a review over to a push that
+  only merges the base (an empty delta does not prove identical code), a
+  spare clone of the template, two reviews at once, WAL. Open for the
+  maintainer: reviewing drafts that are already on staging.
+
 - 2026-12-10 — (Build) **A review a person can read in one pass.** The
   maintainer found the reviews too long and hard to digest and approved a
   proposal with two rewritten reviews. The verdict line becomes one plain
