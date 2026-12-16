@@ -231,6 +231,17 @@ def carry_coverage(
 
 
 @dataclass(frozen=True)
+class Thread:
+    """A finding's inline comment confirmed on GitHub (story 8.6 D6)."""
+
+    title: str  # the finding's, as archived
+    path: str
+    level: str  # as the comment says it
+    comment_id: int
+    url: str
+
+
+@dataclass(frozen=True)
 class Since:
     """What the review says about the previous one (D6): a delta review
     since `head_sha`, or a full one with `full_reason`."""
@@ -238,6 +249,7 @@ class Since:
     head_sha: str
     full_reason: str | None = None
     cases: tuple[tuple[str, str], ...] = ()  # prior case ID and delta status
+    threads: tuple[Thread, ...] = ()  # the previous findings' inline comments
 
 
 def failed_case_methods(report: Report, result: CaseResult) -> list[str] | None:

@@ -578,6 +578,247 @@ def test_a_base_failure_of_another_method_clears_nothing(c, base):
     assert c.load().cases[0].cause == "unknown"
 
 
+# --- story 8.6: failures the records show on the base too -----------------------
+
+FALSY = (
+    "AssertionError: False is not true : The ready"
+    " \"odoo.isTourReady('{tour}')\" code was always falsy"
+)
+TIMEOUT = (
+    "TimeoutError: Runtime.evaluate({{'expression': \"try {{"
+    " odoo.isTourReady('{tour}') }} catch {{}}\", 'awaitPromise': True}})"
+)
+REFUSED = "AssertionError: amount <n> refused"
+
+
+def two_revisions(c, pr, base, *, completion="completed", **case):
+    """website_compassion's own tests at the PR (T1: a pass and the failures
+    `pr`) and at the base (T2: `base`); each failure is (method, outcome,
+    text). E1 cites T1; nothing else covers the module."""
+    complete_verdict(c)
+    c.drop_case("E2")
+    records = [invocation(), method(), invocation("T2", profile="base")]
+    records += [method("T1", n, o, failure=f) for n, o, f in pr]
+    records += [method("T2", n, o, failure=f) for n, o, f in base]
+    records[0]["completion"] = completion
+    c.tests(records)
+    fields = {"outcome": "fail", "issue": "crash", "caused_by_pr": "unknown"}
+    c.case("E1", **fields | case)
+
+
+def test_an_unknown_test_case_the_base_matches_is_not_the_prs(c):
+    """D1: the reviewer left the cause open, the records settle it."""
+    same = [("test_minimum", "fail", REFUSED), ("test_mail", "error", "KeyError: x")]
+    two_revisions(c, same, same)
+    report = c.load()
+    assert report.cases[0].cause == "no"
+    assert module_states(report) == {"website_compassion": "met"}
+
+
+@pytest.mark.parametrize("caused", ["no", "unknown"])
+def test_an_interrupted_run_never_gives_a_clean_verdict(c, caused):
+    """Gate 8.6, finding 1: the completed run's failure shows on the base,
+    but the other run the case cites stopped before its end."""
+    one = [("test_minimum", "fail", REFUSED)]
+    two_revisions(c, one, one, caused_by_pr=caused, test_refs=["T1", "T3"])
+    c.tests(
+        [
+            *c.lines("a1/tests.jsonl"),
+            invocation("T3", completion="interrupted"),
+            method("T3", "test_mail"),
+        ]
+    )
+    report = c.load()
+    assert report.cases[0].cause == "unknown"
+    assert decide(report).verdict is None
+
+
+@pytest.mark.parametrize("caused", ["no", "unknown"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"pr": [("test_minimum", "fail", REFUSED), ("test_mail", "fail", "E: y")]},
+        {"completion": "interrupted"},  # some of its tests never ran
+        {"code": "base", "test_refs": ["T2"]},  # the PR's code never ran
+    ],
+)
+def test_a_test_case_the_base_matches_in_part_stays_unknown(c, case, caused):
+    one = [("test_minimum", "fail", REFUSED)]
+    fields = {"pr": one, "caused_by_pr": caused} | case
+    two_revisions(c, fields.pop("pr"), one, **fields)
+    report = c.load()
+    assert report.cases[0].cause == "unknown"
+    assert module_states(report) == {"website_compassion": "unresolved"}
+
+
+def test_a_failure_on_the_base_too_needs_no_case_to_meet_the_modules_check(c):
+    """D1: no case cites the suite's failure."""
+    one = [("test_minimum", "fail", REFUSED)]
+    two_revisions(c, one, one)
+    c.case(
+        "E1",
+        outcome="pass",
+        issue=None,
+        test_refs=["T1/TestCheckout.test_amount"],
+    )
+    assert module_states(c.load()) == {"website_compassion": "met"}
+
+
+def test_a_later_pass_never_clears_a_failure(c):
+    two_revisions(c, [("test_minimum", "fail", REFUSED)], [])
+    c.tests(
+        [*c.lines("a1/tests.jsonl"), invocation("T3"), method("T3", "test_minimum")]
+    )
+    assert module_states(c.load()) == {"website_compassion": "unresolved"}
+
+
+def test_an_unknown_case_keeps_open_only_the_module_it_leaves_unexplained(c):
+    """D1 is per method: one case on two changed modules' suites."""
+    one = [("test_minimum", "fail", REFUSED)]
+    two_revisions(c, one, one)
+    shutil.copy(FIXTURES / "complete" / "env" / "env.json", c.root / "env")
+    other = method(name="test_invoice", outcome="fail", module="account_compassion")
+    c.tests([*c.lines("a1/tests.jsonl"), other])
+    c.case("E1", modules=["account_compassion", "website_compassion"])
+    assert module_states(c.load()) == {
+        "account_compassion": "unresolved",
+        "website_compassion": "met",
+    }
+    # a module the PR does not change has no check of its own: both stay open
+    c.only_module()
+    c.case("E1", modules=["website_compassion"])
+    assert module_states(c.load()) == {"website_compassion": "unresolved"}
+
+
+@pytest.mark.parametrize(
+    ("pr", "base", "cause"),
+    [
+        (("fail", FALSY, "shop"), ("error", TIMEOUT, "shop"), "no"),  # D2
+        (("error", TIMEOUT, "shop"), ("fail", FALSY, "shop"), "no"),
+        (("fail", FALSY, "shop"), ("error", TIMEOUT, "cart"), "unknown"),
+        (("fail", FALSY, "shop"), ("fail", FALSY, "cart"), "unknown"),
+        # gate 8.6, finding 2: a name recorded with its digits normalized
+        (("fail", FALSY, "shop_v<n>"), ("error", TIMEOUT, "shop_v<n>"), "unknown"),
+        (("fail", FALSY, "shop_v<n>"), ("fail", FALSY, "shop_v<n>"), "unknown"),
+        (("fail", FALSY, "shop_v1"), ("error", TIMEOUT, "shop_v1"), "no"),
+        (("fail", FALSY, "shop_v1"), ("error", TIMEOUT, "shop_v2"), "unknown"),
+        (("fail", "E: {tour}", "shop"), ("error", "E: {tour}", "shop"), "unknown"),
+        (
+            ("fail", FALSY, "shop"),
+            ("error", "TimeoutError: Page.navigate({tour})", "shop"),
+            "unknown",
+        ),
+    ],
+)
+def test_a_tour_that_never_got_ready_fails_the_same_in_both_wordings(
+    c, pr, base, cause
+):
+    def failure(record):
+        outcome, text, tour = record
+        return [("test_tour", outcome, text.format(tour=tour))]
+
+    two_revisions(c, failure(pr), failure(base), caused_by_pr="no")
+    assert c.load().cases[0].cause == cause
+
+
+# --- story 8.6 D3: a check Columba's own environment keeps open ------------------
+
+
+def blocked_on_the_copy(c, reason="base_step_failed"):
+    """R2's only case is blocked on the copy, which failed for `reason`."""
+    complete_verdict(c)
+    c.edit(
+        "env-status.json",
+        lambda s: s["databases"]["anon"].update(state="failed", reason=reason),
+    )
+    c.case("E2", database="anon", outcome="blocked", issue=None)
+
+
+def headline(report) -> str:
+    from columba.controller.diff import Diff
+    from columba.controller.render import render_live_review
+
+    body = render_live_review(report, report.findings, Diff({}, ""))["body"]
+    return body.split("\n")[0]
+
+
+def test_a_check_our_environment_blocks_says_so_and_that_nothing_blocks(c):
+    blocked_on_the_copy(c)
+    report = c.load()
+    assert reasons(decide(report)) == (Reason.E2E_REQUIRED_CHECK_ENVIRONMENT,)
+    assert headline(report).endswith(
+        ": a required check could not run because of Columba's test environment,"
+        " not because of this PR. Nothing found blocks the merge."
+    )
+
+
+def test_no_database_for_our_own_reasons_says_so(c):
+    complete_verdict(c)
+    c.drop_case("E2")
+    c.tests([])
+    c.case("E1", outcome="blocked", issue=None, kind="shell", test_refs=[])
+
+    def down(status):
+        for entry in status["databases"].values():
+            entry.update(state="failed", reason="stack_failed")
+
+    c.edit("env-status.json", down)
+    report = c.load()
+    assert set(reasons(decide(report))) == {
+        Reason.E2E_STACK_FAILED,
+        Reason.E2E_REQUIRED_CHECK_ENVIRONMENT,
+    }
+    assert headline(report).endswith("Nothing found blocks the merge.")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda c: c.edit(  # the PR's own upgrade broke the database
+            "env-status.json",
+            lambda s: s["databases"]["anon"].update(reason="pr_step_failed"),
+        ),
+        lambda c: c.case("E2", database="scratch"),  # blocked on a ready database
+        lambda c: c.case(  # a failure nobody explains, beside it
+            "E1", outcome="fail", issue="crash", kind="shell", test_refs=[]
+        ),
+    ],
+)
+def test_the_environment_is_never_blamed_without_the_records(c, change):
+    blocked_on_the_copy(c)
+    change(c)
+    report = c.load()
+    assert Reason.E2E_REQUIRED_CHECK_UNRESOLVED in reasons(decide(report))
+    assert "Nothing found blocks" not in headline(report)
+
+
+def test_a_later_environment_failure_never_hides_an_unexplained_one(c):
+    """Gate 8.6, finding 3: a suite failed, uncited, before scratch's
+    rebuild failed on the stack."""
+    complete_verdict(c)
+    c.drop_case("E2")
+    c.tests([invocation(), method(), method(name="test_minimum", outcome="fail")])
+    c.case("E1", test_refs=["T1/TestCheckout.test_amount"])
+
+    def down(status):
+        for entry in status["databases"].values():
+            entry.update(state="failed", reason="stack_failed")
+
+    c.edit("env-status.json", down)
+    report = c.load()
+    assert module_states(report) == {"website_compassion": "unresolved"}
+    assert Reason.E2E_REQUIRED_CHECK_UNRESOLVED in reasons(decide(report))
+    assert "Nothing found blocks" not in headline(report)
+
+
+def test_incomplete_coverage_beside_the_environment_claims_nothing(c):
+    blocked_on_the_copy(c)
+    c.edit("findings.json", lambda f: f["coverage"][0].update(status="partial"))
+    line = headline(c.load())
+    assert "Columba's test environment" in line
+    assert "Nothing found blocks" not in line
+
+
 def browser_failure(c, base):
     complete_verdict(c)
     c.case(

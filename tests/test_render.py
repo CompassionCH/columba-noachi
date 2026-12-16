@@ -672,11 +672,14 @@ def test_a_delta_review_counts_the_previous_findings_under_the_headline():
         "Since the last review of `eeeeeee`: 1 fixed, 1 still present,"
         " 1 no longer applicable. Re-checked in full: sale."
     )
+    # story 8.6 D6: a finding still present stands once, under Findings
     assert lines[3:6] == [
         "- Fixed: Finding 0 (`m/f0.py`).",
-        "- Still present: Finding 1 (`m/f1.py`).",
         "- No longer applicable: Finding 2 (`m/f2.py`).",
+        "",
     ]
+    assert body.count("Finding 1") == 1
+    assert "- Finding 1 (`checkout.py:42`, still present).\n" in body
     assert "previous findings</summary>" not in body
 
 

@@ -26,6 +26,7 @@ from columba.config import Config, GuardConfig
 from columba.controller.delta import (
     UNCITED_CASES,
     Since,
+    Thread,
     compare_cases,
     failed_case_methods,
 )
@@ -34,7 +35,9 @@ from columba.controller.eligibility import Ancestry, PullHead, ancestry
 from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
 from columba.controller.guard import scan
 from columba.controller.jobs import Job
+from columba.controller.names import CopyCheck, rendered_texts
 from columba.controller.render import (
+    REVIEW_URL,
     SHA,
     Decision,
     PauseReason,
@@ -43,6 +46,7 @@ from columba.controller.render import (
     Status,
     Verdict,
     finding_paragraph,
+    inline_finding,
     pause_text,
     queued_text,
     render_live_review,
@@ -51,6 +55,7 @@ from columba.controller.render import (
     started_body,
     started_is_final,
     started_marker,
+    still_present,
     uncited_failures,
     unfinished_review,
     verdict_title,
@@ -64,6 +69,7 @@ log = logging.getLogger(__name__)
 
 CHECK_NAME = "Columba review"
 VERDICT_FILE = "verdict.json"
+INLINE_FILE = "inline.json"  # story 8.6 D6, beside the archived findings
 # The check run's conclusion per verdict. Decisions Log 2026-12-09: only
 # a Must fix fails the check; "Fixes recommended" blocks nothing, but it
 # is no clean pass either, so it is neutral, like no verdict (the check's
@@ -116,6 +122,10 @@ class _TargetChanged(Exception):
     def __init__(self, outcome: Outcome, new_sha: str | None = None):
         self.outcome = outcome
         self.new_sha = new_sha
+
+
+class _Held(Exception):
+    """The rendered review holds a name or an address of the copy."""
 
 
 def step_label(
@@ -338,12 +348,16 @@ def guard_hits(
     secrets: Iterable[str],
     prose: dict[str, str] | None = None,
     published_titles: Collection[str] = (),
+    copy: CopyCheck | None = None,
 ) -> bool:
     """Whether the publication guard holds this review: a hit of `scan` in
-    the model's words. Also applied to a replay (story 6.1)."""
+    the model's words, or a name or an address of the copy (`copy`, story
+    8.3). Also applied to a replay (story 6.1)."""
     fields = dict(_model_fields(findings))
     fields.pop("head_sha", None)
     fields.update(prose or {})  # a live report's words (story 7.6 D8)
+    if copy is not None and copy.holds(fields):
+        return True
     fields = {path: raw for path, raw in fields.items() if raw not in published_titles}
     normalized = {}
     for path, raw in fields.items():
@@ -904,6 +918,70 @@ class Publisher:
         data = read_findings_archive(path)
         return data if data is not None and data["head_sha"] == sha else None
 
+    def inline_threads(self, repo: str, pr: int, sha: str) -> tuple[Thread, ...]:
+        """Story 8.6 D6: the inline comments a published review's findings
+        have on GitHub: its own, then those of earlier reviews for findings
+        it did not post again. What was sent does not say it (a refused
+        payload goes again without comments, a size step leaves some out, a
+        create can end in doubt), so the review's comments are read from
+        GitHub the first time they are asked for, then kept beside its
+        archive. When some could not be read, those confirmed are returned
+        and nothing is recorded, so the next call reads again."""
+        return self._inline_threads(repo, pr, sha)[0]
+
+    def _inline_threads(
+        self, repo: str, pr: int, sha: str
+    ) -> tuple[tuple[Thread, ...], bool]:
+        """`inline_threads`, and whether every review it needed was read."""
+        key = _key_of(repo, pr, sha)
+        if not self.may_write(repo, pr):
+            return (), True
+        directory = self._findings_directory_of(key)
+        path = directory / INLINE_FILE
+        try:
+            return tuple(Thread(**i) for i in json.loads(path.read_text())), True
+        except FileNotFoundError:
+            pass
+        except (OSError, TypeError, ValueError):
+            log.warning("%s: unreadable, read again from GitHub", path)
+        post = self._state.get_post(*key, "review", rerun=self.rerun(*key))
+        findings = read_findings_archive(directory / "findings.json")
+        if post is None or post["state"] != "done" or findings is None:
+            return (), True
+        comments = []
+        complete = True
+        try:
+            for comment in self._reader.paginate(
+                f"/repos/{self.cfg.github.org}/{repo}/pulls/{pr}/reviews"
+                f"/{post['github_id']}/comments"
+            ):
+                comments.append(comment)
+        except (GitHubError, httpx.HTTPError):
+            log.warning("inline comments of %s#%d unreadable", repo, pr)
+            complete = False
+        threads = []
+        left = list(findings["findings"])
+        for comment in comments:
+            item = inline_finding(comment, left) if self._is_app_post(comment) else None
+            url = comment.get("html_url")
+            if item is None or not REVIEW_URL.fullmatch(url or ""):
+                continue
+            left.remove(item)
+            threads.append(
+                Thread(item["title"], item["path"], item["level"], comment["id"], url)
+            )
+        previous = findings.get("previous")
+        rest = {**findings, "findings": left}
+        if previous and still_present(rest, Since(previous["head_sha"])):
+            earlier, read = self._inline_threads(repo, pr, previous["head_sha"])
+            since = Since(previous["head_sha"], threads=earlier)
+            threads += [t for t in still_present(rest, since).values() if t]
+            complete = complete and read
+        if complete:
+            contents = json.dumps([asdict(t) for t in threads], indent=2)
+            _write_file(path, contents + "\n")
+        return tuple(threads), complete
+
     def archived_decision(self, head: PullHead) -> Decision | None:
         """The verdict archived with the findings (story 2.6), or None for an
         archive made before verdicts were stored."""
@@ -1416,8 +1494,16 @@ class Publisher:
         secrets: Iterable[str],
         prose: dict[str, str] | None = None,
         published_titles: Collection[str] = (),
+        copy: CopyCheck | None = None,
     ) -> bool:
-        return guard_hits(self.cfg, findings, diff, secrets, prose, published_titles)
+        return guard_hits(
+            self.cfg, findings, diff, secrets, prose, published_titles, copy
+        )
+
+    def _hold(self, head: PullHead, finish: bool = False) -> Outcome:
+        """A held result's end on GitHub: no verdict, and no reason given."""
+        finished = self._finalize(head, None, Reason.RESULT_HELD, status=Status.HELD)
+        return self._recheck_pending(head, finished, finish) or Outcome.HELD
 
     def _create_review(
         self,
@@ -1542,15 +1628,19 @@ class Publisher:
                 {item["title"] for item in archive["findings"]} if archive else set()
             )
             prose = None
+            copy = None
             held = False
             if report is not None:
                 prose = report.prose()
+                copy = CopyCheck(self.cfg, report.collected.parent, head)
                 if report.secrets is None:  # gate A1: fail closed
                     log.error("generated secrets unreadable: result held")
                     held = True
                 else:
                     secrets = (*secrets, *report.secrets)
-            held = held or self._guard_hits(findings, diff, secrets, prose, titles)
+            held = held or self._guard_hits(
+                findings, diff, secrets, prose, titles, copy
+            )
             if held:
                 self._store_findings(
                     head, findings, live=live, held=True, report=report
@@ -1560,16 +1650,7 @@ class Publisher:
             if previous is not None:
                 return previous
             if held:
-                return (
-                    self._recheck_pending(
-                        head,
-                        self._finalize(
-                            head, None, Reason.RESULT_HELD, status=Status.HELD
-                        ),
-                        finish,
-                    )
-                    or Outcome.HELD
-                )
+                return self._hold(head, finish)
 
             if report is not None and archive is not None and since is not None:
                 previous_dir = self._findings_directory_of(
@@ -1578,9 +1659,13 @@ class Publisher:
                 since = replace(
                     since, cases=compare_cases(previous_dir, archive, report)
                 )
+            if archive is not None and since is not None:
+                threads = self.inline_threads(head.repo, head.number, since.head_sha)
+                since = replace(since, threads=threads)
 
             def render(inline: bool, newer: bool) -> Payload:
-                return self._render(
+                """Every text that may be sent goes through the names check."""
+                payload = self._render(
                     head,
                     findings,
                     diff,
@@ -1594,19 +1679,30 @@ class Publisher:
                     report=report,
                     newer=newer,
                 )
+                if copy is not None and copy.holds(rendered_texts(payload)):
+                    raise _Held
+                return payload
+
+            def hold() -> Outcome:
+                self._store_findings(
+                    head, findings, live=live, held=True, report=report
+                )
+                return self._hold(head, finish)
 
             def archive_findings() -> None:
                 self._store_findings(
                     head, findings, live=live, decision=decision, report=report
                 )
 
-            payload = render(True, newer)
+            try:
+                payload = render(True, newer)
+                if not live and (now := self._assert_target(head, finish)) != newer:
+                    payload = render(True, now)
+            except _TargetChanged as change:
+                return self._record_change(head, change)
+            except _Held:
+                return hold()
             if not live:
-                try:
-                    newer = self._assert_target(head, finish)
-                except _TargetChanged as change:
-                    return self._record_change(head, change)
-                payload = render(True, newer)  # again: the target was too
                 archive_findings()
                 _write_file(directory / "review.md", payload["body"])
                 _write_file(
@@ -1629,6 +1725,13 @@ class Publisher:
                 review, created = self._ensure(head, "review", create)
             except _TargetChanged as change:
                 return self._record_change(head, change)
+            except _Held:
+                # GitHub refused each create, or none was sent: there is no
+                # review to look for
+                self._state.discard_pending_post(
+                    *_key(head), "review", rerun=self._rerun(head)
+                )
+                return hold()
             if review is None:
                 return self._target_outcome(head, finish) or Outcome.PENDING
             if not created:

@@ -30,6 +30,9 @@ LANGUAGES = ["en_US", "de_DE", "fr_CH", "it_IT", "pl_PL"]
 STEPS = ("languages", "pl_company", "websites", "payu_provider", "funds", "child")
 PL_COMPANY_NAME = "Compassion Polska (fixture)"
 FUND_NAME = "Fixture fund"
+CHILD_NAME = "Ana Fixture"
+# What a review may quote although a copy could hold it (story 8.3).
+INVENTED_NAMES = (PL_COMPANY_NAME, FUND_NAME, CHILD_NAME)
 CHILD_GLOBAL_ID = "FIXTURE00001"
 HOLD_DAYS = 60
 THEME = "theme_compassion_2025"
@@ -263,7 +266,7 @@ class Fixtures:
                     "local_id": "XX123400001",
                     "firstname": "Ana",
                     "preferred_name": "Ana",
-                    "name": "Ana Fixture",
+                    "name": CHILD_NAME,
                     "gender": "F",
                     "birthdate": (datetime.now() - timedelta(days=8 * 365)).date(),
                 }

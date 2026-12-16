@@ -21,6 +21,7 @@ from columba.controller.render import (
     decide_live,
     live_e2e_section,
     notes_only_findings,
+    open_checks,
     render_live_review,
 )
 from columba.session import STOP_REASONS, UNFINISHED_HEADING, stop_text
@@ -89,7 +90,8 @@ def test_the_notes_only_review(tmp_path):
     assert "####" not in agent  # no finding
     human = text.split(FINDINGS_HEADING)[0]
     assert "- The BLIK payment method. The PayU sandbox" in human  # Astra 6
-    assert "- Run the module tests of `website_compassion` on the PR's code" in human
+    assert "module tests" not in human  # story 8.6 D4: Columba's own to rerun
+    assert "- The module tests of `website_compassion` have no result" in text
     golden("notes-only", text)
 
 
@@ -278,7 +280,8 @@ def test_the_stored_decision_is_used(c):
 
 
 def test_the_required_checks_line_names_each_open_check_once(c):
-    """The declared check and each pending module suite have a rerun row."""
+    """The declared check and each pending module suite have a row in the
+    environment's details, and none in the human section (story 8.6 D4)."""
     c.edit(
         "notes.json",
         lambda n: n["required_checks"].append(
@@ -290,22 +293,16 @@ def test_the_required_checks_line_names_each_open_check_once(c):
             }
         ),
     )
-    rows = check_rows(c.load())
+    rows = check_rows(open_checks(c.load()))
     assert rows == [
-        "Run on the PR's code the required check with no result yet:"
-        " The accounting tests pass at the PR's code.",
-        "Run the module tests of `account_compassion` on the PR's code;"
-        " they have no result yet.",
+        "- Required check R3 has no result. The accounting tests pass at the PR's"
+        " code.",
+        "- The module tests of `account_compassion` have no result on the PR's code.",
     ]
-    human = body(c.load()).split(FINDINGS_HEADING)[0]
-    assert all(f"- {row}\n" in human for row in rows)
-
-
-def test_a_module_check_is_worded_as_its_module_tests(c):
-    assert check_rows(c.load()) == [
-        "Run the module tests of `account_compassion` on the PR's code;"
-        " they have no result yet."
-    ]
+    human, details = body(c.load()).split(FINDINGS_HEADING)
+    environment = details.split("**Test environment**")[1]
+    for row in rows:
+        assert row not in human and environment.count(f"{row}\n") == 1
 
 
 def test_unresolved_declared_check_lists_each_pending_module_suite(c):
@@ -330,13 +327,13 @@ def test_unresolved_declared_check_lists_each_pending_module_suite(c):
         issue=None,
         caused_by_pr="unknown",
     )
-    human = body(c.load()).split(FINDINGS_HEADING)[0]
+    human, details = body(c.load()).split(FINDINGS_HEADING)
+    assert "regression suite" not in human and "module tests" not in human
     assert (
-        "the required check with no clear result yet: Run the payment"
-        " regression suite." in human
-    )
+        "- Required check R3 has no clear result. Run the payment regression suite.\n"
+    ) in details
     for module in modules:
-        assert human.count(f"the module tests of `{module}` on the PR's code") == 1
+        assert details.count(f"- The module tests of `{module}` have no") == 1
 
 
 # --- Decisions Log 2026-12-09: the hidden markers survive the new layout ------
@@ -727,8 +724,7 @@ def test_a_manual_test_linked_to_an_open_check_is_one_item(c):
     assert human.count("BLIK donation") == 1
     assert (
         "- Test a BLIK donation on the Poland website. The PayU sandbox never"
-        " answered the BLIK request. This required check has no clear result"
-        " yet; rerun it on the PR's code.\n"
+        " answered the BLIK request.\n"
     ) in human
     assert "R3" not in human
     assert "A BLIK donation completes on the Poland website." not in human
@@ -759,14 +755,14 @@ def test_an_entry_without_a_link_never_merges_with_an_open_check(c):
     human = human_part(body(c.load()))
     assert "- Completion of the BLIK donation (R5 steps 6 and 7). The sandbox" in human
     assert "- Test the refund email separately (R5 covers checkout only). No" in human
-    assert "- Rerun on the PR's code the required check with no clear result" in human
+    assert "- Try this by hand, since Columba could not confirm it:" in human
 
 
-def test_an_open_check_alone_says_what_to_rerun_without_its_id(c):
+def test_an_open_check_alone_says_what_to_try_without_its_id(c):
     open_check(c)
     human = human_part(body(c.load()))
     assert (
-        "- Rerun on the PR's code the required check with no clear result yet:"
+        "- Try this by hand, since Columba could not confirm it:"
         " A BLIK donation completes on the Poland website.\n"
     ) in human
     assert "R3" not in human
@@ -856,3 +852,69 @@ def test_a_long_open_check_is_kept_whole_in_the_details(c):
     text = body(c.load())
     assert "Repeat with a recurring card" not in human_part(text)
     assert what in details_part(text)
+
+
+# --- story 8.6 D4: what only Columba can rerun is not a person's ----------------
+
+
+def test_an_open_test_check_alone_asks_for_the_decision_only(c):
+    from columba.controller.render import human_attention
+
+    nothing_for_humans(c)
+    c.tests([invocation(), method(outcome="fail", failure="E: x")])
+    c.drop_case("E1")
+    text = body(c.load())
+    assert text.startswith("**No verdict** on `0123456`")
+    assert human_part(text).endswith(
+        f"{HUMAN_HEADING}\n\n- Decide whether to merge although 2 required checks"
+        " gave no clear result; the agent details name them.\n\n"
+    )
+    assert "- The module tests of `website_compassion` have no clear" in text
+    assert human_attention(text) is True
+
+
+def test_many_open_checks_share_one_allowance():
+    from columba.controller.render import ENVIRONMENT_ALLOWANCE, OpenCheck
+
+    checks = [OpenCheck(f"R{i}", True, "missing", "x" * 900, "test") for i in range(30)]
+    rows = check_rows(checks)
+    assert rows[-1] == "- 28 more required checks omitted."
+    assert sum(map(len, rows)) < ENVIRONMENT_ALLOWANCE
+
+
+def test_work_left_on_a_test_check_is_not_a_persons(c):
+    def declare(notes):
+        notes["required_checks"].append(
+            {
+                "id": "R3",
+                "modules": ["website_compassion"],
+                "kind": "test",
+                "what": "The refund tests pass.",
+            }
+        )
+        notes["left"].append(
+            {
+                "what": "Rerun the refund tests",
+                "why": "No time.",
+                "required_check": "R3",
+            }
+        )
+
+    c.edit("notes.json", declare)
+    c.stop("budget")
+    text = body(c.load())
+    assert "refund tests" not in human_part(text)
+    assert "- Rerun the refund tests. No time.\n" in details_part(text)
+    c.edit(
+        "e2e.json",
+        lambda e: e["not_tested"].append(
+            {
+                "what": "Refund a paid gift and check the donor's history",
+                "why": "No paid gift here.",
+                "required_check": "R3",
+            }
+        ),
+    )
+    human = human_part(body(c.load()))
+    assert "- Refund a paid gift and check the donor's history. No paid" in human
+    assert "Rerun the refund tests" not in human

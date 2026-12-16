@@ -48,6 +48,17 @@ FALLBACK_STOP = "session_failed"
 # A required check's state (D4).
 MET, MISSING, UNRESOLVED = "met", "missing", "unresolved"
 
+# Why a database is out of reach when the PR cannot be the cause (story 8.6
+# D3): every reason of env-status.json but `pr_step_failed`.
+ENVIRONMENT_REASONS = (
+    "template_missing",
+    "template_too_old",
+    "ahead",
+    "replay",
+    "base_step_failed",
+    "stack_failed",
+)
+
 
 def is_live(collected: Path) -> bool:
     """D1: a collected directory with notes.json is a live result."""
@@ -91,7 +102,8 @@ class CaseResult:
     """A case of e2e.json as it publishes: dangling references dropped, a
     test case's outcome derived from the records (`derived` when it differs
     from the agent's), and its effective cause (`no` only when the base
-    comparison shows the same failure)."""
+    comparison shows the same failure, which settles a test case the agent
+    left unknown too, story 8.6 D1)."""
 
     case: dict[str, Any]
     agent_outcome: str
@@ -290,8 +302,12 @@ class Report:
         return MET if any(c.settled for c in cases) else UNRESOLVED
 
     def _attributed(self, invocation: Invocation, record: dict[str, Any]) -> bool:
-        """A failed method is attributed when a failing case with a known
-        cause selects it (`no` only by a matched base failure, D5)."""
+        """A failed method is attributed when the records show the same
+        failure on the base, cited or not (story 8.6 D1), or when a failing
+        case with a known cause selects it (`no` only by a matched base
+        failure, D5)."""
+        if _base_shows_method(invocation, record, self.invocations):
+            return True
         for case in self.cases:
             if case.outcome != "fail" or case.cause not in ("yes", "no"):
                 continue
@@ -306,12 +322,27 @@ class Report:
                     return True
         return False
 
+    def _only_other_modules(self, case: dict[str, Any], module: str) -> bool:
+        """Story 8.6 D1: whether every failure a test case leaves
+        unexplained is in another changed module, whose own check it keeps
+        open."""
+        if case["kind"] != "test":
+            return False
+        unexplained = [
+            record["module"]
+            for invocation, record in _failing(case, self.invocations)
+            if not _base_shows_method(invocation, record, self.invocations)
+        ]
+        return bool(unexplained) and all(
+            name != module and name in self.modules for name in unexplained
+        )
+
     def _module_state(self, module: str) -> str:
         """Met by a completed `pr` invocation that ran this module's methods
         with none failing and at least one passing, or a settled browser
-        case covering it. When its methods failed, only a case citing that
-        invocation with a known cause meets it. Methods that all skipped
-        prove nothing: unresolved (milestone 2, V3)."""
+        case covering it. When its methods failed, each failure must show on
+        the base too or be cited by a case with a known cause. Methods that
+        all skipped prove nothing: unresolved (milestone 2, V3)."""
         failing: list[Invocation] = []
         clean = skipped = False
         for invocation in self.invocations.values():
@@ -335,6 +366,7 @@ class Report:
                 module in c.case["modules"]
                 or any(_ref_invocation(r) in failing_refs for r in c.case["test_refs"])
             )
+            and not self._only_other_modules(c.case, module)
             for c in self.cases
         )
         if unknown:  # a failure of unknown cause, whatever passed (gate A3)
@@ -380,6 +412,48 @@ class Report:
         if states.get(session.SCRATCH, ("", None))[1] == "stack_failed":
             return "stack_failed"
         return "env_failed"
+
+    def environment_holds(self, open_checks: list[Check]) -> bool:
+        """Story 8.6 D3: the records alone show that every open check is
+        open because Columba's test environment could not run it: the stack
+        is missing, no database was ready and the PR broke none, or each case
+        of a declared check is blocked on such a database. Never beside a
+        failure of unknown cause, in a case or in any test run of the PR's
+        code: the databases' last state does not explain an earlier one."""
+        if self.env_status is None or any(
+            c.outcome == "fail" and c.cause == "unknown" for c in self.cases
+        ):
+            return False
+        if any(
+            record["outcome"] in ("fail", "error")
+            and not self._attributed(invocation, record)
+            for invocation in self.invocations.values()
+            if invocation.record["profile"] in (session.PR, session.PR_ONLY)
+            for record in invocation.methods
+        ):
+            return False
+        if self.env_status["e2e"] == "no_stack":
+            return bool(open_checks)
+        states = self.database_states()
+        down = {
+            name
+            for name, (state, reason) in states.items()
+            if state != "ready" and reason in ENVIRONMENT_REASONS
+        }
+
+        def held(check: Check) -> bool:
+            if set(states) == down:
+                return True
+            cases = [
+                c
+                for c in self.cases
+                if check.declared and c.case["required_check"] == check.name
+            ]
+            return bool(cases) and all(
+                c.outcome == "blocked" and c.case["database"] in down for c in cases
+            )
+
+        return bool(open_checks) and all(held(check) for check in open_checks)
 
     def deploy_orders(self) -> list[str]:
         """The `first` of every `order` record, in order, once each."""
@@ -817,36 +891,61 @@ def derive_outcome(case: dict[str, Any], invocations: dict[str, Invocation]) -> 
     return "blocked" if blocked else "pass"
 
 
-def _base_shows_methods(
-    failing: list[tuple[Invocation, dict[str, Any]]],
+def _same_failure(one: dict[str, Any], other: dict[str, Any]) -> bool:
+    """Two records of one method failed the same way: the same outcome and
+    normalized failure, or the same tour that never became ready, whatever
+    the outcome (story 8.6 D2). A tour's name recorded with its digits
+    normalized (`<n>`) may be another tour's: it matches nothing."""
+    failures = one.get("failure"), other.get("failure")
+    if None in failures:
+        return False
+    tour = session.dead_tour(failures[0])
+    if tour is not None:
+        return "<" not in tour and tour == session.dead_tour(failures[1])
+    return one["outcome"] == other["outcome"] and failures[0] == failures[1]
+
+
+def _base_shows_method(
+    invocation: Invocation,
+    record: dict[str, Any],
     invocations: dict[str, Invocation],
 ) -> bool:
-    """D5 for a test: each failing method fails the same way (outcome and
-    normalized failure) in a completed `base` invocation on the same
-    database."""
-    if not failing:
+    """D5 for a failed method: it fails the same way in a completed `base`
+    invocation on the same database."""
+    key = (record["module"], record["class"], record["method"])
+    return any(
+        base.completed
+        and base.record["profile"] == session.BASE
+        and base.record["database"] == invocation.record["database"]
+        and any(
+            (m["module"], m["class"], m["method"]) == key and _same_failure(record, m)
+            for m in base.methods
+        )
+        for base in invocations.values()
+    )
+
+
+def _base_shows_test(case: dict[str, Any], invocations: dict[str, Invocation]) -> bool:
+    """D5 for a test case: the base shows every failing method it cites,
+    and each run it cites completed on the case's own database and code, the
+    PR's, so that nothing that never ran is cleared with the others (story
+    8.6 D1)."""
+    if case["code"] == session.BASE:
         return False
-    bases = [
-        inv
-        for inv in invocations.values()
-        if inv.completed and inv.record["profile"] == session.BASE
-    ]
-    for invocation, record in failing:
-        if record.get("failure") is None:
-            return False
-        key = (record["module"], record["class"], record["method"])
-        if not any(
-            base.record["database"] == invocation.record["database"]
-            and any(
-                (m["module"], m["class"], m["method"]) == key
-                and m["outcome"] == record["outcome"]
-                and m.get("failure") == record["failure"]
-                for m in base.methods
-            )
-            for base in bases
+    for ref in case["test_refs"]:
+        resolved = _resolve(ref, invocations)
+        if (
+            resolved is None
+            or not resolved[0].completed
+            or resolved[0].record["database"] != case["database"]
+            or resolved[0].record["profile"] != case["code"]
         ):
             return False
-    return True
+    failing = list(_failing(case, invocations))
+    return bool(failing) and all(
+        _base_shows_method(invocation, record, invocations)
+        for invocation, record in failing
+    )
 
 
 def _base_shows_case(case: dict[str, Any]) -> bool:
@@ -873,12 +972,9 @@ def _case_result(
     if outcome != "fail":
         published["issue"] = None
     cause = case["caused_by_pr"]
-    if outcome == "fail" and cause == "no":
-        if case["kind"] == "test":
-            confirmed = _base_shows_methods(
-                list(_failing(case, invocations)), invocations
-            )
-        else:
-            confirmed = _base_shows_case(case)
+    if outcome == "fail" and case["kind"] == "test" and cause != "yes":
+        confirmed = _base_shows_test(case, invocations)
         cause = "no" if confirmed else "unknown"
+    elif outcome == "fail" and cause == "no":
+        cause = "no" if _base_shows_case(case) else "unknown"
     return CaseResult(published, agent, outcome != agent, cause)
