@@ -31,7 +31,7 @@ from columba.controller.delta import (
     failed_case_methods,
 )
 from columba.controller.diff import Diff
-from columba.controller.eligibility import Ancestry, PullHead, ancestry
+from columba.controller.eligibility import PullHead, Recheck
 from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
 from columba.controller.guard import scan
 from columba.controller.jobs import Job
@@ -108,6 +108,11 @@ class Outcome(StrEnum):
     CLOSED = "closed"
     SUPERSEDED = "superseded"
     HELD = "held"
+    REFUSED = "refused"  # no longer eligible, or no push proof
+
+
+# The caller's judgement of the PR, read again at each call.
+Judge = Callable[[], Recheck]
 
 
 class _NewerCommits(Exception):
@@ -835,15 +840,16 @@ class Publisher:
 
     def shown_final(self, repo: str, pr: int, sha: str) -> bool:
         """Whether nothing is left to show on this head: its comment is
-        final, or it has none and its check is completed (story 8.2 D2)."""
-        if self.comment_final(repo, pr, sha):
-            return True
+        final and no end of its check is left to send, or it has no comment
+        and its check is completed (story 8.2 D2)."""
         path = self._check_state_path_of(_key_of(repo, pr, sha))
         try:
-            completed = bool(json.loads(path.read_text(encoding="utf-8"))["completed"])
-        except (FileNotFoundError, KeyError, TypeError, ValueError):
+            state = _CheckState(**json.loads(path.read_text(encoding="utf-8")))
+        except (FileNotFoundError, TypeError, ValueError):
             return False
-        return completed and not self.has_started(repo, pr, sha)
+        if state.comment_final:
+            return state.pending_finish is None
+        return state.completed and not self.has_started(repo, pr, sha)
 
     def has_started(self, repo: str, pr: int, sha: str) -> bool:
         """Whether a started comment was created, or its create attempted."""
@@ -852,6 +858,18 @@ class Publisher:
     def has_check(self, repo: str, pr: int, sha: str) -> bool:
         """Whether a check was created, or its create attempted."""
         return self._has_post(_key_of(repo, pr, sha), "check", "check.jsonl")
+
+    def shown(self, repo: str, pr: int, sha: str, *, comment: bool) -> bool:
+        """Whether the head's check, and with `comment` its started comment,
+        are known to be on GitHub. A create that failed is not: `start`
+        reconciles it, then creates it again (gate 8.2, finding 6)."""
+        key = _key_of(repo, pr, sha)
+        if not self.may_write(repo, pr):
+            return self.has_check(*key) and (not comment or self.has_started(*key))
+        kinds: tuple[Kind, ...] = ("check", "started") if comment else ("check",)
+        rerun = self.rerun(*key)
+        posts = [self._state.get_post(*key, kind, rerun=rerun) for kind in kinds]
+        return all(post is not None and post["state"] == "done" for post in posts)
 
     def _has_post(self, key: HeadKey, kind: Kind, dry_name: str) -> bool:
         repo, pr, _ = key
@@ -1286,6 +1304,17 @@ class Publisher:
             return Outcome.PENDING
         return None
 
+    @staticmethod
+    def _remember_finish(
+        state: _CheckState, verdict: Verdict | None, reason: Reasons | None
+    ) -> None:
+        if not state.completed and state.pending_finish is None:
+            title = verdict_title(verdict, reason)
+            state.pending_finish = {
+                **_check_update("completed", title, title),
+                "conclusion": CHECK_CONCLUSIONS[verdict],
+            }
+
     def _finalize(
         self,
         head: PullHead,
@@ -1298,13 +1327,7 @@ class Publisher:
         if status is not None and status not in FINAL_STATUSES:
             raise ValueError("finalization requires a final status")
         state = self._read_check_state(head, recover_id=True)
-        if not state.completed and state.pending_finish is None:
-            title = verdict_title(verdict, reason)
-            conclusion = CHECK_CONCLUSIONS[verdict]
-            state.pending_finish = {
-                **_check_update("completed", title, title),
-                "conclusion": conclusion,
-            }
+        self._remember_finish(state, verdict, reason)
         if status is not None:
             self._remember_final_comment(
                 head,
@@ -1357,32 +1380,38 @@ class Publisher:
                     self._save_check_state(head, state)
                 self._clear_progress(slot)
 
-    def _assert_target(self, head: PullHead, finish: bool = False) -> bool:
+    def _assert_target(self, head: PullHead, judge: Judge | None = None) -> bool:
         """Raise when the PR is no longer what `head` is reviewed for, else
-        return whether it has newer commits. They are accepted only with
-        `finish` (story 8.2 D3: the review ran long enough to be kept) and
-        when they build on this head; a comparison that cannot be read
-        raises GitHubError, and the send is tried again."""
-        pr = self._reader.get(f"{self._repo(head)}/pulls/{head.number}")
+        return whether it has newer commits. `judge` gives the caller's
+        whole judgement (story 8.2 D4, D5: eligible, proven, and whether a
+        newer head may follow the reviewed one); what it could not read
+        raises GitHubError, and the send is tried again. Without it, the PR
+        must be open, on this head and this target branch."""
+        path = f"{self._repo(head)}/pulls/{head.number}"
+        if judge is not None:
+            fresh = judge()
+            if fresh.kind == "unreadable":
+                raise GitHubError(503, "GET", path, "the PR is not judged")
+            if fresh.kind == "closed":
+                raise _TargetChanged(Outcome.CLOSED)
+            if fresh.kind in ("refused", "no_proof"):
+                raise _TargetChanged(Outcome.REFUSED)
+            assert fresh.head is not None
+            newer = fresh.head.head_sha != head.head_sha
+            if fresh.kind == "moved":
+                new_sha = fresh.head.head_sha if newer else None
+                raise _TargetChanged(Outcome.SUPERSEDED, new_sha)
+            return newer
+        pr = self._reader.get(path)
         if pr["state"] != "open":
             raise _TargetChanged(Outcome.CLOSED)
         new_sha = pr["head"]["sha"]
-        newer = new_sha != head.head_sha
-        if newer:
-            relation = (
-                ancestry(self._reader, self.cfg, head.repo, head.head_sha, new_sha)
-                if finish
-                else Ancestry.REWRITTEN
-            )
-            if relation == Ancestry.UNREADABLE:
-                path = f"{self._repo(head)}/compare"
-                raise GitHubError(503, "GET", path, "the newer head is unreadable")
-            if relation == Ancestry.REWRITTEN:
-                raise _TargetChanged(Outcome.SUPERSEDED, new_sha)
+        if new_sha != head.head_sha:
+            raise _TargetChanged(Outcome.SUPERSEDED, new_sha)
         # A base branch that advanced blocks nothing (story 8.1 D3).
         if pr["base"]["ref"] != head.base:
             raise _TargetChanged(Outcome.SUPERSEDED)
-        return newer
+        return False
 
     def _record_change(self, head: PullHead, change: _TargetChanged) -> Outcome:
         # With a review create in doubt the comment waits: the review may be
@@ -1391,6 +1420,8 @@ class Publisher:
             *_key(head)
         ):
             state = self._read_check_state(head, recover_id=True)
+            if self.has_check(*_key(head)):
+                self._remember_finish(state, None, Reason.SUPERSEDED)
             if change.new_sha is None:
                 self._remember_final_comment(
                     head, state, Status.BASE_CHANGED, target_changed=True
@@ -1407,18 +1438,20 @@ class Publisher:
             self._resume_finalization(head, state)
         return change.outcome
 
-    def _target_outcome(self, head: PullHead, finish: bool = False) -> Outcome | None:
+    def _target_outcome(
+        self, head: PullHead, judge: Judge | None = None
+    ) -> Outcome | None:
         try:
-            self._assert_target(head, finish)
+            self._assert_target(head, judge)
         except _TargetChanged as change:
             return self._record_change(head, change)
         return None
 
     def _recheck_pending(
-        self, head: PullHead, outcome: Outcome | None, finish: bool = False
+        self, head: PullHead, outcome: Outcome | None, judge: Judge | None = None
     ) -> Outcome | None:
         if outcome == Outcome.PENDING:
-            return self._target_outcome(head, finish) or outcome
+            return self._target_outcome(head, judge) or outcome
         return outcome
 
     def _store_findings(
@@ -1500,10 +1533,10 @@ class Publisher:
             self.cfg, findings, diff, secrets, prose, published_titles, copy
         )
 
-    def _hold(self, head: PullHead, finish: bool = False) -> Outcome:
+    def _hold(self, head: PullHead, judge: Judge | None = None) -> Outcome:
         """A held result's end on GitHub: no verdict, and no reason given."""
         finished = self._finalize(head, None, Reason.RESULT_HELD, status=Status.HELD)
-        return self._recheck_pending(head, finished, finish) or Outcome.HELD
+        return self._recheck_pending(head, finished, judge) or Outcome.HELD
 
     def _create_review(
         self,
@@ -1512,7 +1545,7 @@ class Publisher:
         payload: Payload,
         *,
         newer: bool,
-        finish: bool,
+        judge: Judge | None,
         archive: Callable[[], None],
         mark_attempt: BeforeSend,
     ) -> Payload:
@@ -1524,7 +1557,7 @@ class Publisher:
 
         def before_send() -> None:
             nonlocal archived
-            if (now := self._assert_target(head, finish)) != newer:
+            if (now := self._assert_target(head, judge)) != newer:
                 raise _NewerCommits(now)
             if not archived:
                 archive()
@@ -1580,7 +1613,7 @@ class Publisher:
         since: Since | None = None,
         report: Report | None = None,
         diff: Diff | None = None,
-        finish: bool = False,
+        judge: Judge | None = None,
     ) -> Outcome:
         """Publish the review of `findings` with `decision`, the stored
         verdict, when given; `fan_out` when the PR was reviewed area by area
@@ -1588,10 +1621,11 @@ class Publisher:
         live result (story 7.6), its prose and generated secrets guarded
         too (D8). `diff`: the reviewed commit's own changes, for the guard
         and the inline comments (story 8.2 D6); without it, the PR's file
-        list, read between two checks that this head is the PR's. `finish`:
-        publish also when newer commits build on this head (D3), saying so
-        and without inline comments."""
-        if finish and diff is None:
+        list, read between two checks that this head is the PR's. `judge`:
+        the caller's whole judgement, asked again right before every send;
+        when it accepts a newer head (D3), the review says so and has no
+        inline comments."""
+        if judge is not None and diff is None:
             raise ValueError("the PR's file list may be a newer head's")
         key = self._url_key(head)
         if not valid_findings(head, findings):
@@ -1599,12 +1633,12 @@ class Publisher:
 
         with self._locked():
             try:
-                newer = self._assert_target(head, finish)
+                newer = self._assert_target(head, judge)
             except _TargetChanged as change:
                 return self._record_change(head, change)
             prior = self._review_status(head)
             if prior == Outcome.PENDING and (
-                changed := self._target_outcome(head, finish)
+                changed := self._target_outcome(head, judge)
             ):
                 return changed
             state = self._read_check_state(head, recover_id=True)
@@ -1646,11 +1680,11 @@ class Publisher:
                     head, findings, live=live, held=True, report=report
                 )
             if previous == Outcome.PENDING:
-                return self._target_outcome(head, finish) or previous
+                return self._target_outcome(head, judge) or previous
             if previous is not None:
                 return previous
             if held:
-                return self._hold(head, finish)
+                return self._hold(head, judge)
 
             if report is not None and archive is not None and since is not None:
                 previous_dir = self._findings_directory_of(
@@ -1687,7 +1721,7 @@ class Publisher:
                 self._store_findings(
                     head, findings, live=live, held=True, report=report
                 )
-                return self._hold(head, finish)
+                return self._hold(head, judge)
 
             def archive_findings() -> None:
                 self._store_findings(
@@ -1696,7 +1730,7 @@ class Publisher:
 
             try:
                 payload = render(True, newer)
-                if not live and (now := self._assert_target(head, finish)) != newer:
+                if not live and (now := self._assert_target(head, judge)) != newer:
                     payload = render(True, now)
             except _TargetChanged as change:
                 return self._record_change(head, change)
@@ -1716,7 +1750,7 @@ class Publisher:
                     render,
                     payload,
                     newer=newer,
-                    finish=finish,
+                    judge=judge,
                     archive=archive_findings,
                     mark_attempt=mark_attempt,
                 )
@@ -1733,7 +1767,7 @@ class Publisher:
                 )
                 return hold()
             if review is None:
-                return self._target_outcome(head, finish) or Outcome.PENDING
+                return self._target_outcome(head, judge) or Outcome.PENDING
             if not created:
                 return Outcome.ALREADY_PUBLISHED
             if url := review.get("html_url"):

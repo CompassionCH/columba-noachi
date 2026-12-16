@@ -3987,3 +3987,126 @@ def test_a_launch_that_always_fails_after_issuance_ends_failed(h):
         assert len(launched) == 3
     finally:
         c.close()
+
+
+# --- gate 8.2 -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [422, 429])
+@pytest.mark.parametrize(
+    ("change", "state", "reason"),
+    [
+        ("outsider", JobState.FAILED, "no push proof"),
+        ("draft", JobState.CANCELLED, "draft"),
+        ("pusher left", JobState.CANCELLED, "the pusher left the roster"),
+        ("author left", JobState.CANCELLED, "is not in the roster"),
+    ],
+)
+def test_every_send_repeats_the_whole_judgement(
+    h, day, fake, status, change, state, reason
+):
+    """Finding 1: between the worker's recheck and the second send."""
+    team = "/orgs/acme/teams/staff/members"
+    fake.on("GET", team, [{"login": "person"}, {"login": "two"}, {"login": "three"}])
+    h.world.pusher[1] = "two"
+    d = running(h, day, minutes=12)
+    create = fake.routes["POST", f"{REPO}/pulls/1/reviews"]
+
+    def refuse_once(request):
+        fake.on("POST", f"{REPO}/pulls/1/reviews", create)
+        h.world.pusher[1] = "mallory" if change == "outsider" else "three"
+        d.push(NEW)
+        if change == "draft":
+            h.world.prs[1]["draft"] = True
+        elif change == "pusher left":
+            fake.on("GET", team, [{"login": "person"}, {"login": "three"}])
+        elif change == "author left":
+            fake.on("GET", team, [{"login": "two"}, {"login": "three"}])
+        headers = {"retry-after": "1"} if status == 429 else {}
+        return httpx.Response(status, headers=headers, json={"message": "no"})
+
+    fake.on("POST", f"{REPO}/pulls/1/reviews", refuse_once)
+    d.finish()
+    assert h.world.reviews[1] == []
+    assert h.job(1).state == state and reason in h.job(1).reason
+
+
+def test_a_comparison_that_may_pass_never_buys_a_full_review(h, day, fake):
+    """Finding 3: a 503 while the next head is triaged again."""
+    d = running(h, day, minutes=12)
+    d.push(NEW)
+    d.to(d.minute + 30)
+    d.finish()
+    route = ("GET", f"{REPO}/compare/{SHA}...{NEW}")
+    compare = fake.routes[route]
+    fake.on(*route, 503)
+    d.look()
+    assert len(h.launches.calls) == 1 and "full_review" not in h.job(1, NEW).triage
+    fake.on(*route, compare)
+    d.look()
+    assert h.launches.calls[1]["triage"]["previous"]["head_sha"] == SHA
+
+
+@pytest.mark.parametrize(
+    ("change", "state"),
+    [("outsider", JobState.SUPERSEDED), ("lagging", JobState.RUNNING)],
+)
+def test_only_a_definite_lack_of_proof_stops_a_started_review(h, day, change, state):
+    """Finding 5: it could never be published. An activity that does not
+    show the push yet may still prove it."""
+    d = running(h, day, minutes=12)
+    d.push(NEW)
+    if change == "outsider":
+        h.world.pusher[1] = "mallory"
+    else:
+        h.world.pusher[1] = None  # no push listed yet
+    d.look()
+    assert h.job(1).state == state
+
+
+@pytest.mark.parametrize("approval", [False, True])
+def test_a_check_or_comment_that_could_not_be_created_is_created_later(
+    h, fake, approval
+):
+    """Finding 6: once the publisher's window says that the create is not
+    there."""
+    h.world.add(1)
+    c = h.started(now=h.clock.utc)
+    try:
+        path = f"{REPO}/issues/1/comments" if approval else f"{REPO}/check-runs"
+        create = fake.routes["POST", path]
+        fake.on("POST", path, 503)
+        poll = c.poll()
+        if approval:
+            set_job(h, 1, state="waiting_ok")
+        c.display(poll)
+        fake.on("POST", path, create)
+        made = h.world.comments[1] if approval else h.world.checks
+        c.display(c.poll())
+        assert made == []  # in doubt
+        h.clock.now += 11 * 60
+        c.display(c.poll())
+        c.display(c.poll())
+        assert len(made) == len(h.world.checks) == 1
+    finally:
+        c.close()
+
+
+def test_a_rewrite_right_before_the_send_ends_the_check_too(h, day, fake):
+    """Finding 7: after the worker's recheck, so that the publisher sees it
+    first."""
+    d = running(h, day, minutes=12)
+    reviews = fake.routes["GET", f"{REPO}/pulls/1/reviews"]
+
+    def list_reviews(request):
+        if h.world.prs[1]["head"]["sha"] == SHA:
+            d.push(NEW, rewrite=True)
+        return reviews(request)
+
+    fake.on("GET", f"{REPO}/pulls/1/reviews", list_reviews)
+    d.finish()
+    assert h.job(1).state == JobState.SUPERSEDED and h.world.reviews[1] == []
+    d.look()
+    assert h.world.body(1).startswith("A newer commit `ccccccc` replaced")
+    assert h.world.check()["status"] == "completed"
+    assert h.world.check()["output"]["title"] == "No verdict: superseded"

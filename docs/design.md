@@ -296,16 +296,18 @@ published unfinished is a flag on its job, not its reason's text. The
 agents' read-only GitHub token (1 hour) is a mounted file the controller renews every 40 minutes for the
 whole session.
 
-**Newer commits** (FR11, story 8.2). One judgement
-(`eligibility.ancestry`, GitHub's comparison status) says what a newer head
-is to a running review: the same, a descendant, a rewrite, or unreadable,
-which stops nothing and publishes nothing until it is read. A descendant
-does not stop a review that has run for `review.finish_after_minutes`; the
-job notes the head that overtook it, and the PR's newest head waits. The
-judgement is made again right before every send, a rate-limited one and the
-fallback without inline comments included, and the text follows it. Before
-that time, and on a rewrite, the older review stops and nothing is
-published for it. An overtaken review that a restart interrupted publishes
+**Newer commits** (FR11, story 8.2). One judgement (`eligibility.ancestry`,
+GitHub's comparison status) says what a newer head is to a running review: the
+same, a descendant, a rewrite, or unreadable, which stops nothing and
+publishes nothing until it is read. A descendant does not stop a review that
+has run for `review.finish_after_minutes`; the job notes the head that
+overtook it, and the PR's newest head waits. The whole judgement (open, not a
+draft, same branches, roster, launch pusher and the current head's own proof)
+is made again right before every send, a rate-limited one and the fallback
+without inline comments included, and the text follows it. A newer head pushed
+by someone outside the roster stops the review at once, since it could not be
+published. Before the review has run that long, and on a rewrite, it stops and
+nothing is published. An overtaken review that a restart interrupted publishes
 its collected result when it has one, and is otherwise superseded without
 another model call. A create in doubt is always settled by looking for the
 review on its own commit, whatever became of the PR.

@@ -16,7 +16,7 @@ import pytest
 from columba.config import RepoConfig
 from columba.controller.delta import Since
 from columba.controller.diff import Diff
-from columba.controller.eligibility import PullHead
+from columba.controller.eligibility import Launched, PullHead, recheck
 from columba.controller.github import GitHub, GitHubApp, GitHubError, role_scopes
 from columba.controller.publisher import Outcome, Publisher, guard_hits, step_label
 from columba.controller.render import PauseReason, Reason, Status, Verdict
@@ -2522,14 +2522,52 @@ OWN_DIFF = Diff.from_files(
 NEWER_NOTE = " Newer commits exist; this review covers only `aaaaaaa`."
 
 
+@pytest.fixture
+def proven(fake):
+    """Whatever head the PR has, its push is by the roster's `person`."""
+    fake.on("GET", "/orgs/acme/teams/staff/members", [{"login": "person"}])
+
+    def activity(request):
+        answer = fake.routes["GET", PR]
+        pull = answer
+        return [
+            {
+                "activity_type": "push",
+                "after": pull["head"]["sha"],
+                "actor": {"login": "person"},
+            }
+        ]
+
+    fake.on("GET", "/repos/acme/site/activity", activity)
+
+
 def overtake(fake, **answer):
     fake.on("GET", PR, pr_data(sha="c" * 40))
     fake.on("GET", COMPARE, {"status": "ahead", **answer})
 
 
+def judgement(pub, head, *, finish=True):
+    """The worker's, of a review launched on a push by `person`."""
+    launched = Launched("acme/site", "branch", "person") if finish else None
+    return lambda: recheck(
+        pub._reader,
+        pub.cfg,
+        pub.cfg.repos[0],
+        head.number,
+        head_sha=head.head_sha,
+        base_ref=head.base,
+        launched=launched,
+    )
+
+
 def publish_own(pub, head, *, finish=True):
-    data = result(finding(path="sale/a.py", line=3))
-    return pub.publish_review(head, data, secrets=(), diff=OWN_DIFF, finish=finish)
+    return pub.publish_review(
+        head,
+        result(finding(path="sale/a.py", line=3)),
+        secrets=(),
+        diff=OWN_DIFF,
+        judge=judgement(pub, head, finish=finish),
+    )
 
 
 def sent(fake):
@@ -2543,7 +2581,7 @@ def begun(setup):
     return pub, head
 
 
-def test_the_current_head_keeps_its_inline_comments(setup, fake):
+def test_the_current_head_keeps_its_inline_comments(setup, fake, proven):
     pub, head = begun(setup)
     assert publish_own(pub, head) == Outcome.PUBLISHED
     (payload,) = sent(fake)
@@ -2551,7 +2589,9 @@ def test_the_current_head_keeps_its_inline_comments(setup, fake):
 
 
 @pytest.mark.parametrize("finish", [False, True])
-def test_newer_commits_are_accepted_only_for_a_review_to_finish(setup, fake, finish):
+def test_newer_commits_are_accepted_only_for_a_review_to_finish(
+    setup, fake, proven, finish
+):
     pub, head = begun(setup)
     overtake(fake)
     if not finish:
@@ -2565,7 +2605,7 @@ def test_newer_commits_are_accepted_only_for_a_review_to_finish(setup, fake, fin
 
 
 @pytest.mark.parametrize("status", [429, 422])
-def test_a_push_between_two_sends_is_said_by_the_second(setup, fake, status):
+def test_a_push_between_two_sends_is_said_by_the_second(setup, fake, proven, status):
     pub, head = begun(setup)
     create = fake.routes["POST", REVIEWS]
 
@@ -2582,17 +2622,15 @@ def test_a_push_between_two_sends_is_said_by_the_second(setup, fake, status):
     assert "comments" not in second and NEWER_NOTE in second["body"]
 
 
-def test_a_push_right_before_the_send_is_said(setup, fake):
+def test_a_push_right_before_the_send_is_said(setup, fake, proven):
     pub, head = begun(setup)
-    seen = []
+    render = pub._render
 
-    def pull(request):
-        seen.append(request)
-        if len(seen) == 2:  # rendered, then judged again
-            overtake(fake)
-        return pr_data(sha=SHA if len(seen) < 2 else "c" * 40)
+    def rendered(*args, **kw):
+        overtake(fake)  # rendered, then judged again
+        return render(*args, **kw)
 
-    fake.on("GET", PR, pull)
+    pub._render = rendered
     assert publish_own(pub, head) == Outcome.PUBLISHED
     (payload,) = sent(fake)
     assert NEWER_NOTE in payload["body"] and "comments" not in payload
@@ -2603,7 +2641,7 @@ def test_a_push_right_before_the_send_is_said(setup, fake):
     [("diverged", Outcome.SUPERSEDED), ("closed", Outcome.CLOSED)],
 )
 def test_a_rewrite_or_a_closure_between_two_sends_stops_the_second(
-    setup, fake, change, expected
+    setup, fake, proven, change, expected
 ):
     pub, head = begun(setup)
 
@@ -2618,7 +2656,7 @@ def test_a_rewrite_or_a_closure_between_two_sends_stops_the_second(
     assert len(sent(fake)) == 1
 
 
-def test_an_unreadable_comparison_is_never_permission_to_publish(setup, fake):
+def test_an_unreadable_comparison_is_never_permission_to_publish(setup, fake, proven):
     pub, head = begun(setup)
     overtake(fake)
     fake.on("GET", COMPARE, 503)
@@ -2630,10 +2668,12 @@ def test_an_unreadable_comparison_is_never_permission_to_publish(setup, fake):
 def test_a_review_to_finish_needs_its_own_diff(setup):
     pub, head = begun(setup)
     with pytest.raises(ValueError, match="newer"):
-        pub.publish_review(head, result(finding()), secrets=(), finish=True)
+        pub.publish_review(
+            head, result(finding()), secrets=(), judge=judgement(pub, head)
+        )
 
 
-def test_a_check_alone_then_its_comment(setup, fake):
+def test_a_check_alone_then_its_comment(setup, fake, proven):
     """D2: one check for the head's whole life, and a comment once it
     starts."""
     _, _, remote = setup
@@ -2656,7 +2696,7 @@ def test_a_check_alone_then_its_comment(setup, fake):
 @pytest.mark.parametrize("mode", ["live", "dry-run"])
 @pytest.mark.parametrize("when", ["before", "before the send", "after a 429"])
 def test_the_text_for_newer_commits_is_checked_for_names_too(
-    setup, fake, tmp_path, mode, when
+    setup, fake, proven, tmp_path, mode, when
 ):
     """Story 8.3 over 8.2: other words meet without the inline comments,
     whenever the push is seen; nothing that holds a name is sent."""
@@ -2691,7 +2731,12 @@ def test_the_text_for_newer_commits_is_checked_for_names_too(
 
     fake.on("POST", REVIEWS, limited)
     outcome = pub.publish_review(
-        head, report.findings, secrets=(), report=report, diff=OWN_DIFF, finish=True
+        head,
+        report.findings,
+        secrets=(),
+        report=report,
+        diff=OWN_DIFF,
+        judge=judgement(pub, head),
     )
     assert outcome == Outcome.HELD and pub.held_record(head)
     assert len(sent(fake)) == (1 if when == "after a 429" else 0)

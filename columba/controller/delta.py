@@ -15,10 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import httpx
-
 from columba.config import Config
-from columba.controller.eligibility import PullHead
+from columba.controller.eligibility import PullHead, transient
 from columba.controller.github import GitHub, GitHubError
 from columba.schemas import validate_e2e
 
@@ -153,7 +151,9 @@ def compare(
 ) -> dict[str, dict[str, Any]] | str:
     """D2: the files changed from `previous_sha` to the head, by path, when
     the head's history contains the previous head; otherwise why the review
-    is a full one."""
+    is a full one. A read that failed for a reason that may pass is raised:
+    the triage is tried again, never settled as a full review (story 8.2
+    D10)."""
     path = (
         f"/repos/{cfg.github.org}/{head.repo}/compare/{previous_sha}...{head.head_sha}"
     )
@@ -167,7 +167,11 @@ def compare(
                 str(file["previous_filename"])
             if type(file["additions"]) is not int or type(file["deletions"]) is not int:
                 raise TypeError("invalid line counts")
-    except (GitHubError, httpx.HTTPError, KeyError, TypeError):
+    except GitHubError as error:
+        if transient(error):
+            raise
+        return PREVIOUS_UNAVAILABLE
+    except (KeyError, TypeError):
         return PREVIOUS_UNAVAILABLE
     if status != "ahead":
         return HISTORY_REWRITTEN

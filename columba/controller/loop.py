@@ -43,6 +43,7 @@ from columba.controller.eligibility import (
     Launched,
     PullHead,
     PushProof,
+    Recheck,
     ancestry,
     branch_tip,
     recheck,
@@ -548,7 +549,11 @@ class Controller:
                         head.repo,
                         head.number,
                         head.head_sha,
-                        self._finishing(queue, head),
+                        # a review that could never be published stops now; a
+                        # push GitHub does not show yet may still be proven
+                        ()
+                        if found.proof is not None and found.proof.outsider
+                        else self._finishing(queue, head),
                     )
                 elif self._enqueue(queue, head, found.proof):
                     creatable.add((head.repo, head.number, head.head_sha))
@@ -811,11 +816,7 @@ class Controller:
                 key in poll.creatable
                 and job.state != JobState.RUNNING
                 and not ended
-                and not (
-                    publisher.has_started(*key)
-                    if comment
-                    else publisher.has_check(*key)
-                )
+                and not publisher.shown(*key, comment=comment)
             )
             if not create and not publisher.has_check(*key):
                 if ended:
@@ -1644,35 +1645,27 @@ class _Worker:
         if not self.published:
             repo = self.cfg.repo(head.repo)
             launched = self._launched()
-            fresh = recheck(
-                self.c.reader,
-                self.cfg,
-                repo,
-                head.number,
-                head_sha=head.head_sha,
-                base_ref=head.base,
-                launched=launched,
-            )
-            match fresh.kind:
-                case "unreadable":
-                    return None
-                case "moved":
-                    assert fresh.head is not None
-                    new = fresh.head.head_sha
-                    return Ending(
-                        JobState.SUPERSEDED,
-                        "newer head",
-                        result,
-                        superseded_by=new if new != head.head_sha else None,
-                    )
-                case "closed":
-                    return Ending(JobState.CANCELLED, "PR closed", result)
-                case "refused":
-                    return Ending(JobState.CANCELLED, fresh.problem, result)
-                case "no_proof":
-                    return Ending(
-                        JobState.FAILED, f"no push proof: {fresh.problem}", result
-                    )
+
+            def judge() -> Recheck:
+                """Story 8.2 D4, D5: here, and in the publisher before every
+                send."""
+                nonlocal fresh
+                fresh = recheck(
+                    self.c.reader,
+                    self.cfg,
+                    repo,
+                    head.number,
+                    head_sha=head.head_sha,
+                    base_ref=head.base,
+                    launched=launched,
+                )
+                return fresh
+
+            fresh = judge()
+            if fresh.kind == "unreadable":
+                return None
+            if not fresh.ok:
+                return self._not_published(head, fresh, result)
             if self.diff is None:
                 self.diff = self.c.reviewed_diff(self.cfg, head)
             if self.scheduler_stop() is not None:
@@ -1689,7 +1682,7 @@ class _Worker:
                 since=deltas.since(self.claim.triage),
                 report=self.live,
                 diff=self.diff,
-                finish=launched is not None,
+                judge=judge,
             )
             match outcome:
                 case Outcome.PUBLISHED | Outcome.ALREADY_PUBLISHED:
@@ -1698,15 +1691,8 @@ class _Worker:
                     return Ending(JobState.DONE, "result held", result)
                 case Outcome.PENDING:
                     return None
-                case Outcome.SUPERSEDED:
-                    return Ending(
-                        JobState.SUPERSEDED,
-                        "newer head",
-                        result,
-                        superseded_by=self._new_head(head),
-                    )
-                case Outcome.CLOSED:
-                    return Ending(JobState.CANCELLED, "PR closed", result)
+                case Outcome.SUPERSEDED | Outcome.CLOSED | Outcome.REFUSED:
+                    return self._not_published(head, fresh, result)
                 case Outcome.INVALID:
                     return Ending(JobState.FAILED, INVALID_FINDINGS, result)
         url = publisher.review_url(head) or publisher.published_review_url(head)
@@ -1742,13 +1728,26 @@ class _Worker:
             return None
         return Launched(job.head_repo, job.head_ref, job.pushed_by)
 
-    def _new_head(self, head: PullHead) -> str | None:
-        path = f"/repos/{self.cfg.github.org}/{head.repo}/pulls/{head.number}"
-        try:
-            sha = self.c.reader.get(path)["head"]["sha"]
-        except (GitHubError, httpx.HTTPError, KeyError, TypeError):
-            return None
-        return sha if isinstance(sha, str) and sha != head.head_sha else None
+    def _not_published(
+        self, head: PullHead, fresh: Recheck, result: launcher.RunResult
+    ) -> Ending:
+        """How a review ends that the PR, judged again, no longer accepts."""
+        match fresh.kind:
+            case "closed":
+                return Ending(JobState.CANCELLED, "PR closed", result)
+            case "refused":
+                return Ending(JobState.CANCELLED, fresh.problem, result)
+            case "no_proof":
+                return Ending(
+                    JobState.FAILED, f"no push proof: {fresh.problem}", result
+                )
+        new = fresh.head.head_sha if fresh.head is not None else head.head_sha
+        return Ending(
+            JobState.SUPERSEDED,
+            "newer head",
+            result,
+            superseded_by=new if new != head.head_sha else None,
+        )
 
 
 @dataclass(frozen=True)
