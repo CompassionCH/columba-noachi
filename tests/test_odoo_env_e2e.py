@@ -34,7 +34,7 @@ ROLE = f"cr_{SUFFIX}"
 SCRATCH_DB = f"cs_{SUFFIX}"
 ANON_DB = f"cr_{SUFFIX}"
 CONTAINER = "t74a-odoo-env"
-PORTS = [8069, 8070, 8071]
+PORTS = [8070, 8071, 8069]
 
 
 def _ok(*cmd: str) -> bool:

@@ -410,7 +410,8 @@ from the review id; the role cannot create other databases.
   requested modules, their dependencies and the fixtures' modules in one
   `-i` with five languages, then the fixture script (invented values only:
   a Poland company, a MyCompassion website per company, a PayU test
-  provider, funds and an available child), then the isolation. It carries
+  provider, funds, an available and a departed child, active currencies,
+  titles on the public forms), then the isolation. It carries
   the PR's upgrade path when `anon` cannot (a replay, `ahead`, a failed
   base step, `unavailable`), the migration rehearsal when a migration needs
   one, deploy-order experiments and the modules' own tests (a `--demo`
@@ -445,8 +446,9 @@ odoo-env hold anon / release anon     # reserve a database for a series
 runnable companions merged into their bases), `pr-only`,
 `companions-only` and `base`. At most `e2e.max_servers` (2) Odoo servers run
 at once, each database on its port from `e2e.http_ports`; `odoo-env test`
-leases a free port of the pool. The exit codes are 0 ok, 1 failed, 2 usage,
-3 busy (held or no server slot after 10 minutes), 4 timeout, 5 not ready,
+runs on the spare port (8069), one run at a time. The exit codes are 0 ok,
+1 failed, 2 usage, 3 busy (held, no server slot, or another test run, after
+10 minutes), 4 timeout, 5 not ready,
 6 refused, 7 stack failed (a module no PR changes failed to install), 8
 gated (the PR's code before the static checkpoint) and 70 internal. Each
 command prints the path of its Odoo log under `evidence/odoo/`.
