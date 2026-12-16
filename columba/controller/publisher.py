@@ -26,6 +26,7 @@ from columba.config import Config, GuardConfig
 from columba.controller.delta import (
     UNCITED_CASES,
     Since,
+    Thread,
     compare_cases,
     failed_case_methods,
 )
@@ -35,6 +36,7 @@ from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
 from columba.controller.guard import scan
 from columba.controller.jobs import Job
 from columba.controller.render import (
+    REVIEW_URL,
     SHA,
     Decision,
     PauseReason,
@@ -43,6 +45,7 @@ from columba.controller.render import (
     Status,
     Verdict,
     finding_paragraph,
+    inline_finding,
     pause_text,
     render_live_review,
     render_review,
@@ -50,6 +53,7 @@ from columba.controller.render import (
     started_body,
     started_is_final,
     started_marker,
+    still_present,
     uncited_failures,
     unfinished_review,
     verdict_title,
@@ -63,6 +67,7 @@ log = logging.getLogger(__name__)
 
 CHECK_NAME = "Columba review"
 VERDICT_FILE = "verdict.json"
+INLINE_FILE = "inline.json"  # story 8.6 D6, beside the archived findings
 # The check run's conclusion per verdict. Decisions Log 2026-12-09: only
 # a Must fix fails the check; "Fixes recommended" blocks nothing, but it
 # is no clean pass either, so it is neutral, like no verdict (the check's
@@ -859,6 +864,60 @@ class Publisher:
         data = read_findings_archive(path)
         return data if data is not None and data["head_sha"] == sha else None
 
+    def inline_threads(self, repo: str, pr: int, sha: str) -> tuple[Thread, ...] | None:
+        """Story 8.6 D6: the inline comments a published review's findings
+        have on GitHub: its own, then those of earlier reviews for findings
+        it did not post again. What was sent does not say it (a refused
+        payload goes again without comments, a size step leaves some out, a
+        create can end in doubt), so the review's comments are read from
+        GitHub the first time they are asked for, then kept beside its
+        archive. None when they could not be read: nothing is recorded."""
+        key = _key_of(repo, pr, sha)
+        if not self.may_write(repo, pr):
+            return ()
+        directory = self._findings_directory_of(key)
+        path = directory / INLINE_FILE
+        try:
+            return tuple(Thread(**item) for item in json.loads(path.read_text()))
+        except FileNotFoundError:
+            pass
+        except (OSError, TypeError, ValueError):
+            log.warning("%s: unreadable, read again from GitHub", path)
+        post = self._state.get_post(*key, "review", rerun=self.rerun(*key))
+        findings = read_findings_archive(directory / "findings.json")
+        if post is None or post["state"] != "done" or findings is None:
+            return ()
+        try:
+            comments = list(
+                self._reader.paginate(
+                    f"/repos/{self.cfg.github.org}/{repo}/pulls/{pr}/reviews"
+                    f"/{post['github_id']}/comments"
+                )
+            )
+        except (GitHubError, httpx.HTTPError):
+            log.warning("inline comments of %s#%d unreadable", repo, pr)
+            return None
+        threads = []
+        left = list(findings["findings"])
+        for comment in comments:
+            item = inline_finding(comment, left) if self._is_app_post(comment) else None
+            url = comment.get("html_url")
+            if item is None or not REVIEW_URL.fullmatch(url or ""):
+                continue
+            left.remove(item)
+            threads.append(
+                Thread(item["title"], item["path"], item["level"], comment["id"], url)
+            )
+        if previous := findings.get("previous"):
+            earlier = self.inline_threads(repo, pr, previous["head_sha"])
+            if earlier is None:
+                return None
+            since = Since(previous["head_sha"], threads=earlier)
+            still = still_present({**findings, "findings": left}, since)
+            threads += [thread for thread in still.values() if thread is not None]
+        _write_file(path, json.dumps([asdict(t) for t in threads], indent=2) + "\n")
+        return tuple(threads)
+
     def archived_decision(self, head: PullHead) -> Decision | None:
         """The verdict archived with the findings (story 2.6), or None for an
         archive made before verdicts were stored."""
@@ -1510,6 +1569,9 @@ class Publisher:
                 since = replace(
                     since, cases=compare_cases(previous_dir, archive, report)
                 )
+            if archive is not None and since is not None:
+                threads = self.inline_threads(head.repo, head.number, since.head_sha)
+                since = replace(since, threads=threads or ())
             payload = self._render(
                 head,
                 findings,
