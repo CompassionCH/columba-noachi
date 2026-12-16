@@ -1198,6 +1198,8 @@ def test_status_takes_odoo_env_s_runtime_state_over_env_setup(world):
     assert env.status(sample)["databases"]["scratch"] == {
         "state": "failed",
         "reason": "pr_step_failed",
+        "step": "upgrade",
+        "module": None,
     }
 
     # untrusted: off-enum values and links are ignored
@@ -1208,6 +1210,54 @@ def test_status_takes_odoo_env_s_runtime_state_over_env_setup(world):
     target.write_text(json.dumps({"state": "ready"}))
     (states / "scratch.json").symlink_to(target)
     assert env.status(sample)["databases"]["scratch"]["state"] == "empty"
+
+
+def test_status_says_how_old_the_stack_was_at_launch(world):
+    """Story 8.5 D3; a replay's stack is dated, not synced."""
+    start = dataclasses.replace(world.dirs.e2e, stack_age_hours=5.04)
+    dirs = dataclasses.replace(world.dirs, e2e=start)
+    env, _ = env_for(world, dirs=dirs)
+    assert env.status(None)["stack_age_hours"] == 5.0
+    env, _ = env_for(world, dirs=dataclasses.replace(dirs, replay=True))
+    assert env.status(None)["stack_age_hours"] is None
+
+
+def test_status_names_the_failed_step_and_a_module_the_stack_has(world):
+    """Story 8.5 D5: what the incident says. The container wrote the module:
+    a name no tree of Columba's has is dropped."""
+    env, _ = env_for(world)
+    env.prepare()
+    step = {
+        "step": "catch_up",
+        "profile": "base",
+        "result": "failed",
+        "started_at": "2026-12-09T14:01:47+00:00",
+        "finished_at": "2026-12-09T14:05:04+00:00",
+        "module": "partner_x",
+    }
+    setup = {
+        "schema_version": 1,
+        "static_gate": "open",
+        "ended": True,
+        "databases": {
+            "anon": {
+                "state": "failed",
+                "path": "pr_upgrade",
+                "steps": [step],
+                "failed_step": "catch_up",
+            },
+            "scratch": {"state": "ready", "path": "pr_upgrade", "steps": []},
+        },
+    }
+    status = env.status(setup)
+    assert status["databases"]["anon"] == {
+        "state": "failed",
+        "reason": "base_step_failed",
+        "step": "catch_up",
+        "module": "partner_x",
+    }
+    step["module"] = "jane_doe"
+    assert env.status(setup)["databases"]["anon"]["module"] is None
 
 
 def test_probe_columns_are_capped_in_all_the_pr_s_first(world, monkeypatch, caplog):

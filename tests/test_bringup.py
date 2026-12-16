@@ -259,11 +259,12 @@ def test_an_unavailable_anon_puts_the_pr_path_on_scratch(fake):
 
 
 def test_a_failed_base_step_is_the_copys_and_scratch_takes_the_pr(fake):
-    fake.rule("odoo-anon-base.conf", code=1)
+    fake.rule("odoo-anon-base.conf", code=1, fail_module="partner_compassion")
     bring_up(fake)
     anon = fake.setup()["databases"][ANON]
     assert (anon["state"], anon["failed_step"]) == ("failed", "catch_up")
     assert anon["steps"][0]["result"] == "failed"
+    assert anon["steps"][0]["module"] == "partner_compassion"  # story 8.5
     assert anon["steps"][0]["log"].startswith("/review/evidence/odoo/")
     assert all(conf(c) != "odoo-anon-pr.conf" for c in fake.calls())
     scratch = fake.setup()["databases"][SCRATCH]

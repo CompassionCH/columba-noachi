@@ -25,6 +25,7 @@ import base64
 import dataclasses
 import errno
 import fcntl
+import functools
 import hashlib
 import json
 import logging
@@ -151,6 +152,10 @@ class LaunchError(RuntimeError):
     """
 
     before_issuance: bool = False
+
+
+class EnvironmentFailed(LaunchError):
+    """The review's environment could not be prepared (story 7.2)."""
 
 
 class PRMoved(LaunchError):
@@ -2360,6 +2365,21 @@ def default_e2e_deps(cfg: Config, postgres: Any = None) -> E2EDeps:
     return E2EDeps(postgres, template_status)
 
 
+def _holding_the_stack(launch: Callable[..., RunResult]) -> Callable[..., RunResult]:
+    """Story 8.5 D6: no sync replaces the stack from a launch's first look
+    at it to the end of its cleanup."""
+
+    @functools.wraps(launch)
+    def held(head: PullHead, cfg: Config, **kwargs: Any) -> RunResult:
+        from columba.controller import stack
+
+        with stack.using(cfg):
+            return launch(head, cfg, **kwargs)
+
+    return held
+
+
+@_holding_the_stack
 def launch(
     head: PullHead,
     cfg: Config,
@@ -2503,6 +2523,20 @@ def decide_live(cfg: Config, state: Any, deps: E2EDeps | None) -> Any:
     return environment.decide(cfg, state, deps.template_status, revisions=revisions)
 
 
+STACK_RECORD = "stack.json"  # beside each attempt's out/, kept with it
+
+
+def _record_stack(dirs: ReviewDirs) -> None:
+    """Story 8.5 D3: the attempt's copy of the stack's revisions.json, best
+    effort (without a stack there is none, and the review says so)."""
+    from columba.controller import stack
+
+    path = dirs.out.parent / STACK_RECORD
+    with suppress(stack.StackError, OSError):
+        data = stack.record(dirs.cfg)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
 def _record(db: Any, review_id: str, phase: str, started: str, outcome: str) -> None:
     """A finished phase row, best effort: timing never stops a launch."""
     event = phases.Event(phase, started, phases.now(), outcome)
@@ -2536,6 +2570,7 @@ def _launch_prepared(
 
     cfg = dirs.cfg
     sleep = run_kwargs.get("sleep", time.sleep)
+    _record_stack(dirs)
 
     def record(token: str) -> None:
         """Gate A1: every credential of the attempt in its guard record

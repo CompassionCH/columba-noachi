@@ -1393,7 +1393,7 @@ END IF; END$web$;"""
         PR's or a companion's code also upgrades the changed modules'
         unchanged dependents: one failing there is the change's, `failed`."""
         if code is None:
-            return Outcome("timeout", log)
+            return Outcome("timeout", log, failed_module(log))
         if code == 0 and not log_failed(log):
             return Outcome("ok", log)
         module = failed_module(log)

@@ -929,8 +929,9 @@ def test_a_failed_poll_changes_no_job_but_the_other_steps_run(h, fake):
         c.display = lambda poll: ran.append(("display", poll.ok))
         c.alert = lambda: ran.append("alert")
         c.refresh_image = lambda: ran.append("image")
+        c.refresh_stack = lambda: ran.append("stack")
         c.iteration()
-        assert ran == ["image", "tick", ("display", False), "alert"]
+        assert ran == ["image", "stack", "tick", ("display", False), "alert"]
         assert [(j.pr, j.state) for j in h.jobs()] == [
             (1, JobState.QUEUED),
             (2, JobState.QUEUED),
@@ -1961,7 +1962,219 @@ def test_a_stale_image_is_rebuilt_when_idle_and_a_failure_waits_an_hour(h):
         c.close()
 
 
-def test_the_spend_alert_runs_every_iteration_even_with_an_empty_queue(h):
+# --- story 8.5: the stack, and incidents -----------------------------------------
+
+
+class Alerts:
+    """The issues of the alerts repo."""
+
+    def __init__(self, fake):
+        self.opened: list[dict] = []
+        path = "/repos/acme/columba/issues"
+        fake.on("GET", path, self.list)
+        fake.on("POST", path, self.create)
+        self.fake, self.path = fake, path
+
+    def list(self, request):
+        every = request.url.params["state"] == "all"
+        return [i for i in self.opened if every or i["state"] == "open"]
+
+    def create(self, request):
+        issue = {
+            "number": len(self.opened) + 1,
+            "state": "open",
+            "user": BOT,
+            **json.loads(request.content),
+        }
+        self.opened.append(issue)
+        self.fake.on("GET", f"{self.path}/{issue['number']}", lambda r: issue)
+        return httpx.Response(201, json=issue)
+
+    def titles(self):
+        return [issue["title"] for issue in self.opened]
+
+
+class Syncs:
+    """A fake `stack.sync`: `error` makes it fail."""
+
+    def __init__(self, h):
+        self.h, self.calls, self.error = h, 0, None
+        self.stale = True
+        h.cfg = replace(h.cfg, e2e=replace(h.cfg.e2e, enabled=True))
+
+    def started(self, **kwargs):
+        return self.h.started(
+            sync_stack=self, stack_is_stale=lambda cfg: self.stale, **kwargs
+        )
+
+    def __call__(self, cfg, app, *, on_step):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        self.stale = False
+
+
+def test_a_stale_stack_is_synced_before_anything_is_claimed(h):
+    h.world.add(1)
+    syncs = Syncs(h)
+    synced_first = []
+    h.launches.during = lambda kw: synced_first.append(syncs.calls)
+    c = syncs.started()
+    try:
+        cycle(c)
+        assert synced_first == [1]
+        cycle(c)
+        assert syncs.calls == 1
+    finally:
+        c.close()
+
+
+def test_no_stack_sync_while_a_review_runs_or_without_e2e(h):
+    h.world.add(1)
+    syncs = Syncs(h)
+    syncs.stale = False
+    h.launches.release = threading.Event()
+    c = syncs.started()
+    try:
+        c.iteration()
+        assert h.launches.entered.wait(10)
+        syncs.stale = True
+        c.iteration()
+        assert syncs.calls == 0
+        h.launches.release.set()
+        c.scheduler.wait()
+        c.cfg = replace(c.cfg, e2e=replace(c.cfg.e2e, enabled=False))
+        c.refresh_stack()
+        assert syncs.calls == 0
+    finally:
+        h.launches.release.set()
+        c.close()
+
+
+def test_a_failed_sync_waits_an_hour_and_is_told_after_a_day(h, fake):
+    from columba.controller.stack import StackError, StackInUse
+
+    alerts, syncs = Alerts(fake), Syncs(h)
+    syncs.error = StackInUse("in use")
+    c = syncs.started(now=h.clock.utc)
+    try:
+        c.iteration()
+        c.iteration()
+        assert syncs.calls == 2  # in use is no failure: asked again at once
+        syncs.error = StackError("git fetch failed")
+        c.iteration()
+        c.iteration()
+        assert syncs.calls == 3
+        h.clock.now += 3601
+        c.iteration()
+        assert syncs.calls == 4 and alerts.opened == []
+    finally:
+        c.close()
+    c = syncs.started(now=h.clock.utc)  # a restart does not start the day again
+    try:
+        for _ in range(3):
+            h.clock.now += 12 * 3600
+            c.iteration()
+        assert alerts.titles() == ["Columba: the stack sync has been failing for a day"]
+    finally:
+        c.close()
+
+
+def test_an_image_build_failing_for_a_day_is_told(h, fake):
+    alerts = Alerts(fake)
+    h.stale = lambda cfg: True
+    c = h.started(now=h.clock.utc)
+
+    def broken(cfg):
+        raise OSError("docker gone")
+
+    c.build_image = broken
+    try:
+        c.iteration()
+        h.clock.now += 25 * 3600
+        c.iteration()
+        assert alerts.titles() == [
+            "Columba: the image build has been failing for a day"
+        ]
+    finally:
+        c.close()
+
+
+def base_step_failed(h):
+    """What the launcher leaves for a review whose copy failed at the base
+    while scratch was ready (the first live week's record)."""
+    from tests.test_incidents import BASE_FAILED
+
+    data = json.loads(json.dumps(BASE_FAILED))
+    data["databases"]["anon"] |= {"step": "catch_up", "module": "site_mod"}
+    collected = h.tmp_path / "collected"
+    collected.mkdir(exist_ok=True)
+    (collected / "env-status.json").write_text(json.dumps(data))
+
+
+def test_a_failed_base_step_opens_one_issue_for_every_review_it_hits(h, fake):
+    alerts = Alerts(fake)
+    h.launches.during = lambda kw: base_step_failed(h)
+    h.world.add(1)
+    h.world.add(2, NEW)
+    c = h.started()
+    try:
+        for _ in range(3):
+            cycle(c)
+        assert [h.job(1).state, h.job(2, NEW).state] == [JobState.DONE] * 2
+        (issue,) = alerts.opened
+        assert "`catch_up`" in issue["body"] and "`site_mod`" in issue["body"]
+        issue["state"] = "closed"
+        h.world.move(1, "d" * 40)
+        cycle(c)
+        assert len(alerts.opened) == 2
+    finally:
+        c.close()
+
+
+def test_a_stopped_review_raises_nothing(h, fake):
+    alerts = Alerts(fake)
+    h.launches.during = lambda kw: base_step_failed(h)
+    h.launches.outcome = "stopped"
+    h.world.add(1)
+    c = h.started()
+    try:
+        cycle(c)
+        assert len(h.launches.calls) == 1 and alerts.opened == []
+    finally:
+        c.close()
+
+
+def test_an_environment_that_cannot_be_prepared_is_told(h, fake):
+    alerts = Alerts(fake)
+
+    def launch(head, cfg, **kw):
+        raise launcher.EnvironmentFailed("environment failed (PgError)")
+
+    h.world.add(1)
+    c = h.started(launch=launch)
+    try:
+        cycle(c)
+        (issue,) = alerts.opened
+        assert "environment failed (PgError)" in issue["body"]
+    finally:
+        c.close()
+
+
+def test_an_alerts_repo_that_fails_never_stops_the_review(h, fake):
+    fake.on("GET", "/repos/acme/columba/issues", 500)
+    h.launches.during = lambda kw: base_step_failed(h)
+    h.world.add(1)
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+    finally:
+        c.close()
+
+
+def test_the_spend_alert_runs_every_iteration_even_with_an_empty_queue(h, fake):
+    alerts = Alerts(fake)
     state = State(h.cfg.db_path)
     with closing(state.db), state.db:
         state.db.execute(
@@ -1972,8 +2185,9 @@ def test_the_spend_alert_runs_every_iteration_even_with_an_empty_queue(h):
     c = h.started()
     try:
         c.iteration()
-        alerts = list((h.cfg.state_dir / "alerts").rglob("*"))
-        assert alerts, "the 75% alert went to the local file"
+        c.iteration()
+        assert len(alerts.opened) == 1 and "75%" in alerts.titles()[0]
+        assert not (h.cfg.state_dir / "alerts").exists()
     finally:
         c.close()
 

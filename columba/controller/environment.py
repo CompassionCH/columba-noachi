@@ -101,6 +101,7 @@ class E2EStart:
     template_age_days: float | None = None
     template_oid: int | None = None
     template_revisions: dict[str, str] | None = None
+    stack_age_hours: float | None = None  # since its last sync (story 8.5)
 
     @property
     def runs(self) -> bool:
@@ -129,11 +130,12 @@ def decide(
         stack.revisions(cfg)
     except stack.StackError:
         return E2EStart(NO_STACK)
+    stack_age = stack.age_hours(cfg)
     try:
         status = template_status(state, cfg)
     except Exception as error:  # noqa: BLE001 - logged by type only
         log.warning("template status unreadable (%s)", type(error).__name__)
-        return E2EStart(RUNS)
+        return E2EStart(RUNS, stack_age_hours=stack_age)
     oid = getattr(status, "oid", None)
     usable = bool(status.usable) and type(oid) is int
     reason = None if usable else status.reason
@@ -148,6 +150,7 @@ def decide(
         template_age_days=max(0.0, age) if age is not None else None,
         template_oid=oid if usable else None,
         template_revisions=revisions() if usable else None,
+        stack_age_hours=stack_age,
     )
 
 
@@ -357,7 +360,7 @@ class Environment:
         """Write env/ and return env.json's data ({} when E2E does not run:
         no database, no env.json). Raises the launcher's LaunchError with a
         controller reason; what was made is dropped first."""
-        from columba.controller.launcher import LaunchError
+        from columba.controller.launcher import EnvironmentFailed
 
         env = self.env_dir
         env.mkdir(mode=0o700, exist_ok=True)
@@ -392,7 +395,9 @@ class Environment:
                 _safe(error),
             )
             self._drop()
-            raise LaunchError(f"environment failed ({type(error).__name__})") from None
+            raise EnvironmentFailed(
+                f"environment failed ({type(error).__name__})"
+            ) from None
         _finish(self.db, row, "ok")
         self.data = data
         return data
@@ -887,12 +892,17 @@ class Environment:
                 elif state == "ready":
                     reason = None
             databases[name] = {"state": state, "reason": reason}
+            if state == "failed" and entry is not None:
+                step = entry.get("failed_step")
+                databases[name] |= {"step": step, "module": self._module(entry, step)}
         age = start.template_age_days
+        stack_age = None if self.dirs.replay else start.stack_age_hours
         status = {
             "schema_version": 1,
             "e2e": start.e2e,
             "merge": "conflict" if start.e2e == MERGE_CONFLICT else "ok",
             "template_age_days": round(age, 1) if age is not None else None,
+            "stack_age_hours": round(stack_age, 1) if stack_age is not None else None,
             "databases": databases,
             "copy_state": {
                 module: {"state": entry["state"], "basis": entry["basis"]}
@@ -914,6 +924,16 @@ class Environment:
         }
         schemas.validate_env_status(status)
         return status
+
+    def _module(self, entry: Mapping[str, Any], failed: str | None) -> str | None:
+        """The module the failed step was loading, as the container wrote
+        it: kept only when the stack or the PR's base has that module."""
+        for step in reversed(entry.get("steps", ())):
+            if step.get("step") == failed and step.get("module") is not None:
+                roots = inventory._e2e_addons_roots(self.cfg.e2e.stack_dir.resolve())
+                known = inventory.modules_at([self.dirs.base, *roots])
+                return step["module"] if step["module"] in known else None
+        return None
 
     def runtime_states(self) -> dict[str, dict]:
         """Each database's last state as odoo-env recorded it

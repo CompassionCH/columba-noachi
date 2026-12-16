@@ -3396,7 +3396,10 @@ def _live_world(config, tmp_path):
         (root / parent / ".gitmodules").write_text(
             '[submodule "site"]\n\tpath = site\n\turl = ../site\n'
         )
-    (root / "revisions.json").write_text("{}")
+    synced = datetime.now(UTC) - timedelta(hours=3)
+    (root / "revisions.json").write_text(
+        json.dumps({"odoo": "a" * 40, "synced_at": synced.isoformat()})
+    )
     config = dataclasses.replace(
         config, e2e=dataclasses.replace(config.e2e, enabled=True, stack_dir=root)
     )
@@ -3455,11 +3458,50 @@ def test_a_live_launch_prepares_the_environment_and_cleans_it_up(
     assert generated and set(generated) <= set(result.secrets)
     status = json.loads((review_dir / "collected" / "env-status.json").read_text())
     assert status["e2e"] == "runs"
+    # story 8.5 D3: the stack this attempt used, and its age
+    assert status["stack_age_hours"] == 3.0
+    used = json.loads((review_dir / "attempts" / "1" / "stack.json").read_text())
+    assert used["odoo"] == "a" * 40
     assert not (review_dir / "pr").exists() and not (review_dir / "base").exists()
     # the GitHub token is never revoked mid-run on the E7 path
     assert app.revoked and len(app.bodies) == 1
     # gate A1: the proxy token and every GitHub token in the guard record
     assert tokens_recorded(review_dir, result)
+
+
+def test_no_sync_replaces_the_stack_until_the_cleanup_ended(
+    remote, config, app, tmp_path
+):
+    """Story 8.5 D6."""
+    from columba.controller import stack
+
+    config, state, pg, deps, staging, _ = _live_world(config, tmp_path)
+    seen = []
+
+    def in_use(*args):
+        try:
+            with stack._unused(config):
+                seen.append("free")
+        except stack.StackInUse:
+            seen.append("in use")
+
+    create, drop = pg.create_review_dbs, pg.drop_review_dbs
+    pg.create_review_dbs = lambda *a, **kw: (in_use(), create(*a, **kw))[1]
+    pg.drop_review_dbs = lambda *a, **kw: (in_use(), drop(*a, **kw))[1]
+    docker = LiveDocker(remote, staging.window)
+    result = do_launch(
+        remote,
+        config,
+        app,
+        FakeTokens(),
+        docker,
+        state=state,
+        e2e_deps=deps,
+        staging=staging,
+    )
+    assert result.outcome == "ok"
+    in_use()
+    assert seen == ["in use", "in use", "free"]
 
 
 def tokens_recorded(review_dir, result):

@@ -1568,6 +1568,9 @@ def _environment_lines(report: Any) -> list[str]:
             text += f", {DATABASE_REASON_WORDS[reason]}"
         parts.append(text)
     lines = [f"Databases: {'; '.join(parts)}."] if parts else []
+    if (hours := status.get("stack_age_hours")) is not None:
+        age = duration_text(hours * 3600) if hours >= 1 else "less than an hour"
+        lines.append(f"Odoo stack: last synced {age} before this review.")
     for module, entry in sorted(status["copy_state"].items()):
         if entry["state"] in COPY_STATE_TEXT:
             text = COPY_STATE_TEXT[entry["state"]]
