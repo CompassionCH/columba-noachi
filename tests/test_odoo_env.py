@@ -856,38 +856,36 @@ def test_a_cancelled_install_is_isolated(fake):
 # --- ports -------------------------------------------------------------------
 
 
-def test_lease_port_skips_running_servers_and_leased_ports(fake):
+def test_test_runs_take_turns_on_the_spare_port_beside_both_servers(fake):
     installed(fake)
-    rt = fake.runtime()
-    anon_port, scratch_port, spare = fake.env["ports"]
     assert odoo(fake, "serve", ANON, "--code", "base") == 0
-    with rt.lease_port() as first:
-        assert first == spare  # the spares first
-        with rt.lease_port() as second:
-            assert second == scratch_port  # anon's port is served
-            with pytest.raises(odoo_env.Busy), rt.lease_port():
-                pass
-        # A leased port keeps scratch's server from starting on it.
-    with rt.lease_port() as again:
-        assert again == spare
-
-
-def test_concurrent_leases_never_share_a_port(fake):
-    rt = fake.runtime()
-    got, barrier = [], threading.Barrier(3)
+    assert odoo(fake, "serve", SCRATCH, "--code", "base") == 0
+    spare = fake.env["ports"][2]
+    running, most, got = [0], [0], []
 
     def lease():
         with fake.runtime().lease_port() as port:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
             got.append(port)
-            barrier.wait(timeout=10)
+            time.sleep(0.3)
+            running[0] -= 1
 
-    threads = [threading.Thread(target=lease) for _ in range(3)]
+    threads = [threading.Thread(target=lease) for _ in range(2)]
     for t in threads:
         t.start()
     for t in threads:
         t.join(15)
-    assert sorted(got) == sorted(fake.env["ports"])
-    assert rt is not None
+    assert (got, most) == ([spare, spare], [1])
+    assert set(fake.runtime().servers()) == {ANON, SCRATCH}
+
+
+def test_a_second_test_run_is_busy_never_on_a_databases_port(fake):
+    rt = fake.runtime()  # no server runs: both databases' ports are free
+    with rt.lease_port() as port:
+        assert port == fake.env["ports"][2]
+        with pytest.raises(odoo_env.Busy), fake.runtime().lease_port():
+            pass
 
 
 def test_a_lease_is_freed_when_its_process_dies(fake):
@@ -909,8 +907,8 @@ def test_a_lease_is_freed_when_its_process_dies(fake):
     )
     assert holder.stdout.readline().strip() == "locked"
     rt = fake.runtime()
-    with rt.lease_port() as port:
-        assert port != spare
+    with pytest.raises(odoo_env.Busy), rt.lease_port():
+        pass
     holder.kill()
     holder.wait()
     with rt.lease_port() as port:

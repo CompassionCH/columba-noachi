@@ -580,30 +580,20 @@ class LocalRuntime:
 
     @contextlib.contextmanager
     def lease_port(self) -> Iterator[int]:
+        # The spare only (story 8.4): tests have 8069 hard-coded, and on
+        # another port they would talk to whatever answers there. So one
+        # test run at a time, and never on a database's own port.
         deadline = time.monotonic() + contract.BUSY_WAIT_SECONDS
-        served = {self.port(db) for db in session.DATABASES}
-        pool = [int(p) for p in self.env["ports"]]
-        # The spares first: a database's own port only when nothing else is
-        # free (its server cannot start while it is leased).
-        ordered = [p for p in pool if p not in served]
-        ordered += [p for p in pool if p in served]
-        while True:
-            running = {rec["port"] for rec in self.servers().values()}
-            for port in ordered:
-                if port in running:
-                    continue
-                fd = self._try_lock(self.port_lock(port))
-                if fd is None:
-                    continue
-                try:
-                    yield port
-                finally:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                    os.close(fd)
-                return
+        port = int(self.env["ports"][len(session.DATABASES)])
+        while (fd := self._try_lock(self.port_lock(port))) is None:
             if time.monotonic() >= deadline:
-                raise Busy("every port of the pool is in use")
+                raise Busy(f"another odoo-env test is using port {port}")
             self.sleep(POLL_SECONDS)
+        try:
+            yield port
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
 
     def partition(
         self,

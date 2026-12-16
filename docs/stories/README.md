@@ -880,8 +880,8 @@ Shared rules for E7:
 - **C13 Bring-up timeouts and servers** (`e2e` config): clone of the
   anonymized template 10 minutes (controller), catch-up 15, upgrade 10,
   install from nothing 15 (the fixtures' modules included), fixture script
-  3, server start 3; `http_ports` 8069, 8070, 8071 (`anon`, `scratch`,
-  then a spare for `odoo-env test`), `max_servers` 2, `memory` 9g;
+  3, server start 3; `http_ports` 8070, 8071, 8069 (`anon`, `scratch`,
+  then the spare, the only one `odoo-env test` runs on; story 8.4), `max_servers` 2, `memory` 9g;
   `review.max_companions` 4.
 - **C14 A fresh review of an unfinished head** (Decisions Log
   2026-12-03, built by 7.6 D11). Migration 14: `jobs.reruns` and

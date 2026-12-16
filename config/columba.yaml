@@ -147,10 +147,11 @@ e2e:
   stack_dir: var/stack
   stack_branch: "18.0"
   memory: 9g # two Odoo servers and a live session (spike 7.0)
-  # E7: the port pool: anon's, scratch's, then a spare for `odoo-env test`
-  # while both are served; at most max_servers Odoo servers at once (spike
-  # 7.0: two fit; the CPUs are the limit).
-  http_ports: [8069, 8070, 8071]
+  # E7: the ports: anon's, scratch's, then the one `odoo-env test` runs on,
+  # one run at a time (8069: some tours have it hard-coded); at most
+  # max_servers Odoo servers at once (spike 7.0: two fit; the CPUs are the
+  # limit).
+  http_ports: [8070, 8071, 8069]
   max_servers: 2
   # Bring-up step timeouts in minutes (spike 7.0).
   clone_timeout_minutes: 10 # the anonymized template's clone (controller)

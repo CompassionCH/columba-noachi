@@ -685,17 +685,17 @@ def test_prepare_writes_a_valid_env_json_without_secrets(world):
     anon, scratch = data["databases"]["anon"], data["databases"]["scratch"]
     assert (anon["name"], anon["port"], anon["state"], anon["reason"]) == (
         ROLE,
-        8069,
+        8070,
         "empty",
         None,
     )
     assert anon["template_age_days"] == 26.0
     assert (scratch["name"], scratch["port"], scratch["state"]) == (
         SCRATCH,
-        8070,
+        8071,
         "empty",
     )
-    assert data["ports"] == [8069, 8070, 8071]
+    assert data["ports"] == [8070, 8071, 8069]
     assert data["contexts"] == list(contexts.LIVE_CONTEXTS)
     assert data["catch_up"] == ["partner_x"]
     assert data["not_installed"] == ["new_mod"]
@@ -819,7 +819,7 @@ def test_eight_confs_with_their_ports_and_addons_paths(world):
     env.prepare()
     confs = sorted(p.name for p in world.dirs.env.glob("odoo-*.conf"))
     assert len(confs) == 8
-    for database, port, name in (("anon", 8069, ROLE), ("scratch", 8070, SCRATCH)):
+    for database, port, name in (("anon", 8070, ROLE), ("scratch", 8071, SCRATCH)):
         for profile in session.PROFILES:
             text = (world.dirs.env / session.conf_name(database, profile)).read_text()
             options = dict(line.split(" = ", 1) for line in text.splitlines()[1:])

@@ -175,7 +175,8 @@ def odoo_conf(cfg: Config, req: Request, *, role: str = BUILD_ROLE) -> str:
         "without_demo": "all",
         "connect_fake": "True",
         "http_interface": "127.0.0.1",
-        "http_port": str(e2e.http_ports[0]),
+        # The spare: 8069, which some tours expect.
+        "http_port": str(e2e.http_ports[-1]),
     }
     return "[options]\n" + "".join(f"{k} = {v}\n" for k, v in options.items())
 
@@ -194,7 +195,7 @@ def odoo_args(req: Request) -> list[str]:
 def script(cfg: Config, req: Request) -> str:
     if req.serve:
         body = _SERVE.format(
-            port=cfg.e2e.http_ports[0],
+            port=cfg.e2e.http_ports[-1],
             shot=f"{SHOT_DIR}/{SHOT_NAME}",
             ready_seconds=READY_SECONDS,
         )
