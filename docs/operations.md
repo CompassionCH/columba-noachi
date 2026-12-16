@@ -368,6 +368,7 @@ trusted side: `{"created_at": ..., "anonymizer": ..., "audit": "passed"}`.
 uv run columba template import var/pg-import/<dump>   # check, wire, promote
 uv run columba template import var/pg-import/<dump> --revisions <file>
 uv run columba template status                        # dataset, age, counts
+uv run columba template names                         # index its names again
 uv run columba template promote <db> --as <name> --dataset fixture
 ```
 
@@ -387,6 +388,28 @@ company count for the Switzerland–Poland impact estimate, and, with
 like the stack's `revisions.json`), which help tell whether the copy is
 behind or ahead of a PR. Templates approved before this was introduced show
 an unknown inventory until the next import.
+
+Before the promotion the import also indexes the copy's person names and
+numbered address lines, as keyed hashes in `<state_dir>/names/` (with the
+key beside them; FR9, story 8.3). For a copy with some hundred thousand
+names that takes a few seconds and tens of megabytes at most; the scan of a
+review takes a fraction of a second, and a few seconds more when something
+matches and the public text is read. A review that was given
+the copy is held when it contains one of them, and also when the index is
+missing or unusable: `check-setup` and `template status` say so. For a
+template approved before this check, or after the `names/` directory was
+lost, build the index with `columba template names`. It reads a temporary
+clone, made and dropped by the command, so it needs free disk for one more
+copy of the template, and takes as long as a review's clone, a minute or
+two. Keep
+`names/` with the rest of the state directory when it is moved. An old
+index is deleted at the next import or `template names` once no unfinished
+review needs it. A held review's log line names the kind (`name`,
+`address`) and the field, never the text.
+
+When this check is first deployed, let the running and interrupted reviews
+finish before the update: what a review begun before it has seen is not
+recorded, so its result would be held.
 
 ## The review's databases and odoo-env
 

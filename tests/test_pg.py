@@ -488,6 +488,7 @@ def test_cli_status_shows_name_dataset_age_and_counts(cfg, state, monkeypatch, c
     assert "anonymized" in out
     assert "2.0 days" in out
     assert '"mycompassion_device_token": 0' in out
+    assert "names     index unusable (FileNotFoundError)" in out
 
 
 @pytest.mark.parametrize(
@@ -532,6 +533,12 @@ def test_check_setup_reports_the_server_and_the_template(cfg, state, monkeypatch
         (True, "columba-pg.password present"),
         (True, "columba-pg reachable"),
         (True, "template columba_template: anonymized, 1.0 days old"),
+        # story 8.3: a live review given this copy would be held
+        (
+            False,
+            "names index of the template: index unusable (FileNotFoundError)"
+            " (run `columba template names`)",
+        ),
     ]
     monkeypatch.setattr(Postgres, "reachable", lambda self: False)
     assert cli._check_postgres(cfg)[-1] == (False, "columba-pg not reachable")

@@ -25,14 +25,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from columba.config import Config
+from columba.controller import names
 from columba.controller.inventory import MODULE
 from columba.controller.pg import (
     SUPERUSER,
     PgError,
     Postgres,
+    copy_identity,
     current_template,
     ident,
     literal,
+    template_status,
 )
 from columba.controller.state import State
 
@@ -892,9 +895,14 @@ SELECT oid FROM pg_database WHERE datname = {literal(candidate)};
             return refuse(report, created_at, sha)
         with timer("inventory"):
             inventory = replace(_inventory(pg, candidate), revisions=pins)
+        # Story 8.3 D5: no copy is approved without its names index.
+        with timer("names"):
+            report["names"] = names.build(
+                cfg, pg, candidate, copy_identity(int(oid), sha)
+            )
         with timer("promote"):
             promote(pg, candidate, name, pg.import_role)
-    except PgError as error:
+    except (PgError, names.NamesError) as error:
         with suppress(PgError):
             pg.drop_database(candidate)
         report["error"] = str(error)
@@ -912,7 +920,34 @@ SELECT oid FROM pg_database WHERE datname = {literal(candidate)};
         now=now,
         inventory=inventory,
     )
+    names.prune(cfg, state)
     return Outcome(True, report, timer.seconds)
+
+
+# The review id whose clone `index_names` reads: the controller's start
+# drops it with the other clones of no running review, if this is killed.
+NAMES_CLONE = "names-index"
+
+
+def index_names(
+    cfg: Config, state: State, *, pg: Postgres | None = None
+) -> dict[str, int]:
+    """`columba template names` (story 8.3 D5, D8): build the names index of
+    the approved template, read from a temporary clone of it."""
+    pg = pg or Postgres(cfg)
+    status = template_status(state, cfg, pg=pg)
+    if status.reason == "template_missing":
+        raise TemplateError("no approved template on the server")
+    if status.identity is None:
+        raise TemplateError("the template is a fixture: it needs no names index")
+    try:
+        dbs = pg.create_review_dbs(NAMES_CLONE, 1, template_oid=status.oid)
+        assert dbs.anon is not None
+        counts = names.build(cfg, pg, dbs.anon, status.identity)
+    finally:
+        pg.drop_review_dbs(NAMES_CLONE)
+    names.prune(cfg, state)
+    return counts
 
 
 def promote_fixture(

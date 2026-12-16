@@ -3405,6 +3405,7 @@ def _live_world(config, tmp_path):
 
     class Status:
         usable, reason, dataset, age_days, oid = True, None, "anonymized", 2.0, 42
+        identity = "42-copy"
 
     deps = launcher.E2EDeps(pg, lambda s, c: Status())
 

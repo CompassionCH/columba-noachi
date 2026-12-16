@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from columba import config
-from columba.controller import environment, template
+from columba.controller import environment, names, template
 from columba.controller import pg as pg_mod
 from columba.controller.pg import PgError, Postgres, template_status
 from columba.controller.state import State
@@ -167,7 +167,11 @@ CREATE TABLE ir_model_data (
   id serial PRIMARY KEY, module varchar, name varchar, model varchar, res_id int);
 CREATE TABLE website (id serial PRIMARY KEY, domain varchar);
 CREATE TABLE queue_job (id serial PRIMARY KEY, state varchar);
-CREATE TABLE res_partner (id serial PRIMARY KEY, name varchar);
+CREATE TABLE res_partner (id serial PRIMARY KEY, name varchar,
+  firstname varchar, lastname varchar, is_company boolean,
+  street varchar, street2 varchar, street3 varchar);
+CREATE TABLE compassion_child (id serial PRIMARY KEY, name varchar,
+  firstname varchar, lastname varchar, preferred_name varchar);
 CREATE TABLE res_company (id serial PRIMARY KEY);
 INSERT INTO res_company DEFAULT VALUES;
 
@@ -201,7 +205,11 @@ INSERT INTO ir_model_data (module, name, model, res_id)
 INSERT INTO website (domain) VALUES
   ('https://erp.example.org'), ('https://my.example.org/'), (NULL);
 INSERT INTO queue_job (state) VALUES ('pending'), ('started'), ('done');
-INSERT INTO res_partner (name) VALUES ('A'), ('B');
+INSERT INTO res_partner (name, firstname, lastname, is_company, street) VALUES
+  ('Quartenoud Zélie', 'Zélie', 'Quartenoud', false, E'Chemin des\nOrvets 14'),
+  ('Atelier du Pont', NULL, 'Atelier du Pont', true, 'Orvets');
+INSERT INTO compassion_child (name, preferred_name, lastname)
+  VALUES (NULL, 'Ysaline', 'Broquet');
 CREATE MATERIALIZED VIEW partner_names AS SELECT id, name FROM res_partner;
 CREATE MATERIALIZED VIEW partners_today AS
   SELECT id, now()::date AS day FROM res_partner;
@@ -651,6 +659,40 @@ def test_status_age_counts_from_the_source(cfg, state, pg):
     # the swap and the SQLite write) is not the approved one.
     pg.psql(f'CREATE DATABASE "{TPL}";')
     assert template_status(state, cfg, NOW, pg=pg).reason == "template_missing"
+
+
+# -- the names index (story 8.3) ----------------------------------------------
+
+
+def test_an_import_indexes_the_copy_and_the_command_indexes_it_again(cfg, state, pg):
+    outcome = _import(cfg, state, pg, SRC)
+
+    # the person in both orders, the child's shown name in both orders
+    assert outcome.report["names"] == {"name": 4, "address": 1}
+    status = template_status(state, cfg, NOW, pg=pg)
+    (path,) = (cfg.state_dir / "names").glob("*.json")
+    assert path.stem == status.identity
+    index = names.Index(cfg, status.identity)
+    text = "Zelie Quartenoud, chemin des Orvets 14, Ysaline Broquet, Atelier du Pont"
+    assert {kind for kind, _ in index.matches(text)} == {"name", "address"}
+    assert not list(index.matches("Atelier du Pont"))
+
+    path.unlink()
+    before = _databases(pg)
+    assert template.index_names(cfg, state, pg=pg) == {"name": 4, "address": 1}
+    assert names.names_problem(cfg, status.identity) is None
+    assert _databases(pg) == before  # the temporary clone is gone
+
+
+def test_a_copy_without_the_expected_columns_is_refused(cfg, state, pg):
+    extra = "ALTER TABLE compassion_child RENAME COLUMN preferred_name TO nick;"
+    outcome = _import(cfg, state, pg, SRC, extra)
+
+    assert not outcome.approved
+    assert outcome.report["error"] == (
+        "the copy has no compassion_child.preferred_name"
+    )
+    assert _databases(pg) == {SRC}
 
 
 def test_promote_refuses_what_the_build_role_did_not_make(cfg, state, pg):

@@ -134,10 +134,17 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   it writes passes the identifier guard, which also matches exactly every
   secret the controller generated for the review, and a hit holds the
   result on the machine. Screenshots, logs and transcripts never reach
-  GitHub. Before posting a review on a public PR, the controller must hold
-  it locally if its prose contains a personal name or postal address taken
-  from the anonymized copy. This check is still open
-  ([ADR 0011](adr/0011-one-live-review-session.md)).
+  GitHub. Before posting a review, the controller holds it locally if its
+  prose or its rendered text contains a complete personal name (a partner
+  who is a person, a child, in either order) or a street or post-box line
+  with its number taken from any copy the review was given, unless the
+  phrase is public already in the repository. The check compares keyed
+  hashes and holds when it cannot run. It does not catch a single first or
+  family name, part of a longer name, a nickname or a misspelling, a street
+  or post box without its number, a street named by one letter, a town, a
+  company's name, or a name kept in another record (a lead, an employee, a
+  free text)
+  ([ADR 0011](adr/0011-one-live-review-session.md), story 8.3).
 - **FR10** — If a review can't finish (time limit, budget, the month's
   funds, runaway guard, crash, an interruption it cannot resume from),
   Columba publishes it as an unfinished review from its last coherent
