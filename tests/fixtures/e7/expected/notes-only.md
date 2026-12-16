@@ -2,8 +2,6 @@
 
 ### Human review needed before merge
 
-- Run the module tests of `account_compassion` on the PR's code; they have no result yet.
-- Run the module tests of `website_compassion` on the PR's code; they have no result yet.
 - The BLIK payment method. The PayU sandbox did not answer within the session.
 
 ### Findings
@@ -30,6 +28,9 @@ With this PR's code (`0123456`).
 Databases: the anonymized copy: not installed (26 days old); the scratch database: not installed.
 No test database could be brought up to the PR's code.
 Reviewed with CompassionCH/compassion-accounting#298 (open on GitHub) at `bbbbbbb`.
+
+- The module tests of `account_compassion` have no result on the PR's code.
+- The module tests of `website_compassion` have no result on the PR's code.
 
 </details>
 

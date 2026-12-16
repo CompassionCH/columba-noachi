@@ -268,6 +268,11 @@ E2E_REASON_TEXTS = {
         "a required check did not give a clear result (blocked, interrupted,"
         " or failed with an unknown cause)"
     ),
+    # Story 8.6 D3: in place of the two above when the records show it.
+    "required_check_environment": (
+        "a required check could not run because of Columba's test"
+        " environment, not because of this PR"
+    ),
 }
 E2E_REASONS = tuple(E2E_REASON_TEXTS)
 

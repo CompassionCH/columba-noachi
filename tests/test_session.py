@@ -35,6 +35,7 @@ def test_new_e2e_reasons_do_not_clash_with_todays():
         "stack_failed",
         "required_check_missing",
         "required_check_unresolved",
+        "required_check_environment",
     }
     # story 7.6 adds them to render's, with the session's texts
     for key, text in session.E2E_REASON_TEXTS.items():

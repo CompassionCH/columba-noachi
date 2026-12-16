@@ -1962,12 +1962,8 @@ def test_required_check_uses_only_guarded_checkpoint_wording(
     )
     body = remote.reviews[1][0]["body"]
     assert "hidden.test" not in body
-    row = (
-        f"- Run on the PR's code the required check with no result yet: {final_what}"
-        if final_what
-        else "- Run required check R1 on the PR's code; it has no result yet."
-    )
-    assert row in body
+    row = f"- Required check R1 has no result. {final_what or ''}".rstrip()
+    assert f"{row}\n" in body
 
 
 @pytest.mark.parametrize(
