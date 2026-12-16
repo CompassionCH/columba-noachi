@@ -35,7 +35,7 @@ retention_days: 365
 state_dir: var
 
 spend:
-  monthly_cap_usd: 250 # go-live 2026-12-08 (PRD Decisions Log)
+  monthly_cap_usd: 300 # raised 2026-12-10 by the maintainer (PRD NFR1)
   alert_ratio: 0.75 # FR33
   admit_ratio: 0.95 # admission stops here
   gate_ratio: 0.20 # a review estimated above this waits for /columba go (FR34)
