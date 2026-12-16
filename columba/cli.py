@@ -93,6 +93,7 @@ def _check_anthropic(cfg: Config) -> tuple[bool, str]:
 
 def _check_postgres(cfg: Config) -> list[tuple[bool, str]]:
     """The server, its password file and the template in use (story 2.1)."""
+    from columba.controller.names import names_problem
     from columba.controller.pg import Postgres, template_status
 
     lines = []
@@ -115,6 +116,13 @@ def _check_postgres(cfg: Config) -> list[tuple[bool, str]]:
         text += f" ({status.reason})"
     # Without E2E no review clones a template: a missing one is no problem.
     lines.append((status.usable or not cfg.e2e.enabled, text))
+    if status.usable and status.identity is not None:
+        # story 8.3: without it every review given this copy is held
+        problem = names_problem(cfg, status.identity)
+        text = "names index of the template"
+        if problem:
+            text += f": {problem} (run `columba template names`)"
+        lines.append((problem is None, text))
     return lines
 
 
@@ -823,10 +831,12 @@ def cmd_template(cfg: Config, args: argparse.Namespace) -> int:
     import json
     from pathlib import Path
 
+    from columba.controller.names import NamesError, names_problem
     from columba.controller.pg import PgError, current_template, template_status
     from columba.controller.template import (
         TemplateError,
         import_dump,
+        index_names,
         promote_fixture,
     )
 
@@ -843,6 +853,8 @@ def cmd_template(cfg: Config, args: argparse.Namespace) -> int:
         print(f"  approved  {row['approved_at']}")
         print(f"  age       {status.age_days:.1f} days")
         print(f"  usable    {'yes' if status.usable else status.reason}")
+        if status.identity is not None:
+            print(f"  names     {names_problem(cfg, status.identity) or 'indexed'}")
         print(
             "  report    "
             + json.dumps(json.loads(row["check_json"]), indent=2).replace(
@@ -850,6 +862,14 @@ def cmd_template(cfg: Config, args: argparse.Namespace) -> int:
             )
         )
         return 0 if status.usable else 1
+    if args.action == "names":
+        try:
+            counts = index_names(cfg, state)
+        except (TemplateError, NamesError, PgError) as e:
+            log.error("%s", e)
+            return 1
+        print(f"Indexed {counts['name']} names and {counts['address']} addresses.")
+        return 0
     try:
         if args.action == "import":
             name = args.name or cfg.e2e.template
@@ -974,6 +994,11 @@ def main(argv: list[str] | None = None) -> int:
     prom.add_argument("--as", dest="as_name", required=True, help="template name")
     prom.add_argument("--dataset", choices=["fixture"], required=True)
     actions.add_parser("status", help="the template in use: dataset, age, counts")
+    actions.add_parser(
+        "names",
+        help="index the names and addresses of the template in use, from a"
+        " temporary clone; an import does it by itself",
+    )
     stack_cmd = sub.add_parser("stack", help="Columba's checkout of the Odoo stack")
     stack_sub = stack_cmd.add_subparsers(dest="stack_command", required=True)
     stack_sub.add_parser("sync", help="clone or fetch odoo and the addon repos")

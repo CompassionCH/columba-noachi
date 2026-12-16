@@ -100,6 +100,7 @@ class E2EStart:
     dataset: str | None = None
     template_age_days: float | None = None
     template_oid: int | None = None
+    template_identity: str | None = None  # the copy's, for the names check
     template_revisions: dict[str, str] | None = None
 
     @property
@@ -147,6 +148,7 @@ def decide(
         dataset=status.dataset,
         template_age_days=max(0.0, age) if age is not None else None,
         template_oid=oid if usable else None,
+        template_identity=status.identity if usable else None,
         template_revisions=revisions() if usable else None,
     )
 
@@ -214,11 +216,16 @@ def pbkdf2_hash(password: str, rounds: int = PBKDF2_ROUNDS) -> str:
     return f"$pbkdf2-sha512${rounds}${ab64(salt)}${ab64(digest)}"
 
 
-def record_secrets(review_dir: Path, attempt: int, values: list[str]) -> None:
+def record_secrets(
+    review_dir: Path, attempt: int, values: list[str], *, copy: str | None = None
+) -> None:
     """C3: append the attempt's generated secrets to
-    `generated-secrets.json` (0600, a new file renamed over the old)."""
+    `generated-secrets.json` (0600, a new file renamed over the old), and
+    the identity of the copy it is about to be given, for the names check
+    (story 8.3 D7). A record begun without `copies`, before that check,
+    stays without: what the review has seen is unknown."""
     path = review_dir / GENERATED_SECRETS
-    data: dict[str, Any] = {"attempts": {}}
+    data: dict[str, Any] = {"attempts": {}, "copies": {}}
     if path.exists():
         if path.is_symlink():
             raise EnvError("generated-secrets.json is a link")
@@ -227,6 +234,8 @@ def record_secrets(review_dir: Path, attempt: int, values: list[str]) -> None:
             raise EnvError("generated-secrets.json is not usable")
     known = data["attempts"].get(str(attempt), [])
     data["attempts"][str(attempt)] = [*known, *(v for v in values if v not in known)]
+    if copy is not None and "copies" in data:
+        data["copies"][str(attempt)] = copy
     _atomic(path, json.dumps(data) + "\n", 0o600)
 
 
@@ -410,6 +419,7 @@ class Environment:
             dirs.root,
             self.attempt,
             [role_password, admin, *context_passwords.values()],
+            copy=start.template_identity if start.template_usable else None,
         )
         self.created = True
         self.dbs = self.pg.create_review_dbs(
