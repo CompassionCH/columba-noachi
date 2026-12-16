@@ -75,8 +75,17 @@ runs) refuses to start.
   `external_id`, and keeps its local records under `<state_dir>/samples/`.
   Samples posted before this change used regular review markers and can
   still be picked up by adoption.
-- **Alerts.** The 75% monthly spend alert is a file in
-  `<state_dir>/alerts/`.
+- **Alerts.** In `live` mode they are issues in `github.alerts_repo`; in
+  the other modes, files in `<state_dir>/alerts/`. The 75% spend alert comes
+  once a month. The others say that Columba's own environment fails: the
+  production copy or the scratch database does not come up for a reason that
+  is not the PR's, a review's environment cannot be prepared, the stack is
+  missing, or the stack sync or the image build has failed for a day. Such
+  an issue names the failed step, the module and the first review that met
+  it, whose directory has the logs (`evidence/odoo/`). Nothing is added
+  while it is open. Close it once the cause is fixed: if the problem comes
+  back, a new issue is opened. (Deleting the file does the same for a local
+  one.)
 - **Stopping.** Ctrl-C or `SIGTERM` once: no new polls or reviews; the
   running reviews finish and publish, then it exits. A second signal exits
   at once, and the next start recovers what was running (see "When a
@@ -444,7 +453,8 @@ from the review id; the role cannot create other databases.
   requested modules, their dependencies and the fixtures' modules in one
   `-i` with five languages, then the fixture script (invented values only:
   a Poland company, a MyCompassion website per company, a PayU test
-  provider, funds and an available child), then the isolation. It carries
+  provider, funds, an available and a departed child, active currencies,
+  titles on the public forms, no default sales tax), then the isolation. It carries
   the PR's upgrade path when `anon` cannot (a replay, `ahead`, a failed
   base step, `unavailable`), the migration rehearsal when a migration needs
   one, deploy-order experiments and the modules' own tests (a `--demo`
@@ -479,8 +489,9 @@ odoo-env hold anon / release anon     # reserve a database for a series
 runnable companions merged into their bases), `pr-only`,
 `companions-only` and `base`. At most `e2e.max_servers` (2) Odoo servers run
 at once, each database on its port from `e2e.http_ports`; `odoo-env test`
-leases a free port of the pool. The exit codes are 0 ok, 1 failed, 2 usage,
-3 busy (held or no server slot after 10 minutes), 4 timeout, 5 not ready,
+runs on the spare port (8069), one run at a time. The exit codes are 0 ok,
+1 failed, 2 usage, 3 busy (held, no server slot, or another test run, after
+10 minutes), 4 timeout, 5 not ready,
 6 refused, 7 stack failed (a module no PR changes failed to install), 8
 gated (the PR's code before the static checkpoint) and 70 internal. Each
 command prints the path of its Odoo log under `evidence/odoo/`.
@@ -515,18 +526,31 @@ Keep this file local. The default `state_dir` is the gitignored `var/`.
 Sync fetches the pinned commit and checks it out with a detached HEAD. If
 Git refuses the direct fetch, sync fetches the configured branch history and
 checks out the same pin. Without the file, sync uses `e2e.stack_branch` for
-Odoo. A malformed file stops sync before it changes the stack.
+Odoo. A malformed file stops sync before it does anything.
 
 The parent repos follow `e2e.stack_branch` and their submodules follow the
 SHAs the parents pin. CompassionCH repos are read with a short-lived
 read-only App token, revoked at the end. `revisions.json` in the stack
-records each tree's and submodule's SHA and `odoo_source` as `pinned` or
-`branch`. Sync before a test session, while no review is running. Sync
-changes the checked-out trees and invalidates `revisions.json` until the
-new stack is ready; a review launched meanwhile finds no stack and runs
-without end-to-end tests (`no_stack`). Its review says the stack was
-missing on Columba's side, keeps the changed modules' checks open and
-never says "No blocking issues".
+records each tree's and submodule's SHA, `odoo_source` as `pinned` or
+`branch`, and `synced_at`, when a sync last found the stack current.
+
+`columba run` syncs the stack by itself when it is older than
+`e2e.stack_max_age_hours` (12) and no review runs; run the command only to
+have it sooner. Both build the next stack beside the current one
+(`.stack.next`) and replace it once complete and readable, so a sync that
+fails or is stopped leaves the current stack in use. With nothing new, only
+`synced_at` changes. Files that did not change are hard links, so a sync
+needs little more disk than what changed. The command is refused while
+a review, `review-local` or `odoo-run` uses the stack, and while a review's
+cleanup is not confirmed; a review that starts during the sync keeps the
+current stack, and the sync is then refused at the end. To start again from
+nothing, remove the stack's directory while no review runs, then sync.
+
+A review that finds no stack at all runs without end-to-end tests
+(`no_stack`): it says the stack was missing on Columba's side, keeps the
+changed modules' checks open and never says "No blocking issues". Each
+attempt keeps the revisions it used in `attempts/<n>/stack.json`, and the
+review's environment details say how long before it the stack was synced.
 
 `columba odoo-run` runs Odoo in the review image, hardened as a review
 container, on a database of Columba's PostgreSQL without real data (a dev or

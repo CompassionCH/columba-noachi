@@ -602,7 +602,7 @@ def load(
     problems += bad
 
     stop, wrap_up, minutes = _stop(collected, minutes)
-    env_status = _env_status(collected)
+    env_status = read_env_status(collected)
     if env_status is None:
         stop = stop or FALLBACK_STOP
 
@@ -771,7 +771,7 @@ def _stop(collected: Path, minutes: int) -> tuple[str | None, str | None, int]:
     return data["stop"], data["wrap_up"], data["minutes"]
 
 
-def _env_status(collected: Path) -> dict[str, Any] | None:
+def read_env_status(collected: Path) -> dict[str, Any] | None:
     """D12: env-status.json validated; unreadable, None (and the review
     publishes as unfinished)."""
     path = collected / ENV_STATUS

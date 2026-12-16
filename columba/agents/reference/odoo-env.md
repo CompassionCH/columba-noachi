@@ -51,7 +51,9 @@ pull request's code. If that fails, record the failure as an `upgrade` case
 The fixtures on `scratch` hold invented values only: a Poland company, one
 MyCompassion website per company, the five languages, a PayU test provider
 with BLIK for the Poland company, a fund with suggested amounts per
-company, and an available child.
+company, an available child and one no longer available, EUR and every
+company's and pricelist's currency active, the titles Mister and Madam on
+the public forms, and no default sales tax on new products. Do not rebuild them for the modules' own tests.
 
 `fresh`, `order` and `rehearse` reset `scratch`, so plan their sequence
 (for example the upgrade path first, then a `--demo` install for the
@@ -61,7 +63,8 @@ next reset.
 ## Servers and holds
 
 At most two servers run at once, each database on its own port;
-`odoo-env test` leases a port of its own.
+`odoo-env test` uses a third port, 8069, which some tours expect. Only one
+test run at a time has it: a second one waits for it, then exits 3 (busy).
 
 `odoo-env hold <db>` reserves a database for a series of commands. Your
 commands act for your session's holder id by default; an `e2e-tester`

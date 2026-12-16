@@ -21,7 +21,7 @@ import re
 import sqlite3
 import tempfile
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -468,6 +468,7 @@ def record_approval(state: State, approval: Approval) -> bool:
 
 
 SPEND = "spend"
+INCIDENT = "incident"
 LOCAL_SUFFIX = "-local"
 
 
@@ -481,7 +482,7 @@ class AlertOutcome(StrEnum):
 @dataclass(frozen=True)
 class Alert:
     kind: str
-    period: str  # YYYY-MM
+    period: str  # YYYY-MM; an incident's problem
     title: str
     body: str  # ends with the marker
 
@@ -497,7 +498,14 @@ def alert_marker(kind: str, period: str) -> str:
 class AlertSink(Protocol):
     def delivered(self, kind: str, period: str) -> bool: ...
 
-    def deliver(self, alert: Alert) -> AlertOutcome: ...
+    def deliver(self, alert: Alert) -> AlertOutcome:
+        """Once and for all per kind and period."""
+        ...
+
+    def open_incident(self, alert: Alert) -> AlertOutcome:
+        """One open at a time per kind and period (story 8.5 D7): nothing
+        while the last one is open, a new one after it was closed."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -588,9 +596,11 @@ def spend_alert(
     return results
 
 
-def alert_sink(cfg: Config, state: State) -> AlertSink:
-    """E1: always the local file, live mode included (E1 writes on GitHub
-    only on listed test PRs). The issue sink takes over from go-live on."""
+def alert_sink(cfg: Config, state: State, app: GitHubApp) -> AlertSink:
+    """Issues in live mode (FR38, story 8.5 D4), a local file in the modes
+    that write nothing on GitHub (FR37)."""
+    if cfg.mode == "live":
+        return IssueAlertSink.from_app(cfg, state, app)
     return LocalAlertSink(cfg, state)
 
 
@@ -632,7 +642,7 @@ def _save_alert(
         )
 
 
-def _write_atomically(path: Path, text: str) -> None:
+def write_atomically(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
@@ -668,7 +678,7 @@ class LocalAlertSink:
         with _alerts_locked(self._cfg):
             if self.delivered(alert.kind, alert.period):
                 return AlertOutcome.ALREADY
-            _write_atomically(path, f"# {alert.title}\n\n{alert.body}\n")
+            write_atomically(path, f"# {alert.title}\n\n{alert.body}\n")
             _save_alert(
                 self._db,
                 alert.kind + LOCAL_SUFFIX,
@@ -680,15 +690,32 @@ class LocalAlertSink:
         log.warning("%s: see %s", alert.title, path)
         return AlertOutcome.RAISED
 
+    def open_incident(self, alert: Alert) -> AlertOutcome:
+        """Its file is the open incident: deleting the file closes it."""
+        path = self.path(alert.kind, alert.period)
+        with _alerts_locked(self._cfg):
+            if path.exists():
+                return AlertOutcome.ALREADY
+            write_atomically(path, f"# {alert.title}\n\n{alert.body}\n")
+        log.warning("%s: see %s", alert.title, path)
+        return AlertOutcome.RAISED
+
 
 class IssueAlertSink:
     """From go-live on: one issue per alert in the alerts repo, created with
     the ALERTS token. Serialized under a lock; the row is `pending` before the
     create, and the App's own issues are reconciled before any create. An
-    outcome it cannot know stays pending for a human."""
+    outcome it cannot know stays pending: for a human (`deliver`), or until
+    the next occurrence looks it up (`open_incident`)."""
 
     def __init__(
-        self, cfg: Config, state: State, client: GitHub, *, bot_login: str, now=_now
+        self,
+        cfg: Config,
+        state: State,
+        client: GitHub,
+        *,
+        bot_login: str | Callable[[], str],
+        now=_now,
     ):
         self._cfg = cfg
         self._db = state.db
@@ -699,7 +726,11 @@ class IssueAlertSink:
 
     @classmethod
     def from_app(cls, cfg: Config, state: State, app: GitHubApp) -> IssueAlertSink:
-        login = f"{app.app_info()['slug']}[bot]"
+        """Asks GitHub nothing before there is an alert to deliver."""
+
+        def login() -> str:
+            return f"{app.app_info()['slug']}[bot]"
+
         return cls(cfg, state, app.client(Role.ALERTS), bot_login=login)
 
     def delivered(self, kind: str, period: str) -> bool:
@@ -719,13 +750,16 @@ class IssueAlertSink:
             and lines[-1].strip() == marker
         )
 
-    def _existing(self, alert: Alert) -> list[Any]:
-        """Numbers of the App's issues (open and closed, every page) that
-        carry this alert's exact marker line, as listed (a missing or odd
-        number makes the match ambiguous, never absent)."""
+    def _existing(self, alert: Alert, state: str = "all") -> list[Any]:
+        """Numbers of the App's issues (open and closed unless `state` says
+        otherwise, every page) that carry this alert's exact marker line, as
+        listed (a missing or odd number makes the match ambiguous, never
+        absent)."""
+        if callable(self._login):
+            self._login = self._login()
         return [
             item.get("number")
-            for item in self._client.paginate(self._path, {"state": "all"})
+            for item in self._client.paginate(self._path, {"state": state})
             if self._ours(item, alert.marker)
         ]
 
@@ -743,9 +777,12 @@ class IssueAlertSink:
     def _unknown(self, alert: Alert) -> AlertOutcome:
         self._save(alert, "pending")
         log.warning(
-            "alert %s %s: outcome unknown; a human must check the alerts repo",
+            "alert %s %s: outcome unknown; %s",
             alert.kind,
             alert.period,
+            "looked up at its next occurrence"
+            if alert.kind == INCIDENT
+            else "a human must check the alerts repo",
         )
         return AlertOutcome.PENDING
 
@@ -765,28 +802,63 @@ class IssueAlertSink:
             if found or row is not None:
                 # several issues, or an earlier create whose outcome is unknown
                 return self._unknown(alert)
-            self._save(alert, "pending")
-            try:
-                issue = self._client.post(
-                    self._path, {"title": alert.title, "body": alert.body}
-                )
-            except GitHubError as error:
-                if 400 <= error.status < 500:  # refused: nothing was created
-                    log.warning("alert issue refused (HTTP %d)", error.status)
-                    self._release(alert)
-                    return AlertOutcome.FAILED
-                return self._unknown(alert)
-            except (httpx.ConnectError, httpx.ConnectTimeout):  # never sent
-                log.warning("alert issue not sent: GitHub unreachable")
+            return self._create(alert)
+
+    def _create(self, alert: Alert) -> AlertOutcome:
+        """Caller holds the lock and found no issue to adopt."""
+        self._save(alert, "pending")
+        try:
+            issue = self._client.post(
+                self._path, {"title": alert.title, "body": alert.body}
+            )
+        except GitHubError as error:
+            if 400 <= error.status < 500:  # refused: nothing was created
+                log.warning("alert issue refused (HTTP %d)", error.status)
                 self._release(alert)
                 return AlertOutcome.FAILED
-            except (httpx.HTTPError, ValueError):
-                return self._unknown(alert)
-            number = issue.get("number") if isinstance(issue, dict) else None
-            if not _is_int(number):
-                return self._unknown(alert)
-            self._save(alert, "done", number)
-            return AlertOutcome.RAISED
+            return self._unknown(alert)
+        except (httpx.ConnectError, httpx.ConnectTimeout):  # never sent
+            log.warning("alert issue not sent: GitHub unreachable")
+            self._release(alert)
+            return AlertOutcome.FAILED
+        except (httpx.HTTPError, ValueError):
+            return self._unknown(alert)
+        number = issue.get("number") if isinstance(issue, dict) else None
+        if not _is_int(number):
+            return self._unknown(alert)
+        self._save(alert, "done", number)
+        return AlertOutcome.RAISED
+
+    def open_incident(self, alert: Alert) -> AlertOutcome:
+        """The recorded issue first, then every open one with the marker (a
+        create in doubt, a lost row); a create only when none is open."""
+        with _alerts_locked(self._cfg):
+            row = _alert_row(self._db, alert.kind, alert.period)
+            try:
+                if (
+                    row is not None
+                    and row["state"] == "done"
+                    and self._is_open(row["issue_number"])
+                ):
+                    return AlertOutcome.ALREADY
+                found = self._existing(alert, "open")
+            except (GitHubError, httpx.HTTPError, ValueError, TypeError) as error:
+                log.warning("alert issues unreadable (%s)", type(error).__name__)
+                return AlertOutcome.FAILED
+            if found:
+                if _is_int(found[0]):
+                    self._save(alert, "done", found[0])
+                return AlertOutcome.ALREADY
+            return self._create(alert)
+
+    def _is_open(self, number: int) -> bool:
+        try:
+            issue = self._client.get(f"{self._path}/{number}")
+        except GitHubError as error:
+            if error.status in (301, 404, 410):  # moved away or deleted
+                return False
+            raise
+        return isinstance(issue, dict) and issue.get("state") == "open"
 
 
 # --- columba money -----------------------------------------------------------

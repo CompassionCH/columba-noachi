@@ -307,10 +307,14 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   reviews or issues) and saves reviews to local files; **replay** runs past PR
   revisions through the same logic locally, judging eligibility as it was at
   the time.
-- **FR38** — Columba alerts when the anonymized-copy build fails, when the
-  scripted runner fails for a reason other than the PR, when the roster can't
-  be read, and at 75% spend; an outside check notices when Columba itself has
-  not polled for 2 h. Alerts are issues in the private columba-noachi repo,
+- **FR38** — Columba alerts when the anonymized-copy build fails, when a
+  review's database does not come up for a reason other than the PR (even if
+  its other database does), when the refresh of the Odoo stack or of the
+  review image has failed for a day, when the roster can't be read, and at
+  75% spend; an outside check notices when Columba itself has not polled for
+  2 h. An environment problem has one open issue at a time, whatever the
+  number of reviews it hits; if it comes back after its issue was closed, a
+  new one is opened (story 8.5). Alerts are issues in the private columba-noachi repo,
   so the IT team sees them; the team's existing monitoring watches that
   Columba is alive. Alerts carry no infrastructure details and nothing from
   the anonymized DB.
@@ -323,8 +327,10 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 ### Agent environment
 
 - **FR41** — A review's environment holds: the PR at base and head; the full
-  Odoo 18 stack the pilot runs with (Odoo, Compassion and OCA addons at their
-  deployed versions); a read-only GitHub token for the organization's repos;
+  Odoo 18 stack the pilot runs with (Odoo at production's pin when one is
+  set, Compassion and OCA addons at the tips of the stack's branch, synced
+  again when older than `e2e.stack_max_age_hours`, 12 h; the review says how
+  old it was); a read-only GitHub token for the organization's repos;
   a Context7 API key; open web access; the shared database server. It holds no
   GitHub write token and no Anthropic key: model calls go through Columba's
   metering proxy, and Columba posts. No sudo unless a task needs it.

@@ -193,6 +193,10 @@
             "base"
           ]
         },
+        "module": {
+          "$ref": "#/$defs/module",
+          "description": "The module Odoo was loading when the step did not pass."
+        },
         "result": {
           "enum": [
             "ok",

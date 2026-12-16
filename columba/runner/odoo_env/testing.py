@@ -110,7 +110,9 @@ def run(args: argparse.Namespace, runtime: Runtime) -> int:
         if changes
         else runtime.using(database)
     )
-    with runtime.lease_port() as port, lock:
+    # The database first, its hold included, then the port: a run that waited
+    # for a hold with the port leased would block the holder's own tests.
+    with lock, runtime.lease_port() as port:
         extra = ["--test-enable", "--stop-after-init", "--http-port", str(port)]
         extra += ["--test-tags", tags]
         if update:

@@ -7,7 +7,9 @@ invented values only: the five languages, a Poland company with a chart of
 accounts, a MyCompassion website per company with the 2025 theme, PayU (GPO)
 on the Poland company with BLIK in test mode and obviously fake
 credentials, a fund with suggested amounts in each company, and an
-available child with an active web hold.
+available child with an active web hold. Then what the modules' own tests
+look up in a database (story 8.4): active currencies, titles on the public
+forms, no default sales tax, and a child no longer available.
 
 Idempotent: each step finds its record before it makes one. Each step runs
 in a savepoint (the company's creation commits instead: creating a company
@@ -27,14 +29,29 @@ import traceback
 from datetime import datetime, timedelta
 
 LANGUAGES = ["en_US", "de_DE", "fr_CH", "it_IT", "pl_PL"]
-STEPS = ("languages", "pl_company", "websites", "payu_provider", "funds", "child")
+STEPS = (
+    "languages",
+    "pl_company",
+    "currencies",
+    "websites",
+    "titles",
+    "payu_provider",
+    "sale_taxes",
+    "funds",
+    "child",
+    "departed_child",
+)
 PL_COMPANY_NAME = "Compassion Polska (fixture)"
 FUND_NAME = "Fixture fund"
 CHILD_NAME = "Ana Fixture"
 # What a review may quote although a copy could hold it (story 8.3).
 INVENTED_NAMES = (PL_COMPANY_NAME, FUND_NAME, CHILD_NAME)
 CHILD_GLOBAL_ID = "FIXTURE00001"
+DEPARTED_GLOBAL_ID = "FIXTURE00002"
 HOLD_DAYS = 60
+# The titles partner_salutation's own migration publishes; an install from
+# nothing publishes none.
+PUBLIC_TITLES = ("base.res_partner_title_mister", "base.res_partner_title_madam")
 THEME = "theme_compassion_2025"
 # Obviously fake values, never real credentials; the isolation that follows
 # puts PayU's public sandbox values or dummies in their place.
@@ -153,6 +170,25 @@ class Fixtures:
             chart = "chart ok"
         return f"company {company.id}, {chart}"
 
+    def currencies(self):
+        # Odoo activates a company's currency, not a pricelist's: the demo
+        # EUR pricelist of European partners invoices in an inactive one.
+        wanted = self.env.ref("base.EUR")
+        wanted |= self.env["res.company"].sudo().search([]).currency_id
+        if self.has("product.pricelist", "currency_id"):
+            wanted |= self.env["product.pricelist"].sudo().search([]).currency_id
+        wanted.filtered(lambda currency: not currency.active).active = True
+        return "active " + ",".join(sorted(wanted.mapped("name")))
+
+    def titles(self):
+        self.need("res.partner.title", "is_shown_on_public_forms")
+        titles = self.env["res.partner.title"]
+        if not titles.search_count([("is_shown_on_public_forms", "=", True)]):
+            for xmlid in PUBLIC_TITLES:
+                titles |= self.env.ref(xmlid)
+            titles.is_shown_on_public_forms = True
+        return f"published {len(titles)} titles"
+
     def websites(self):
         self.need("website", "is_my_compassion")
         langs = self.env["res.lang"].search([("code", "in", LANGUAGES)])
@@ -223,6 +259,15 @@ class Fixtures:
         methods = ",".join(provider.payment_method_ids.mapped("code"))
         return f"provider {provider.id} methods {methods}"
 
+    def sale_taxes(self):
+        # The charts of accounts give every new product a sales tax; a
+        # donation carries none, so a gift of 50 must total 50.
+        self.need("res.company", "account_sale_tax_id")
+        companies = self.env["res.company"].sudo().search([])
+        companies = companies.filtered("account_sale_tax_id")
+        companies.account_sale_tax_id = False
+        return f"removed from {len(companies)} companies"
+
     def funds(self):
         self.need("product.template", "my_compassion_donation_type")
         products = self.env["product.template"].sudo()
@@ -285,20 +330,43 @@ class Fixtures:
                     "state": "active",
                 }
             )
-        else:
+        elif hold.expiration_date < datetime.now() + timedelta(days=HOLD_DAYS - 1):
             hold.expiration_date = datetime.now() + timedelta(days=HOLD_DAYS)
         child.write({"hold_id": hold.id, "state": "N"})
         if "is_published" in child._fields:
             child.is_published = True
         return f"child {child.id} state {child.state} hold {hold.id}"
 
+    def departed_child(self):
+        self.need("compassion.child", "global_id")
+        children = self.env["compassion.child"].sudo()
+        child = children.search([("global_id", "=", DEPARTED_GLOBAL_ID)], limit=1)
+        if not child:
+            child = children.create(
+                {
+                    "global_id": DEPARTED_GLOBAL_ID,
+                    "local_id": "XX123400002",
+                    "firstname": "Ben",
+                    "preferred_name": "Ben",
+                    "name": "Ben Fixture",
+                    "gender": "M",
+                    "birthdate": (datetime.now() - timedelta(days=12 * 365)).date(),
+                    "state": "F",
+                }
+            )
+        return f"child {child.id} state {child.state}"
+
     def run(self):
         self.step("languages", self.languages)
         self.step("pl_company", self.make_pl_company, savepoint=False)
+        self.step("currencies", self.currencies)
         self.step("websites", self.websites)
+        self.step("titles", self.titles)
         self.step("payu_provider", self.payu_provider)
+        self.step("sale_taxes", self.sale_taxes)
         self.step("funds", self.funds)
         self.step("child", self.child)
+        self.step("departed_child", self.departed_child)
         self.env.cr.commit()
         failed = [name for name in STEPS if self.results.get(name) == "failed"]
         self.out(f"FIXTURES done, failed: {','.join(failed) or 'none'}")

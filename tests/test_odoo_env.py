@@ -22,7 +22,7 @@ import pytest
 from columba import schemas, session
 from columba.runner import fixtures as fixture_script
 from columba.runner import odoo_env
-from columba.runner.odoo_env import databases
+from columba.runner.odoo_env import databases, testing
 from tests.odoo_env_fakes import Fake
 
 ANON, SCRATCH = session.ANON, session.SCRATCH
@@ -526,6 +526,7 @@ def test_a_stack_failure_on_scratch_exits_7_and_marks_it_failed(fake, capsys):
     assert (state["state"], state["failed_step"]) == ("failed", "install")
     record = fake.history()[-1]
     assert record["result"] == "stack_failed"
+    assert fake.runtime(verbose=False).state(SCRATCH)["failed_result"] == "stack_failed"
     assert record["requested"] == ["l10n_ch", *odoo_env.FIXTURE_MODULES]
     assert record["installed"] == ["l10n_ch"]
 
@@ -552,6 +553,23 @@ def test_an_unchanged_dependent_failing_in_a_pr_upgrade_is_the_prs(fake):
     assert fake.history()[-1]["result"] == "stack_failed"
 
 
+def test_an_unchanged_module_failing_after_a_changed_one_is_not_the_stack_s(fake):
+    """Gate 8.5, 1: the review would say "not because of this PR" on it. An
+    install at the PR that breaks a dependent of the changed module is the
+    PR's; one that fails before any changed module was loaded is not."""
+    argv = ["fresh", SCRATCH, "-i", "my_compassion", "--code"]
+    rule = {"fail_module": "partner_compassion", "loaded": ["website_compassion"]}
+    fake.rule("-i my_compassion", **rule)
+    assert odoo(fake, *argv, "pr") == odoo_env.EXIT_FAILED
+    assert odoo(fake, *argv, "base") == odoo_env.EXIT_STACK_FAILED
+
+
+def test_an_unchanged_dependency_failing_at_the_pr_is_the_stack_s(fake):
+    fake.rule("-i my_compassion", fail_module="partner_compassion")
+    argv = ["fresh", SCRATCH, "-i", "my_compassion", "--code", "pr"]
+    assert odoo(fake, *argv) == odoo_env.EXIT_STACK_FAILED
+
+
 def test_fixture_lines_are_parsed_into_made_and_skipped():
     text = "\n".join(
         [
@@ -567,7 +585,8 @@ def test_fixture_lines_are_parsed_into_made_and_skipped():
     made, skipped, failed = databases.parse_fixtures(text)
     assert made == ["pl_company", "languages", "funds"]
     assert skipped == ["payu_provider"]
-    assert failed == ["websites", "child"]  # child printed no line
+    # The last five printed no line.
+    assert failed == ["websites", *odoo_env.FIXTURES[5:]]
 
 
 def test_fixtures_command_installs_the_missing_modules_and_records(fake, capsys):
@@ -856,38 +875,74 @@ def test_a_cancelled_install_is_isolated(fake):
 # --- ports -------------------------------------------------------------------
 
 
-def test_lease_port_skips_running_servers_and_leased_ports(fake):
+def test_test_runs_take_turns_on_the_spare_port_beside_both_servers(fake):
     installed(fake)
-    rt = fake.runtime()
-    anon_port, scratch_port, spare = fake.env["ports"]
     assert odoo(fake, "serve", ANON, "--code", "base") == 0
-    with rt.lease_port() as first:
-        assert first == spare  # the spares first
-        with rt.lease_port() as second:
-            assert second == scratch_port  # anon's port is served
-            with pytest.raises(odoo_env.Busy), rt.lease_port():
-                pass
-        # A leased port keeps scratch's server from starting on it.
-    with rt.lease_port() as again:
-        assert again == spare
-
-
-def test_concurrent_leases_never_share_a_port(fake):
-    rt = fake.runtime()
-    got, barrier = [], threading.Barrier(3)
+    assert odoo(fake, "serve", SCRATCH, "--code", "base") == 0
+    spare = fake.env["ports"][2]
+    running, most, got = [0], [0], []
 
     def lease():
         with fake.runtime().lease_port() as port:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
             got.append(port)
-            barrier.wait(timeout=10)
+            time.sleep(0.3)
+            running[0] -= 1
 
-    threads = [threading.Thread(target=lease) for _ in range(3)]
+    threads = [threading.Thread(target=lease) for _ in range(2)]
     for t in threads:
         t.start()
     for t in threads:
         t.join(15)
-    assert sorted(got) == sorted(fake.env["ports"])
-    assert rt is not None
+    assert (got, most) == ([spare, spare], [1])
+    assert set(fake.runtime().servers()) == {ANON, SCRATCH}
+
+
+def test_a_second_test_run_is_busy_never_on_a_databases_port(fake):
+    rt = fake.runtime()  # no server runs: both databases' ports are free
+    with rt.lease_port() as port:
+        assert port == fake.env["ports"][2]
+        with pytest.raises(odoo_env.Busy), fake.runtime().lease_port():
+            pass
+
+
+def test_a_run_waiting_for_a_hold_leaves_the_port_to_the_holder(fake, monkeypatch):
+    """Tester A holds scratch; B's `test -u` waits for the hold. A's own test
+    must still get the port."""
+    for name, folder in (("OUT", "out"), ("STATE_DIR", "ids"), ("EVIDENCE", "log")):
+        monkeypatch.setattr(testing, name, fake.root / "two-holders" / folder)
+    (fake.root / "two-holders" / "out").mkdir(parents=True)
+    monkeypatch.setattr(odoo_env, "BUSY_WAIT_SECONDS", 20)
+    # Python sets signal handlers in the main thread only; B has its own.
+    no_signal = contextlib.nullcontext(lambda: False)
+    monkeypatch.setattr(testing, "_signals", lambda: no_signal)
+    # The records' schemas want a log under /review.
+    monkeypatch.setattr(testing.schemas, "validate", lambda *_: None)
+    assert odoo(fake, "fresh", SCRATCH, "-i", "demo_alpha", "--code", "base") == 0
+    assert odoo(fake, "hold", SCRATCH, "--holder", "a") == 0
+    waiting, codes = threading.Event(), {}
+
+    def test(who, *argv):
+        rt = fake.runtime()
+        rt.history = lambda record: None
+        if who == "b":
+            rt.say = lambda text: waiting.set()
+        line = ["test", SCRATCH, "--tags", "/demo_alpha", "--code", "base", *argv]
+        codes[who] = testing.run(odoo_env.parse([*line, "--holder", who]), rt)
+
+    other = threading.Thread(target=test, args=("b", "-u", "demo_alpha"))
+    other.start()
+    try:
+        assert waiting.wait(10)
+        started = time.monotonic()
+        test("a", "-u", "demo_alpha")
+        assert time.monotonic() - started < 10
+        assert "b" not in codes  # still waiting for the hold
+    finally:
+        assert odoo(fake, "release", SCRATCH, "--holder", "a") == 0
+        other.join(30)
+    assert set(codes) == {"a", "b"}
 
 
 def test_a_lease_is_freed_when_its_process_dies(fake):
@@ -909,8 +964,8 @@ def test_a_lease_is_freed_when_its_process_dies(fake):
     )
     assert holder.stdout.readline().strip() == "locked"
     rt = fake.runtime()
-    with rt.lease_port() as port:
-        assert port != spare
+    with pytest.raises(odoo_env.Busy), rt.lease_port():
+        pass
     holder.kill()
     holder.wait()
     with rt.lease_port() as port:
