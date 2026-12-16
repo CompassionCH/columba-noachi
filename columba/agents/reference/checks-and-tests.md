@@ -30,9 +30,13 @@ whose `modules` include it.
 
 ## The base comparison
 
-Run one base comparison per failure. On the same database, run the
-same tests with `--code base` or repeat the case with `code: base` and
-record the comparison in the case's `base`. Columba needs a matching
+Run one base comparison per failure. On the same database, rerun what
+failed with `--code base` or repeat the case with `code: base` and
+record the comparison in the case's `base`. Rerun at the base only the
+methods that failed, not the class or the suite: a whole suite repeats
+waits this session already paid for. Rerun the class when the failure
+sits in its setup, its order or its shared state, since only the whole
+class shows those failures. Columba needs a matching
 failure to accept `caused_by_pr: no`. If a specific prerequisite that
 prevented a valid comparison has changed since the first base run, such
 as a browser service coming back up, make one targeted base rerun.
@@ -43,6 +47,10 @@ is unresolved in `notes.json` `left`.
 
 ## Running tests
 
+- Before a `fresh`, look at what the bring-up already installed on
+  `scratch` (`odoo-env status`): an installation with the changed
+  modules and demo data is ready for their tests, and installing it
+  again only spends time the review is short of.
 - Run the changed modules' relevant tests (progress step "running the
   modules' tests") on a `scratch` installed with demo data
   (`odoo-env fresh scratch -i <modules> --demo`). Use `odoo-env test scratch`
@@ -72,3 +80,8 @@ A test case cites its invocations in `test_refs` (`T3`, `T3/TestClass`,
 name only invocations run on the case's own database with its own code
 profile; a comparison with the base goes in the case's `base` run, never
 as a reference of the PR's case.
+
+When a browser, shell or script scenario is repeated after its setup
+was corrected, update its case and say in `checked` what was corrected;
+the failed first attempt is not a case of its own, since Columba counts
+cases as answers and would count one scenario twice.
