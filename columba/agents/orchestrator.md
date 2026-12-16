@@ -320,11 +320,13 @@ The same holds for a failure that an environment or deployment condition
 (a stale theme parameter on the copy, a module missing from the stack)
 causes on the base branch too: when the same flow fails the same way on
 the base and the pull request does not worsen its impact, the merge
-neither causes nor cures it. Record the base result. Use `human_needed`
-for a Columba test-environment problem or a deployment step a person must
-take. A guard the pull request could add is at most a `suggestion`. Compare
-the failure as well as the condition. When the condition is present on
-both revisions and only the pull request fails, the failure is a finding.
+neither causes nor cures it. Record the base result, and file it, like
+any problem of Columba's test environment, as a `human_needed` entry of
+kind `environment`; a deployment step a person must take is one of kind
+`deploy`. A guard the pull request could add is at most a `suggestion`.
+Compare the failure as well as the condition. When the condition is
+present on both revisions and only the pull request fails, the failure is
+a finding.
 
 Use the `second-opinion` subagent (progress step "asking a second
 opinion") for a finding that is both consequential (it would block the

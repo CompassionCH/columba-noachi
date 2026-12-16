@@ -167,11 +167,32 @@ def test_each_matching_pattern_adds_its_reason_once_in_config_order():
         renamed=("sponsorship_compassion/security/old.csv", "crm/data/new.csv"),
     )
     assert rules.controller_reasons(triage_json, DEFAULT_HUMAN_NEEDED) == [
-        "The PR changes payment provider code.",
-        "The PR changes donation or crowdfunding code.",
-        "The PR changes sponsorship code.",
-        "The PR changes access rules.",
+        "The PR changes payment provider code, donation or crowdfunding code,"
+        " sponsorship code and access rules."
     ]
+
+
+def test_critical_paths_are_one_line_whatever_their_wording():
+    """Story 8.6 D5."""
+    from columba.config import HumanNeededRule
+
+    configured = [
+        HumanNeededRule("a/**", "The PR changes access rules."),
+        HumanNeededRule("b/**", "Ask the accountant to look."),
+        HumanNeededRule("c/**", "The PR changes data migrations."),
+        HumanNeededRule("d/**", "x" * 1000),  # the schema's whole length
+    ]
+    found = rules.add_human_needed(
+        result(human_needed=[{"reason": "The PR changes data migrations."}]),
+        changed("a/1.py", "b/1.py", "c/1.py", "d/1.py"),
+        configured,
+    )
+    assert [item["reason"] for item in found["human_needed"]] == [
+        "The PR changes access rules and data migrations. Ask the accountant to look."
+    ]
+    assert rules.controller_reasons(changed("d/1.py"), configured) == ["x" * 1000]
+    body = render_review(found, Diff({}, ""))["body"]
+    assert "<!-- columba:human=yes -->" in body
 
 
 def test_a_pr_on_no_critical_path_gets_no_reason():
