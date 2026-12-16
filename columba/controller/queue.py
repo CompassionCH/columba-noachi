@@ -7,7 +7,7 @@ import json
 import logging
 import secrets
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -20,7 +20,7 @@ from typing import Any, Protocol, Self, TextIO
 from columba.config import Config
 from columba.controller import launcher
 from columba.controller import resume as resumes
-from columba.controller.eligibility import PullHead
+from columba.controller.eligibility import PullHead, PushProof
 from columba.controller.jobs import (
     OPEN_STATES,
     REPLAY,
@@ -50,6 +50,7 @@ _UNRESOLVED = frozenset(
 _INCOMPLETE_REASON = "incomplete_reason"
 NO_TRIAGE = "no verified triage"
 _WORKER_RETRY_LIMIT = 2
+SLOT_LOST_AFTER = timedelta(minutes=30)  # story 8.2 D9
 _WORKER_RETRY_EXHAUSTED = "worker retry limit reached"
 
 
@@ -86,12 +87,17 @@ class Queue:
         *,
         mode: str | None = None,
         rerun: int = 0,
+        runnable_at: str | None = None,
+        finishing: Collection[int] = (),
     ) -> Job:
         """`mode`: REPLAY for `review-local --sha` (story 6.1), recorded on
         a new row. A replay leaves every other job alone: it supersedes
         none, and a row of this head that is not a replay is returned as
         it is. A replay done or failed is asked again: requeued. A new live
-        row uses the rerun number allocated from GitHub's review history."""
+        row uses the rerun number allocated from GitHub's review history.
+        `runnable_at`: when its review may start (story 8.2 D1), for a row
+        this makes or brings back. `finishing`: older jobs of the PR that
+        this head does not replace (D3)."""
         incomplete = isinstance(triage, TriageIncomplete)
         now = _stamp()
         with _write(self.state):
@@ -103,8 +109,8 @@ class Queue:
                 job_id = self.state.db.execute(
                     "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
                     " reason, estimate_usd, changed_lines, triage_json, enqueued_at,"
-                    " finished_at, mode, reruns, base_ref)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " finished_at, mode, reruns, base_ref, runnable_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         head.repo,
                         head.number,
@@ -121,6 +127,7 @@ class Queue:
                         mode,
                         rerun,
                         head.base,
+                        runnable_at,
                     ),
                 ).lastrowid
                 _log_transition(
@@ -135,22 +142,31 @@ class Queue:
                 job = Job.from_row(row)
                 job_id = job.id
                 if mode != REPLAY:
-                    self._enqueue_existing(job, head, triage)
+                    self._enqueue_existing(job, head, triage, runnable_at)
                 elif job.mode == REPLAY:
                     self._enqueue_replay(job, head, triage)
             if mode != REPLAY:
                 for other in self._unfinished(head.repo, head.number):
-                    if other.id != job_id:
+                    if other.id != job_id and other.id not in finishing:
                         self._stop(other, JobState.SUPERSEDED, head.head_sha)
 
             job = load_job(self.state, job_id)
             assert job is not None
             return job
 
-    def adopt(self, head: PullHead, reason: str, *, rerun: int, github_id: int) -> Job:
+    def adopt(
+        self,
+        head: PullHead,
+        reason: str,
+        *,
+        rerun: int,
+        github_id: int,
+        finishing: Collection[int] = (),
+    ) -> Job:
         """A head with no job whose finished review is already on GitHub: a
         done job, no launch, no spend, no post (go-live, conductor's
-        decision 2026-12-08). It replaces the PR's unfinished older work."""
+        decision 2026-12-08). It replaces the PR's unfinished older work,
+        but for the jobs that are `finishing` (story 8.2 D3)."""
         now = datetime.now(UTC)
         stamp = _stamp(now)
         with _write(self.state):
@@ -186,7 +202,7 @@ class Queue:
                 job_id, head.repo, head.number, head.head_sha, JobState.DONE, reason
             )
             for other in self._unfinished(head.repo, head.number):
-                if other.id != job_id:
+                if other.id != job_id and other.id not in finishing:
                     self._stop(other, JobState.SUPERSEDED, head.head_sha)
             job = load_job(self.state, job_id)
             assert job is not None
@@ -218,7 +234,11 @@ class Queue:
             self._requeue(job, **fields)
 
     def _enqueue_existing(
-        self, job: Job, head: PullHead, triage: Triage | TriageIncomplete
+        self,
+        job: Job,
+        head: PullHead,
+        triage: Triage | TriageIncomplete,
+        runnable_at: str | None,
     ) -> None:
         if job.state in {JobState.DONE, JobState.FAILED}:
             return
@@ -278,7 +298,35 @@ class Queue:
         elif incomplete and fields:
             self._set_state(job, JobState.FAILED, triage.reason, **fields)
         elif ended or fields:
+            if ended:  # story 8.2 D1: after the push that brought it back
+                fields["runnable_at"] = runnable_at
             self._reactivate(job, **fields)
+
+    def retriage(self, job_id: int, triage: Triage) -> bool:
+        """Story 8.2 D7: a waiting head sized again after an older review of
+        its PR was published, in its place in the queue. The next tick judges
+        its approval and its funds on the new estimate."""
+        with _write(self.state):
+            job = load_job(self.state, job_id)
+            if job is None or job.state not in _DISPATCHABLE:
+                return False
+            self._set_state(
+                job,
+                job.state,
+                job.reason,
+                estimate_usd=float(round(triage.estimate_usd, 6)),
+                changed_lines=triage.changed_lines,
+                triage_json=json.dumps(triage.to_json()),
+            )
+            return True
+
+    def overtake(self, job_id: int, head_sha: str | None) -> None:
+        """Story 8.2 D3: the PR's newer head, which this started review may
+        still finish before; None: this head is the PR's again."""
+        with _write(self.state):
+            self.state.db.execute(
+                "UPDATE jobs SET overtaken_by = ? WHERE id = ?", (head_sha, job_id)
+            )
 
     def rerun(
         self,
@@ -311,6 +359,7 @@ class Queue:
                 " state = 'queued', reason = NULL, review_id = NULL,"
                 " budget_usd = NULL, started_at = NULL, finished_at = NULL,"
                 " review_dir = NULL, session_id = NULL, resumes = 0,"
+                " runnable_at = NULL, overtaken_by = NULL,"
                 " resume_from = NULL, stop_reason = NULL, superseded_by = NULL,"
                 " published_unfinished = 0, enqueued_at = :stamp,"
                 " triage_json = COALESCE(:triage, triage_json),"
@@ -335,13 +384,13 @@ class Queue:
             )
         return changed == 1
 
-    def positions(self) -> dict[int, int]:
-        return {
-            job.id: position
-            for position, job in enumerate(
-                load_jobs(self.state, frozenset({JobState.QUEUED})), 1
-            )
-        }
+    def positions(self, now: datetime | None = None) -> dict[int, int]:
+        """The place of each queued job that may start; one that settles
+        (story 8.2 D1) has none yet."""
+        now = now or datetime.now(UTC)
+        queued = load_jobs(self.state, frozenset({JobState.QUEUED}))
+        waiting = (job for job in queued if not job.settling(now))
+        return {job.id: position for position, job in enumerate(waiting, 1)}
 
     def set_state(
         self,
@@ -377,13 +426,18 @@ class Queue:
                 if job.stop_reason != f"{JobState.CANCELLED}:{reason}":
                     self._stop(job, JobState.CANCELLED, reason)
 
-    def supersede_pr(self, repo: str, pr: int, head_sha: str) -> None:
+    def supersede_pr(
+        self, repo: str, pr: int, head_sha: str, finishing: Collection[int] = ()
+    ) -> None:
         """FR11 without an enqueue: the PR's current head replaces the
-        unfinished work on its older heads, even when no job is made for it."""
+        unfinished work on its older heads, even when no job is made for it,
+        but for the jobs that are `finishing` (story 8.2 D3)."""
         with _write(self.state):
             for job in self._unfinished(repo, pr):
-                if job.head_sha != head_sha and job.stop_reason != (
-                    f"{JobState.SUPERSEDED}:{head_sha}"
+                if (
+                    job.head_sha != head_sha
+                    and job.id not in finishing
+                    and job.stop_reason != f"{JobState.SUPERSEDED}:{head_sha}"
                 ):
                     self._stop(job, JobState.SUPERSEDED, head_sha)
 
@@ -429,12 +483,22 @@ class Queue:
             fields["session_id"] = session_id
         return self._record(claim, fields)
 
-    def record_launch(self, claim: Job, head: PullHead) -> bool:
-        """Story 8.1 D1: what the claim's review is about to run on, written
-        before its launch: the base branch's tip read for it."""
-        return self._record(claim, {"review_base": head.base_sha})
+    def record_launch(self, claim: Job, head: PullHead, proof: PushProof) -> bool:
+        """What the claim's review is about to run on, written before its
+        launch: the base branch's tip read for it (story 8.1 D1), its branch
+        and the push that proved its head (story 8.2 D5, D12)."""
+        return self._record(
+            claim,
+            {
+                "review_base": head.base_sha,
+                "head_repo": head.head_repo,
+                "head_ref": head.head_ref,
+                "pushed_by": proof.pusher,
+                "pushed_at": proof.pushed_at,
+            },
+        )
 
-    def _record(self, claim: Job, fields: dict[str, str]) -> bool:
+    def _record(self, claim: Job, fields: Mapping[str, str | None]) -> bool:
         if not fields:
             return False
         with _write(self.state):
@@ -452,6 +516,10 @@ class Queue:
             "SELECT stop_reason FROM jobs WHERE id = ?", (job_id,)
         ).fetchone()
         return row[0] if row is not None else None
+
+    def unfinished(self, repo: str, pr: int) -> list[Job]:
+        """The PR's unfinished jobs, replays left out."""
+        return [job for job in self._unfinished(repo, pr) if job.mode != REPLAY]
 
     def _unfinished(self, repo: str, pr: int | None = None) -> Iterator[Job]:
         states = tuple(UNFINISHED_STATES)
@@ -560,7 +628,7 @@ class Queue:
             session_id=None,
             resumes=0,
             resume_from=None,
-            **{"review_base": None, **fields},
+            **{"review_base": None, "overtaken_by": None, **fields},
         )
 
     def _current_claim(self, claim: Job) -> Job | None:
@@ -744,6 +812,8 @@ class Scheduler:
         record_approval: Callable[[State, Any], object] | None = None,
         checkpoint: Callable[[Job], resumes.Checkpoint] | None = None,
         revoke_github: Callable[[str], bool] | None = None,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        slot_lost: Callable[[Job], None] | None = None,
     ):
         self.state_path = state_path
         self.cfg = cfg
@@ -763,6 +833,10 @@ class Scheduler:
         self.checkpoint = checkpoint or (lambda job: resumes.checkpoint(job, cfg))
         # recovery revokes the GitHub token an abandoned attempt left behind
         self.revoke_github = revoke_github
+        self.now = now
+        # Told once of a claim whose cleanup stays unresolved (story 8.2 D9).
+        self.slot_lost = slot_lost or (lambda job: None)
+        self._unresolved: dict[str, datetime] = {}  # review id, first seen
         self._guard = Lock()
         self._lock_file: TextIO | None = None
         self._closed = False
@@ -811,8 +885,13 @@ class Scheduler:
                 self._lock_file.close()
                 self._lock_file = None
 
-    def recover(self) -> None:
-        """Resolve abandoned claims while holding the scheduler's process lease."""
+    def recover(self, *, again: bool = False) -> None:
+        """Resolve abandoned claims while holding the scheduler's process
+        lease: at the start, and on every iteration (`again`) for a claim
+        whose cleanup its worker could not confirm (story 8.2 D9). Only a
+        confirmed cleanup frees the slot. `again`: the worker failed in this
+        process, so a review that has not spent counts a worker retry, and
+        one that can never start ends failed."""
         with self._guard:
             self._lock_scheduler()
             state = State(self.state_path)
@@ -836,6 +915,7 @@ class Scheduler:
                             "could not revoke the proxy token for job %d", claim.id
                         )
                         problem = problem or "proxy_token_not_revoked"
+                    self._watch_slot(claim, resolved=problem is None)
                     with _write(state):
                         job = queue._current_claim(claim)
                         if job is None:
@@ -850,7 +930,8 @@ class Scheduler:
                                 if problem == "container_state_unknown"
                                 else "cleanup unresolved"
                             )
-                            queue._set_state(job, JobState.RUNNING, reason)
+                            if reason != job.reason:
+                                queue._set_state(job, JobState.RUNNING, reason)
                         elif queue._finish_stop(job):
                             continue
                         elif queue._has_spent(job):
@@ -862,7 +943,20 @@ class Scheduler:
                                 job, JobState.FAILED, _WORKER_RETRY_EXHAUSTED
                             )
                         else:
-                            queue._requeue(job)
+                            retries = job.worker_retries + int(again)
+                            queue._requeue(job, worker_retries=retries)
+
+    def _watch_slot(self, claim: Job, *, resolved: bool) -> None:
+        """Tell `slot_lost` once of a claim unresolved for SLOT_LOST_AFTER."""
+        assert claim.review_id is not None
+        if resolved:
+            self._unresolved.pop(claim.review_id, None)
+            return
+        now = self.now()
+        since = self._unresolved.setdefault(claim.review_id, now)
+        if now - since >= SLOT_LOST_AFTER:
+            self._unresolved[claim.review_id] = datetime.max.replace(tzinfo=UTC)  # told
+            self.slot_lost(claim)
 
     def tick(self) -> TickResult:
         with self._guard:
@@ -874,7 +968,10 @@ class Scheduler:
                 "SELECT count(*) FROM jobs WHERE state = ?", (JobState.RUNNING,)
             ).fetchone()[0]
             tokens = TokenStore(state)
+            now = self.now()
             for job in load_jobs(state, _CANDIDATES):
+                if job.state != JobState.PAUSED and job.settling(now):
+                    continue  # story 8.2 D1; the jobs behind it may start
                 if not self.claimable(job):
                     continue
                 if job.state == JobState.PAUSED:
@@ -924,7 +1021,7 @@ class Scheduler:
         state = queue.state
         result = TickResult([], [])
         with _write(state):
-            now = datetime.now(UTC)
+            now = self.now()
             position = self.month_position(state.db, self.cfg, now)
             running = state.db.execute(
                 "SELECT count(*) FROM jobs WHERE state = ?", (JobState.RUNNING,)
@@ -979,6 +1076,7 @@ class Scheduler:
                         resumes=0,
                         resume_from=None,
                         review_base=None,
+                        overtaken_by=None,
                     )
                     claimed = load_job(state, job.id)
                     assert claimed is not None
@@ -1008,6 +1106,16 @@ class Scheduler:
             or job.budget_usd is None
             or TokenStore(state).exhausted(job.review_id)
         ):
+            return None, position
+        if job.overtaken_by is not None and not point.collected:
+            # Story 8.2 D8: newer commits came and its result is not there:
+            # no more model calls for it.
+            queue._set_state(
+                job,
+                JobState.SUPERSEDED,
+                "newer head",
+                superseded_by=job.overtaken_by,
+            )
             return None, position
         if not free:
             return None, position  # a resume waits for a slot like any job
@@ -1055,7 +1163,7 @@ class Scheduler:
         queue._set_state(
             job,
             JobState.RUNNING,
-            started_at=_stamp(),
+            started_at=_stamp(self.now()),
             resumes=job.resumes + 1,
             resume_from=mode,
         )

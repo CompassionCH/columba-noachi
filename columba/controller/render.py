@@ -7,6 +7,7 @@ import math
 import re
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from functools import partial
 from typing import Any
@@ -341,6 +342,20 @@ def started_is_final(body: str) -> bool:
     )
 
 
+def queued_text(position: int | None, starts_at: str | None = None) -> str:
+    """What a queued review waits for: its branch to stay quiet (story 8.2
+    D1), then its turn."""
+    if starts_at is not None:
+        when = datetime.fromisoformat(starts_at).astimezone(UTC)
+        return (
+            f"The review can start at {when:%H:%M} UTC unless something is pushed"
+            " before then."
+        )
+    if type(position) is not int or position < 1:
+        raise ValueError("queue position must be a positive integer")
+    return f"Position {position} in the queue."
+
+
 def started_body(
     sha: str,
     status: Status,
@@ -354,18 +369,15 @@ def started_body(
     pause: PauseReason | None = None,
     runaway_factor: float | None = None,
     attempt: int | None = None,
+    starts_at: str | None = None,
     rerun: int = 0,
     sample: bool = False,
 ) -> str:
     short = f"`{sha[:7]}`"
     match Status(status):
         case Status.QUEUED:
-            if type(position) is not int or position < 1:
-                raise ValueError("queue position must be a positive integer")
-            body = (
-                f"Columba started reviewing {short}. "
-                f"Waiting in the queue (position {position})."
-            )
+            # A job whose comment exists already and that waits again.
+            body = f"Columba will review {short}. {queued_text(position, starts_at)}"
         case Status.RUNNING:
             # story 3.2 D7: a resumed review says which attempt is running
             resumed = ""
@@ -1130,12 +1142,14 @@ def _verdict_line(
     findings: dict[str, Any],
     extra_should: int = 0,
     stop: str | None = None,
+    newer: bool = False,
 ) -> str:
     """Decisions Log 2026-12-10: the headline, one plain sentence,
     `**Changes requested** on `<sha7>` (1 must fix, 2 suggestions).`; with
     no verdict, its reasons after a colon. `stop`: an unfinished review's
     stop text, after `UNFINISHED_NOTE` (which `unfinished_review` reads);
-    its "unfinished" reason is then not repeated."""
+    its "unfinished" reason is then not repeated. `newer`: the PR has newer
+    commits (story 8.2 D3)."""
     reason = decision.reason
     if decision.verdict is not None:
         title, why = verdict_title(decision.verdict), ""
@@ -1153,6 +1167,8 @@ def _verdict_line(
     line += f"{why}."
     if stop is not None:
         line += f" {UNFINISHED_NOTE} {stop}"
+    if newer:
+        line += f" Newer commits exist; this review covers only `{sha[:7]}`."
     return line
 
 
@@ -1293,14 +1309,20 @@ def render_review(
     decision: Decision | None = None,
     fan_out: bool = False,
     since: Since | None = None,
+    newer: bool = False,
 ) -> dict[str, Any]:
     """`fan_out`: the PR was reviewed area by area; the coverage then lists
     every area (story 3.1). `since`: the previous review, for a delta or a
-    full review that says why (story 3.3)."""
+    full review that says why (story 3.3). `newer`: the PR has newer
+    commits than the reviewed one (story 8.2 D3)."""
     sha = findings["head_sha"]
     if decision is None:
         decision = decide(findings, blockers)
-    headline = [_verdict_line(sha, decision, findings), "", *_since(findings, since)]
+    headline = [
+        _verdict_line(sha, decision, findings, newer=newer),
+        "",
+        *_since(findings, since),
+    ]
     impact = _impact(findings)
     notes = environment_notes(findings)
     human = human_items(findings)
@@ -1834,6 +1856,7 @@ def render_live_review(
     fan_out: bool = False,
     since: Since | None = None,
     org: str = "CompassionCH",
+    newer: bool = False,
 ) -> dict[str, Any]:
     """A live review (complete or unfinished, D6 and D7), sized like
     `render_review`."""
@@ -1843,7 +1866,7 @@ def render_live_review(
     stop, investigated = unfinished(report)
     uncited = uncited_failures(report, findings)
     headline = [
-        _verdict_line(sha, decision, findings, len(uncited), stop),
+        _verdict_line(sha, decision, findings, len(uncited), stop, newer),
         "",
         *_conflict(report),
         *_since(findings, since),

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -81,6 +82,14 @@ class Job:
     # the base GitHub records for the PR.
     base_ref: str | None = None
     review_base: str | None = None
+    # Story 8.2: not before this time (D1); what its review was launched on
+    # (D12); the newer head it may still finish and publish before (D3).
+    runnable_at: str | None = None
+    head_repo: str | None = None
+    head_ref: str | None = None
+    pushed_by: str | None = None
+    pushed_at: str | None = None
+    overtaken_by: str | None = None
 
     @classmethod
     def from_row(cls, row: Any) -> Job:
@@ -114,7 +123,26 @@ class Job:
             worker_retries=int(row["worker_retries"]),
             base_ref=row["base_ref"],
             review_base=row["review_base"],
+            runnable_at=row["runnable_at"],
+            head_repo=row["head_repo"],
+            head_ref=row["head_ref"],
+            pushed_by=row["pushed_by"],
+            pushed_at=row["pushed_at"],
+            overtaken_by=row["overtaken_by"],
         )
+
+    def settling(self, now: datetime) -> bool:
+        """Story 8.2 D1: whether its branch must stay quiet a while longer."""
+        return (
+            self.runnable_at is not None
+            and datetime.fromisoformat(self.runnable_at) > now
+        )
+
+    def ran_for(self, now: datetime) -> timedelta:
+        """How long the current claim has run."""
+        if self.started_at is None:
+            return timedelta(0)
+        return now - datetime.fromisoformat(self.started_at)
 
 
 def load_job(state: State, job_id: int) -> Job | None:

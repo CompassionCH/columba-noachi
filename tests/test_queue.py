@@ -1727,3 +1727,73 @@ def test_worker_crash_with_uncertain_or_unsafe_retry_keeps_the_claim(
     )
     assert TokenStore(state).lookup(tokens[0]) is not None
     assert scheduler.tick().claimed == []
+
+
+# --- story 8.2 ------------------------------------------------------------------------
+
+SOON = "2999-01-01T00:00:00+00:00"
+
+
+def test_a_settling_job_is_not_claimed_and_holds_no_place(
+    state, cfg, schedulers, tmp_path
+):
+    queue = Queue(state)
+    size = triage([], cfg)
+    settling = queue.enqueue(HEAD, size, runnable_at=SOON)
+    other = queue.enqueue(replace(HEAD, number=13), size)
+    assert queue.positions() == {other.id: 1}
+    assert [
+        job.id
+        for job in schedulers(lambda job, stop: settled(job, tmp_path)).tick().claimed
+    ] == [other.id]
+    assert load_job(state, settling.id).state == JobState.QUEUED
+    # seen again: the same push, the same time
+    assert queue.enqueue(HEAD, size, runnable_at="later").runnable_at == SOON
+
+
+def test_a_rerun_and_a_resume_never_wait(state, cfg, schedulers, tmp_path):
+    queue = Queue(state)
+    size = triage([], cfg)
+    bought = queue.enqueue(HEAD, size, runnable_at=SOON)
+    paused = queue.enqueue(replace(HEAD, number=13), size, runnable_at=SOON)
+    TokenStore(state).issue("spent", budget_usd=3, ttl_seconds=100)
+    with state.db:
+        state.db.execute(
+            "UPDATE jobs SET state = 'done', published_unfinished = 1 WHERE id = ?",
+            (bought.id,),
+        )
+        state.db.execute(
+            "UPDATE jobs SET state = 'paused', review_id = 'spent', budget_usd = 3"
+            " WHERE id = ?",
+            (paused.id,),
+        )
+    assert queue.rerun(bought.id, 20)
+    assert {
+        job.id
+        for job in schedulers(lambda job, stop: settled(job, tmp_path)).tick().claimed
+    } == {bought.id, paused.id}
+
+
+def test_a_head_that_comes_back_waits_after_the_push_that_brought_it(state, cfg):
+    queue = Queue(state)
+    size = triage([], cfg)
+    first = queue.enqueue(HEAD, size, runnable_at="2026-01-01T00:00:00+00:00")
+    queue.enqueue(replace(HEAD, head_sha="c" * 40), size)
+    assert queue.enqueue(HEAD, size, runnable_at=SOON).runnable_at == SOON
+    assert load_job(state, first.id).state == JobState.QUEUED
+
+
+def test_a_head_triaged_again_keeps_its_place_and_is_judged_on_its_new_size(state, cfg):
+    queue = Queue(state)
+    first = queue.enqueue(HEAD, triage([], cfg))
+    second = queue.enqueue(replace(HEAD, number=13), triage([], cfg))
+    changed = [
+        {"filename": "a.py", "status": "modified", "additions": 900, "deletions": 0}
+    ]
+    assert queue.retriage(first.id, triage(changed, cfg))
+    again = load_job(state, first.id)
+    assert again.changed_lines == 900 and again.estimate_usd > first.estimate_usd
+    assert queue.positions() == {first.id: 1, second.id: 2}
+    with state.db:
+        state.db.execute("UPDATE jobs SET state = 'running'")
+    assert not queue.retriage(first.id, triage([], cfg))

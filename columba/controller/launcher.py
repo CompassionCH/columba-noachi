@@ -54,6 +54,7 @@ from columba import phases, schemas, session
 from columba.config import Config
 from columba.controller import report, rules
 from columba.controller.delta import PREVIOUS_DIR
+from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubError
 from columba.controller.jobs import Job
@@ -1239,6 +1240,28 @@ def _merge(repo: Path, head_sha: str, env: Mapping[str, str]) -> tuple[str, ...]
         shutil.rmtree(repo)
         return tuple(dict.fromkeys(paths))
     return ()
+
+
+def reviewed_diff(cfg: Config, head: PullHead) -> Diff:
+    """Story 8.2 D6: what the reviewed commit changes since it left its
+    review base, from the mirror the review was cloned from. GitHub's list
+    of a PR's files describes its current head, which can be a newer one."""
+    state = cfg.state_dir.resolve()
+    mirror = state / "mirrors" / f"{head.repo}.git"
+    args = ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff"]
+    args += ["--no-textconv", "--no-prefix", "--find-renames"]
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(mirror), *args, f"{head.base_sha}...{head.head_sha}"],
+            check=True,
+            capture_output=True,
+            timeout=300,
+            env=_git_env(state),
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise LaunchError("the reviewed commit's diff is unreadable") from error
+    # as bytes: git's lines end with a line feed only, whatever a file holds
+    return Diff.from_git(done.stdout.decode("utf-8", "replace"))
 
 
 def _refuse_drivers(repo: Path, env: Mapping[str, str]) -> None:

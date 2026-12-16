@@ -267,3 +267,28 @@ def test_pins_go_with_their_review_directory(tmp_path, config):
     assert pins() == sorted(
         launcher._pin_ref(d.review_id, "base") for d in (second, third)
     )
+
+
+def test_the_reviewed_diff_is_the_commits_own(tmp_path, config):
+    """Story 8.2 D6: after newer commits, from the mirror, without what the
+    base branch holds, whatever the files' bytes."""
+    url, head = make_remote(tmp_path, base=BASE, later=LATER, pr=CLEAN_PR)
+    work = tmp_path / "work"
+    (work / "latin.txt").write_bytes(b"caf\xe9\rx\n")
+    git("add", "-A", cwd=work)
+    git("commit", "-q", "-m", "bytes", cwd=work)
+    reviewed = dataclasses.replace(head, head_sha=git("rev-parse", "HEAD", cwd=work))
+    git("push", "-q", url, "feature:refs/pull/7/head", cwd=work)
+    launcher.prepare(reviewed, config, "t", remote_url=url)
+    put(work, {"newer.txt": "jane@private.test\n"})
+    git("commit", "-q", "-m", "newer", cwd=work)
+    newer = dataclasses.replace(head, head_sha=git("rev-parse", "HEAD", cwd=work))
+    git("push", "-q", url, "feature:refs/pull/7/head", cwd=work)
+    launcher.prepare(newer, config, "t", remote_url=url)
+    diff = launcher.reviewed_diff(config, reviewed)
+    assert set(diff.hunks) == {"crm/__manifest__.py", "latin.txt"}
+    assert diff.commentable("latin.txt", 1) and not diff.commentable("latin.txt", 2)
+    assert "jane@private.test" not in diff.text
+    assert "jane@private.test" in launcher.reviewed_diff(config, newer).text
+    with pytest.raises(LaunchError, match="diff"):
+        launcher.reviewed_diff(config, dataclasses.replace(reviewed, head_sha="f" * 40))

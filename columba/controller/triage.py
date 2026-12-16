@@ -34,9 +34,13 @@ _TEST_STATUS = {"added": "added", "removed": "deleted"}  # any other: modified
 
 
 class TriageIncomplete(RuntimeError):
-    def __init__(self, reason: str):
+    """`retryable`: GitHub could not be read, or not consistently; the next
+    poll asks again (story 8.2 D10). Otherwise the PR is unsupported."""
+
+    def __init__(self, reason: str, *, retryable: bool = False):
         super().__init__(reason)
         self.reason = reason
+        self.retryable = retryable
 
 
 @dataclass(frozen=True)
@@ -378,7 +382,7 @@ def fetch_triage(
             reason = "could not read the PR or its changed files"
         except (KeyError, TypeError, ValueError):
             reason = "PR revision changed or its changed file data was invalid"
-    raise TriageIncomplete(reason)
+    raise TriageIncomplete(reason, retryable=True)
 
 
 NOT_REPORTED = "not reported by the review"  # controller text (story 3.1 D4)

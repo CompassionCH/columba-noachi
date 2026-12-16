@@ -521,7 +521,7 @@ def _review_local(
         found = _review_local_head(cfg, number, reader, not_reviewed)
         if isinstance(found, int):
             return found
-        head, triage = found
+        head, triage, proof = found
     else:
         # story 6.1 D2: no push proof and no live_prs check
         repo = cfg.repos[0]
@@ -579,7 +579,7 @@ def _review_local(
             reviewed = head
             if review_base is not None:
                 reviewed = dataclasses.replace(head, base_sha=review_base)
-                Queue(worker).record_launch(claim, reviewed)
+                Queue(worker).record_launch(claim, reviewed, proof)
             # the claim's issuance joins the worker's own transaction
             issuer = tokens if tokens is not None else TokenStore(worker)
             print(f"Reviewing {head.repo}#{number} at {head.head_sha[:7]} ({what}).")
@@ -721,8 +721,12 @@ def _review_local_head(cfg: Config, number: int, reader, not_reviewed):
     try:
         found: object = fetch_triage(reader, cfg, head)
     except TriageIncomplete as e:
+        if e.retryable:  # nothing to remember of it (story 8.2 D10)
+            print(f"Cannot read the PR: {e}")
+            return 1
         found = e
-    return head, found
+    assert fresh.proof is not None
+    return head, found, fresh.proof
 
 
 def cmd_run(cfg: Config, once: bool, *, controller=None) -> int:
@@ -766,8 +770,9 @@ def cmd_run(cfg: Config, once: bool, *, controller=None) -> int:
 
 def cmd_queue(cfg: Config) -> int:
     from contextlib import closing
+    from datetime import UTC, datetime
 
-    from columba.controller.jobs import UNFINISHED_STATES, load_jobs
+    from columba.controller.jobs import UNFINISHED_STATES, JobState, load_jobs
     from columba.controller.queue import Queue
 
     state = State(cfg.db_path)
@@ -775,11 +780,14 @@ def cmd_queue(cfg: Config) -> int:
         state.db.execute("BEGIN")
         jobs = load_jobs(state, UNFINISHED_STATES)
         positions = Queue(state).positions()
+    now = datetime.now(UTC)
     print("STATE PR HEAD ESTIMATE BUDGET POSITION/REASON")
     for job in jobs:
         pr = f"{cfg.github.org}/{job.repo}#{job.pr}"
         budget = "-" if job.budget_usd is None else f"${job.budget_usd:.2f}"
         detail = positions.get(job.id) or job.reason or job.stop_reason or "-"
+        if job.state == JobState.QUEUED and job.settling(now):
+            detail = f"not before {job.runnable_at}"
         print(
             f"{job.state} {pr} {job.head_sha[:7]} ${job.estimate_usd:.2f} "
             f"{budget} {detail}"

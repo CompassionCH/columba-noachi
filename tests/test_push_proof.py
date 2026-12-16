@@ -1,6 +1,13 @@
 import pytest
 
-from columba.controller.eligibility import PullHead, push_proof
+from columba.controller.eligibility import (
+    Ancestry,
+    Launched,
+    PullHead,
+    ancestry,
+    push_proof,
+    recheck,
+)
 from columba.controller.github import GitHub
 from columba.controller.poller import poll_once
 from columba.controller.state import State
@@ -167,8 +174,6 @@ def test_a_completed_check_is_never_retryable(fake, gh):
 
 
 def test_recheck_tells_a_retryable_proof_read_apart(fake, gh, cfg):
-    from columba.controller.eligibility import recheck
-
     pr_path = "/repos/acme/site/pulls/1"
     fake.on(
         "GET",
@@ -187,3 +192,63 @@ def test_recheck_tells_a_retryable_proof_read_apart(fake, gh, cfg):
     fake.on("GET", ACTIVITY, [activity("push", "mallory", HEAD)])
     fresh = recheck(gh, cfg, cfg.repos[0], 1, head_sha=HEAD, roster=ROSTER)
     assert fresh.kind == "no_proof"
+
+
+# --- story 8.2 -----------------------------------------------------------------
+
+
+def test_the_proof_keeps_who_pushed_and_when(fake, gh):
+    push = {**activity("force_push", "Bob", HEAD), "timestamp": "2026-12-16T08:00:00Z"}
+    fake.on("GET", ACTIVITY, [push])
+    proof = push_proof(gh, head(), ROSTER)
+    assert (proof.pusher, proof.pushed_at) == ("Bob", "2026-12-16T08:00:00Z")
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ({"status": "ahead", "files": [{}] * 300}, Ancestry.DESCENDANT),
+        ({"status": "diverged"}, Ancestry.REWRITTEN),
+        ({"status": "behind"}, Ancestry.REWRITTEN),
+        (404, Ancestry.REWRITTEN),  # no common ancestor
+        (503, Ancestry.UNREADABLE),
+        (403, Ancestry.UNREADABLE),
+        ({"message": "odd"}, Ancestry.UNREADABLE),
+        ([], Ancestry.UNREADABLE),
+    ],
+)
+def test_the_reviewed_head_is_judged_against_the_current_one(
+    fake, gh, cfg, answer, expected
+):
+    fake.on("GET", f"/repos/acme/site/compare/{'a' * 40}...{'b' * 40}", answer)
+    assert ancestry(gh, cfg, "site", "a" * 40, "b" * 40) == expected
+    assert ancestry(gh, cfg, "site", "a" * 40, "a" * 40) == Ancestry.IDENTICAL
+
+
+@pytest.mark.parametrize("field", ["head_repo", "head_ref"])
+def test_a_newer_head_on_another_branch_is_no_descendant(fake, gh, cfg, field):
+    launched = {"head_repo": "acme/site", "head_ref": "feature", "pushed_by": "alice"}
+    data = {
+        "number": 1,
+        "state": "open",
+        "user": {"login": "alice", "type": "User"},
+        "head": {"sha": HEAD, "ref": "feature", "repo": {"full_name": "acme/site"}},
+        "base": {"sha": "f" * 40, "ref": "18.0"},
+    }
+    fake.on("GET", "/repos/acme/site/pulls/1", data)
+    fake.on("GET", f"/repos/acme/site/compare/old...{HEAD}", {"status": "ahead"})
+    fake.on("GET", ACTIVITY, [activity("push", "bob", HEAD)])
+
+    def judged(**changes):
+        return recheck(
+            gh,
+            cfg,
+            cfg.repos[0],
+            1,
+            head_sha="old",
+            roster=ROSTER,
+            launched=Launched(**(launched | changes)),
+        ).kind
+
+    assert judged() == "ok"
+    assert judged(**{field: "other"}) == "moved"

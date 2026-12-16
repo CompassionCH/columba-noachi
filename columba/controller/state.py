@@ -283,6 +283,19 @@ MIGRATIONS = [
     ALTER TABLE jobs ADD COLUMN review_base TEXT;
     UPDATE jobs SET review_base = base_sha WHERE review_id IS NOT NULL;
     """,
+    # 20: when a review starts, and finishing one after newer commits (story
+    # 8.2). `runnable_at`: the quiet time after the push that brought the head
+    # (NULL: no wait). `head_repo`, `head_ref`, `pushed_by` and `pushed_at`:
+    # the branch and the proven push its review was launched on.
+    # `overtaken_by`: the newer head the review may still finish before.
+    """
+    ALTER TABLE jobs ADD COLUMN runnable_at TEXT;
+    ALTER TABLE jobs ADD COLUMN head_repo TEXT;
+    ALTER TABLE jobs ADD COLUMN head_ref TEXT;
+    ALTER TABLE jobs ADD COLUMN pushed_by TEXT;
+    ALTER TABLE jobs ADD COLUMN pushed_at TEXT;
+    ALTER TABLE jobs ADD COLUMN overtaken_by TEXT;
+    """,
 ]
 
 

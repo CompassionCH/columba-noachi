@@ -16,6 +16,19 @@ class Diff:
     text: str
 
     @classmethod
+    def from_git(cls, output: str) -> Diff:
+        """From `git diff --no-prefix` (story 8.2 D6). A line of content
+        starts with a space, a sign or a backslash, so a line that starts
+        with `diff --git ` always opens a file."""
+        files = []
+        for section in re.split(r"^diff --git ", output, flags=re.MULTILINE)[1:]:
+            header, at, hunks = section.partition("\n@@ ")
+            name = re.search(r"^\+\+\+ (.*?)\t?$", header, re.MULTILINE)
+            if at and name is not None:
+                files.append({"filename": name[1], "patch": f"@@ {hunks}"})
+        return cls.from_files(files)
+
+    @classmethod
     def from_files(cls, files: Iterable[dict[str, Any]]) -> Diff:
         hunks = {}
         changed = []
