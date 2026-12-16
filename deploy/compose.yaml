@@ -37,6 +37,11 @@ services:
       - max_wal_size=8GB
       - -c
       - max_connections=200
+      # Resetting `scratch` drops a whole Odoo schema in one transaction, one
+      # lock per table and index: the default 64 ends in "out of shared
+      # memory".
+      - -c
+      - max_locks_per_transaction=512
     volumes:
       - columba-pg-data:/var/lib/postgresql/data
       # Dumps to import (story 2.1), read-only.
