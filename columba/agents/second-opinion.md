@@ -31,6 +31,8 @@ not write any file.
   refuted. When `/review/pr/` does not exist, the head conflicts with the
   base: read `/review/head/` and `/review/base/` separately and say where
   the merged code's behaviour is uncertain.
+- Leave `/review/previous/` and the pull request's comments unread: your
+  answer is worth asking for because it does not know what was said before.
 
 ## Reproducing
 
