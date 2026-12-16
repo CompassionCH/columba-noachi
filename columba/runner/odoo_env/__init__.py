@@ -56,7 +56,18 @@ FIXTURE_MODULES = (
     "theme_compassion_2025",
 )
 # What the fixture script makes (db-history.jsonl `fixtures`).
-FIXTURES = ("pl_company", "websites", "languages", "payu_provider", "funds", "child")
+FIXTURES = (
+    "pl_company",
+    "websites",
+    "languages",
+    "payu_provider",
+    "funds",
+    "child",
+    "currencies",
+    "titles",
+    "sale_taxes",
+    "departed_child",
+)
 
 # --- exit codes ---------------------------------------------------------------
 
@@ -370,11 +381,11 @@ class Runtime(Protocol):
         ...
 
     def lease_port(self) -> AbstractContextManager[int]:
-        """Lease a port of env.json's `ports` for `odoo-env test`'s own HTTP
-        server: one no running server uses whose lock
-        (STATE_DIR/session.PORT_LEASE_DIR/<port>.lock, exclusive flock) it
-        takes; held until the block exits (the test process ended). Waits
-        up to BUSY_WAIT_SECONDS for one, else Busy."""
+        """Lease the spare port of env.json's `ports` (the third) for
+        `odoo-env test`'s own HTTP server: its lock
+        (STATE_DIR/session.PORT_LEASE_DIR/<port>.lock, exclusive flock) is
+        held until the block exits (the test process ended), so test runs
+        go one at a time. Waits up to BUSY_WAIT_SECONDS, else Busy."""
         ...
 
     def partition(

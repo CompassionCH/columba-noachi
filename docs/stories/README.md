@@ -880,8 +880,8 @@ Shared rules for E7:
 - **C13 Bring-up timeouts and servers** (`e2e` config): clone of the
   anonymized template 10 minutes (controller), catch-up 15, upgrade 10,
   install from nothing 15 (the fixtures' modules included), fixture script
-  3, server start 3; `http_ports` 8069, 8070, 8071 (`anon`, `scratch`,
-  then a spare for `odoo-env test`), `max_servers` 2, `memory` 9g;
+  3, server start 3; `http_ports` 8070, 8071, 8069 (`anon`, `scratch`,
+  then the spare, the only one `odoo-env test` runs on; story 8.4), `max_servers` 2, `memory` 9g;
   `review.max_companions` 4.
 - **C14 A fresh review of an unfinished head** (Decisions Log
   2026-12-03, built by 7.6 D11). Migration 14: `jobs.reruns` and
@@ -947,7 +947,7 @@ environment. E8 fixes the causes (Decisions Log 2026-12-16).
 | [8.1 Review against the base branch as it is now](8.1-live-base.md) | Opus 5.5 high | Planned | — |
 | [8.2 Start when the work has settled, finish what was started](8.2-when-to-start.md) | Opus 5.5 high | Planned | 8.1 |
 | [8.3 Hold a name or an address from the copy](8.3-names-guard.md) | Opus 5.5 high | Planned | — |
-| [8.4 A test database the modules' own tests can pass on](8.4-test-database.md) | Opus 5.5 medium | In progress | — |
+| [8.4 A test database the modules' own tests can pass on](8.4-test-database.md) | Opus 5.5 medium | Built, gate findings fixed 2026-12-16 | — |
 | [8.5 A fresh stack, and an alert when the environment fails](8.5-fresh-stack-alerts.md) | Opus 5.5 medium | Planned | — |
 | [8.6 A verdict our own environment does not block](8.6-verdict-and-layout.md) | Opus 5.5 high | Planned | — |
 | [8.7 The description, the answers and the previous review](8.7-reviewer-inputs.md) | Opus 5.5 high | Planned | 8.2, 8.6 |

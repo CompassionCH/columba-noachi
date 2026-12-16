@@ -51,7 +51,7 @@ log = sys.stdout
 if argv[0] == "shell":
     if "FIXTURE" in stdin:
         steps = ("languages", "pl_company", "websites", "payu_provider", "funds",
-                 "child")
+                 "child", "currencies", "titles", "sale_taxes", "departed_child")
         print(plan.get("fixtures_output", "\n".join(
             f"FIXTURE {s} ok 0.1" for s in steps)))
     elif "COLUMBA_LOGIN_SPEC" in stdin:

@@ -433,14 +433,14 @@ def test_clean_dump_is_approved_wired_and_promoted(cfg, state, pg):
         )
     )
     assert values == {
-        "web.base.url": "http://localhost:8069",
+        "web.base.url": "http://localhost:8070",
         "web.base.url.freeze": "True",
-        "payment.return_url": "http://localhost:8069",
+        "payment.return_url": "http://localhost:8070",
         "report.url": "http://localhost:8069",
         "database.secret": values["database.secret"],
         "recaptcha": "0",
-        "domains": "http://erp-example-org.localhost:8069"
-        " http://my-example-org.localhost:8069 http://website-3.localhost:8069",
+        "domains": "http://erp-example-org.localhost:8070"
+        " http://my-example-org.localhost:8070 http://website-3.localhost:8070",
         "crons": "0",
         "jobs": "cancelled cancelled done",
         "assets": "2",

@@ -12,7 +12,7 @@
   "databases": {
     "anon": {
       "name": "cr_0123456789abcdef",
-      "port": 8069,
+      "port": 8070,
       "dataset": "anonymized",
       "state": "empty",
       "reason": null,
@@ -25,12 +25,12 @@
         "base": "odoo-anon-base.conf"
       },
       "urls": {
-        "base": "http://127.0.0.1:8069"
+        "base": "http://127.0.0.1:8070"
       }
     },
     "scratch": {
       "name": "cs_0123456789abcdef",
-      "port": 8070,
+      "port": 8071,
       "dataset": "scratch",
       "state": "empty",
       "reason": null,
@@ -43,7 +43,7 @@
         "base": "odoo-scratch-base.conf"
       },
       "urls": {
-        "base": "http://127.0.0.1:8070"
+        "base": "http://127.0.0.1:8071"
       }
     }
   },
@@ -215,9 +215,9 @@
     "pl_donor_on_ch_site"
   ],
   "ports": [
-    8069,
     8070,
-    8071
+    8071,
+    8069
   ],
   "probe_columns": [
     {
