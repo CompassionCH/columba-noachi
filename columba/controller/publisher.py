@@ -864,21 +864,28 @@ class Publisher:
         data = read_findings_archive(path)
         return data if data is not None and data["head_sha"] == sha else None
 
-    def inline_threads(self, repo: str, pr: int, sha: str) -> tuple[Thread, ...] | None:
+    def inline_threads(self, repo: str, pr: int, sha: str) -> tuple[Thread, ...]:
         """Story 8.6 D6: the inline comments a published review's findings
         have on GitHub: its own, then those of earlier reviews for findings
         it did not post again. What was sent does not say it (a refused
         payload goes again without comments, a size step leaves some out, a
         create can end in doubt), so the review's comments are read from
         GitHub the first time they are asked for, then kept beside its
-        archive. None when they could not be read: nothing is recorded."""
+        archive. When some could not be read, those confirmed are returned
+        and nothing is recorded, so the next call reads again."""
+        return self._inline_threads(repo, pr, sha)[0]
+
+    def _inline_threads(
+        self, repo: str, pr: int, sha: str
+    ) -> tuple[tuple[Thread, ...], bool]:
+        """`inline_threads`, and whether every review it needed was read."""
         key = _key_of(repo, pr, sha)
         if not self.may_write(repo, pr):
-            return ()
+            return (), True
         directory = self._findings_directory_of(key)
         path = directory / INLINE_FILE
         try:
-            return tuple(Thread(**item) for item in json.loads(path.read_text()))
+            return tuple(Thread(**i) for i in json.loads(path.read_text())), True
         except FileNotFoundError:
             pass
         except (OSError, TypeError, ValueError):
@@ -886,17 +893,18 @@ class Publisher:
         post = self._state.get_post(*key, "review", rerun=self.rerun(*key))
         findings = read_findings_archive(directory / "findings.json")
         if post is None or post["state"] != "done" or findings is None:
-            return ()
+            return (), True
+        comments = []
+        complete = True
         try:
-            comments = list(
-                self._reader.paginate(
-                    f"/repos/{self.cfg.github.org}/{repo}/pulls/{pr}/reviews"
-                    f"/{post['github_id']}/comments"
-                )
-            )
+            for comment in self._reader.paginate(
+                f"/repos/{self.cfg.github.org}/{repo}/pulls/{pr}/reviews"
+                f"/{post['github_id']}/comments"
+            ):
+                comments.append(comment)
         except (GitHubError, httpx.HTTPError):
             log.warning("inline comments of %s#%d unreadable", repo, pr)
-            return None
+            complete = False
         threads = []
         left = list(findings["findings"])
         for comment in comments:
@@ -908,15 +916,17 @@ class Publisher:
             threads.append(
                 Thread(item["title"], item["path"], item["level"], comment["id"], url)
             )
-        if previous := findings.get("previous"):
-            earlier = self.inline_threads(repo, pr, previous["head_sha"])
-            if earlier is None:
-                return None
+        previous = findings.get("previous")
+        rest = {**findings, "findings": left}
+        if previous and still_present(rest, Since(previous["head_sha"])):
+            earlier, read = self._inline_threads(repo, pr, previous["head_sha"])
             since = Since(previous["head_sha"], threads=earlier)
-            still = still_present({**findings, "findings": left}, since)
-            threads += [thread for thread in still.values() if thread is not None]
-        _write_file(path, json.dumps([asdict(t) for t in threads], indent=2) + "\n")
-        return tuple(threads)
+            threads += [t for t in still_present(rest, since).values() if t]
+            complete = complete and read
+        if complete:
+            contents = json.dumps([asdict(t) for t in threads], indent=2)
+            _write_file(path, contents + "\n")
+        return tuple(threads), complete
 
     def archived_decision(self, head: PullHead) -> Decision | None:
         """The verdict archived with the findings (story 2.6), or None for an
@@ -1571,7 +1581,7 @@ class Publisher:
                 )
             if archive is not None and since is not None:
                 threads = self.inline_threads(head.repo, head.number, since.head_sha)
-                since = replace(since, threads=threads or ())
+                since = replace(since, threads=threads)
             payload = self._render(
                 head,
                 findings,

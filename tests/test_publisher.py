@@ -2256,6 +2256,38 @@ def test_unreadable_comments_are_not_recorded_as_none(setup, fake):
     assert delta.record(0) is None
 
 
+def test_an_unreadable_older_review_keeps_the_threads_just_confirmed(setup, fake):
+    """Gate 8.6, finding 4: three reviews, the first one's comments
+    unreadable at the third."""
+    delta = Delta(setup, fake)
+    amount, new = finding(), finding(title="Lost refund", line=44)
+    _, first = delta.review(0, amount)
+    _, second = delta.review(1, amount, new, statuses=still("Unvalidated amount"))
+    assert len(second["comments"]) == 1
+    (delta.cfg.state_dir / "findings/site/1" / SHA / "inline.json").unlink()
+    path = f"{REVIEWS}/{first['id']}/comments"
+    fake.on("GET", path, 502)
+
+    both = still("Unvalidated amount", "Lost refund")
+    _, third = delta.review(2, amount, new, statuses=both)
+    (comment,) = third["comments"]
+    assert comment["body"].startswith("**Unvalidated amount** (")
+    assert "- Lost refund (`checkout.py:44`, still present, [explained" in third["body"]
+    assert delta.record(0) is None and delta.record(1) is None
+
+
+def test_older_reviews_are_read_only_for_what_is_still_present(setup, fake):
+    delta = Delta(setup, fake)
+    amount, new = finding(), finding(title="Lost refund", line=44)
+    _, first = delta.review(0, amount)
+    delta.review(1, new, statuses={"Unvalidated amount": "fixed"})
+    (delta.cfg.state_dir / "findings/site/1" / SHA / "inline.json").unlink()
+    fake.on("GET", f"{REVIEWS}/{first['id']}/comments", 502)
+    _, third = delta.review(2, new, statuses=still("Lost refund"))
+    assert "comments" not in third
+    assert [row["title"] for row in delta.record(1)] == ["Lost refund"]
+
+
 def test_only_our_comment_with_the_findings_title_is_its_thread(setup, fake):
     delta = Delta(setup, fake)
     _, first = delta.review(0, finding(title="T" * 190))
