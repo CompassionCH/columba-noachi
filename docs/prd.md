@@ -375,8 +375,8 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 
 ## Non-functional requirements
 
-- **NFR1 — Spend.** Monthly Anthropic spend never exceeds the cap (250 USD
-  since go-live, config). Alert at 75%, admission stops at 95%.
+- **NFR1 — Spend.** Monthly Anthropic spend never exceeds the cap (300 USD
+  since 2026-12-10, config). Alert at 75%, admission stops at 95%.
 - **NFR2 — Speed.** The head's check within 5 minutes of the trigger [H]
   (default), saying when its review can start; the comment when it starts.
   No deadline for the full review: it is useful until the PR is

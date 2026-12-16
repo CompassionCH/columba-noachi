@@ -15,7 +15,7 @@ def test_repo_config_loads():
     assert cfg.repo("compassion-website").live_prs is None
     assert cfg.live_pr("compassion-website", 999)
     assert cfg.github.roster_team == "compassion-odoo-contributors"
-    assert cfg.spend.monthly_cap_usd == 250
+    assert cfg.spend.monthly_cap_usd == 300
     assert cfg.review.effort == "high"
 
 
