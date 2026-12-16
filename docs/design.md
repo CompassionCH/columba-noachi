@@ -187,7 +187,9 @@ controller publishes whatever coherent result it last saved.
    required checks, applies the verdict rule, re-checks that the head is
    still current and the push proof still holds, and runs the identifier
    guard on every string the agent wrote, which also matches every secret
-   generated for the review.
+   generated for the review, and the names check (story 8.3) on the same
+   strings and on the rendered review, against the index of every copy the
+   review was given.
 10. **Publish** (FR5–FR7, FR10, FR12). The controller renders one `COMMENT`
     review in plain typography (Decisions Log 2026-12-10). It opens with
     the verdict line, ``**Changes requested** on `<sha7>` (2 must fix, 1
