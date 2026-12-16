@@ -258,11 +258,13 @@ def test_fresh_install_with_demo_and_the_fixtures(box):
 
 
 def content() -> dict[str, str]:
-    """Each table's row count and content, without its write stamps."""
+    """Each table's row count and content, without the write stamps and the
+    password hashes (the isolation sets the admin's again, freshly salted)."""
     tables = scalar("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
     union = " UNION ALL ".join(
         f"SELECT '{t}', count(*) || ' ' || md5(coalesce(string_agg(h, ',' ORDER BY h),"
-        " '')) FROM (SELECT md5((to_jsonb(t) - 'write_date' - 'write_uid')::text) AS h"
+        " '')) FROM (SELECT md5((to_jsonb(t) - 'write_date' - 'write_uid'"
+        " - 'password')::text) AS h"
         f' FROM "{t}" t) x'
         for t in tables.split()
     )
