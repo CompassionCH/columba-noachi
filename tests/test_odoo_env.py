@@ -22,7 +22,7 @@ import pytest
 from columba import schemas, session
 from columba.runner import fixtures as fixture_script
 from columba.runner import odoo_env
-from columba.runner.odoo_env import databases
+from columba.runner.odoo_env import databases, testing
 from tests.odoo_env_fakes import Fake
 
 ANON, SCRATCH = session.ANON, session.SCRATCH
@@ -887,6 +887,44 @@ def test_a_second_test_run_is_busy_never_on_a_databases_port(fake):
         assert port == fake.env["ports"][2]
         with pytest.raises(odoo_env.Busy), fake.runtime().lease_port():
             pass
+
+
+def test_a_run_waiting_for_a_hold_leaves_the_port_to_the_holder(fake, monkeypatch):
+    """Tester A holds scratch; B's `test -u` waits for the hold. A's own test
+    must still get the port."""
+    for name, folder in (("OUT", "out"), ("STATE_DIR", "ids"), ("EVIDENCE", "log")):
+        monkeypatch.setattr(testing, name, fake.root / "two-holders" / folder)
+    (fake.root / "two-holders" / "out").mkdir(parents=True)
+    monkeypatch.setattr(odoo_env, "BUSY_WAIT_SECONDS", 20)
+    # Python sets signal handlers in the main thread only; B has its own.
+    no_signal = contextlib.nullcontext(lambda: False)
+    monkeypatch.setattr(testing, "_signals", lambda: no_signal)
+    # The records' schemas want a log under /review.
+    monkeypatch.setattr(testing.schemas, "validate", lambda *_: None)
+    assert odoo(fake, "fresh", SCRATCH, "-i", "demo_alpha", "--code", "base") == 0
+    assert odoo(fake, "hold", SCRATCH, "--holder", "a") == 0
+    waiting, codes = threading.Event(), {}
+
+    def test(who, *argv):
+        rt = fake.runtime()
+        rt.history = lambda record: None
+        if who == "b":
+            rt.say = lambda text: waiting.set()
+        line = ["test", SCRATCH, "--tags", "/demo_alpha", "--code", "base", *argv]
+        codes[who] = testing.run(odoo_env.parse([*line, "--holder", who]), rt)
+
+    other = threading.Thread(target=test, args=("b", "-u", "demo_alpha"))
+    other.start()
+    try:
+        assert waiting.wait(10)
+        started = time.monotonic()
+        test("a", "-u", "demo_alpha")
+        assert time.monotonic() - started < 10
+        assert "b" not in codes  # still waiting for the hold
+    finally:
+        assert odoo(fake, "release", SCRATCH, "--holder", "a") == 0
+        other.join(30)
+    assert set(codes) == {"a", "b"}
 
 
 def test_a_lease_is_freed_when_its_process_dies(fake):

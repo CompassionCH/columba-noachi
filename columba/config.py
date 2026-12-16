@@ -16,6 +16,8 @@ import yaml
 
 MODES = ("dry-run", "replay", "live")
 DEFAULT_SECRETS_DIR = "~/.config/columba"
+# The port of `odoo-env test`, the third of e2e.http_ports (story 8.4).
+TEST_PORT = 8069
 ReviewEffort = Literal["low", "medium", "high", "xhigh", "max"]
 REVIEW_EFFORTS = get_args(ReviewEffort)
 DEFAULT_REVIEW_EFFORT: ReviewEffort = "high"
@@ -686,9 +688,15 @@ def _e2e(data: dict[str, Any]) -> E2EConfig:
     e2e = E2EConfig(**kwargs)
     ports = e2e.http_ports
     # One port per review database (columba.session.DATABASES), then the
-    # spare one for `odoo-env test`.
+    # spare one for `odoo-env test`: on another port, a tour with 8069
+    # hard-coded would talk to a database's server.
     if len(ports) != 3 or len(set(ports)) != 3 or max(ports) > 65535:
         raise ConfigError("e2e.http_ports must be 3 different ports, 1024-65535")
+    if ports[2] != TEST_PORT:
+        raise ConfigError(
+            f"e2e.http_ports must end with {TEST_PORT}, the port of `odoo-env"
+            " test` (for example [8070, 8071, 8069])"
+        )
     if e2e.max_servers > 2:
         raise ConfigError("e2e.max_servers must not exceed 2 (one per database)")
     return e2e
