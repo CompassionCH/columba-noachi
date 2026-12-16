@@ -637,7 +637,9 @@ Shared rules for E7:
   stay, unmet, and "No blocking issues" is withheld, milestone 2 V2) or
   `disabled` (E2E off in the config), `merge` is `ok` or
   `conflict`; each database's state is the last one of `env-setup.json`
-  (C5) or, if the bring-up never wrote it, the launch state; `reason` is
+  (C5) or, if the bring-up never wrote it, the launch state; a failed one
+  has its `step` and `module`, and `stack_age_hours` says how old the stack
+  was (story 8.5); `reason` is
   one of `template_missing`, `template_too_old`, `ahead`, `replay`,
   `base_step_failed`, `pr_step_failed`, `stack_failed` or null. 7.2 writes
   it and 7.6 reads it, both validating it.

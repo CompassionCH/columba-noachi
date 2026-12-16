@@ -899,17 +899,18 @@ def cmd_template(cfg: Config, args: argparse.Namespace) -> int:
 
 
 def cmd_stack_sync(cfg: Config) -> int:
-    """Clone or fetch the Odoo stack the E2E tests run on (story 2.2)."""
+    """Bring the Odoo stack the E2E tests run on up to date (stories 2.2,
+    8.5). Refused while a review or `odoo-run` uses it."""
     from columba.controller import stack
 
     started = time.monotonic()
     try:
         app = GitHubApp.from_config(cfg, new_http_client())
-        found = stack.sync(cfg, app, on_step=lambda step: print(f"  ... {step}"))
+        stack.sync(cfg, app, on_step=lambda step: print(f"  ... {step}"))
+        trees = len(stack.revisions(cfg))
     except (SecretFileError, GitHubError, stack.StackError, OSError) as e:
         log.error("stack sync failed: %s", e)
         return 1
-    trees = len(found.keys() - {"odoo_source"})
     print(
         f"Stack in {cfg.e2e.stack_dir}: {trees} trees and submodules, "
         f"{time.monotonic() - started:.0f}s"
@@ -918,10 +919,11 @@ def cmd_stack_sync(cfg: Config) -> int:
 
 
 def cmd_odoo_run(cfg: Config, args: argparse.Namespace) -> int:
-    from columba.controller import odoo_run
+    from columba.controller import odoo_run, stack
 
     try:
-        return odoo_run.run(cfg, odoo_run.Request.from_args(args))
+        with stack.using(cfg):
+            return odoo_run.run(cfg, odoo_run.Request.from_args(args))
     except odoo_run.OdooRunError as e:
         log.error("%s", e)
         return 2

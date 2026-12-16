@@ -94,6 +94,8 @@ installed = json.load(open(state)) if os.path.exists(state) else {}
 requested = modules("-i") + modules("-u")
 for n, m in enumerate(requested, 1):
     print(f"odoo.modules.loading: Loading module {m} ({n}/{len(requested)})")
+for module in rule.get("loaded", ()):
+    print(f"odoo.modules.loading: Loading module {module} (1/9)")
 if rule.get("fail_module"):
     print(f"odoo.modules.loading: Loading module {rule['fail_module']} (9/9)")
     print("Traceback (most recent call last):\nValueError: boom")

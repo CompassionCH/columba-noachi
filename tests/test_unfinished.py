@@ -128,6 +128,17 @@ def section(c) -> str:
     return "\n".join(live_e2e_section(c.load(), org="CompassionCH"))
 
 
+@pytest.mark.parametrize(
+    ("hours", "age"), [(5.2, "5 h 12 min"), (0.4, "less than an hour"), (None, None)]
+)
+def test_the_stack_s_age_line(c, hours, age):
+    """Story 8.5 D3."""
+    c.edit("env-status.json", lambda s: s.update(stack_age_hours=hours))
+    line = f"Odoo stack: last synced {age} before this review."
+    assert (line in section(c)) == (age is not None)
+    assert age is not None or "Odoo stack" not in section(c)
+
+
 def test_the_environment_line(c):
     def status(s):
         s["databases"]["scratch"] = {"state": "failed", "reason": "stack_failed"}

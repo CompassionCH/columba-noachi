@@ -24,7 +24,7 @@ import time
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field, replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
@@ -34,7 +34,15 @@ import httpx
 from columba import phases
 from columba.config import REVIEW_EFFORTS, Config
 from columba.controller import delta as deltas
-from columba.controller import image, launcher, money, retention, rules
+from columba.controller import (
+    image,
+    incidents,
+    launcher,
+    money,
+    retention,
+    rules,
+    stack,
+)
 from columba.controller import report as reports
 from columba.controller import resume as resumes
 from columba.controller.diff import Diff
@@ -95,7 +103,8 @@ _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}")
 _CODE_VERSION = re.compile(r"(?:[0-9]{1,4}\.){2}[0-9]{1,4}")
 _CENT = Decimal("0.01")
 PUBLICATION_WINDOW_SECONDS = 15 * 60
-IMAGE_RETRY_SECONDS = 60 * 60
+REFRESH_RETRY_SECONDS = 60 * 60
+REFRESH_ALERT_AFTER = timedelta(days=1)  # FR38: failing that long, people are told
 FIRST_RETRY_SECONDS = 5.0
 MAX_RETRY_SECONDS = 120.0
 INVALID_FINDINGS = "findings_invalid"
@@ -174,6 +183,8 @@ class Controller:
         context7_key: str = "",
         image_is_stale: Callable[[Config], bool] = image.image_is_stale,
         build_image: Callable[[Config], None] = image.build_image,
+        stack_is_stale: Callable[[Config], bool] = stack.is_stale,
+        sync_stack: Callable[..., Any] = stack.sync,
         proxy_factory: Callable[[Config], Any] | None = None,
         publisher_factory: Callable[[State], Publisher] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -190,6 +201,8 @@ class Controller:
         self.context7_key = context7_key
         self.image_is_stale = image_is_stale
         self.build_image = build_image
+        self.stack_is_stale = stack_is_stale
+        self.sync_stack = sync_stack
         if proxy_factory is None:
             from columba.controller.proxy import ProxyThread
 
@@ -227,7 +240,9 @@ class Controller:
             record_approval=money.record_approval,
             revoke_github=launcher.github_revoker(app),
         )
-        self._image_retry_at = float("-inf")
+        # when a failed refresh (image, stack) is tried again
+        self._retry_at: dict[str, float] = {}
+        self._failing = incidents.Failing(cfg.state_dir / "failing.json")
         # Story 7.9 D3: the last UTC day swept; a restart may sweep again.
         self._retention_day: date | None = None
         # Caches only: what they hold is found again from durable records
@@ -388,6 +403,7 @@ class Controller:
         only; every other step runs, and none stops the loop."""
         poll = self._step("poll", self.poll) or NO_POLL
         self._step("image", self.refresh_image)
+        self._step("stack", self.refresh_stack)
         if not self.stopping.is_set():
             self._step("scheduler tick", self.scheduler.tick)
         self._step("retention", self.sweep_retention)
@@ -522,23 +538,79 @@ class Controller:
             self._settled.discard(job.id)
             self._no_review.discard(job.id)
 
-    # --- D3.2: image -------------------------------------------------------------
+    # --- D3.2: image and stack ----------------------------------------------------
 
     def refresh_image(self) -> None:
-        if self.scheduler.active() or self.monotonic() < self._image_retry_at:
+        self._refresh(
+            "image build",
+            stale=lambda: self.image_is_stale(self.cfg),
+            refresh=lambda: self.build_image(self.cfg),
+        )
+
+    def refresh_stack(self) -> None:
+        """Story 8.5 D1: the Odoo stack, before anything is claimed."""
+        if not self.cfg.e2e.enabled:
             return
-        if not self.image_is_stale(self.cfg):
+        self._refresh(
+            "stack sync",
+            stale=lambda: self.stack_is_stale(self.cfg),
+            refresh=lambda: self.sync_stack(
+                self.cfg, self.app, on_step=lambda step: log.info("stack: %s", step)
+            ),
+        )
+
+    def _refresh(
+        self, name: str, *, stale: Callable[[], bool], refresh: Callable[[], Any]
+    ) -> None:
+        """When no review runs and it is stale; after a failure, again in an
+        hour, and people are told once it has failed for a day (D5)."""
+        if self.scheduler.active() or self.monotonic() < self._retry_at.get(
+            name, float("-inf")
+        ):
+            return
+        if not stale():
+            self._failing.worked(name)  # also when refreshed by hand
             return
         try:
-            self.build_image(self.cfg)
+            refresh()
+        except stack.StackInUse as error:
+            log.debug("%s: %s", name, error)  # not a failure: the next iteration
         except Exception as error:
-            self._image_retry_at = self.monotonic() + IMAGE_RETRY_SECONDS
+            self._retry_at[name] = self.monotonic() + REFRESH_RETRY_SECONDS
+            ours = isinstance(error, image.ImageBuildError | stack.StackError)
             log.error(
-                "image build failed (%s): the current image stays; retried in an hour",
-                error if isinstance(error, image.ImageBuildError) else _describe(error),
+                "%s failed (%s): the current one stays; retried in an hour",
+                name,
+                error if ours else _describe(error),
             )
+            if self._failing.failed(name, self.now()) >= REFRESH_ALERT_AFTER:
+                self.incident(
+                    f"{name.replace(' ', '-')}-failing",
+                    f"the {name} has been failing for a day",
+                    f"The {name} has failed for more than a day. Reviews go on"
+                    " with the last good one, which gets older.",
+                )
         else:
-            log.info("review image rebuilt")
+            self._failing.worked(name)
+            log.info("%s done", name)
+
+    # --- incidents (FR38, story 8.5) -----------------------------------------------
+
+    def incident(
+        self, key: str, title: str, text: str, *, state: State | None = None
+    ) -> None:
+        """Tell people about a problem of Columba's own: one open issue per
+        `key`, however often this is called. Never raises. A worker thread
+        passes its own `state`. `title` and `text` are controller text: no
+        data, no machine or database name."""
+        self._step(
+            "incident",
+            incidents.report,
+            self.cfg,
+            state or self.state,
+            self.app,
+            incidents.Incident(key, title, text),
+        )
 
     # --- D3.5: spend alert ---------------------------------------------------------
 
@@ -547,7 +619,7 @@ class Controller:
             self.state,
             self.cfg,
             now=self.now(),
-            sink=money.alert_sink(self.cfg, self.state),
+            sink=money.alert_sink(self.cfg, self.state, self.app),
         )
 
     # --- AC4: status display ------------------------------------------------------
@@ -897,6 +969,10 @@ class _Worker:
                 staging=self.c.staging,
                 companion_search=self.search,
             )
+        except launcher.EnvironmentFailed as error:
+            if not self._cancelled():
+                self._report([incidents.of_preparation(error, self.review_id)])
+            raise
         finally:
             try:
                 self.publisher.cancel_progress(head)
@@ -905,10 +981,40 @@ class _Worker:
 
         # 4. After the run.
         try:
-            return self.after(head, result)
+            ending = self.after(head, result)
         except Exception as error:  # never hold the slot as "cleanup unresolved"
             log.error("job %d: after the run: %s", claim.id, _describe(error))
-            return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
+            ending = Ending(JobState.FAILED, PUBLICATION_FAILED, result)
+        # after the publication, which it never delays
+        if ending.state not in (JobState.CANCELLED, JobState.SUPERSEDED) and (
+            not self._cancelled()
+        ):
+            self._report_environment(result)
+        return ending
+
+    def _cancelled(self) -> bool:
+        """The scheduler wants this review stopped. Unreadable: no."""
+        try:
+            return self.scheduler_stop() is not None
+        except Exception as error:
+            log.warning("job %d: stop not read (%s)", self.claim.id, _describe(error))
+            return False
+
+    def _report_environment(self, result: launcher.RunResult) -> None:
+        """Story 8.5 D5: a database that did not come up for a reason that
+        is not the PR's. A stopped review's databases prove nothing."""
+        if "stopped" in (result.outcome, result.stop):
+            return
+        collected = result.session_dir.parent / reports.COLLECTED
+        if not (collected / reports.ENV_STATUS).is_file():
+            return
+        status = reports.read_env_status(collected)
+        if status is not None:
+            self._report(incidents.of_environment(status, self.review_id))
+
+    def _report(self, found: list[incidents.Incident]) -> None:
+        for one in found:
+            self.c.incident(one.key, one.title, one.text, state=self.state)
 
     def _record_queue(self) -> None:
         """D5 (story 2.6): the wait from enqueue to this claim. A resumed

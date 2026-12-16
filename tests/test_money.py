@@ -13,6 +13,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -951,15 +952,14 @@ def test_the_ratio_comes_from_the_config(cfg, state):
     assert "reached 50% of" in alert_file(cfg, "2026-11").read_text()
 
 
-def test_the_e1_sink_never_calls_github_even_live(cfg, state, monkeypatch):
-    cfg = replace(cfg, mode="live")
-
-    def no_network(*args, **kwargs):
-        raise AssertionError("no GitHub request in E1")
-
-    monkeypatch.setattr(httpx.Client, "send", no_network)
-    monkeypatch.setattr(httpx.Client, "request", no_network)
-    sink = money.alert_sink(cfg, state)
+@pytest.mark.parametrize("mode", ["dry-run", "replay"])
+def test_only_live_mode_alerts_on_github(cfg, state, mode):
+    """Story 8.5 D4, FR37: an app that fails any use."""
+    assert isinstance(
+        money.alert_sink(replace(cfg, mode="live"), state, MagicMock()), IssueAlertSink
+    )
+    cfg = replace(cfg, mode=mode)
+    sink = money.alert_sink(cfg, state, None)
     assert isinstance(sink, LocalAlertSink)
     spend(state, NOW, 150.0)
     assert spend_alert(state, cfg, now=NOW, sink=sink) == [
@@ -979,20 +979,23 @@ class Issues:
     def __init__(self, fake, *existing: dict, page_size: int = 100):
         self.items = list(existing)
         self.page_size = page_size
+        self.fake = fake
         self.on_post = None
         self.post_status: int | None = None
         fake.on("GET", ISSUES, self.list)
         fake.on("POST", ISSUES, self.create)
 
     def list(self, request: httpx.Request):
-        assert request.url.params["state"] == "all"
+        wanted = request.url.params["state"]
+        assert wanted in ("all", "open")
+        items = [i for i in self.items if wanted == "all" or i["state"] == "open"]
         page = int(request.url.params.get("page", "1"))
         start = (page - 1) * self.page_size
-        chunk = self.items[start : start + self.page_size]
+        chunk = items[start : start + self.page_size]
         headers = {}
-        if start + self.page_size < len(self.items):
+        if start + self.page_size < len(items):
             headers["link"] = (
-                f"<https://api.github.com{ISSUES}?state=all&page={page + 1}>;"
+                f"<https://api.github.com{ISSUES}?state={wanted}&page={page + 1}>;"
                 ' rel="next"'
             )
         return httpx.Response(200, json=chunk, headers=headers)
@@ -1005,6 +1008,7 @@ class Issues:
         payload = json.loads(request.content)
         issue = issue_of(100 + len(self.items), payload["body"], title=payload["title"])
         self.items.append(issue)
+        self.fake.on("GET", f"{ISSUES}/{issue['number']}", lambda r: issue)
         return httpx.Response(201, json=issue)
 
 

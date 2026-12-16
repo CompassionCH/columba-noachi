@@ -228,6 +228,10 @@ def test_auth_env_sends_the_token_to_the_org_only_and_not_in_argv():
     assert entries == {
         "credential.helper": "",
         "url.https://github.com/.insteadOf": "git@github.com:",
+        "gc.autoDetach": "false",
+        "maintenance.autoDetach": "false",
+        "core.checkStat": "minimal",
+        "core.trustctime": "false",
     }
 
 
@@ -302,7 +306,7 @@ def test_sync_fetches_the_odoo_pin_and_checks_it_out_detached(sync_stack):
     assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=root / "odoo") == "HEAD"
     assert [
         "-C",
-        str(root / "odoo"),
+        str(root.with_name(".stack.next") / "odoo"),
         "fetch",
         "--quiet",
         "--no-tags",
@@ -333,7 +337,8 @@ def test_sync_fetches_the_branch_when_the_odoo_sha_fetch_is_refused(
     odoo_fetches = [
         args[3:]
         for args in git_calls
-        if args[:3] == ["-C", str(cfg.e2e.stack_dir / "odoo"), "fetch"]
+        if args[:3]
+        == ["-C", str(cfg.e2e.stack_dir.with_name(".stack.next") / "odoo"), "fetch"]
     ]
     direct, fallback = odoo_fetches
     assert direct[-1] == pin
@@ -398,13 +403,274 @@ def test_sync_revokes_its_token_when_git_fails(cfg, tmp_path, monkeypatch):
     with pytest.raises(StackError):
         stack.sync(cfg, app, on_step=lambda _: None)
     assert app.revoked == ["ghs_token"]
-    # a failed sync leaves no revisions: revisions() then raises
-    with pytest.raises(StackError):
-        stack.revisions(cfg)
+    assert stack.revisions(cfg) == {"odoo": "old"}
     scope = app.minted[0]
     assert scope["permissions"] == {"contents": "read", "metadata": "read"}
     assert calls[0][:2] == ["clone", "--quiet"]
     assert "https://github.com/odoo/odoo.git" in calls[0]
+
+
+# --- story 8.5: the next stack beside the current one --------------------------
+
+SITE = f"{stack.PARENTS[0]}/compassion-website"
+
+
+@pytest.fixture
+def live_stack(cfg, tmp_path, monkeypatch):
+    """A synced stack with submodules, whose remotes are local. `calls` gets
+    each git command; `fail` (a test of its arguments) makes one fail."""
+    from tests import stack_world
+
+    world = stack_world.build(tmp_path / "world")
+    cfg = replace(
+        cfg,
+        state_dir=tmp_path / "var",
+        e2e=replace(cfg.e2e, stack_dir=world.root),
+    )
+    cfg.state_dir.mkdir()
+    real, calls = stack._run_git, []
+    urls = {
+        url: f"file://{world.remotes / name}.git" for name, url, _ in stack._trees(cfg)
+    }
+
+    class Live:
+        def __init__(self):
+            self.cfg, self.world, self.calls = cfg, world, calls
+            self.fail = lambda args: False
+            self.during = lambda args: None
+
+        def sync(self):
+            return stack.sync(cfg, FakeApp(), on_step=lambda _: None)
+
+        def advance(self, text="newer\n"):
+            """The site fixed upstream, and the parent pinning the fix."""
+            remotes = world.remotes
+            site, base = remotes / "work/site", remotes / "work" / stack.PARENTS[0]
+            (site / "models.py").write_text(text)
+            stack_world.git("commit", "-qam", "newer", cwd=site)
+            sha = stack_world.git("rev-parse", "HEAD", cwd=site)
+            push = ["push", "-q"]
+            head = "HEAD:refs/heads/18.0"
+            stack_world.git(*push, f"{remotes}/site.git", head, cwd=site)
+            entry = f"160000,{sha},compassion-website"
+            stack_world.git("update-index", "--cacheinfo", entry, cwd=base)
+            stack_world.git("commit", "-qm", "pin newer", cwd=base)
+            stack_world.git(*push, f"{remotes}/{base.name}.git", head, cwd=base)
+            return sha
+
+        def model(self):
+            return (world.root / SITE / "models.py").read_text()
+
+    live = Live()
+
+    def run_git(env):
+        git = real({**env, "GIT_ALLOW_PROTOCOL": "file"})
+
+        def local(args):
+            calls.append(args)
+            live.during(args)
+            if live.fail(args):
+                raise StackError("git failed")
+            return git([urls.get(a, a) for a in args])
+
+        return local
+
+    monkeypatch.setattr(stack, "_run_git", run_git)
+    live.sync()  # its revisions.json as this code writes it
+    calls.clear()
+    return live
+
+
+def leftovers(live) -> list[str]:
+    return [p.name for p in live.world.root.parent.glob(".stack.*")]
+
+
+def test_a_sync_brings_the_new_commits_and_leaves_one_stack(live_stack):
+    sha = live_stack.advance()
+    before = (live_stack.world.root / "odoo/addons/base/x.py").stat().st_ino
+    found = live_stack.sync()
+    assert found[SITE] == stack.revisions(live_stack.cfg)[SITE] == sha
+    assert live_stack.model() == "newer\n"
+    assert leftovers(live_stack) == []
+    # what did not move is the same file, not a copy
+    assert (live_stack.world.root / "odoo/addons/base/x.py").stat().st_ino == before
+    # and the next one starts from it
+    assert live_stack.advance("newest\n") == live_stack.sync()[SITE]
+
+
+def test_a_sync_with_nothing_new_only_records_the_time(live_stack, monkeypatch):
+    from tests.stack_world import snapshot
+
+    before = snapshot(live_stack.world.root)
+    monkeypatch.setattr(stack, "_stamp", lambda: "2099-01-01T00:00:00+00:00")
+    found = live_stack.sync()
+    assert found[stack.SYNCED_AT] == "2099-01-01T00:00:00+00:00"
+    assert stack.record(live_stack.cfg) == found
+    assert not [c for c in live_stack.calls if "fetch" in c or "submodule" in c]
+    after = snapshot(live_stack.world.root)
+    assert {p for p in after if after[p] != before.get(p)} <= {stack.REVISIONS}
+
+
+def test_a_damaged_stack_is_not_nothing_new(live_stack):
+    import shutil
+
+    shutil.rmtree(live_stack.world.root / SITE)
+    live_stack.sync()
+    assert live_stack.model() == "fixed\n"
+
+
+STEPS = {
+    "the copy": ("_copy_stack", None),
+    "odoo": (None, lambda a: "fetch" in a and "odoo" in a[1]),
+    "a parent": (None, lambda a: "fetch" in a and a[1].endswith(stack.PARENTS[0])),
+    "the submodules": (None, lambda a: "update" in a),
+    "the revisions": ("read_revisions", None),
+    "the check": (None, lambda a: "rev-parse" in a and ".stack.next" in a[1]),
+    "the permissions": ("_readable", None),
+    "the replacement": ("_replace", None),
+}
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_a_sync_that_fails_at_any_step_leaves_the_stack_usable(
+    live_stack, monkeypatch, step
+):
+    live_stack.advance()
+    recorded = stack.record(live_stack.cfg)
+    name, fail = STEPS[step]
+    with monkeypatch.context() as patch:
+        if name:
+
+            def broken(*args):
+                raise OSError("disk full")
+
+            patch.setattr(stack, name, broken)
+        else:
+            live_stack.fail = fail
+        with pytest.raises((StackError, OSError)):
+            live_stack.sync()
+    assert stack.record(live_stack.cfg) == recorded
+    assert live_stack.model() == "fixed\n"
+    for path, sha in stack.revisions(live_stack.cfg).items():
+        tree = live_stack.world.root / path
+        assert _git("rev-parse", "HEAD", cwd=tree) == sha
+        assert _git("status", "--porcelain", cwd=tree) == ""
+    assert leftovers(live_stack) == []
+    live_stack.fail = lambda args: False
+    live_stack.sync()
+    assert live_stack.model() == "newer\n"
+
+
+def test_a_failed_rename_puts_the_stack_back(live_stack, monkeypatch):
+    live_stack.advance()
+    real = Path.rename
+
+    def rename(self, target):
+        if self.name == ".stack.next":
+            raise OSError("no")
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    with pytest.raises(OSError, match="no"):
+        live_stack.sync()
+    assert live_stack.model() == "fixed\n"
+
+
+def test_a_sync_killed_between_the_renames_is_repaired_by_the_next(live_stack):
+    root = live_stack.world.root
+    root.rename(root.with_name(".stack.old"))
+    live_stack.fail = lambda args: "ls-remote" in args  # GitHub unreachable
+    with pytest.raises(StackError):
+        live_stack.sync()
+    assert live_stack.model() == "fixed\n"
+
+
+def test_a_reader_after_a_killed_sync_gets_the_stack_back(live_stack):
+    """Gate 8.5, 2: killed between the renames, no sync since."""
+    root = live_stack.world.root
+    root.rename(root.with_name(".stack.old"))
+    with stack.using(live_stack.cfg):
+        assert live_stack.model() == "fixed\n"
+        assert stack.revisions(live_stack.cfg)
+        with pytest.raises(stack.StackInUse), stack._unused(live_stack.cfg):
+            pass
+    assert leftovers(live_stack) == []
+
+
+def test_a_review_that_starts_during_a_sync_keeps_its_stack(live_stack):
+    """The sync is refused at the replacement; the next one passes."""
+    live_stack.advance()
+    held = stack.using(live_stack.cfg)
+
+    def start(args):
+        if "update" in args:
+            live_stack.during = lambda args: None
+            held.__enter__()
+
+    live_stack.during = start
+    with pytest.raises(stack.StackInUse):
+        live_stack.sync()
+    assert live_stack.model() == "fixed\n"
+    live_stack.calls.clear()
+    with pytest.raises(stack.StackInUse):  # refused before any work
+        live_stack.sync()
+    assert live_stack.calls == []
+    held.__exit__(None, None, None)
+    live_stack.sync()
+    assert live_stack.model() == "newer\n"
+
+
+def test_a_second_sync_is_refused_and_leaves_the_first_one_alone(live_stack):
+    live_stack.advance()
+    refused = []
+
+    def again(args):
+        if "update" in args:
+            live_stack.during = lambda args: None
+            with pytest.raises(stack.StackInUse, match="another"):
+                live_stack.sync()
+            refused.append(True)
+
+    live_stack.during = again
+    live_stack.sync()
+    assert refused and live_stack.model() == "newer\n"
+
+
+def test_a_job_whose_cleanup_is_not_confirmed_keeps_the_stack(live_stack):
+    from columba.controller.state import State
+
+    state = State(live_stack.cfg.db_path)
+    with state.db:
+        state.db.execute(
+            "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state, reason,"
+            " estimate_usd, changed_lines, triage_json, enqueued_at) VALUES"
+            " ('site', 1, 'a', 'b', 'p', 'running', 'cleanup unresolved', 1, 1,"
+            " '{}', 't')"
+        )
+    with pytest.raises(stack.StackInUse, match="review is running"):
+        live_stack.sync()
+    with state.db:
+        state.db.execute("UPDATE jobs SET state = 'done'")
+    live_stack.sync()
+    state.db.close()
+
+
+def test_the_stack_s_age(live_stack):
+    from datetime import UTC, datetime, timedelta
+
+    cfg = live_stack.cfg
+    assert stack.age_hours(cfg) < 0.1
+    assert not stack.is_stale(cfg)
+    later = datetime.now(UTC) + timedelta(hours=5)
+    assert round(stack.age_hours(cfg, later)) == 5
+    path = cfg.e2e.stack_dir / stack.REVISIONS
+    data = json.loads(path.read_text())
+    path.write_text(json.dumps(data | {stack.SYNCED_AT: "2026-12-03T10:00:00+00:00"}))
+    assert stack.is_stale(cfg)
+    del data[stack.SYNCED_AT]  # synced before story 8.5
+    path.write_text(json.dumps(data))
+    assert stack.age_hours(cfg) is None
+    assert stack.is_stale(cfg)
 
 
 # --- replay fidelity: a replay's dated stack ----------------------------------

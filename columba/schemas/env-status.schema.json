@@ -32,6 +32,14 @@
         "conflict"
       ]
     },
+    "stack_age_hours": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 0,
+      "description": "Hours between the stack's last sync and the launch (story 8.5); null in a replay, whose stack is dated, and when unknown."
+    },
     "template_age_days": {
       "type": [
         "number",
@@ -89,6 +97,31 @@
             "failed",
             "unavailable"
           ]
+        },
+        "step": {
+          "enum": [
+            "catch_up",
+            "install",
+            "upgrade",
+            "fixtures",
+            "probe",
+            "isolate",
+            "rehearsal",
+            null
+          ],
+          "description": "The step a failed database stopped at (story 8.5)."
+        },
+        "module": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-z0-9_]{1,100}$"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The module that step was loading, when the stack or the PR's base has it."
         },
         "reason": {
           "enum": [

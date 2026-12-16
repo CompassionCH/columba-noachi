@@ -752,6 +752,24 @@ def test_a_check_our_environment_blocks_says_so_and_that_nothing_blocks(c):
     )
 
 
+def test_a_stack_failure_on_scratch_holds_only_what_needed_scratch(c):
+    """Gate 8.5, 1: scratch failed on the stack in an install at the PR while
+    the copy was ready."""
+    complete_verdict(c)
+
+    def down(status):
+        status["databases"]["anon"].update(state="ready", reason=None)
+        status["databases"]["scratch"].update(state="failed", reason="stack_failed")
+
+    c.edit("env-status.json", down)
+    c.case("E2", database="scratch", outcome="blocked", issue=None)
+    report = c.load()
+    assert report.env_problem() is None
+    assert reasons(decide(report)) == (Reason.E2E_REQUIRED_CHECK_ENVIRONMENT,)
+    c.case("E2", database="anon", outcome="blocked", issue=None)
+    assert Reason.E2E_REQUIRED_CHECK_UNRESOLVED in reasons(decide(c.load()))
+
+
 def test_no_database_for_our_own_reasons_says_so(c):
     complete_verdict(c)
     c.drop_case("E2")
