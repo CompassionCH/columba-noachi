@@ -153,6 +153,7 @@ def paused(
         "review_id": review_id,
         "budget_usd": budget,
         "started_at": "2026-11-26T09:00:00+00:00",
+        "review_base": HEAD.base_sha,
         **fields,
     }
     assignments = ", ".join(f"{name} = ?" for name in values)
@@ -423,14 +424,15 @@ def test_a_checkpoint_of_another_base_starts_over(state, cfg):
     assert resumes.checkpoint(job, cfg) == resumes.START_OVER
 
 
-def test_a_base_change_while_paused_keeps_the_review_and_starts_over(
+def test_a_retargeted_pr_while_paused_keeps_the_review_and_starts_over(
     state, cfg, schedulers
 ):
     job = paused(state, cfg)
     findings = {**FINDINGS, "head_sha": job.head_sha}
     root = review_dir(cfg, job, findings_json=findings)
     job = with_dir(state, job, root)
-    moved = Queue(state).enqueue(replace(HEAD, base_sha="e" * 40), triage([], cfg))
+    target = replace(HEAD, base="17.0", base_sha="e" * 40)
+    moved = Queue(state).enqueue(target, triage([], cfg))
     assert (moved.state, moved.review_id, moved.base_sha) == (
         JobState.PAUSED,
         REVIEW_ID,

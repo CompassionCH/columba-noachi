@@ -200,6 +200,10 @@ class ReviewConfig:
     # Story 3.2: how many times an interrupted review may resume before it
     # fails (`resume_limit`).
     max_resumes: int = 2
+    # Story 8.2: a head waits until its branch had no push for this long; a
+    # review that has run this long finishes although newer commits came.
+    settle_minutes: int = 20
+    finish_after_minutes: int = 10
     # Critical paths that always ask for a human (story 3.4 D4).
     human_needed: tuple[HumanNeededRule, ...] = DEFAULT_HUMAN_NEEDED
 
@@ -582,6 +586,8 @@ _REVIEW_SESSION_INT = (
     "max_output_tokens",
     "delta_timeout_minutes",
     "max_companions",
+    "settle_minutes",
+    "finish_after_minutes",
 )
 
 

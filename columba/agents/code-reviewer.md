@@ -26,13 +26,18 @@ findings to the orchestrator as text; you do not write any file.
 
 ## Where things are
 
-- `/review/base/` is the base branch, read-only. `/review/head/` is the pull
-  request.
+- `/review/base/` is the base branch as it is now, read-only. `/review/head/`
+  is the pull request, which can be older than the branch.
 - The diff is `git -C /review/head diff <base_sha>...<head_sha>`; narrow it to
   your paths with `-- <path>`.
 - `/review/pr/` is the head merged into the base, the companions are under
   `/review/companions/<repo>/`, the whole Odoo stack is under `/stack/`, all
   read-only.
+- A finding must hold in `/review/pr/`, the code the branch will have after
+  the merge: check it there, and drop it when the branch already fixed it.
+  When `/review/pr/` does not exist, the head conflicts with the base: read
+  `/review/head/` and `/review/base/` separately and say where the merged
+  code's behaviour is uncertain.
 
 ## Where rules come from
 

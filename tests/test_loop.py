@@ -7,6 +7,7 @@ import dataclasses
 import json
 import logging
 import re
+import shutil
 import signal
 import sqlite3
 import threading
@@ -22,6 +23,7 @@ import pytest
 from columba import cli
 from columba.config import ProxyConfig, RepoConfig
 from columba.controller import launcher, proxy, stats
+from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
 from columba.controller.jobs import REPLAY, Job, JobState, load_jobs
 from columba.controller.ledger import Ledger, TokenStore, Usage
@@ -48,7 +50,8 @@ from tests.test_render import finding, result
 
 SHA = "a" * 40
 NEW = "c" * 40
-BASE = "b" * 40
+BASE = "b" * 40  # the base GitHub records for each PR
+TIP = "9" * 40  # the base branch as it is now
 REPO = "/repos/acme/site"
 URL = "https://github.com/acme/site/pull/{n}#pullrequestreview-{id}"
 BOT = {"login": "columba[bot]", "type": "Bot"}
@@ -75,6 +78,11 @@ class World:
         self.fail_review_posts = 0
         self.fail_activity = 0
         self.unreachable_activity: set[int] = set()
+        self.pushed: dict[int, str] = {}  # when, as GitHub's activity says it
+        self.history: dict[int, list[str]] = {}
+        self.tips = {"18.0": TIP, "17.0": "8" * 40}
+        for branch in self.tips:
+            fake.on("GET", f"{REPO}/git/ref/heads/{branch}", self.tip)
         fake.on("GET", "/app", {"id": 42, "slug": "columba"})
         fake.on("GET", "/orgs/acme/installation", {"id": 7})
         fake.on(
@@ -90,6 +98,9 @@ class World:
             f"{REPO}/check-runs",
             lambda r: self.create(r, self.checks, f"{REPO}/check-runs", app=True),
         )
+
+    def tip(self, request):
+        return {"object": {"sha": self.tips[request.url.path.rsplit("/", 1)[1]]}}
 
     def open_prs(self):
         return [pr for pr in self.prs.values() if pr["state"] == "open"]
@@ -142,6 +153,20 @@ class World:
         self.prs[n]["head"]["sha"] = sha
         self.watch_sha(sha)
 
+    def push(self, n: int, sha: str, when: datetime, *, rewrite=False) -> None:
+        """A push at `when`, on top of the branch's commits or in place of
+        them, with the comparisons GitHub then gives."""
+        before = self.history.setdefault(n, [self.prs[n]["head"]["sha"]])
+        status = "diverged" if rewrite else "ahead"
+        files = [{"filename": "a.py", "status": "modified"}]
+        files[0] |= {"additions": 1, "deletions": 0}
+        for old in before:
+            answer = {"status": status, "files": files}
+            self.fake.on("GET", f"{REPO}/compare/{old}...{sha}", answer)
+        before.append(sha)
+        self.move(n, sha)
+        self.pushed[n] = when.isoformat().replace("+00:00", "Z")
+
     def watch_sha(self, sha: str) -> None:
         def listing(request):
             wanted = [c for c in self.checks if c["head_sha"] == sha]
@@ -166,6 +191,7 @@ class World:
                 "activity_type": "push",
                 "after": self.prs[n]["head"]["sha"],
                 "actor": {"login": pusher},
+                "timestamp": self.pushed.get(n),
             }
         ]
 
@@ -339,6 +365,16 @@ class NoContainers:
         return launcher.GONE
 
 
+class DaemonDown:
+    """Recovery's Docker: the daemon does not answer."""
+
+    def find(self, review_id):
+        return None
+
+    def state(self, cid):
+        return launcher.UNKNOWN
+
+
 class Clock:
     """Monotonic time for the worker's retries and the publisher's window."""
 
@@ -371,6 +407,8 @@ def base_cfg(cfg, tmp_path):
         mode="live",
         state_dir=tmp_path / "state",
         repos=(RepoConfig("site", ("18.0",), live_prs=(1, 2, 3)),),
+        # story 8.2's quiet time has its own tests
+        review=replace(cfg.review, settle_minutes=0),
     )
 
 
@@ -388,6 +426,8 @@ class Harness:
     def controller(self, **kwargs) -> Controller:
         kwargs.setdefault("launch", self.launches)
         kwargs.setdefault("proxy_factory", FakeProxy)
+        # no launch cloned a mirror: the reviewed commit changes nothing
+        kwargs.setdefault("reviewed_diff", lambda cfg, head: Diff.from_files(()))
         kwargs.setdefault("postgres_factory", lambda cfg: OrphanPg(reachable=False))
         return Controller(
             self.cfg,
@@ -449,6 +489,13 @@ def test_live_prs_all_covers_every_pr_of_its_repo(base_cfg):
 
 def go_live(h):
     h.cfg = replace(h.cfg, repos=(RepoConfig("site", ("18.0",), live_prs=None),))
+
+
+def two_branches(h):
+    h.cfg = replace(h.cfg, repos=(replace(h.cfg.repos[0], base_branches=BRANCHES),))
+
+
+BRANCHES = ("18.0", "17.0")
 
 
 def test_after_go_live_an_unlisted_eligible_pr_gets_a_job(h):
@@ -969,14 +1016,29 @@ def test_an_unlisted_pr_gets_no_job_and_an_old_one_is_cancelled(h, fake):
         c.close()
 
 
-def test_an_incomplete_triage_is_queued_failed(h, fake):
-    h.world.add(1)
-    fake.on("GET", f"{REPO}/pulls/1/files", 500)
+def test_a_pr_with_too_many_files_is_queued_failed(h):
+    h.world.add(1, changed_files=3001)
     c = h.started()
     try:
         c.poll()
         job = h.job(1)
-        assert job.state == JobState.FAILED and "could not read" in job.reason
+        assert job.state == JobState.FAILED and "3,000-file limit" in job.reason
+    finally:
+        c.close()
+
+
+def test_a_triage_that_could_not_read_github_is_tried_again(h, fake, caplog):
+    h.world.add(1)
+    files = fake.routes["GET", f"{REPO}/pulls/1/files"]
+    fake.on("GET", f"{REPO}/pulls/1/files", 500)
+    c = h.started()
+    try:
+        assert c.poll().creatable == frozenset()
+        assert h.jobs() == []  # story 8.2 D10: left to the next polls
+        assert "could not read" in caplog.text
+        fake.on("GET", f"{REPO}/pulls/1/files", files)
+        cycle(c)
+        assert h.job(1).state == JobState.DONE and len(h.world.reviews[1]) == 1
     finally:
         c.close()
 
@@ -1150,7 +1212,7 @@ def test_an_unreachable_postgres_skips_the_sweep(h):
         c.close()
 
 
-def test_unresolved_cleanup_with_outcome_ok_publishes_nothing(h):
+def test_unresolved_cleanup_with_outcome_ok_publishes_nothing(h, monkeypatch):
     h.world.add(1)
     h.launches.cleanup = ("container_not_removed",)
     c = h.started()
@@ -1159,8 +1221,10 @@ def test_unresolved_cleanup_with_outcome_ok_publishes_nothing(h):
         job = h.job(1)
         assert (job.state, job.reason) == (JobState.RUNNING, "cleanup unresolved")
         assert h.world.reviews[1] == []
+        monkeypatch.setattr(launcher, "Docker", DaemonDown)
         cycle(c)
         assert len(h.launches.calls) == 1
+        assert h.job(1).state == JobState.RUNNING
     finally:
         c.close()
 
@@ -1534,17 +1598,19 @@ def set_job(h, pr, **fields):
 @pytest.mark.parametrize(
     ("fields", "text", "check_title"),
     [
-        ({}, "Waiting in the queue (position 1)", "Queued"),
-        ({"state": "waiting_funds"}, "waiting for budget", "Waiting for budget"),
+        ({}, None, "Queued"),
+        ({"state": "waiting_funds"}, None, "Waiting for budget"),
         ({"state": "waiting_ok"}, "waits for an approver's OK", "Waiting for approval"),
         (
             {"state": "paused", "review_id": "r-1", "budget_usd": 1.5},
-            "the review was interrupted",
+            None,
             "Paused",
         ),
     ],
 )
-def test_a_comment_is_created_directly_in_the_jobs_state(h, fields, text, check_title):
+def test_a_waiting_job_has_its_check_and_a_comment_only_for_an_approver(
+    h, fields, text, check_title
+):
     h.world.add(1)
     c = h.started()
     try:
@@ -1553,7 +1619,10 @@ def test_a_comment_is_created_directly_in_the_jobs_state(h, fields, text, check_
             set_job(h, 1, **fields)
         poll = Poll(True, {}, frozenset({("site", 1, SHA)}))
         c.display(poll)
-        assert text in h.world.body(1)
+        if text is None:
+            assert h.world.comments[1] == []
+        else:
+            assert text in h.world.body(1)
         assert h.world.check()["output"]["title"] == check_title
     finally:
         c.close()
@@ -1570,6 +1639,12 @@ def test_nothing_is_created_without_this_iterations_proof(h):
         c.close()
 
 
+def begun(c, pr=1, sha=SHA):
+    """The head's comment and check, as when its review starts."""
+    head = PullHead.from_api("site", c.reader.get(f"{REPO}/pulls/{pr}"))
+    assert c.publisher.start(replace(head, head_sha=sha), status="running") is None
+
+
 def shown(h, c, pr=1):
     c.reconcile()  # as in every iteration: reconciliation, then display
     c.display(NO_POLL)
@@ -1581,8 +1656,8 @@ def test_every_state_is_shown_and_a_missed_transition_is_corrected(h):
     c = h.started()
     try:
         c.poll()
-        c.display(Poll(True, {}, frozenset({("site", 1, SHA)})))
-        assert "position 1" in shown(h, c)
+        begun(c)
+        assert "Position 1" in shown(h, c)
         set_job(h, 1, state="waiting_funds")  # a transition without a display
         assert "waiting for budget" in shown(h, c)
         set_job(h, 1, state="waiting_ok")
@@ -1607,7 +1682,7 @@ def test_every_state_is_shown_and_a_missed_transition_is_corrected(h):
     ("fields", "text"),
     [
         ({"state": "superseded", "superseded_by": NEW}, "A newer commit `ccccccc`"),
-        ({"state": "superseded", "superseded_by": None}, "The base branch moved"),
+        ({"state": "superseded", "superseded_by": None}, "The target branch changed"),
         (
             {"state": "cancelled", "reason": "PR closed"},
             "stopped reviewing `aaaaaaa`: PR",
@@ -1620,13 +1695,49 @@ def test_an_ended_job_shows_its_end_once(h, fields, text):
     c = h.started()
     try:
         c.poll()
-        c.display(Poll(True, {}, frozenset({("site", 1, SHA)})))
+        begun(c)
         set_job(h, 1, **fields)
         assert text in shown(h, c)
         assert h.world.check()["status"] == "completed"
         before = len(h.world.fake.requests)
         c.display(NO_POLL)  # final: no GitHub read at all
         assert len(h.world.fake.requests) == before
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize(
+    ("fields", "title"),
+    [
+        ({"state": "superseded", "superseded_by": NEW}, "No verdict: superseded"),
+        ({"state": "cancelled", "reason": "PR closed"}, "No verdict: PR closed"),
+        ({"state": "failed", "reason": "x"}, "No verdict: review failed"),
+    ],
+)
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_check_without_a_comment_ends_with_its_job(h, fields, title, restarted):
+    """Story 8.2 D2: also when GitHub refused the first try, and after a
+    restart; no comment is made for it."""
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.display(c.poll())
+        number = h.world.check()["id"]
+        patch = h.world.fake.routes["PATCH", f"{REPO}/check-runs/{number}"]
+        h.world.fake.on("PATCH", f"{REPO}/check-runs/{number}", 503)
+        set_job(h, 1, **fields)
+        c.display(NO_POLL)
+        assert h.world.check()["status"] == "queued"
+        h.world.fake.on("PATCH", f"{REPO}/check-runs/{number}", patch)
+        if restarted:
+            c = restart(h, c)
+        c.display(NO_POLL)
+        assert h.world.check()["status"] == "completed"
+        assert h.world.check()["output"]["title"] == title
+        before = len(h.world.fake.requests)
+        c.display(NO_POLL)
+        assert len(h.world.fake.requests) == before
+        assert h.world.comments[1] == []
     finally:
         c.close()
 
@@ -1646,17 +1757,18 @@ def test_iterations_without_change_write_nothing(h):
         c.close()
 
 
-def test_a_position_change_updates_comment_and_check(h):
+def test_a_position_change_updates_the_check(h):
     h.world.add(1)
     h.world.add(2, sha="d" * 40)
     c = h.started()
     try:
         c.poll()
         c.display(Poll(True, {}, frozenset({("site", 1, SHA), ("site", 2, "d" * 40)})))
-        assert "position 2" in h.world.body(2)
+        assert h.world.check("d" * 40)["output"]["summary"] == (
+            "Position 2 in the queue."
+        )
         set_job(h, 1, state="waiting_funds")
         c.display(NO_POLL)
-        assert "position 1" in h.world.body(2)
         assert h.world.check("d" * 40)["output"]["summary"] == (
             "Position 1 in the queue."
         )
@@ -1925,7 +2037,10 @@ def test_reviews_run_side_by_side_up_to_the_concurrency(h, concurrency):
         time.sleep(0.1)
         assert len(h.launches.calls) == concurrency
         waiting = 3 - concurrency
-        assert f"(position {waiting})" in h.world.body(3)
+        assert h.world.comments[3] == []  # only its check, until it starts
+        assert h.world.check("e" * 40)["output"]["summary"] == (
+            f"Position {waiting} in the queue."
+        )
         h.launches.release.set()
         c.scheduler.wait()
         for _ in range(3):
@@ -3040,6 +3155,7 @@ def test_publish_only_recovery_publishes_the_collected_result(h):
     c = h.started()
     try:
         c.poll()
+        begun(c)  # by the attempt that was interrupted
         root = h.cfg.state_dir.resolve() / "reviews" / "r-1-x"
         root.parent.mkdir(parents=True)
         collected = Collected(h.tmp_path, "complete")
@@ -3212,10 +3328,12 @@ def test_a_rerun_is_a_full_review_never_a_delta(h):
     assert job.estimate_usd == full["estimate_usd"] == sent["estimate_usd"]
 
 
-def test_a_rerun_stays_a_full_review_when_the_base_moved(h, monkeypatch):
-    """Gate O1: a queued rerun re-triaged for a moved base reads no
+def test_a_rerun_stays_a_full_review_when_the_pr_is_retargeted(h, monkeypatch):
+    """Gate O1: a queued rerun re-triaged for another target branch reads no
     previous review, so it never turns into a delta."""
     from columba.controller import delta as deltas
+
+    two_branches(h)
 
     h.world.add(1)
     assert h.controller().run(once=True) == 0
@@ -3225,7 +3343,7 @@ def test_a_rerun_stays_a_full_review_when_the_base_moved(h, monkeypatch):
         raise AssertionError("a rerun read a previous review")
 
     monkeypatch.setattr(deltas, "previous_review", forbidden)
-    h.world.prs[1]["base"] = {"sha": "d" * 40, "ref": "18.0"}
+    h.world.prs[1]["base"] = {"sha": "d" * 40, "ref": "17.0"}
     c = h.started()
     try:
         c.poll()
@@ -3257,3 +3375,991 @@ def test_a_budget_stop_says_funds_when_the_month_cut_the_grant(
         assert text in review["body"]
     finally:
         c.close()
+
+
+# --- story 8.1: the review's base is the base branch's tip at its first claim -------
+
+
+def advance(h, tip="7" * 40, recorded="d" * 40, n=1):
+    """The base branch gets a commit; GitHub may record a newer base too."""
+    h.world.tips["18.0"] = tip
+    h.world.prs[n]["base"] = {"sha": recorded, "ref": "18.0"}
+
+
+def test_the_review_runs_on_the_tip_of_the_base_branch(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert (job.base_sha, job.base_ref, job.review_base) == (BASE, "18.0", TIP)
+        assert h.launches.calls[0]["head"].base_sha == TIP
+        assert len(h.world.reviews[1]) == 1
+    finally:
+        c.close()
+
+
+def test_a_base_that_advances_while_the_job_waits_keeps_its_place(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        before = h.job(1)
+        advance(h)
+        c.poll()
+        assert h.job(1) == before
+        cycle(c)
+        assert h.launches.calls[0]["head"].base_sha == "7" * 40  # read at the claim
+        assert h.job(1).state == JobState.DONE
+    finally:
+        c.close()
+
+
+def test_a_base_that_advances_during_the_run_stops_and_blocks_nothing(h):
+    h.world.add(1)
+    h.launches.during = lambda kw: (advance(h), c.poll())
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.review_base) == (JobState.DONE, TIP)
+        assert len(h.launches.calls) == len(h.world.reviews[1]) == 1
+        cycle(c)
+        assert len(h.launches.calls) == 1
+    finally:
+        c.close()
+
+
+def test_a_base_that_advances_before_the_review_is_sent_blocks_nothing(h):
+    h.world.add(1)
+    h.launches.during = lambda kw: advance(h)  # no poll sees it
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE and len(h.world.reviews[1]) == 1
+    finally:
+        c.close()
+
+
+def test_a_pr_retargeted_during_the_run_is_reviewed_again_on_the_new_branch(h):
+    two_branches(h)
+    h.world.add(1)
+
+    def retarget(kw):
+        h.launches.during = None
+        h.world.prs[1]["base"] = {"sha": BASE, "ref": "17.0"}
+        c.poll()
+
+    h.launches.during = retarget
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.world.reviews[1] == []
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.base_ref) == (JobState.DONE, "17.0")
+        assert [call["head"].base_sha for call in h.launches.calls] == [
+            TIP,
+            h.world.tips["17.0"],
+        ]
+        assert len(h.world.reviews[1]) == 1
+    finally:
+        c.close()
+
+
+def test_a_tip_that_cannot_be_read_issues_nothing_and_waits(h, fake):
+    h.world.add(1)
+    fake.on("GET", f"{REPO}/git/ref/heads/18.0", 503)
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.launches.calls == [] and h.job(1).state == JobState.QUEUED
+        fake.on("GET", f"{REPO}/git/ref/heads/18.0", h.world.tip)
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+    finally:
+        c.close()
+
+
+@kills
+def test_a_resumed_review_keeps_the_base_of_its_first_attempt(h):
+    h.world.add(1)
+    h.launches.spend = True
+    session = "11111111-2222-3333-4444-555555555555"
+
+    def die(kw):
+        root = checkpointed(h, kw, h.launches.calls[-1]["head"], session=session)
+        transcripts = root / "session" / "claude" / "projects" / "-review"
+        transcripts.mkdir(parents=True)
+        (transcripts / f"{session}.jsonl").write_text("{}\n")
+        raise Killed
+
+    h.launches.during = die
+    c = h.started()
+    cycle(c)
+    c = restart(h, c)
+    try:
+        h.launches.during = None
+        advance(h)
+        cycle(c)
+        first, second = h.launches.calls
+        assert second["resume"] is not None  # the same session, not a new start
+        assert first["head"].base_sha == second["head"].base_sha == TIP
+        assert h.job(1).state == JobState.DONE
+    finally:
+        c.close()
+
+
+@kills
+@pytest.mark.parametrize("retargeted", [False, True])
+def test_a_review_that_starts_over_keeps_its_companions(h, retargeted):
+    """Gate 8.1, finding 1: it spent, and left no transcript nor checkpoint.
+    On another target branch it is another review: searched again."""
+    two_branches(h)
+    h.world.add(1)
+    h.launches.spend = True
+    pins = [{"repo": "tools", "number": 3, "head_sha": "a" * 40}]
+
+    def die(kw):
+        root = checkpointed(h, kw, h.launches.calls[-1]["head"])
+        job = json.loads((root / "job.json").read_text())
+        (root / "job.json").write_text(json.dumps({**job, "companions": pins}))
+        raise Killed
+
+    h.launches.during = die
+    c = h.started()
+    cycle(c)
+    c = restart(h, c)
+    try:
+        h.launches.during = None
+        if retargeted:
+            h.world.prs[1]["base"] = {"sha": BASE, "ref": "17.0"}
+        cycle(c)
+        first, second = h.launches.calls
+        assert first["companion_pins"] is None
+        assert second["review_id"] == first["review_id"] and second["resume"] is None
+        assert second["companion_pins"] == (None if retargeted else pins)
+    finally:
+        c.close()
+
+
+def test_a_bought_rerun_reads_the_tip_again(h):
+    h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("approver",)))
+    _graphql(h)
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    set_job(h, 1, reason=UNFINISHED, published_unfinished=1)
+    advance(h)
+    h.world.comments[1].append(_go(900, AFTER))
+    assert h.controller().run(once=True) == 0
+    assert [call["head"].base_sha for call in h.launches.calls] == [TIP, "7" * 40]
+
+
+def conflicting_launch(h):
+    """A live result whose checkout said that the head does not merge."""
+    live = live_launch(h)
+
+    def launch(head, cfg, **kw):
+        ran = live(head, cfg, **kw)
+        job = {
+            "base_ref": head.base,
+            "base_sha": head.base_sha,
+            "merge_conflict": {"paths": ["crm/a.py", "crm/b.py"], "count": 2},
+        }
+        (ran.frozen.dir.parent / "job.json").write_text(json.dumps(job))
+        return ran
+
+    return launch
+
+
+def test_a_conflict_is_said_first_and_the_next_head_gets_the_full_review(h):
+    """D4, D9: the review names the files, its archive remembers the
+    conflict, and the next delta is estimated and limited as after an
+    unfinished review, after a restart too. A rerun cannot be bought."""
+    h.world.add(1)
+    c = h.started(launch=conflicting_launch(h))
+    cycle(c)
+    (review,) = h.world.reviews[1]
+    lines = review["body"].split("\n")
+    assert lines[2].startswith(
+        "This PR conflicts with `18.0` at `9999999` in `crm/a.py` and `crm/b.py`."
+    )
+    assert not h.job(1).published_unfinished
+    c = restart(h, c)
+    try:
+        h.world.move(1, NEW)
+        compare = {"status": "ahead", "files": []}
+        h.world.fake.on("GET", f"{REPO}/compare/{SHA}...{NEW}", compare)
+        c.poll()
+        assert h.job(1, NEW).triage["previous"]["unfinished"] is True
+        assert h.job(1, NEW).estimate_usd == h.job(1).estimate_usd
+    finally:
+        c.close()
+
+
+# --- story 8.2: when a review starts, and what finishes ---------------------------
+
+NEWER = "e" * 40
+
+
+class Day:
+    """The controller on a fake clock: one review runs until `finish()` or
+    until it is asked to stop, and iterations are minutes apart."""
+
+    def __init__(self, h, *, settle=20, **kwargs):
+        self.h = h
+        review = replace(h.cfg.review, settle_minutes=settle)
+        h.cfg = replace(h.cfg, review=review)
+        self.kwargs = {"now": h.clock.utc, **kwargs}
+        self.ended = threading.Event()
+        self.dies = False
+        self.entered: set[str] = set()
+        self.starts: dict[str, float] = {}  # head, minute
+        h.launches.during = self.run
+        self.c = h.started(**self.kwargs)
+
+    def run(self, kw):
+        head = self.h.launches.calls[-1]["head"]
+        self.starts[head.head_sha] = self.minute
+        self.entered.add(kw["review_id"])
+        while not self.ended.wait(0.005):
+            if kw["should_stop"]():
+                return
+        if self.dies:
+            raise Killed
+
+    @property
+    def minute(self) -> float:
+        return self.h.clock.now / 60
+
+    def push(self, sha, n=1, **kwargs):
+        self.h.world.push(n, sha, self.h.clock.utc(), **kwargs)
+
+    def to(self, minute):
+        """Iterate every two minutes up to `minute`."""
+        while self.minute < minute:
+            self.h.clock.now = min(self.h.clock.now + 120, minute * 60)
+            self.look()
+
+    def look(self):
+        """One iteration, and what it started or stopped."""
+        launched = len(self.h.launches.calls)
+        self.c.iteration()
+        deadline = time.monotonic() + 5
+        while True:
+            jobs = [j for j in self.h.jobs() if j.state == JobState.RUNNING]
+            if any(j.stop_reason or j.resume_from == "publish" for j in jobs):
+                self.c.scheduler.wait()  # it ends by itself
+                self.c.reconcile()
+                self.c.display(NO_POLL)
+                break
+            if all(j.review_id in self.entered for j in jobs):
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+        return len(self.h.launches.calls) - launched
+
+    def finish(self):
+        """The running review ends and publishes."""
+        self.ended.set()
+        self.c.scheduler.wait()
+        self.ended.clear()
+
+    def restart(self):
+        """The controller dies with its review, and starts again."""
+        self.dies = True
+        self.finish()
+        self.dies = False
+        self.c.close()
+        self.c = self.h.started(**self.kwargs)
+
+    def close(self):
+        self.ended.set()
+        self.c.close()
+
+
+@pytest.fixture
+def day(h):
+    days = []
+
+    def start(**kwargs):
+        days.append(Day(h, **kwargs))
+        return days[-1]
+
+    yield start
+    for one in days:
+        one.close()
+
+
+def test_a_head_starts_once_its_branch_was_quiet(h, day):
+    """D1, D2: until then only its check says when."""
+    d = day()
+    h.world.add(1)
+    d.push(SHA)
+    d.look()
+    check = h.world.check()
+    assert check["status"] == "queued"
+    assert check["output"] == {
+        "title": "Waiting for a quiet branch",
+        "summary": "The review can start at 08:20 UTC unless something is pushed"
+        " before then.",
+    }
+    d.to(19)
+    assert h.launches.calls == [] and h.world.comments[1] == []
+    d.to(20)
+    assert len(h.launches.calls) == 1
+    assert h.world.body(1).startswith("Columba is reviewing")
+    assert h.world.check()["status"] == "in_progress"
+
+
+def test_a_pr_marked_ready_long_after_its_push_starts_at_once(h, day):
+    d = day()
+    h.world.add(1, draft=True)
+    d.push(SHA)
+    d.to(60)
+    assert h.jobs() == []
+    h.world.prs[1]["draft"] = False
+    assert d.look() == 1
+
+
+def test_a_push_without_a_time_counts_from_its_first_observation_once(h, day):
+    d = day()
+    h.world.add(1)
+    d.look()
+    d.to(18)
+    assert h.launches.calls == []
+    d.to(20)
+    assert len(h.launches.calls) == 1
+
+
+def test_a_settling_head_does_not_hold_back_one_that_may_start(h, day):
+    d = day()
+    h.world.add(1)
+    h.world.add(2, sha="d" * 40)
+    d.push("d" * 40, n=2)
+    h.clock.now += 30 * 60
+    d.push(SHA)
+    d.look()
+    assert [call["head"].number for call in h.launches.calls] == [2]
+    assert h.job(1).state == JobState.QUEUED
+
+
+def test_the_pushes_of_one_pr_give_one_review(h, day):
+    """The simulated week's PR: pushes at 0, 6, 25 and 47 minutes. Today's
+    rule would start four reviews and stop three."""
+    d = day()
+    h.world.add(1)
+    shas = [SHA, "c" * 40, "d" * 40, "e" * 40]
+    for minute, sha in zip((0, 6, 25, 47), shas, strict=True):
+        d.to(minute)
+        d.push(sha)
+        d.look()
+    d.to(70)
+    h.clock.now += 45 * 60
+    d.finish()
+    d.look()
+    # the third ran for two minutes when the fourth came, and stopped
+    assert d.starts == {shas[2]: 45, shas[3]: 67}
+    assert [j.state for j in h.jobs()] == [JobState.SUPERSEDED] * 3 + [JobState.DONE]
+    (review,) = h.world.reviews[1]
+    assert review["commit_id"] == shas[3]
+    assert "Newer commits exist" not in review["body"]
+    bodies = [comment["body"] for comment in h.world.comments[1]]
+    assert len(bodies) == 2  # one per review that started, none deleted
+    assert bodies[0].startswith("A newer commit `eeeeeee` replaced `ddddddd`")
+    assert bodies[1].startswith("Columba finished reviewing `eeeeeee`")
+    assert [c["status"] for c in h.world.checks] == ["completed"] * 4
+
+
+def running(h, day, *, minutes, **kwargs):
+    """A review of SHA that has run for `minutes`."""
+    h.world.add(1)
+    h.world.pushed[1] = "2020-01-01T00:00:00Z"
+    h.launches.spend = True
+    d = day(**kwargs)
+    assert d.look() == 1
+    d.to(d.minute + minutes)
+    return d
+
+
+def test_a_review_that_ran_long_enough_finishes_for_its_own_commit(h, day):
+    """D3, D7, D11: it says that newer commits exist, without inline
+    comments; the newer head waits for it, then is a delta on it."""
+    diff = Diff.from_files(
+        [{"filename": "sale/a.py", "patch": "@@ -1 +1,9 @@\n" + "+x\n" * 9}]
+    )
+    h.launches.findings = result(finding(path="sale/a.py", line=3))
+    d = running(h, day, minutes=12, reviewed_diff=lambda cfg, head: diff)
+    d.push(NEW)
+    d.look()
+    d.push(NEWER)
+    d.look()
+    assert h.job(1).state == JobState.RUNNING and h.job(1).overtaken_by == NEWER
+    assert h.job(1, NEW).state == JobState.SUPERSEDED  # queued heads, as before
+    before = h.job(1, NEWER)
+    assert before.state == JobState.QUEUED and "previous" not in before.triage
+    d.to(d.minute + 30)  # runnable by now
+    assert len(h.launches.calls) == 1
+    d.finish()
+    (review,) = h.world.reviews[1]
+    assert review["commit_id"] == SHA and "comments" not in review
+    assert (
+        review["body"]
+        .split("\n")[0]
+        .endswith(" Newer commits exist; this review covers only `aaaaaaa`.")
+    )
+    assert h.world.comments[1][0]["body"].startswith("Columba finished reviewing")
+    assert h.world.check(NEWER)["status"] == "queued"  # no verdict copied
+    h.launches.findings = None
+    h.launches.during = None
+    assert h.job(1).state == JobState.DONE
+    cycle(d.c)
+    after = h.job(1, NEWER)
+    assert after.triage["previous"]["head_sha"] == SHA
+    assert h.launches.calls[1]["previous_findings"]["head_sha"] == SHA
+
+
+def test_the_next_head_is_never_admitted_on_an_outdated_triage(h, day, fake):
+    """D7: the review ends after the poll; a later poll that cannot read
+    GitHub keeps the head waiting too."""
+    d = running(h, day, minutes=12)
+    d.push(NEW)
+    d.to(d.minute + 30)
+    d.finish()
+    d.c.scheduler.tick()  # no poll since
+    assert len(h.launches.calls) == 1
+    files = fake.routes["GET", f"{REPO}/pulls/1/files"]
+    fake.on("GET", f"{REPO}/pulls/1/files", 503)
+    d.look()
+    assert len(h.launches.calls) == 1 and h.job(1, NEW).state == JobState.QUEUED
+    fake.on("GET", f"{REPO}/pulls/1/files", files)
+    d.look()
+    assert len(h.launches.calls) == 2
+
+
+def test_the_next_head_waits_whatever_slot_is_free(h, day):
+    h.cfg = replace(h.cfg, concurrency=2)
+    d = running(h, day, minutes=12)
+    d.push(NEW)
+    d.to(d.minute + 30)
+    assert len(h.launches.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("minutes", "change", "state"),
+    [
+        (4, "push", JobState.SUPERSEDED),
+        (12, "rewrite", JobState.SUPERSEDED),
+        (12, "orphan", JobState.SUPERSEDED),
+        (12, "closed", JobState.CANCELLED),
+        (12, "draft", JobState.CANCELLED),
+        (12, "overtaken then closed", JobState.CANCELLED),
+        (12, "overtaken then draft", JobState.CANCELLED),
+        (12, "overtaken then rewrite", JobState.SUPERSEDED),
+    ],
+)
+def test_a_review_still_stops(h, day, fake, minutes, change, state):
+    d = running(h, day, minutes=minutes)
+    if change.startswith("overtaken then "):
+        d.push(NEWER)
+        d.look()
+        assert h.job(1).state == JobState.RUNNING
+        change = change.removeprefix("overtaken then ")
+    if change == "closed":
+        h.world.prs[1]["state"] = "closed"
+    elif change == "draft":
+        h.world.prs[1]["draft"] = True
+    else:
+        d.push(NEW, rewrite=change == "rewrite")
+        if change == "orphan":  # no common ancestor: GitHub answers 404
+            fake.on("GET", f"{REPO}/compare/{SHA}...{NEW}", 404)
+    d.look()
+    assert h.job(1).state == state
+    assert h.world.reviews[1] == []
+
+
+@pytest.mark.parametrize(
+    ("change", "state"),
+    [
+        ("push", JobState.DONE),
+        ("rewrite", JobState.SUPERSEDED),
+        ("closed", JobState.CANCELLED),
+        ("unproven", JobState.FAILED),
+        ("retargeted", JobState.SUPERSEDED),
+    ],
+)
+def test_a_change_after_the_last_poll_is_judged_before_publishing(
+    h, day, change, state
+):
+    """The review that was thrown away complete for a push 44 seconds
+    before its end is now published."""
+    two_branches(h)
+    d = running(h, day, minutes=30)
+    if change == "closed":
+        h.world.prs[1]["state"] = "closed"
+    else:
+        d.push(NEW, rewrite=change == "rewrite")
+    if change == "unproven":  # D5: the current head needs its own proof
+        h.world.pusher[1] = "mallory"
+    elif change == "retargeted":
+        h.world.prs[1]["base"] = {"sha": BASE, "ref": "17.0"}
+    d.finish()
+    assert h.job(1).state == state
+    assert len(h.world.reviews[1]) == (1 if change == "push" else 0)
+
+
+def test_an_overtaken_review_needs_its_own_pusher_still_on_the_roster(h, day, fake):
+    """D5: pushed and launched by one person, overtaken by another."""
+    fake.on(
+        "GET", "/orgs/acme/teams/staff/members", [{"login": "person"}, {"login": "two"}]
+    )
+    h.world.pusher[1] = "two"
+    d = running(h, day, minutes=12)
+    assert h.job(1).pushed_by == "two"
+    h.world.pusher[1] = "person"
+    d.push(NEW)
+    d.look()
+    fake.on("GET", "/orgs/acme/teams/staff/members", [{"login": "person"}])
+    d.finish()
+    assert (h.job(1).state, h.job(1).reason) == (
+        JobState.CANCELLED,
+        "the pusher left the roster",
+    )
+    assert h.world.reviews[1] == []
+
+
+def test_a_comparison_that_cannot_be_read_stops_nothing_and_publishes_nothing(
+    h, day, fake
+):
+    d = running(h, day, minutes=12)
+    d.push(NEW)
+    route = ("GET", f"{REPO}/compare/{SHA}...{NEW}")
+    readable = fake.routes[route]
+    asked = []
+
+    def compare(request):
+        asked.append(len(h.world.reviews[1]))
+        return readable if len(asked) > 3 else httpx.Response(503, json={})
+
+    fake.on(*route, compare)
+    d.look()
+    assert h.job(1).state == JobState.RUNNING and h.job(1).overtaken_by is None
+    d.finish()
+    assert h.job(1).state == JobState.DONE and len(h.world.reviews[1]) == 1
+    assert asked[:4] == [0, 0, 0, 0]
+
+
+def test_an_identifier_of_the_newer_head_is_no_exemption_for_the_guard(h, day, fake):
+    """D6: the PR's file list has it, the reviewed commit does not."""
+    h.launches.findings = result(finding(what="Mail jane@private.test about it."))
+    d = running(h, day, minutes=12)
+    d.push(NEW)
+    files = fake.routes["GET", f"{REPO}/pulls/1/files"]
+    patch = "@@ -0,0 +1 @@\n+jane@private.test"
+    fake.on("GET", f"{REPO}/pulls/1/files", [{**files[0], "patch": patch}])
+    d.finish()
+    assert (h.job(1).state, h.job(1).reason) == (JobState.DONE, "result held")
+    assert h.world.reviews[1] == []
+
+
+def leave_result(h, *, collected=True):
+    """What the review that runs now leaves on disk when its controller
+    dies: its directory, with its collected result or only its session."""
+    from tests.test_report import Collected
+
+    job = h.job(1)
+    root = h.cfg.state_dir.resolve() / "reviews" / f"{job.review_id}-x"
+    root.parent.mkdir(parents=True, exist_ok=True)
+    live = Collected(h.tmp_path / "left", "complete")
+    live.retarget(SHA)
+    live.root.rename(root)
+    recorded = {
+        "review_id": job.review_id,
+        "base_ref": "18.0",
+        "base_sha": job.review_base,
+        "head_sha": SHA,
+        "attempt": 1,
+    }
+    (root / "job.json").write_text(json.dumps(recorded))
+    if not collected:
+        for path in (root / "collected").iterdir():
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+    set_job_of(h, SHA, review_dir=str(root))
+
+
+def set_job_of(h, sha, **fields):
+    state = State(h.cfg.db_path)
+    with closing(state.db), state.db:
+        names = ", ".join(f"{k} = ?" for k in fields)
+        state.db.execute(
+            f"UPDATE jobs SET {names} WHERE head_sha = ?", (*fields.values(), sha)
+        )
+
+
+@kills
+@pytest.mark.parametrize("seen", [False, True], ids=["pushed while down", "seen"])
+def test_after_a_restart_an_overtaken_result_is_published_without_a_launch(
+    h, day, monkeypatch, seen
+):
+    """D8, D12: no exact head, no credential, no session."""
+    d = running(h, day, minutes=30)
+    leave_result(h)
+    if seen:
+        d.push(NEW)
+        d.look()
+    d.restart()
+    if not seen:
+        d.push(NEW)
+
+    def refused(*args, **kwargs):
+        raise AssertionError("the publication prepared a launch")
+
+    monkeypatch.setattr(launcher, "companion_search", refused)
+    d.look()
+    d.c.scheduler.wait()
+    assert len(h.launches.calls) == 1
+    job = h.job(1)
+    assert (job.state, job.resume_from) == (JobState.DONE, "publish")
+    (review,) = h.world.reviews[1]
+    assert review["commit_id"] == SHA and "comments" not in review
+    assert "Newer commits exist" in review["body"].split("\n")[0]
+
+
+@kills
+def test_after_a_restart_an_overtaken_session_is_never_resumed(h, day):
+    """D8: also when the poll fails, so that only the tick sees it."""
+    d = running(h, day, minutes=30)
+    leave_result(h, collected=False)
+    d.push(NEW)
+    d.look()
+    d.restart()
+    assert h.job(1).state == JobState.PAUSED
+    h.world.fail_activity = 1
+    d.look()
+    assert (h.job(1).state, h.job(1).superseded_by) == (JobState.SUPERSEDED, NEW)
+    assert len(h.launches.calls) == 1 and h.world.reviews[1] == []
+
+
+@kills
+@pytest.mark.parametrize("posted", [False, True])
+def test_a_restart_during_the_send_publishes_the_overtaken_review_once(
+    h, day, monkeypatch, posted
+):
+    """The controller dies while the review is sent, after a push: whether
+    GitHub has it is asked by its own commit, and it is there once."""
+    d = running(h, day, minutes=30)
+    leave_result(h)
+    d.push(NEW)
+    d.look()
+    send = h.world.fake.routes["POST", f"{REPO}/pulls/1/reviews"]
+
+    def die(request):
+        if posted:
+            send(request)
+        raise Killed
+
+    h.world.fake.on("POST", f"{REPO}/pulls/1/reviews", die)
+    d.finish()
+    assert h.job(1).state == JobState.RUNNING
+    h.world.fake.on("POST", f"{REPO}/pulls/1/reviews", send)
+    d.c.close()
+    d.c = h.started(**d.kwargs)
+    d.look()
+    d.c.scheduler.wait()
+    if not posted:
+        # in doubt for the publisher's window: the newer head waits too
+        assert h.job(1).state == JobState.PAUSED
+        assert len(h.launches.calls) == 1
+        d.to(d.minute + 14)
+        d.c.scheduler.wait()
+    assert h.job(1).state == JobState.DONE
+    assert len(h.world.reviews[1]) == 1
+
+
+def test_an_ambiguous_create_after_a_push_is_found_by_its_commit(h, day):
+    """D4, D11: lost after GitHub made it. The newer head is not admitted
+    while it is in doubt, and the comment never says the review stopped."""
+    d = running(h, day, minutes=30)
+    d.push(NEW)
+    d.look()
+    send = h.world.fake.routes["POST", f"{REPO}/pulls/1/reviews"]
+    reviews = h.world.fake.routes["GET", f"{REPO}/pulls/1/reviews"]
+
+    def lost(request):
+        send(request)
+        h.world.fake.on("GET", f"{REPO}/pulls/1/reviews", 503)
+        raise httpx.ReadError("lost", request=request)
+
+    h.world.fake.on("POST", f"{REPO}/pulls/1/reviews", lost)
+    d.finish()  # in doubt for the whole publication window
+    assert h.job(1).state == JobState.FAILED
+    d.to(d.minute + 10)
+    assert len(h.launches.calls) == 1 and h.job(1, NEW).state == JobState.QUEUED
+    assert "stopped" not in h.world.comments[1][0]["body"]
+    h.world.fake.on("GET", f"{REPO}/pulls/1/reviews", reviews)
+    d.look()
+    assert h.job(1).state == JobState.DONE and len(h.world.reviews[1]) == 1
+    assert h.world.comments[1][0]["body"].startswith("Columba finished reviewing")
+    d.look()
+    assert h.launches.calls[1]["previous_findings"]["head_sha"] == SHA
+
+
+@kills
+def test_a_resumed_publication_in_doubt_is_reconciled_in_the_same_process(h, day):
+    """The reconciliation had answered "nothing sent" for the paused review;
+    its publication is a new question (D11 waits for the answer)."""
+    d = running(h, day, minutes=30)
+    leave_result(h)
+    d.push(NEW)
+    d.look()
+    d.restart()
+    send = h.world.fake.routes["POST", f"{REPO}/pulls/1/reviews"]
+    reviews = h.world.fake.routes["GET", f"{REPO}/pulls/1/reviews"]
+
+    def lost(request):
+        send(request)
+        h.world.fake.on("GET", f"{REPO}/pulls/1/reviews", 503)
+        raise httpx.ReadError("lost", request=request)
+
+    h.world.fake.on("POST", f"{REPO}/pulls/1/reviews", lost)
+    d.look()
+    d.c.scheduler.wait()
+    assert h.job(1).state == JobState.FAILED
+    d.to(d.minute + 30)
+    assert len(h.launches.calls) == 1
+    h.world.fake.on("GET", f"{REPO}/pulls/1/reviews", reviews)
+    d.look()
+    assert h.job(1).state == JobState.DONE and len(h.world.reviews[1]) == 1
+
+
+@kills
+@pytest.mark.parametrize("pushed", [False, True])
+def test_a_checkpoint_never_collected_gives_way_to_newer_commits(h, day, pushed):
+    """D8: the poll fails, so that the publication sees the push first."""
+    from columba.controller import resume as resumes
+    from tests.test_launcher import write_live
+
+    d = running(h, day, minutes=30)
+    leave_result(h, collected=False)
+    out = Path(h.job(1).review_dir) / "attempts" / "1" / "out"
+    out.mkdir(parents=True)
+    write_live(out, SHA)
+    d.restart()
+    d.c.scheduler.checkpoint = lambda job: resumes.Checkpoint(
+        resumes.LIVE, checkpoint=True
+    )
+    if pushed:
+        d.push(NEW)
+    h.world.fail_activity = 1
+    d.look()
+    d.c.scheduler.wait()
+    job = h.job(1)
+    assert job.resume_from == "publish" and len(h.launches.calls) == 1
+    assert job.state == (JobState.SUPERSEDED if pushed else JobState.DONE)
+    assert len(h.world.reviews[1]) == (0 if pushed else 1)
+
+
+def test_a_retargeted_pr_whose_triage_fails_is_tried_again(h, fake):
+    """D10: not a final failure for the new branch."""
+    two_branches(h)
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        h.world.prs[1]["base"] = {"sha": BASE, "ref": "17.0"}
+        files = fake.routes["GET", f"{REPO}/pulls/1/files"]
+        fake.on("GET", f"{REPO}/pulls/1/files", 503)
+        c.poll()
+        assert h.job(1).state == JobState.QUEUED
+        fake.on("GET", f"{REPO}/pulls/1/files", files)
+        cycle(c)
+        assert (h.job(1).state, h.job(1).base_ref) == (JobState.DONE, "17.0")
+    finally:
+        c.close()
+
+
+def test_a_branch_put_back_on_the_reviewed_head_is_no_newer_commit(h, day):
+    d = running(h, day, minutes=12)
+    d.push(NEW)
+    d.look()
+    assert h.job(1).overtaken_by == NEW
+    h.world.move(1, SHA)
+    d.look()
+    assert h.job(1).overtaken_by is None
+    d.finish()
+    (review,) = h.world.reviews[1]
+    assert "Newer commits" not in review["body"]
+
+
+def test_a_lost_slot_is_freed_only_by_a_confirmed_cleanup(h, day, monkeypatch, fake):
+    """D9: retried on every iteration, told in one issue after 30 minutes
+    (sent later when GitHub refuses it), and the collected review is then
+    published."""
+    alerts = Alerts(fake)
+    d = running(h, day, minutes=12)
+    leave_result(h)
+    h.launches.cleanup = ("container_not_removed",)
+    monkeypatch.setattr(launcher, "Docker", DaemonDown)
+    monkeypatch.setattr(launcher, "CLEANUP_PAUSE_SECONDS", 0)
+    d.finish()
+    h.world.add(2, sha="d" * 40)
+    h.world.pushed[2] = "2020-01-01T00:00:00Z"
+    d.to(d.minute + 28)
+    assert alerts.opened == []
+    fake.on("GET", alerts.path, 503)
+    d.to(d.minute + 10)
+    fake.on("GET", alerts.path, alerts.list)
+    d.to(d.minute + 60)
+    assert alerts.titles() == ["Columba: a review slot is stuck"]
+    assert "site#1" in alerts.opened[0]["body"]
+    assert len(h.launches.calls) == 1 and h.job(1).state == JobState.RUNNING
+    monkeypatch.setattr(launcher, "Docker", NoContainers)
+    h.launches.cleanup = ()
+    d.look()
+    d.c.scheduler.wait()
+    assert h.job(1).state == JobState.DONE and len(h.world.reviews[1]) == 1
+
+
+def test_a_launch_that_always_fails_after_issuance_ends_failed(h):
+    """D9: its slot is recovered on the next iteration, not at the next
+    restart; the worker's retry limit still bounds it."""
+    launched = []
+
+    def broken(head, cfg, **kw):
+        launched.append(kw["review_id"])
+        raise launcher.LaunchError("docker create failed")
+
+    h.world.add(1)
+    h.world.pushed[1] = "2020-01-01T00:00:00Z"
+    c = h.started(launch=broken)
+    try:
+        for _ in range(6):
+            cycle(c)
+        job = h.job(1)
+        assert (job.state, job.worker_retries) == (JobState.FAILED, 2)
+        assert len(launched) == 3
+    finally:
+        c.close()
+
+
+# --- gate 8.2 -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [422, 429])
+@pytest.mark.parametrize(
+    ("change", "state", "reason"),
+    [
+        ("outsider", JobState.FAILED, "no push proof"),
+        ("draft", JobState.CANCELLED, "draft"),
+        ("pusher left", JobState.CANCELLED, "the pusher left the roster"),
+        ("author left", JobState.CANCELLED, "is not in the roster"),
+    ],
+)
+def test_every_send_repeats_the_whole_judgement(
+    h, day, fake, status, change, state, reason
+):
+    """Finding 1: between the worker's recheck and the second send."""
+    team = "/orgs/acme/teams/staff/members"
+    fake.on("GET", team, [{"login": "person"}, {"login": "two"}, {"login": "three"}])
+    h.world.pusher[1] = "two"
+    d = running(h, day, minutes=12)
+    create = fake.routes["POST", f"{REPO}/pulls/1/reviews"]
+
+    def refuse_once(request):
+        fake.on("POST", f"{REPO}/pulls/1/reviews", create)
+        h.world.pusher[1] = "mallory" if change == "outsider" else "three"
+        d.push(NEW)
+        if change == "draft":
+            h.world.prs[1]["draft"] = True
+        elif change == "pusher left":
+            fake.on("GET", team, [{"login": "person"}, {"login": "three"}])
+        elif change == "author left":
+            fake.on("GET", team, [{"login": "two"}, {"login": "three"}])
+        headers = {"retry-after": "1"} if status == 429 else {}
+        return httpx.Response(status, headers=headers, json={"message": "no"})
+
+    fake.on("POST", f"{REPO}/pulls/1/reviews", refuse_once)
+    d.finish()
+    assert h.world.reviews[1] == []
+    assert h.job(1).state == state and reason in h.job(1).reason
+
+
+def test_a_comparison_that_may_pass_never_buys_a_full_review(h, day, fake):
+    """Finding 3: a 503 while the next head is triaged again."""
+    d = running(h, day, minutes=12)
+    d.push(NEW)
+    d.to(d.minute + 30)
+    d.finish()
+    route = ("GET", f"{REPO}/compare/{SHA}...{NEW}")
+    compare = fake.routes[route]
+    fake.on(*route, 503)
+    d.look()
+    assert len(h.launches.calls) == 1 and "full_review" not in h.job(1, NEW).triage
+    fake.on(*route, compare)
+    d.look()
+    assert h.launches.calls[1]["triage"]["previous"]["head_sha"] == SHA
+
+
+@pytest.mark.parametrize(
+    ("change", "state"),
+    [("outsider", JobState.SUPERSEDED), ("lagging", JobState.RUNNING)],
+)
+def test_only_a_definite_lack_of_proof_stops_a_started_review(h, day, change, state):
+    """Finding 5: it could never be published. An activity that does not
+    show the push yet may still prove it."""
+    d = running(h, day, minutes=12)
+    d.push(NEW)
+    if change == "outsider":
+        h.world.pusher[1] = "mallory"
+    else:
+        h.world.pusher[1] = None  # no push listed yet
+    d.look()
+    assert h.job(1).state == state
+
+
+@pytest.mark.parametrize("approval", [False, True])
+def test_a_check_or_comment_that_could_not_be_created_is_created_later(
+    h, fake, approval
+):
+    """Finding 6: once the publisher's window says that the create is not
+    there."""
+    h.world.add(1)
+    c = h.started(now=h.clock.utc)
+    try:
+        path = f"{REPO}/issues/1/comments" if approval else f"{REPO}/check-runs"
+        create = fake.routes["POST", path]
+        fake.on("POST", path, 503)
+        poll = c.poll()
+        if approval:
+            set_job(h, 1, state="waiting_ok")
+        c.display(poll)
+        fake.on("POST", path, create)
+        made = h.world.comments[1] if approval else h.world.checks
+        c.display(c.poll())
+        assert made == []  # in doubt
+        h.clock.now += 11 * 60
+        c.display(c.poll())
+        c.display(c.poll())
+        assert len(made) == len(h.world.checks) == 1
+    finally:
+        c.close()
+
+
+def test_a_rewrite_right_before_the_send_ends_the_check_too(h, day, fake):
+    """Finding 7: after the worker's recheck, so that the publisher sees it
+    first."""
+    d = running(h, day, minutes=12)
+    reviews = fake.routes["GET", f"{REPO}/pulls/1/reviews"]
+
+    def list_reviews(request):
+        if h.world.prs[1]["head"]["sha"] == SHA:
+            d.push(NEW, rewrite=True)
+        return reviews(request)
+
+    fake.on("GET", f"{REPO}/pulls/1/reviews", list_reviews)
+    d.finish()
+    assert h.job(1).state == JobState.SUPERSEDED and h.world.reviews[1] == []
+    d.look()
+    assert h.world.body(1).startswith("A newer commit `ccccccc` replaced")
+    assert h.world.check()["status"] == "completed"
+    assert h.world.check()["output"]["title"] == "No verdict: superseded"

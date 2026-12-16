@@ -16,7 +16,7 @@ import pytest
 from columba.config import RepoConfig
 from columba.controller.delta import Since
 from columba.controller.diff import Diff
-from columba.controller.eligibility import PullHead
+from columba.controller.eligibility import Launched, PullHead, recheck
 from columba.controller.github import GitHub, GitHubApp, GitHubError, role_scopes
 from columba.controller.publisher import Outcome, Publisher, guard_hits, step_label
 from columba.controller.render import PauseReason, Reason, Status, Verdict
@@ -93,11 +93,11 @@ class Clock:
                 callback()
 
 
-def pr_data(number=1, sha=SHA, base=BASE, state="open", **fields):
+def pr_data(number=1, sha=SHA, ref="18.0", state="open", **fields):
     return {
         "number": number,
         "head": {"sha": sha, "ref": "branch", "repo": {"full_name": "acme/site"}},
-        "base": {"sha": base, "ref": "18.0"},
+        "base": {"sha": BASE, "ref": ref},
         "user": {"login": "person", "type": "User"},
         "state": state,
         **fields,
@@ -314,8 +314,7 @@ def test_started_comment_is_edited_with_typed_templates(setup, fake):
     pub.start(head, 5)
     marker = f"<!-- columba:started head={SHA} -->"
     assert remote.comments[1][0]["body"] == (
-        "Columba started reviewing `aaaaaaa`. "
-        f"Waiting in the queue (position 5).\n\n{marker}"
+        f"Columba will review `aaaaaaa`. Position 5 in the queue.\n\n{marker}"
     )
     pub.set_status(head, "waiting_ok")
     assert remote.comments[1][0]["body"] == (
@@ -428,9 +427,9 @@ def test_check_has_one_run_and_coalesces_to_latest_valid_step(setup, fake):
 @pytest.mark.parametrize(
     ("changed", "expected", "message"),
     [
-        ({"state": "closed"}, Outcome.CLOSED, "Waiting in the queue"),
+        ({"state": "closed"}, Outcome.CLOSED, "in the queue"),
         ({"sha": "c" * 40}, Outcome.SUPERSEDED, "A newer commit `ccccccc` replaced"),
-        ({"base": "c" * 40}, Outcome.SUPERSEDED, "The base branch moved"),
+        ({"ref": "17.0"}, Outcome.SUPERSEDED, "The target branch changed"),
     ],
 )
 def test_review_rechecks_pr_and_marks_the_old_head(
@@ -454,12 +453,12 @@ def test_pr_is_refetched_after_files_and_review_reconciliation(setup, fake):
     pub.start(head, 1)
 
     def list_reviews(request):
-        fake.on("GET", PR, pr_data(base="c" * 40))
+        fake.on("GET", PR, pr_data(ref="17.0"))
         return []
 
     fake.on("GET", REVIEWS, list_reviews)
     assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.SUPERSEDED
-    assert "The base branch moved" in remote.comments[1][0]["body"]
+    assert "The target branch changed" in remote.comments[1][0]["body"]
     assert not fake.calls("POST", REVIEWS)
 
 
@@ -813,13 +812,12 @@ def test_rate_limit_retry_rechecks_the_target_before_sending_again(setup, fake):
     pub.start(head, 1)
 
     def limited(request):
-        fake.on("GET", PR, pr_data(base="c" * 40))
+        fake.on("GET", PR, pr_data(ref="17.0"))
         return httpx.Response(429, headers={"retry-after": "1"})
 
     fake.on("POST", REVIEWS, limited)
     assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.SUPERSEDED
     assert len(fake.calls("POST", REVIEWS)) == 1
-    assert "The base branch moved" in remote.comments[1][0]["body"]
     state = State(cfg.db_path)
     with closing(state.db):
         assert state.get_post("site", 1, SHA, "review")["state"] == "pending"
@@ -866,7 +864,7 @@ def test_cli_sample_dry_run_runs_steps_and_writes_body_only(setup, fake, publish
     payload = json.loads((directory / "review.json").read_text())
     assert payload["commit_id"] == SHA
     assert not payload.get("comments")
-    assert "Waiting in the queue" not in (directory / "started.md").read_text()
+    assert "in the queue" not in (directory / "started.md").read_text()
     history = [
         json.loads(line)
         for line in (directory / "check.jsonl").read_text().splitlines()
@@ -1047,7 +1045,7 @@ def test_cli_refuses_if_roster_read_disconnects(setup, fake, publish_test, capsy
     [
         ({"state": "closed"}, "No verdict: PR closed", "Columba is reviewing"),
         ({"sha": "c" * 40}, "No verdict: superseded", "A newer commit"),
-        ({"base": "c" * 40}, "No verdict: superseded", "The base branch moved"),
+        ({"ref": "17.0"}, "No verdict: superseded", "The target branch changed"),
     ],
 )
 def test_cli_finishes_when_the_pr_changes(
@@ -1068,7 +1066,7 @@ def test_cli_finishes_when_the_pr_changes(
     [
         ({"state": "closed"}, Reason.PR_CLOSED, "Columba is reviewing"),
         ({"sha": "c" * 40}, Reason.SUPERSEDED, "A newer commit"),
-        ({"base": "c" * 40}, Reason.SUPERSEDED, "The base branch moved"),
+        ({"ref": "17.0"}, Reason.SUPERSEDED, "The target branch changed"),
     ],
 )
 @pytest.mark.parametrize("lookup_fails", [False, True])
@@ -1390,16 +1388,18 @@ def test_cli_resumes_unconfirmed_check_completion_before_marking_done(
 
 
 @pytest.mark.parametrize(
-    ("change", "expected", "prefix"),
+    ("change", "expected"),
     [
-        ({"state": "closed"}, Outcome.CLOSED, "Columba started"),
-        ({"sha": "c" * 40}, Outcome.SUPERSEDED, "A newer commit"),
-        ({"base": "c" * 40}, Outcome.SUPERSEDED, "The base branch moved"),
+        ({"state": "closed"}, Outcome.CLOSED),
+        ({"sha": "c" * 40}, Outcome.SUPERSEDED),
+        ({"ref": "17.0"}, Outcome.SUPERSEDED),
     ],
 )
 def test_pending_review_rechecks_target_and_keeps_its_reservation(
-    setup, fake, change, expected, prefix
+    setup, fake, change, expected
 ):
+    """The comment does not say that the review stopped: it may be there
+    (story 8.2 D4)."""
     _, _, remote = setup
     head = PullHead.from_api("site", pr_data())
     pub = publisher(setup)
@@ -1411,7 +1411,7 @@ def test_pending_review_rechecks_target_and_keeps_its_reservation(
 
     fake.on("GET", PR, pr_data(**change))
     assert publisher(setup).publish_review(head, data, secrets=()) == expected
-    assert remote.comments[1][0]["body"].startswith(prefix)
+    assert remote.comments[1][0]["body"].startswith("Columba will review")
     fake.on("GET", PR, pr_data())
     assert publisher(setup).publish_review(head, data, secrets=()) == Outcome.PENDING
     assert len(fake.calls("POST", REVIEWS)) == 1
@@ -1430,12 +1430,14 @@ def test_closed_target_is_recognized_when_review_listing_fails(setup, fake):
     assert not fake.calls("POST", REVIEWS)
 
 
-def test_review_preflight_recognizes_closed_target_on_listing_error(setup, fake):
+def test_a_closed_pr_never_answers_for_a_review_that_cannot_be_listed(setup, fake):
+    """Story 8.2 D4: whether the review is there is asked of GitHub again."""
     head = PullHead.from_api("site", pr_data())
     fake.on("GET", PR, pr_data(state="closed"))
     fake.on("GET", REVIEWS, 503)
 
-    assert publisher(setup).review_status(head) == Outcome.CLOSED
+    with pytest.raises(GitHubError):
+        publisher(setup).review_status(head)
     assert not publication_requests(fake)
 
 
@@ -1449,11 +1451,11 @@ def test_blocked_finish_reports_the_changed_target_and_keeps_the_review_pending(
     fake.on("POST", REVIEWS, 503)
     with pytest.raises(GitHubError):
         pub.publish_review(head, result(finding()), secrets=())
-    fake.on("GET", PR, pr_data(base="c" * 40))
+    fake.on("GET", PR, pr_data(ref="17.0"))
 
     assert pub.finish(head, None, Reason.SUPERSEDED) == Outcome.SUPERSEDED
     assert remote.checks[0]["status"] == "queued"
-    assert remote.comments[1][0]["body"].startswith("The base branch moved")
+    assert remote.comments[1][0]["body"].startswith("Columba will review")
     fake.on("GET", PR, pr_data())
     assert pub.review_status(head) == Outcome.PENDING
 
@@ -2509,3 +2511,233 @@ def test_a_secret_in_a_filtered_question_still_holds(setup, fake, tmp_path):
     assert pub.publish_review(head, filtered, secrets=(), report=report) == (
         Outcome.HELD
     )
+
+
+# --- story 8.2: a review published after newer commits -----------------------------
+
+COMPARE = f"/repos/acme/site/compare/{SHA}...{'c' * 40}"
+OWN_DIFF = Diff.from_files(
+    [{"filename": "sale/a.py", "patch": "@@ -1 +1,9 @@\n" + "+x\n" * 9}]
+)
+NEWER_NOTE = " Newer commits exist; this review covers only `aaaaaaa`."
+
+
+@pytest.fixture
+def proven(fake):
+    """Whatever head the PR has, its push is by the roster's `person`."""
+    fake.on("GET", "/orgs/acme/teams/staff/members", [{"login": "person"}])
+
+    def activity(request):
+        answer = fake.routes["GET", PR]
+        pull = answer
+        return [
+            {
+                "activity_type": "push",
+                "after": pull["head"]["sha"],
+                "actor": {"login": "person"},
+            }
+        ]
+
+    fake.on("GET", "/repos/acme/site/activity", activity)
+
+
+def overtake(fake, **answer):
+    fake.on("GET", PR, pr_data(sha="c" * 40))
+    fake.on("GET", COMPARE, {"status": "ahead", **answer})
+
+
+def judgement(pub, head, *, finish=True):
+    """The worker's, of a review launched on a push by `person`."""
+    launched = Launched("acme/site", "branch", "person") if finish else None
+    return lambda: recheck(
+        pub._reader,
+        pub.cfg,
+        pub.cfg.repos[0],
+        head.number,
+        head_sha=head.head_sha,
+        base_ref=head.base,
+        launched=launched,
+    )
+
+
+def publish_own(pub, head, *, finish=True):
+    return pub.publish_review(
+        head,
+        result(finding(path="sale/a.py", line=3)),
+        secrets=(),
+        diff=OWN_DIFF,
+        judge=judgement(pub, head, finish=finish),
+    )
+
+
+def sent(fake):
+    return [json.loads(request.content) for request in fake.calls("POST", REVIEWS)]
+
+
+def begun(setup):
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, 1)
+    return pub, head
+
+
+def test_the_current_head_keeps_its_inline_comments(setup, fake, proven):
+    pub, head = begun(setup)
+    assert publish_own(pub, head) == Outcome.PUBLISHED
+    (payload,) = sent(fake)
+    assert len(payload["comments"]) == 1 and NEWER_NOTE not in payload["body"]
+
+
+@pytest.mark.parametrize("finish", [False, True])
+def test_newer_commits_are_accepted_only_for_a_review_to_finish(
+    setup, fake, proven, finish
+):
+    pub, head = begun(setup)
+    overtake(fake)
+    if not finish:
+        assert publish_own(pub, head, finish=False) == Outcome.SUPERSEDED
+        assert sent(fake) == []
+        return
+    assert publish_own(pub, head) == Outcome.PUBLISHED
+    (payload,) = sent(fake)
+    assert "comments" not in payload and payload["commit_id"] == SHA
+    assert payload["body"].split("\n")[0].endswith(NEWER_NOTE)
+
+
+@pytest.mark.parametrize("status", [429, 422])
+def test_a_push_between_two_sends_is_said_by_the_second(setup, fake, proven, status):
+    pub, head = begun(setup)
+    create = fake.routes["POST", REVIEWS]
+
+    def refuse_once(request):
+        fake.on("POST", REVIEWS, create)
+        overtake(fake)
+        headers = {"retry-after": "1"} if status == 429 else {}
+        return httpx.Response(status, headers=headers, json={"message": "no"})
+
+    fake.on("POST", REVIEWS, refuse_once)
+    assert publish_own(pub, head) == Outcome.PUBLISHED
+    first, second = sent(fake)
+    assert "comments" in first and NEWER_NOTE not in first["body"]
+    assert "comments" not in second and NEWER_NOTE in second["body"]
+
+
+def test_a_push_right_before_the_send_is_said(setup, fake, proven):
+    pub, head = begun(setup)
+    render = pub._render
+
+    def rendered(*args, **kw):
+        overtake(fake)  # rendered, then judged again
+        return render(*args, **kw)
+
+    pub._render = rendered
+    assert publish_own(pub, head) == Outcome.PUBLISHED
+    (payload,) = sent(fake)
+    assert NEWER_NOTE in payload["body"] and "comments" not in payload
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [("diverged", Outcome.SUPERSEDED), ("closed", Outcome.CLOSED)],
+)
+def test_a_rewrite_or_a_closure_between_two_sends_stops_the_second(
+    setup, fake, proven, change, expected
+):
+    pub, head = begun(setup)
+
+    def refuse(request):
+        overtake(fake, status="diverged")
+        if change == "closed":
+            fake.on("GET", PR, pr_data(state="closed"))
+        return httpx.Response(429, headers={"retry-after": "1"})
+
+    fake.on("POST", REVIEWS, refuse)
+    assert publish_own(pub, head) == expected
+    assert len(sent(fake)) == 1
+
+
+def test_an_unreadable_comparison_is_never_permission_to_publish(setup, fake, proven):
+    pub, head = begun(setup)
+    overtake(fake)
+    fake.on("GET", COMPARE, 503)
+    with pytest.raises(GitHubError):
+        publish_own(pub, head)
+    assert sent(fake) == []
+
+
+def test_a_review_to_finish_needs_its_own_diff(setup):
+    pub, head = begun(setup)
+    with pytest.raises(ValueError, match="newer"):
+        pub.publish_review(
+            head, result(finding()), secrets=(), judge=judgement(pub, head)
+        )
+
+
+def test_a_check_alone_then_its_comment(setup, fake, proven):
+    """D2: one check for the head's whole life, and a comment once it
+    starts."""
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    at = {"starts_at": "2026-12-16T08:20:00+00:00"}
+    assert pub.start(head, comment=False, **at) is None
+    assert remote.comments[1] == [] and len(remote.checks) == 1
+    assert "08:20 UTC" in remote.checks[0]["output"]["summary"]
+    assert pub.has_check("site", 1, SHA) and not pub.has_started("site", 1, SHA)
+    pub.set_status(head, "queued", position=2)
+    pub.set_check(head, "queued", position=2)
+    assert remote.comments[1] == []
+    assert remote.checks[0]["output"]["summary"] == "Position 2 in the queue."
+    pub.start(head, status="running")
+    assert len(remote.comments[1]) == len(remote.checks) == 1
+    assert not pub.shown_final("site", 1, SHA)
+
+
+@pytest.mark.parametrize("mode", ["live", "dry-run"])
+@pytest.mark.parametrize("when", ["before", "before the send", "after a 429"])
+def test_the_text_for_newer_commits_is_checked_for_names_too(
+    setup, fake, proven, tmp_path, mode, when
+):
+    """Story 8.3 over 8.2: other words meet without the inline comments,
+    whenever the push is seen; nothing that holds a name is sent."""
+    from columba.controller.environment import record_copy
+    from tests.test_names import COPY, build
+
+    if mode == "dry-run" and when == "after a 429":
+        pytest.skip("a dry run sends nothing")
+    cfg, _, remote = setup
+    build(cfg)
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup, mode)
+    pub.start(head, 1)
+    c = _live_report(tmp_path)
+    record_copy(c.root, 1, COPY)
+    report = c.load()
+    render = pub._render
+
+    def rendered(*args, newer, **kw):
+        payload = render(*args, newer=newer, **kw)
+        if when == "before the send":
+            overtake(fake)
+        return payload | {"body": "Zélie\nQuartenoud"} if newer else payload
+
+    pub._render = rendered
+    if when == "before":
+        overtake(fake)
+
+    def limited(request):
+        overtake(fake)
+        return httpx.Response(429, headers={"retry-after": "1"})
+
+    fake.on("POST", REVIEWS, limited)
+    outcome = pub.publish_review(
+        head,
+        report.findings,
+        secrets=(),
+        report=report,
+        diff=OWN_DIFF,
+        judge=judgement(pub, head),
+    )
+    assert outcome == Outcome.HELD and pub.held_record(head)
+    assert len(sent(fake)) == (1 if when == "after a 429" else 0)
+    assert not pub.review_in_doubt("site", 1, SHA)

@@ -5,6 +5,7 @@ Git runs for real against a local bare repo; Docker is a fake.
 
 import dataclasses
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -133,7 +134,10 @@ def test_a_conflicting_pr_gets_merge_conflict_and_no_tree(tmp_path, config):
     dirs = launcher.prepare(head, config, "t", remote_url=url, e2e=RUNS)
     assert not dirs.pr.exists()
     assert dirs.e2e.e2e == environment.MERGE_CONFLICT and not dirs.e2e.runs
-    assert json.loads(dirs.job.read_text())["databases"] == []
+    job = json.loads(dirs.job.read_text())
+    assert job["databases"] == []
+    # Story 8.1 D4: the paths, read before the merge was aborted.
+    assert job["merge_conflict"] == {"paths": ["theme/__manifest__.py"], "count": 1}
     # The code review still gets its trees.
     assert git("rev-parse", "HEAD", cwd=dirs.head) == head.head_sha
 
@@ -185,3 +189,106 @@ def test_the_driver_check_refuses_only_drivers(tmp_path):
     git("config", "filter.evil.smudge", "cat", cwd=repo)
     with pytest.raises(LaunchError, match="filter driver"):
         launcher._refuse_drivers(repo, env)
+
+
+# --- story 8.1: the integrated tree without E2E, and bases that stay ---------------
+
+NO_STACK = environment.E2EStart(environment.NO_STACK)
+
+
+@pytest.mark.parametrize("e2e", [None, NO_STACK], ids=["disabled", "no_stack"])
+def test_the_merge_is_there_without_e2e(tmp_path, config, e2e):
+    url, head = make_remote(tmp_path, base=BASE, later=LATER, pr=CLEAN_PR)
+    dirs = launcher.prepare(head, config, "t", remote_url=url, e2e=e2e)
+    assert (dirs.pr / "theme/models.py").is_file()
+    assert (dirs.pr / "crm/__manifest__.py").is_file()
+    assert "merge_conflict" not in json.loads(dirs.job.read_text())
+
+
+def test_only_the_first_conflicts_are_named(tmp_path, config):
+    names = [f"m/{n:02}.txt" for n in range(25)]
+    url, head = make_remote(
+        tmp_path,
+        base={name: "a\n" for name in names},
+        later={name: "b\n" for name in names},
+        pr={name: "c\n" for name in names},
+    )
+    dirs = launcher.prepare(head, config, "t", remote_url=url)
+    conflict = json.loads(dirs.job.read_text())["merge_conflict"]
+    assert conflict == {"paths": names[:20], "count": 25}
+
+
+def rewrite_base(tmp_path, url):
+    """18.0 force-pushed: the commit the review runs on is gone from it."""
+    work = tmp_path / "work"
+    git("checkout", "-q", "--orphan", "rewritten", cwd=work)
+    git("commit", "-q", "-m", "rewritten", cwd=work)
+    git("push", "-q", "-f", url, "rewritten:refs/heads/18.0", cwd=work)
+
+
+def test_a_resume_keeps_a_base_its_branch_no_longer_holds(tmp_path, config):
+    """D2, D7: pinned in the mirror, its objects survive a prune."""
+    url, head = make_remote(tmp_path, base=BASE, later=LATER, pr=CLEAN_PR)
+    first = launcher.prepare(head, config, "t", remote_url=url, e2e=RUNS)
+    merged = git("rev-parse", "HEAD", cwd=first.pr)
+    rewrite_base(tmp_path, url)
+    with pytest.raises(launcher.PRMoved, match="base"):  # a fresh launch still stops
+        launcher.prepare(head, config, "t", remote_url=url, e2e=RUNS)
+    mirror = config.state_dir / "mirrors" / "site.git"
+    git("gc", "--quiet", "--prune=now", cwd=mirror)
+    dirs = launcher.reuse(
+        head,
+        config,
+        "t",
+        launcher.Resume(first.root, "sess-1"),
+        review_id=first.review_id,
+        remote_url=url,
+        e2e=RUNS,
+    )
+    assert git("rev-parse", "HEAD", cwd=dirs.base) == head.base_sha
+    assert git("rev-parse", "HEAD", cwd=dirs.pr) == merged
+
+
+def test_pins_go_with_their_review_directory(tmp_path, config):
+    url, head = make_remote(tmp_path, base=BASE, later=LATER, pr=CLEAN_PR)
+    first = launcher.prepare(head, config, "t", remote_url=url)
+    second = launcher.prepare(head, config, "t", remote_url=url)
+    mirror = config.state_dir / "mirrors" / "site.git"
+
+    def pins():
+        refs = git("for-each-ref", "--format=%(refname)", launcher.PINS, cwd=mirror)
+        return refs.splitlines()
+
+    assert pins() == sorted(
+        launcher._pin_ref(d.review_id, "base") for d in (first, second)
+    )
+    shutil.rmtree(first.root)  # retention
+    third = launcher.prepare(head, config, "t", remote_url=url)
+    assert pins() == sorted(
+        launcher._pin_ref(d.review_id, "base") for d in (second, third)
+    )
+
+
+def test_the_reviewed_diff_is_the_commits_own(tmp_path, config):
+    """Story 8.2 D6: after newer commits, from the mirror, without what the
+    base branch holds, whatever the files' bytes."""
+    url, head = make_remote(tmp_path, base=BASE, later=LATER, pr=CLEAN_PR)
+    work = tmp_path / "work"
+    (work / "latin.txt").write_bytes(b"caf\xe9\rx\n")
+    git("add", "-A", cwd=work)
+    git("commit", "-q", "-m", "bytes", cwd=work)
+    reviewed = dataclasses.replace(head, head_sha=git("rev-parse", "HEAD", cwd=work))
+    git("push", "-q", url, "feature:refs/pull/7/head", cwd=work)
+    launcher.prepare(reviewed, config, "t", remote_url=url)
+    put(work, {"newer.txt": "jane@private.test\n"})
+    git("commit", "-q", "-m", "newer", cwd=work)
+    newer = dataclasses.replace(head, head_sha=git("rev-parse", "HEAD", cwd=work))
+    git("push", "-q", url, "feature:refs/pull/7/head", cwd=work)
+    launcher.prepare(newer, config, "t", remote_url=url)
+    diff = launcher.reviewed_diff(config, reviewed)
+    assert set(diff.hunks) == {"crm/__manifest__.py", "latin.txt"}
+    assert diff.commentable("latin.txt", 1) and not diff.commentable("latin.txt", 2)
+    assert "jane@private.test" not in diff.text
+    assert "jane@private.test" in launcher.reviewed_diff(config, newer).text
+    with pytest.raises(LaunchError, match="diff"):
+        launcher.reviewed_diff(config, dataclasses.replace(reviewed, head_sha="f" * 40))

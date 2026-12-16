@@ -7,7 +7,9 @@ push proof before running PR code (FR3) comes on top of this.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
@@ -33,6 +35,9 @@ class PullHead:
     author: str
     author_is_bot: bool
     base: str
+    # The base GitHub records for the PR, which stays behind when the branch
+    # advances. The head a review runs on and publishes has the review's own
+    # base here (story 8.1: the branch's tip at its first claim).
     base_sha: str
     draft: bool
     title: str
@@ -67,6 +72,12 @@ class PushProof:
     # error, a rate limit, a lost connection): no completed check, so the
     # caller retries instead of judging the head unproven.
     retryable: bool = False
+    # The push that proves the head: who, and when as GitHub says it.
+    pusher: str | None = None
+    pushed_at: str | None = None
+    # The latest push is someone's outside the roster: no later read of it
+    # can prove the head.
+    outsider: bool = False
 
 
 def read_roster(gh: GitHub, org: str, team: str) -> frozenset[str]:
@@ -111,7 +122,7 @@ def author_refusal(
     return None
 
 
-def _transient(error: GitHubError) -> bool:
+def transient(error: GitHubError) -> bool:
     """A server error, a timeout or a rate limit may pass; a refusal (a fork
     outside the installation, a missing repo) is a completed answer."""
     if error.status in (408, 429) or error.status >= 500:
@@ -140,7 +151,7 @@ def push_proof(gh: GitHub, head: PullHead, roster: frozenset[str]) -> PushProof:
             {"ref": f"refs/heads/{head.head_ref}", "per_page": 30},
         )
     except GitHubError as e:
-        return PushProof(False, f"push history unreadable ({e.status})", _transient(e))
+        return PushProof(False, f"push history unreadable ({e.status})", transient(e))
     except httpx.HTTPError:
         return PushProof(False, "push history unreadable (connection)", True)
     latest = next((a for a in activities if a["activity_type"] in PUSH_TYPES), None)
@@ -152,18 +163,82 @@ def push_proof(gh: GitHub, head: PullHead, roster: frozenset[str]) -> PushProof:
     if not pusher:
         return PushProof(False, "the pusher is unknown")
     if pusher.lower() not in roster:
-        return PushProof(False, f"pushed by {pusher}, who is not in the roster")
-    return PushProof(True, f"pushed by {pusher}")
+        return PushProof(
+            False, f"pushed by {pusher}, who is not in the roster", outsider=True
+        )
+    when = latest.get("timestamp")
+    return PushProof(
+        True,
+        f"pushed by {pusher}",
+        pusher=pusher,
+        pushed_at=when if isinstance(when, str) else None,
+    )
+
+
+class Ancestry(StrEnum):
+    """Story 8.2 D4: a reviewed head against the PR's current one."""
+
+    IDENTICAL = "identical"
+    DESCENDANT = "descendant"  # the current head's history contains it
+    REWRITTEN = "rewritten"
+    UNREADABLE = "unreadable"  # try again; never publish on it
+
+
+def ancestry(
+    reader: GitHub, cfg: Config, repo: str, reviewed: str, current: str
+) -> Ancestry:
+    """The one judgement of whether a review of `reviewed` still says
+    something about a PR whose head is `current`. Only the comparison's
+    status counts: it is right however many files the comparison lists."""
+    if reviewed == current:
+        return Ancestry.IDENTICAL
+    path = f"/repos/{cfg.github.org}/{repo}/compare/{reviewed}...{current}"
+    try:
+        status = reader.get(path)["status"]
+    except GitHubError as error:
+        # 404: a commit GitHub no longer has, or no common ancestor
+        return Ancestry.REWRITTEN if error.status == 404 else Ancestry.UNREADABLE
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        return Ancestry.UNREADABLE
+    return Ancestry.DESCENDANT if status == "ahead" else Ancestry.REWRITTEN
+
+
+@dataclass(frozen=True)
+class Launched:
+    """The branch and the proven pusher a review was launched on (8.2 D5)."""
+
+    head_repo: str
+    head_ref: str
+    pushed_by: str
+
+
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def branch_tip(reader: GitHub, cfg: Config, repo: str, branch: str) -> str:
+    """The commit a branch points at now (story 8.1 D1: the base a review
+    runs on). Raises GitHubError or httpx.HTTPError when it cannot be read."""
+    path = f"/repos/{cfg.github.org}/{repo}/git/ref/heads/{branch}"
+    try:
+        sha = reader.get(path)["object"]["sha"]
+    except (KeyError, TypeError):
+        sha = None
+    if not isinstance(sha, str) or not _COMMIT.fullmatch(sha):
+        raise GitHubError(502, "GET", path, "not a commit")
+    return sha
 
 
 @dataclass(frozen=True)
 class Recheck:
     """The PR read again right before PR code runs or a result is published
-    (FR3), judged on that copy only. `head` is the fresh copy when it read."""
+    (FR3), judged on that copy only. `head` is the fresh copy when it read:
+    on `ok` it is the reviewed head, or a newer one (`launched`); `proof`
+    then proves that copy's push."""
 
     kind: Literal["ok", "unreadable", "moved", "closed", "refused", "no_proof"]
     problem: str | None = None
     head: PullHead | None = None
+    proof: PushProof | None = None
 
     @property
     def ok(self) -> bool:
@@ -177,12 +252,18 @@ def recheck(
     number: int,
     *,
     head_sha: str,
-    base_sha: str | None = None,
+    base_ref: str | None = None,
     roster: frozenset[str] | None = None,
+    launched: Launched | None = None,
 ) -> Recheck:
-    """Read the PR again: the same head (and base, when given), still open
-    and eligible, and its latest push proven (FR3). The roster is read
-    again unless given. Shared by `review-local` and the controller."""
+    """Read the PR again: the same head (and target branch, when given),
+    still open and eligible, and its latest push proven (FR3). A base branch
+    that advanced changes nothing (story 8.1 D3). The roster is read again
+    unless given. `launched`: a review that may be published after newer
+    commits (story 8.2 D5); a head that contains the reviewed one, on the
+    same branch, is then as good, when its own push is proven and the
+    pusher the review was launched on is still on the roster. Shared by
+    `review-local` and the controller."""
     path = f"/repos/{cfg.github.org}/{repo.name}/pulls/{number}"
     try:
         head = PullHead.from_api(repo.name, reader.get(path))
@@ -190,10 +271,20 @@ def recheck(
         return Recheck("unreadable", str(e) or type(e).__name__)
     if head.state != "open":
         return Recheck("closed", head.state, head)
-    if head.head_sha != head_sha:
-        return Recheck("moved", "the PR head moved", head)
-    if base_sha is not None and head.base_sha != base_sha:
-        return Recheck("moved", "the PR base moved", head)
+    newer = head.head_sha != head_sha
+    if newer:
+        if launched is None or (head.head_repo, head.head_ref) != (
+            launched.head_repo,
+            launched.head_ref,
+        ):
+            return Recheck("moved", "the PR head moved", head)
+        relation = ancestry(reader, cfg, repo.name, head_sha, head.head_sha)
+        if relation == Ancestry.UNREADABLE:
+            return Recheck("unreadable", "the comparison is unreadable", head)
+        if relation == Ancestry.REWRITTEN:
+            return Recheck("moved", "the PR head moved", head)
+    if base_ref is not None and head.base != base_ref:
+        return Recheck("moved", "the PR targets another branch", head)
     if roster is None:
         try:
             roster = read_roster(reader, cfg.github.org, cfg.github.roster_team)
@@ -202,9 +293,11 @@ def recheck(
     reason = refusal(head, repo, roster, cfg.github.bot_allowlist)
     if reason:
         return Recheck("refused", reason, head)
+    if newer and launched is not None and launched.pushed_by.lower() not in roster:
+        return Recheck("refused", "the pusher left the roster", head)
     proof = push_proof(reader, head, roster)
     if proof.retryable:
         return Recheck("unreadable", proof.reason, head)
     if not proof.ok:
         return Recheck("no_proof", proof.reason, head)
-    return Recheck("ok", None, head)
+    return Recheck("ok", None, head, proof)

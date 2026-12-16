@@ -241,6 +241,45 @@ def test_the_merge_conflict_and_no_stack_texts(c):
     assert "Not applicable" not in text
 
 
+def based(c, **conflict):
+    job = {"base_ref": "18.0", "base_sha": "fedcba9" + "0" * 33, **conflict}
+    (c.root / "job.json").write_text(json.dumps(job))
+    return c
+
+
+def test_the_review_says_which_base_commit_it_ran_on(c):
+    assert "Reviewed on top of" not in body(c.load())  # an older job.json
+    text = body(based(c).load())
+    assert "\nReviewed on top of `18.0` at `fedcba9`.\n" in text
+
+
+def test_a_conflict_comes_right_after_the_verdict_line(c):
+    """Story 8.1 D4: before anything else, a few files then a count."""
+    paths = [f"crm/{n}.py" for n in range(7)]
+    based(c, merge_conflict={"paths": paths, "count": 9})
+    lines = body(c.load()).split("\n")
+    assert lines[1:3] == [
+        "",
+        "This PR conflicts with `18.0` at `fedcba9` in `crm/0.py`, `crm/1.py`,"
+        " `crm/2.py`, `crm/3.py`, `crm/4.py` and 4 more files. Its code was read but"
+        " not tested; merge or rebase it and push.",
+    ]
+    assert "Reviewed on top of" not in body(c.load())
+
+
+def test_a_conflict_is_scanned_and_archived_as_its_own_fact(c):
+    report = based(c, merge_conflict={"paths": ["crm/a.py"], "count": 1}).load()
+    assert report.prose()["conflicts/0"] == "crm/a.py"
+    assert not report.unfinished
+    assert report.base_record() == {
+        "schema_version": 1,
+        "base_ref": "18.0",
+        "base_sha": "fedcba9" + "0" * 33,
+        "conflicts": ["crm/a.py"],
+        "conflict_count": 1,
+    }
+
+
 def test_the_stored_decision_is_used(c):
     report = c.load()
     findings = report.findings

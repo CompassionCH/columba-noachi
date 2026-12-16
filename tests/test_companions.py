@@ -552,6 +552,34 @@ def test_pinned_shas_are_reused_on_resume_without_a_search(
     assert git("rev-parse", "HEAD", cwd=merged) == first.companions[0].merged_sha
 
 
+def test_a_companion_runs_on_its_branchs_tip_and_a_resume_keeps_it(
+    gh, fake, config, repos, tmp_path, monkeypatch
+):
+    """Story 8.1 D6, D7: the branch is then rewritten and the PR force-pushed;
+    the resume takes the two commits the review pinned."""
+    acc = make_repo(tmp_path, "accounting", 298)
+    monkeypatch.setattr(
+        "columba.controller.companions.remote_url", lambda org, repo: acc.url
+    )
+    serve(fake, acc)
+    no_branch_matches(fake, "tools", "clash", "empty")
+    first = run_find(gh, config, "acme/accounting#298", review_id="r-1")
+    (companion,) = first.companions
+    assert companion.base_sha == acc.tip_sha  # not the base GitHub records
+    work = tmp_path / "accounting-work"
+    work.mkdir()
+    git("init", "-q", "-b", "rewritten", cwd=work)
+    git("commit", "-q", "--allow-empty", "-m", "rewritten", cwd=work)
+    for ref in ("refs/heads/18.0", "refs/pull/298/head"):
+        git("push", "-q", "-f", acc.url, f"rewritten:{ref}", cwd=work)
+    again = run_find(
+        gh, config, "x", review_id="r-1", pinned=first.to_json(pinned=True)
+    )
+    assert again.companions == first.companions
+    with pytest.raises(launcher.PRMoved):  # another review pinned nothing
+        run_find(gh, config, "x", review_id="r-2", pinned=first.to_json(pinned=True))
+
+
 def test_a_pinned_replay_commit_of_another_pr_is_refused(gh, fake, config, repos):
     acc, tools = repos["accounting"], repos["tools"]
     serve(fake, acc)
@@ -630,3 +658,51 @@ def test_prepare_checks_out_and_pins_the_companions(gh, fake, config, repos, tmp
     assert (dirs.companions / "accounting" / "merged" / "a.txt").is_file()
     assert isinstance(dirs.companion_set, CompanionSet)
     assert launcher.job_companions(dirs) == job["companions"]
+
+
+def test_a_review_that_starts_over_takes_its_pinned_companions(
+    gh, fake, config, tmp_path, monkeypatch
+):
+    """Gate 8.1, finding 1: the companion is pushed to between two attempts
+    of one review; the second, in a new directory, gets the first's code."""
+    from tests.test_launcher import make_remote
+
+    acc = make_repo(tmp_path, "accounting", 298)
+    monkeypatch.setattr(
+        "columba.controller.companions.remote_url", lambda org, repo: acc.url
+    )
+    serve(fake, acc)
+    no_branch_matches(fake, "tools", "clash", "empty")
+    root = tmp_path / "pr"
+    root.mkdir()
+    bare, pr = make_remote(root, {"x.txt": "base\n"}, {"x.txt": "pr\n"})
+
+    def attempt(**kwargs):
+        dirs = launcher.prepare(
+            pr,
+            config,
+            "t",
+            remote_url=str(bare),
+            review_id="r-1",
+            companion_search=Search(gh, "acme/accounting#298", ROSTER),
+            **kwargs,
+        )
+        return dirs, launcher.job_companions(dirs)
+
+    first, pins = attempt()
+    work = tmp_path / "pushed"
+    git("clone", "-q", acc.url, str(work))
+    git("fetch", "-q", "origin", "refs/pull/298/head", cwd=work)
+    git("checkout", "-q", "FETCH_HEAD", cwd=work)
+    (work / "a.txt").write_text("pushed since\n")
+    git("commit", "-q", "-am", "pushed since", cwd=work)
+    pushed = git("rev-parse", "HEAD", cwd=work)
+    git("push", "-q", acc.url, "HEAD:refs/pull/298/head", cwd=work)
+    serve(fake, dataclasses.replace(acc, head_sha=pushed))
+
+    second, again = attempt(companion_pins=pins)
+    assert second.root != first.root and again == pins
+    merged = second.companions / "accounting" / "merged"
+    assert git("rev-parse", "HEAD", cwd=merged) == pins[0]["merged_sha"]
+    _, searched = attempt()  # what the second attempt did before
+    assert searched[0]["head_sha"] == pushed

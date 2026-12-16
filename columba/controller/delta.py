@@ -15,10 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import httpx
-
 from columba.config import Config
-from columba.controller.eligibility import PullHead
+from columba.controller.eligibility import PullHead, transient
 from columba.controller.github import GitHub, GitHubError
 from columba.schemas import validate_e2e
 
@@ -49,7 +47,8 @@ class Previous:
     head_sha: str
     findings: dict[str, Any]
     # Story 7.2 D9 (C11): its archive's `stop.json` names a stop (7.6
-    # writes it there): the delta then gets the full estimate and limits.
+    # writes it there), or its `base.json` a conflict (story 8.1): the delta
+    # then gets the full estimate and limits.
     unfinished: bool = False
 
 
@@ -90,6 +89,16 @@ def archived_stop(directory: Path) -> bool:
     )
 
 
+def archived_conflict(directory: Path) -> bool:
+    """Story 8.1 D9: True when the archived review's head did not merge into
+    its base (`base.json`): it read the code without testing it."""
+    try:
+        data = json.loads((directory / "base.json").read_bytes())
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and bool(data.get("conflict_count"))
+
+
 def previous_files(
     cfg: Config, repo: str, pr: int, sha: str, state: State | None = None
 ) -> dict[str, dict[str, Any]]:
@@ -115,7 +124,9 @@ def previous_review(
     state: State, publisher: Publisher, head: PullHead
 ) -> Previous | None:
     """D1: the last head of the same PR, other than `head`, whose job is done
-    with a published review (any verdict), with its archived findings."""
+    with a published review (any verdict), with its archived findings. One
+    whose head conflicted with its base counts as unfinished: this head gets
+    the checks it could not run (story 8.1 D4, D9)."""
     rows = state.db.execute(
         "SELECT head_sha FROM jobs WHERE repo = ? AND pr = ? AND state = 'done'"
         " AND head_sha != ? ORDER BY finished_at DESC, id DESC",
@@ -127,7 +138,11 @@ def previous_review(
             directory = archive_dir(
                 publisher.cfg, head.repo, head.number, row[0], state
             )
-            return Previous(row[0], findings, archived_stop(directory))
+            return Previous(
+                row[0],
+                findings,
+                archived_stop(directory) or archived_conflict(directory),
+            )
     return None
 
 
@@ -136,7 +151,9 @@ def compare(
 ) -> dict[str, dict[str, Any]] | str:
     """D2: the files changed from `previous_sha` to the head, by path, when
     the head's history contains the previous head; otherwise why the review
-    is a full one."""
+    is a full one. A read that failed for a reason that may pass is raised:
+    the triage is tried again, never settled as a full review (story 8.2
+    D10)."""
     path = (
         f"/repos/{cfg.github.org}/{head.repo}/compare/{previous_sha}...{head.head_sha}"
     )
@@ -150,7 +167,11 @@ def compare(
                 str(file["previous_filename"])
             if type(file["additions"]) is not int or type(file["deletions"]) is not int:
                 raise TypeError("invalid line counts")
-    except (GitHubError, httpx.HTTPError, KeyError, TypeError):
+    except GitHubError as error:
+        if transient(error):
+            raise
+        return PREVIOUS_UNAVAILABLE
+    except (KeyError, TypeError):
         return PREVIOUS_UNAVAILABLE
     if status != "ahead":
         return HISTORY_REWRITTEN

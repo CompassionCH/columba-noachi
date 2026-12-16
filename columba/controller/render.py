@@ -7,6 +7,7 @@ import math
 import re
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from functools import partial
 from typing import Any
@@ -345,13 +346,28 @@ def started_is_final(body: str) -> bool:
     return body.startswith(
         (
             "A newer commit ",
-            "The base branch moved ",
+            "The base branch moved ",  # posted before story 8.1
+            "The target branch changed ",
             "Columba did not publish ",
             "Columba finished reviewing ",
             "Columba could not finish ",
             "Columba stopped reviewing ",
         )
     )
+
+
+def queued_text(position: int | None, starts_at: str | None = None) -> str:
+    """What a queued review waits for: its branch to stay quiet (story 8.2
+    D1), then its turn."""
+    if starts_at is not None:
+        when = datetime.fromisoformat(starts_at).astimezone(UTC)
+        return (
+            f"The review can start at {when:%H:%M} UTC unless something is pushed"
+            " before then."
+        )
+    if type(position) is not int or position < 1:
+        raise ValueError("queue position must be a positive integer")
+    return f"Position {position} in the queue."
 
 
 def started_body(
@@ -367,18 +383,15 @@ def started_body(
     pause: PauseReason | None = None,
     runaway_factor: float | None = None,
     attempt: int | None = None,
+    starts_at: str | None = None,
     rerun: int = 0,
     sample: bool = False,
 ) -> str:
     short = f"`{sha[:7]}`"
     match Status(status):
         case Status.QUEUED:
-            if type(position) is not int or position < 1:
-                raise ValueError("queue position must be a positive integer")
-            body = (
-                f"Columba started reviewing {short}. "
-                f"Waiting in the queue (position {position})."
-            )
+            # A job whose comment exists already and that waits again.
+            body = f"Columba will review {short}. {queued_text(position, starts_at)}"
         case Status.RUNNING:
             # story 3.2 D7: a resumed review says which attempt is running
             resumed = ""
@@ -421,7 +434,8 @@ def started_body(
             )
         case Status.BASE_CHANGED:
             body = (
-                f"The base branch moved since {short} was queued; this review stopped."
+                f"The target branch changed since {short} was queued; "
+                "this review stopped."
             )
         case Status.CANCELLED:
             if Reason(reason) not in (Reason.PR_CLOSED, Reason.NOT_ELIGIBLE):
@@ -723,6 +737,37 @@ FULL_REVIEW_TEXT = {  # controller text (story 3.3 D6)
     PREVIOUS_UNAVAILABLE: "the comparison with {sha} could not be read",
     DELTA_TOO_LARGE: "too many files changed since {sha} for a delta review",
 }
+
+
+CONFLICTS_NAMED = 5  # paths in conflict named in the review; the rest counted
+
+
+def _conflict(report: Any) -> list[str]:
+    """Story 8.1 D4: right after the verdict line, that the PR conflicts
+    with its base branch, and in which files."""
+    base = report.base
+    if base is None or not base.conflict_count:
+        return []
+    named = [
+        _fit(path, 120, code_span, code=True)
+        for path in base.conflicts[:CONFLICTS_NAMED]
+    ]
+    if more := base.conflict_count - len(named):
+        named.append(f"{more} more {'file' if more == 1 else 'files'}")
+    files = " and ".join(filter(None, (", ".join(named[:-1]), named[-1])))
+    return [
+        f"This PR conflicts with {code_span(base.ref)} at `{base.sha[:7]}` in"
+        f" {files}. Its code was read but not tested; merge or rebase it and push.",
+        "",
+    ]
+
+
+def _base_line(report: Any) -> list[str]:
+    """Story 8.1 D1: the base commit the PR was reviewed on."""
+    base = report.base
+    if base is None or base.conflict_count:  # a conflict names it above
+        return []
+    return [f"Reviewed on top of {code_span(base.ref)} at `{base.sha[:7]}`.", ""]
 
 
 def still_present(
@@ -1190,6 +1235,7 @@ def _verdict_line(
     findings: dict[str, Any],
     extra_should: int = 0,
     stop: str | None = None,
+    newer: bool = False,
 ) -> str:
     """Decisions Log 2026-12-10: the headline, one plain sentence,
     `**Changes requested** on `<sha7>` (1 must fix, 2 suggestions).`; with
@@ -1197,7 +1243,7 @@ def _verdict_line(
     stop text, after `UNFINISHED_NOTE` (which `unfinished_review` reads);
     its "unfinished" reason is then not repeated. When only Columba's test
     environment keeps the verdict back, it adds `NOTHING_BLOCKS` (story 8.6
-    D3)."""
+    D3). `newer`: the PR has newer commits (story 8.2 D3)."""
     reason = decision.reason
     if decision.verdict is not None:
         title, why = verdict_title(decision.verdict), ""
@@ -1220,6 +1266,8 @@ def _verdict_line(
         and ENVIRONMENT_REASONS.issuperset(reasons)
     ):
         line += f" {NOTHING_BLOCKS}"
+    if newer:
+        line += f" Newer commits exist; this review covers only `{sha[:7]}`."
     return line
 
 
@@ -1377,14 +1425,20 @@ def render_review(
     decision: Decision | None = None,
     fan_out: bool = False,
     since: Since | None = None,
+    newer: bool = False,
 ) -> dict[str, Any]:
     """`fan_out`: the PR was reviewed area by area; the coverage then lists
     every area (story 3.1). `since`: the previous review, for a delta or a
-    full review that says why (story 3.3)."""
+    full review that says why (story 3.3). `newer`: the PR has newer
+    commits than the reviewed one (story 8.2 D3)."""
     sha = findings["head_sha"]
     if decision is None:
         decision = decide(findings, blockers)
-    headline = [_verdict_line(sha, decision, findings), "", *_since(findings, since)]
+    headline = [
+        _verdict_line(sha, decision, findings, newer=newer),
+        "",
+        *_since(findings, since),
+    ]
     impact = _impact(findings)
     notes = environment_notes(findings)
     human = human_items(findings)
@@ -1660,7 +1714,8 @@ def decide_live(report: Any, findings: dict[str, Any]) -> Decision:
     if not report.modules_known:  # gate A6: no clean verdict without them
         reasons.append(Reason.MODULES_UNKNOWN)
     status = report.env_status
-    if status is not None and status["e2e"] == "merge_conflict":
+    conflict = report.base is not None and report.base.conflict_count > 0
+    if conflict or (status is not None and status["e2e"] == "merge_conflict"):
         reasons.append(Reason.E2E_MERGE_CONFLICT)  # story 7.2 gate A2
     if status is not None and status["e2e"] == "no_stack":
         reasons.append(Reason.E2E_NO_STACK)  # milestone 2, V2
@@ -1924,6 +1979,7 @@ def render_live_review(
     fan_out: bool = False,
     since: Since | None = None,
     org: str = "CompassionCH",
+    newer: bool = False,
 ) -> dict[str, Any]:
     """A live review (complete or unfinished, D6 and D7), sized like
     `render_review`."""
@@ -1933,8 +1989,9 @@ def render_live_review(
     stop, investigated = unfinished(report)
     uncited = uncited_failures(report, findings)
     headline = [
-        _verdict_line(sha, decision, findings, len(uncited), stop),
+        _verdict_line(sha, decision, findings, len(uncited), stop, newer),
         "",
+        *_conflict(report),
         *_since(findings, since),
     ]
     human = human_items(
@@ -1990,7 +2047,7 @@ def render_live_review(
         headline=headline,
         human=human,
         optional=optional,
-        footer=[*([done_by] if done_by else [])],
+        footer=[*_base_line(report), *([done_by] if done_by else [])],
         steps=steps,
         extra=extra,
         since=since,

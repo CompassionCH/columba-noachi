@@ -46,6 +46,7 @@ default. `review.timeout_minutes` is now the live session's hard stop
 ```sh
 uv run columba run           # poll, queue, review and publish until stopped
 uv run columba run --once    # one iteration, wait for its reviews, then exit
+                             # (a head pushed less than review.settle_minutes ago waits)
 ```
 
 `columba run` is one process: it serves the metering proxy and the staging
@@ -209,7 +210,10 @@ The reason and the deadline are in the review directory's
 `collected/stop.json`. A run whose final turn was called is unfinished even
 when its files are complete. A newer head or a closed PR stops the
 container too (stop `stopped`), but then nothing is published: the newer
-head's review takes over. A result whose files are not coherent at all
+head's review takes over. A review that has run for
+`review.finish_after_minutes` (10) is not stopped by newer commits on top of
+its own: it finishes and is published for its own commit, and the newer head
+waits for it (story 8.2). A result whose files are not coherent at all
 fails (`invalid findings`), or stays paused when the latch fired.
 
 A review interrupted by a controller restart after it spent is paused,
@@ -221,7 +225,14 @@ on disk, the session resumes in a new attempt (`attempts/<n>/`): the
 environment is rebuilt (new role, passwords and databases), the earlier
 checkpoint is carried into the new `out/`, and earlier test runs are named
 with their attempt (`a1:T3`). When it cannot resume, its last checkpoint is
-published as unfinished with stop `interrupted`.
+published as unfinished with stop `interrupted`. When newer commits were
+pushed meanwhile, only a collected result is published; any other
+interrupted review is superseded.
+
+A review whose container could not be confirmed removed, or whose proxy
+token not revoked, keeps its slot (`cleanup unresolved` in
+`uv run columba queue`). Columba tries again on every iteration and opens an
+incident after 30 minutes; check that Docker answers.
 
 Columba never retries an unfinished head by itself: the next push gets a
 delta session that reviews in full the areas the unfinished review did not

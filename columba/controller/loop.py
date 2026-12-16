@@ -46,7 +46,16 @@ from columba.controller import (
 from columba.controller import report as reports
 from columba.controller import resume as resumes
 from columba.controller.diff import Diff
-from columba.controller.eligibility import PullHead, recheck
+from columba.controller.eligibility import (
+    Ancestry,
+    Launched,
+    PullHead,
+    PushProof,
+    Recheck,
+    ancestry,
+    branch_tip,
+    recheck,
+)
 from columba.controller.github import GitHubApp, GitHubError, Role
 from columba.controller.guard import scan
 from columba.controller.jobs import (
@@ -54,6 +63,7 @@ from columba.controller.jobs import (
     UNFINISHED_STATES,
     Job,
     JobState,
+    load_job,
     load_jobs,
 )
 from columba.controller.ledger import TokenStore, usd
@@ -160,6 +170,10 @@ def _show_failed(job: Job) -> Reason:
     return Reason.REVIEW_FAILED
 
 
+# A job in one of these states waits for its first claim.
+WAITING_STATES = frozenset(
+    {JobState.QUEUED, JobState.WAITING_FUNDS, JobState.WAITING_OK}
+)
 # A claimed job in one of these states may have a review (or a held result)
 # that its state does not show yet: the publication reconciliation decides.
 RECONCILED_STATES = frozenset(
@@ -193,6 +207,7 @@ class Controller:
         publication_window: float = PUBLICATION_WINDOW_SECONDS,
         postgres_factory: Callable[[Config], Any] | None = None,
         staging_factory: Callable[[Config], Any] | None = None,
+        reviewed_diff: Callable[[Config, PullHead], Diff] = launcher.reviewed_diff,
     ):
         self.cfg = cfg
         self.app = app
@@ -222,6 +237,7 @@ class Controller:
         self.sleep = sleep
         self.now = now
         self.publication_window = publication_window
+        self.reviewed_diff = reviewed_diff
         if postgres_factory is None:
             from columba.controller.pg import Postgres
 
@@ -239,6 +255,8 @@ class Controller:
             shutting_down=self.stopping.is_set,
             record_approval=money.record_approval,
             revoke_github=launcher.github_revoker(app),
+            now=lambda: self.now(),
+            slot_lost=self._slot_lost,
         )
         # when a failed refresh (image, stack) is tried again
         self._retry_at: dict[str, float] = {}
@@ -258,15 +276,108 @@ class Controller:
     def _claimable(self, job: Job) -> bool:
         """Listed PRs only (D5). A paused review whose findings were
         archived or held is the publication reconciliation's to finish,
-        never a resume's (story 3.2). A replay is review-local's only
-        (story 6.1)."""
+        never a resume's (story 3.2): only when it found that nothing is on
+        GitHub may the collected result be sent (story 8.2 D8). A waiting
+        head waits for its predecessor (D11). A replay is review-local's
+        only (story 6.1)."""
         if job.mode == REPLAY or not listed(self.cfg, job.repo, job.pr):
             return False
-        if job.state == JobState.PAUSED and self._publisher is not None:
+        if self._publisher is None:
+            return True
+        if job.state == JobState.PAUSED:
             return not self._publisher.publication_attempted(
                 job.repo, job.pr, job.head_sha
+            ) or (
+                job.id in self._no_review and self.scheduler.checkpoint(job).collected
             )
+        return self._predecessors_settled(job) and not self._triage_outdated(job)
+
+    def _predecessors_settled(self, job: Job) -> bool:
+        """Story 8.2 D11: no other head of the PR may still publish, nor has
+        a publication in doubt."""
+        publisher = self.publisher
+        rows = self.state.db.execute(
+            "SELECT * FROM jobs WHERE repo = ? AND pr = ? AND id != ?",
+            (job.repo, job.pr, job.id),
+        ).fetchall()
+        for other in map(Job.from_row, rows):
+            if other.mode == REPLAY:
+                continue
+            if other.state in (JobState.RUNNING, JobState.PAUSED):
+                return False
+            answered = other.id in self._no_review or other.id in self._settled
+            if not answered and publisher.review_in_doubt(
+                other.repo, other.pr, other.head_sha
+            ):
+                return False
         return True
+
+    def _triage_outdated(self, job: Job) -> bool:
+        """Story 8.2 D7: a review of the PR was published since this head was
+        triaged, so it is no longer sized, nor judged, against the last one.
+        The next poll triages it again."""
+        if job.reruns or not _verified(job):  # never a delta; not triaged yet
+            return False
+        known = deltas.since(job.triage)
+        last = deltas.previous_review(self.state, self.publisher, job_head(job))
+        return (known.head_sha if known else None) != (last.head_sha if last else None)
+
+    def _finishing(self, queue: Queue, head: PullHead) -> frozenset[int]:
+        """Story 8.2 D3, D4, D8: the jobs of the PR's older heads that this
+        one does not stop: a review that has run long enough, or whose
+        result is collected, when this head builds on its commit. A
+        comparison that cannot be read stops nothing: the next poll asks
+        again, and nothing is published on it."""
+        kept = set()
+        for job in queue.unfinished(head.repo, head.number):
+            if (
+                job.head_sha == head.head_sha
+                or job.base_ref != head.base
+                or not self._may_finish(job)
+            ):
+                continue
+            if job.overtaken_by != head.head_sha:
+                relation = ancestry(
+                    self.reader, self.cfg, head.repo, job.head_sha, head.head_sha
+                )
+                if relation == Ancestry.REWRITTEN:
+                    continue
+                if relation == Ancestry.DESCENDANT:
+                    queue.overtake(job.id, head.head_sha)
+                    log.info(
+                        "job %d: finishes although %s is newer",
+                        job.id,
+                        head.head_sha[:7],
+                    )
+            kept.add(job.id)
+        return frozenset(kept)
+
+    def _may_finish(self, job: Job) -> bool:
+        if job.state == JobState.RUNNING:
+            return job.stop_reason is None and ran_long_enough(
+                job, self.cfg, self.now()
+            )
+        return (
+            job.state == JobState.PAUSED
+            and job.review_id is not None
+            and not TokenStore(self.state).exhausted(job.review_id)
+            and self.scheduler.checkpoint(job).collected
+        )
+
+    def _slot_lost(self, job: Job) -> None:
+        """Story 8.2 D9: a review's cleanup could not be confirmed for 30
+        minutes; its slot stays taken. Called on every iteration from then
+        on, so that an alert GitHub refused is sent later; its issue is
+        opened once (story 8.5)."""
+        self.incident(
+            "review-slot-stuck",
+            "a review slot is stuck",
+            f"The cleanup of the review of {job.repo}#{job.pr} has not been"
+            " confirmed for more than 30 minutes: its container or its proxy"
+            " token may still be there. Its slot stays taken, and no other"
+            " review can use it, until Columba confirms the cleanup. It tries"
+            " again every few minutes; check that Docker answers.",
+        )
 
     # --- process -------------------------------------------------------------
 
@@ -405,12 +516,20 @@ class Controller:
         self._step("image", self.refresh_image)
         self._step("stack", self.refresh_stack)
         if not self.stopping.is_set():
-            self._step("scheduler tick", self.scheduler.tick)
+            self._step("recovery", self.scheduler.recover, again=True)  # 8.2 D9
+            self._step("scheduler tick", self.tick)
         self._step("retention", self.sweep_retention)
         self._step("reconciliation", self.reconcile)
         self._step("status display", self.display, poll)
         self._step("spend alert", self.alert)
         return poll
+
+    def tick(self) -> None:
+        for job in self.scheduler.tick().claimed:
+            # its new attempt may publish: what an earlier one's
+            # reconciliation found no longer answers for it
+            self._settled.discard(job.id)
+            self._no_review.discard(job.id)
 
     # --- D3.1: poll to queue ---------------------------------------------------
 
@@ -444,20 +563,45 @@ class Controller:
                     # D4: no proof, no job; a newer head still replaces older work
                     reason = found.proof.reason if found.proof else "not checked"
                     log.info("%s: no push proof (%s): no job", where, reason)
-                    queue.supersede_pr(head.repo, head.number, head.head_sha)
-                elif self._enqueue(queue, head):
+                    queue.supersede_pr(
+                        head.repo,
+                        head.number,
+                        head.head_sha,
+                        # a review that could never be published stops now; a
+                        # push GitHub does not show yet may still be proven
+                        ()
+                        if found.proof is not None and found.proof.outsider
+                        else self._finishing(queue, head),
+                    )
+                elif self._enqueue(queue, head, found.proof):
                     creatable.add((head.repo, head.number, head.head_sha))
             queue.cancel_closed(open_prs, repo.name)
         return Poll(True, heads, frozenset(creatable))
 
-    def _enqueue(self, queue: Queue, head: PullHead) -> bool:
+    def _runnable_at(self, proof: PushProof) -> str:
+        """Story 8.2 D1: `review.settle_minutes` after the push that brought
+        the head; a push GitHub gives no time for counts as seen now."""
+        now = self.now()
+        try:
+            pushed = datetime.fromisoformat(
+                (proof.pushed_at or "").replace("Z", "+00:00")
+            )
+            pushed = min(pushed, now)
+        except (ValueError, TypeError):  # none, or without a time zone
+            pushed = now
+        return (pushed + timedelta(minutes=self.cfg.review.settle_minutes)).isoformat()
+
+    def _enqueue(self, queue: Queue, head: PullHead, proof: PushProof) -> bool:
         """Bring the head into the queue, returning whether it may start."""
+        finishing = self._finishing(queue, head)
         row = self.state.db.execute(
             "SELECT * FROM jobs WHERE repo = ? AND pr = ? AND head_sha = ?",
             (head.repo, head.number, head.head_sha),
         ).fetchone()
         job = Job.from_row(row) if row is not None else None
         rerun = job.reruns if job is not None else 0
+        if job is not None and job.overtaken_by is not None:
+            queue.overtake(job.id, None)  # the branch is back on this head
         if job is None and self._publisher is not None:
             where = f"{head.repo}#{head.number} {head.head_sha[:7]}"
             try:
@@ -470,10 +614,16 @@ class Controller:
                     _describe(error),
                 )
                 # A newer head still replaces older work while discovery retries.
-                queue.supersede_pr(head.repo, head.number, head.head_sha)
+                queue.supersede_pr(head.repo, head.number, head.head_sha, finishing)
                 return False
             if github_id is not None:
-                job = queue.adopt(head, ADOPTED, rerun=rerun, github_id=github_id)
+                job = queue.adopt(
+                    head,
+                    ADOPTED,
+                    rerun=rerun,
+                    github_id=github_id,
+                    finishing=finishing,
+                )
                 log.info("job %d %s: %s", job.id, where, ADOPTED)
                 return False
         if job is not None and (
@@ -481,13 +631,15 @@ class Controller:
             or (
                 job.state in UNFINISHED_STATES
                 and job.stop_reason is None
-                and job.base_sha == head.base_sha
+                and job.base_ref == head.base
                 and _verified(job)
             )
         ):
             # nothing an enqueue would change: spare the triage reads
-            queue.supersede_pr(head.repo, head.number, head.head_sha)
+            queue.supersede_pr(head.repo, head.number, head.head_sha, finishing)
             self._rerun(queue, job, head)
+            if job.state in WAITING_STATES and self._triage_outdated(job):
+                self._retriage(queue, job, head)
             return True
         # story 3.3 D1: the PR's last published review, for a delta review;
         # never for a rerun, a fresh full review (story 7.6, gate O1)
@@ -500,8 +652,48 @@ class Controller:
             found: Any = fetch_triage(self.reader, self.cfg, head, previous)
         except TriageIncomplete as incomplete:
             found = incomplete
-        queue.enqueue(head, found, rerun=rerun)
+            usable = (
+                job is not None and _verified(job) and job.base_ref in (None, head.base)
+            )
+            if incomplete.retryable and not usable:
+                # Story 8.2 D10: left to the next polls, never a final failure
+                log.warning(
+                    "%s#%d %s: not triaged (%s); the next poll tries again",
+                    head.repo,
+                    head.number,
+                    head.head_sha[:7],
+                    incomplete.reason,
+                )
+                queue.supersede_pr(head.repo, head.number, head.head_sha, finishing)
+                return False
+        queue.enqueue(
+            head,
+            found,
+            rerun=rerun,
+            runnable_at=self._runnable_at(proof),
+            finishing=finishing,
+        )
         return True
+
+    def _retriage(self, queue: Queue, job: Job, head: PullHead) -> None:
+        """Story 8.2 D7: size a waiting head against the review published
+        since. It is not admitted before (`_claimable`)."""
+        previous = deltas.previous_review(self.state, self.publisher, head)
+        try:
+            found = fetch_triage(self.reader, self.cfg, head, previous)
+        except TriageIncomplete as incomplete:
+            log.warning(
+                "job %d: not triaged again (%s); the next poll tries again",
+                job.id,
+                incomplete.reason,
+            )
+            return
+        if queue.retriage(job.id, found):
+            log.info(
+                "job %d: triaged again after the review of %s",
+                job.id,
+                previous.head_sha[:7] if previous else "no other head",
+            )
 
     def _rerun(self, queue: Queue, job: Job, head: PullHead) -> None:
         """Story 7.6 D11: a head published unfinished, still the PR's
@@ -528,6 +720,7 @@ class Controller:
             command.comment_id,
             triage=full,
             base_sha=head.base_sha,
+            base_ref=head.base,
         ):
             log.info(
                 "job %d: fresh review of an unfinished head (rerun %d)",
@@ -649,7 +842,12 @@ class Controller:
             pr = cache[(job.repo, job.pr)]
         if pr is None:
             return None
-        return replace(pr, head_sha=job.head_sha, base_sha=job.base_sha)
+        return replace(
+            pr,
+            head_sha=job.head_sha,
+            base=job.base_ref or pr.base,
+            base_sha=job.review_base or job.base_sha,
+        )
 
     def pause_reason(self, job: Job, state: State | None = None) -> PauseReason:
         latched = job.review_id is not None and TokenStore(
@@ -662,15 +860,17 @@ class Controller:
         return PauseReason.INTERRUPTED
 
     def display(self, poll: Poll) -> None:
-        """Show each job's state on its started comment and check (FR4,
+        """Show each job's state on its check and its started comment (FR4,
         FR43). Creates them only for heads this iteration's successful poll
         found eligible, listed and proven; otherwise updates existing ones.
-        Writes nothing when what is shown is current."""
+        A waiting review has its check alone (story 8.2 D2): the comment
+        comes when it starts (`_Worker.prepare`), or here when an approver
+        must release it. Writes nothing when what is shown is current."""
         publisher = self.publisher
         queued = [
             job
             for job in load_jobs(self.state, frozenset({JobState.QUEUED}))
-            if listed(self.cfg, job.repo, job.pr)
+            if listed(self.cfg, job.repo, job.pr) and not job.settling(self.now())
         ]
         positions = {job.id: n for n, job in enumerate(queued, 1)}
         cache: dict[tuple[str, int], PullHead | None] = {}
@@ -681,17 +881,18 @@ class Controller:
             ended = job.state not in UNFINISHED_STATES
             if ended and job.review_id is not None and job.id not in self._no_review:
                 continue  # a review may exist: reconciliation answers first
-            if publisher.comment_final(*key):
+            if publisher.shown_final(*key):
                 if ended:
                     self._settled.add(job.id)
                 continue
+            comment = job.state == JobState.WAITING_OK
             create = (
                 key in poll.creatable
                 and job.state != JobState.RUNNING
                 and not ended
-                and not publisher.has_started(*key)
+                and not publisher.shown(*key, comment=comment)
             )
-            if not create and not publisher.has_started(*key):
+            if not create and not publisher.has_check(*key):
                 if ended:
                     self._settled.add(job.id)
                 continue
@@ -699,21 +900,32 @@ class Controller:
             if head is None:
                 continue
             try:
-                self._show(job, head, positions.get(job.id), create=create)
+                self._show(
+                    job, head, positions.get(job.id), create=create, comment=comment
+                )
             except Exception as error:
                 log.warning("job %d: status not shown (%s)", job.id, _describe(error))
 
     def _show(
-        self, job: Job, head: PullHead, position: int | None, *, create: bool
+        self,
+        job: Job,
+        head: PullHead,
+        position: int | None,
+        *,
+        create: bool,
+        comment: bool,
     ) -> None:
         publisher = self.publisher
         details: dict[str, Any] = {}
         match job.state:
             case JobState.QUEUED:
-                if position is None:
-                    return
                 status = Status.QUEUED
-                details["position"] = position
+                if job.settling(self.now()):
+                    details["starts_at"] = job.runnable_at
+                elif position is not None:
+                    details["position"] = position
+                else:
+                    return
             case JobState.WAITING_FUNDS:
                 status = Status.WAITING_FUNDS
             case JobState.WAITING_OK:
@@ -750,8 +962,9 @@ class Controller:
                 return
         if create:
             position = details.pop("position", None)
-            publisher.start(head, position, status=status, **details)
-            return
+            publisher.start(head, position, status=status, comment=comment, **details)
+            if not comment:
+                return
         publisher.set_status(head, status, **details)
         publisher.set_check(head, status, **details)
 
@@ -851,6 +1064,35 @@ def _review_url(url: str | None) -> str | None:
     return url if isinstance(url, str) and REVIEW_URL.fullmatch(url) else None
 
 
+def job_head(job: Job) -> PullHead:
+    """The head a job reviews, from what is stored of it. Its title is not,
+    nor whether its author is a bot: nothing that publishes needs them."""
+    return PullHead(
+        repo=job.repo,
+        number=job.pr,
+        head_sha=job.head_sha,
+        head_repo=job.head_repo,
+        head_ref=job.head_ref or "",
+        author=job.author,
+        author_is_bot=False,
+        base=job.base_ref or "",
+        base_sha=job.review_base or job.base_sha,
+        draft=False,
+        title="",
+    )
+
+
+def ran_long_enough(job: Job, cfg: Config, now: datetime) -> bool:
+    """Story 8.2 D3: whether a claimed review is kept when newer commits
+    build on its head: it ran for `review.finish_after_minutes`, or only has
+    its collected result to publish."""
+    return (
+        job.overtaken_by is not None
+        or job.resume_from == resumes.PUBLISH
+        or job.ran_for(now) >= timedelta(minutes=cfg.review.finish_after_minutes)
+    )
+
+
 def _attempt(job: Job) -> dict[str, int]:
     """Story 3.2 D7: a resumed review's started comment names its attempt."""
     return {"attempt": job.resumes + 1} if job.resumes else {}
@@ -903,6 +1145,8 @@ class _Worker:
         self.review_id = claim.review_id
         self.live: reports.Report | None = None  # story 7.6: a live result
         self.search: Any = None  # story 7.5: the companion search
+        self.diff: Diff | None = None  # story 8.2 D6: the reviewed commit's
+        self.finishes = True  # story 8.2: it may, before newer commits
 
     def stop(self) -> str | None:
         """The scheduler's stop, or the review's latch (FR35)."""
@@ -915,6 +1159,8 @@ class _Worker:
     def run(self) -> Ending | launcher.RunResult:
         claim = self.claim
         self._record_queue()
+        if claim.resume_from == resumes.PUBLISH:
+            return self.publish_checkpoint()
         try:
             ready = self.prepare()
         except Exception as error:  # nothing issued yet: free the slot
@@ -923,8 +1169,6 @@ class _Worker:
         if isinstance(ready, Ending):
             return ready
         head, reader_token = ready
-        if claim.resume_from == resumes.PUBLISH:
-            return self.publish_checkpoint(head)
         previous_head = previous_review_head(claim.triage)
         previous = None
         if previous_head is not None:
@@ -968,6 +1212,7 @@ class _Worker:
                 previous_findings=previous,
                 staging=self.c.staging,
                 companion_search=self.search,
+                companion_pins=self._companion_pins(),
             )
         except launcher.EnvironmentFailed as error:
             if not self._cancelled():
@@ -1051,7 +1296,7 @@ class _Worker:
             repo,
             claim.pr,
             head_sha=claim.head_sha,
-            base_sha=claim.base_sha,
+            base_ref=claim.base_ref,
         )
         match fresh.kind:
             case "unreadable":
@@ -1064,8 +1309,11 @@ class _Worker:
                 return Ending(JobState.CANCELLED, fresh.problem)
             case "no_proof":
                 return Ending(JobState.CANCELLED, f"no push proof: {fresh.problem}")
-        assert fresh.head is not None
-        head = fresh.head
+        assert fresh.head is not None and fresh.proof is not None
+        try:
+            head = self._on_review_base(fresh.head, fresh.proof)
+        except (GitHubError, httpx.HTTPError):
+            return Ending(JobState.QUEUED, "GitHub unreadable before launch")
 
         # 2. Started comment and check, status running; the recheck above is
         # the evidence that allows creating them.
@@ -1085,6 +1333,17 @@ class _Worker:
             return Ending(JobState.QUEUED, f"publication {shown} before launch")
         return head, reader_token
 
+    def _on_review_base(self, head: PullHead, proof: PushProof) -> PullHead:
+        """Story 8.1 D1, D2: the head on the base its review runs on, the
+        base branch's tip read at the first claim; a resumed review keeps
+        the one it started on, wherever the branch is now."""
+        base = self.claim.review_base or branch_tip(
+            self.c.reader, self.cfg, head.repo, head.base
+        )
+        head = replace(head, base_sha=base)
+        Queue(self.state).record_launch(self.claim, head, proof)
+        return head
+
     # --- story 3.2: a resumed claim ----------------------------------------
 
     def _resume(self) -> launcher.Resume | None:
@@ -1100,6 +1359,23 @@ class _Worker:
             return None  # the transcript is gone: the review again
         return launcher.Resume(root, session)
 
+    def _companion_pins(self) -> list[dict[str, Any]] | None:
+        """The companions this review's last launch pinned, for an attempt
+        that starts over in a new directory: the same code as before,
+        whatever was pushed to them since (story 8.1 D7). None on a first
+        attempt, and for a review now on another base (a PR that targets
+        another branch)."""
+        claim = self.claim
+        root = resumes.review_root(claim, self.cfg)
+        recorded = resumes.recorded_job(root) if root is not None else None
+        if (
+            recorded is None
+            or recorded.get("review_id") != claim.review_id
+            or recorded.get("base_sha") != claim.review_base
+        ):
+            return None
+        return launcher.pinned_companions(recorded)
+
     def _record_review_dir(self, root: Path) -> None:
         Queue(self.state).record_checkpoint(self.claim, review_dir=str(root))
 
@@ -1110,16 +1386,29 @@ class _Worker:
         claim = self.claim
         return self.publisher.published_findings(claim.repo, claim.pr, head_sha)
 
-    def publish_checkpoint(self, head: PullHead) -> Ending:
+    def publish_checkpoint(self) -> Ending:
         """Without a model call (story 7.5 D7, 7.6 D9): a live review's
         collected result, or its last checkpoint collected with stop
-        `interrupted`, is published after the usual head and push re-checks
-        of the publication."""
+        `interrupted`, is published after the usual re-checks of the
+        publication. Story 8.2 D12: nothing is launched, so nothing here
+        asks for the exact head or a credential; the publication judges the
+        PR against what is stored of the launch."""
         claim = self.claim
+        head = job_head(claim)
+        try:
+            path = f"/repos/{self.cfg.github.org}/{claim.repo}/pulls/{claim.pr}"
+            pull = PullHead.from_api(claim.repo, self.c.reader.get(path))
+        except Exception as error:  # paused again: the result is kept
+            log.warning("job %d: not published (%s)", claim.id, _describe(error))
+            return Ending(JobState.QUEUED, "GitHub unreadable before publication")
+        if claim.base_ref is None:  # claimed before the column
+            head = replace(head, base=pull.base)
         collected = Path(claim.review_dir or "") / reports.COLLECTED
         if claim.review_dir and not reports.is_live(collected):
             # story 7.5 D7: a live review that cannot resume publishes its
-            # last checkpoint with stop `interrupted`
+            # last checkpoint with stop `interrupted`; with newer commits it
+            # gives way to them instead (story 8.2 D8)
+            self.finishes = False
             self._collect_interrupted(head)
         if claim.review_dir and reports.is_live(collected):
             # story 7.6 D9: the collected live result, without a model call
@@ -1425,7 +1714,13 @@ class _Worker:
         while True:
             try:
                 ending = self._attempt(head, findings, result)
-            except (GitHubError, httpx.HTTPError, OSError, sqlite3.Error) as error:
+            except (
+                GitHubError,
+                httpx.HTTPError,
+                OSError,
+                sqlite3.Error,
+                launcher.LaunchError,  # the reviewed commit's diff
+            ) as error:
                 log.warning(
                     "job %d: publication attempt failed (%s)",
                     self.claim.id,
@@ -1457,34 +1752,30 @@ class _Worker:
         publisher = self.publisher
         if not self.published:
             repo = self.cfg.repo(head.repo)
-            fresh = recheck(
-                self.c.reader,
-                self.cfg,
-                repo,
-                head.number,
-                head_sha=head.head_sha,
-                base_sha=head.base_sha,
-            )
-            match fresh.kind:
-                case "unreadable":
-                    return None
-                case "moved":
-                    assert fresh.head is not None
-                    new = fresh.head.head_sha
-                    return Ending(
-                        JobState.SUPERSEDED,
-                        "newer head",
-                        result,
-                        superseded_by=new if new != head.head_sha else None,
-                    )
-                case "closed":
-                    return Ending(JobState.CANCELLED, "PR closed", result)
-                case "refused":
-                    return Ending(JobState.CANCELLED, fresh.problem, result)
-                case "no_proof":
-                    return Ending(
-                        JobState.FAILED, f"no push proof: {fresh.problem}", result
-                    )
+            launched = self._launched()
+
+            def judge() -> Recheck:
+                """Story 8.2 D4, D5: here, and in the publisher before every
+                send."""
+                nonlocal fresh
+                fresh = recheck(
+                    self.c.reader,
+                    self.cfg,
+                    repo,
+                    head.number,
+                    head_sha=head.head_sha,
+                    base_ref=head.base,
+                    launched=launched,
+                )
+                return fresh
+
+            fresh = judge()
+            if fresh.kind == "unreadable":
+                return None
+            if not fresh.ok:
+                return self._not_published(head, fresh, result)
+            if self.diff is None:
+                self.diff = self.c.reviewed_diff(self.cfg, head)
             if self.scheduler_stop() is not None:
                 return Ending(JobState.FAILED, "stopped before publication", result)
             if self._pauses(result):
@@ -1498,6 +1789,8 @@ class _Worker:
                 fan_out=self.claim.triage.get("fan_out") is True,
                 since=deltas.since(self.claim.triage),
                 report=self.live,
+                diff=self.diff,
+                judge=judge,
             )
             match outcome:
                 case Outcome.PUBLISHED | Outcome.ALREADY_PUBLISHED:
@@ -1506,15 +1799,8 @@ class _Worker:
                     return Ending(JobState.DONE, "result held", result)
                 case Outcome.PENDING:
                     return None
-                case Outcome.SUPERSEDED:
-                    return Ending(
-                        JobState.SUPERSEDED,
-                        "newer head",
-                        result,
-                        superseded_by=self._new_head(head),
-                    )
-                case Outcome.CLOSED:
-                    return Ending(JobState.CANCELLED, "PR closed", result)
+                case Outcome.SUPERSEDED | Outcome.CLOSED | Outcome.REFUSED:
+                    return self._not_published(head, fresh, result)
                 case Outcome.INVALID:
                     return Ending(JobState.FAILED, INVALID_FINDINGS, result)
         url = publisher.review_url(head) or publisher.published_review_url(head)
@@ -1535,13 +1821,41 @@ class _Worker:
             unfinished=unfinished,
         )
 
-    def _new_head(self, head: PullHead) -> str | None:
-        path = f"/repos/{self.cfg.github.org}/{head.repo}/pulls/{head.number}"
-        try:
-            sha = self.c.reader.get(path)["head"]["sha"]
-        except (GitHubError, httpx.HTTPError, KeyError, TypeError):
+    def _launched(self) -> Launched | None:
+        """What the review was launched on, when it may be published after
+        newer commits (story 8.2 D3, D5); None: only on the PR's head."""
+        job = load_job(self.state, self.claim.id)
+        if (
+            not self.finishes
+            or job is None
+            or not job.head_repo
+            or not job.head_ref
+            or not job.pushed_by
+            or not ran_long_enough(job, self.cfg, self.c.now())
+        ):
             return None
-        return sha if isinstance(sha, str) and sha != head.head_sha else None
+        return Launched(job.head_repo, job.head_ref, job.pushed_by)
+
+    def _not_published(
+        self, head: PullHead, fresh: Recheck, result: launcher.RunResult
+    ) -> Ending:
+        """How a review ends that the PR, judged again, no longer accepts."""
+        match fresh.kind:
+            case "closed":
+                return Ending(JobState.CANCELLED, "PR closed", result)
+            case "refused":
+                return Ending(JobState.CANCELLED, fresh.problem, result)
+            case "no_proof":
+                return Ending(
+                    JobState.FAILED, f"no push proof: {fresh.problem}", result
+                )
+        new = fresh.head.head_sha if fresh.head is not None else head.head_sha
+        return Ending(
+            JobState.SUPERSEDED,
+            "newer head",
+            result,
+            superseded_by=new if new != head.head_sha else None,
+        )
 
 
 @dataclass(frozen=True)

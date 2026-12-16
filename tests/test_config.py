@@ -178,6 +178,7 @@ def test_live_session_keys_have_v4_defaults():
     assert (review.delta_timeout_minutes, review.delta_target_minutes) == (60, 30)
     assert review.delta_base_usd == 3.5
     assert review.max_companions == 4
+    assert (review.settle_minutes, review.finish_after_minutes) == (20, 10)
     assert review.max_output_tokens == 32000  # milestone 2, M2
 
 
@@ -228,6 +229,8 @@ def test_delta_target_scales_with_the_deadlines():
         ({"max_output_tokens": 0}, "max_output_tokens"),
         ({"final_turn_input_margin_tokens": -1}, "final_turn_input_margin_tokens"),
         ({"max_companions": -1}, "max_companions"),
+        ({"settle_minutes": -1}, "settle_minutes"),
+        ({"finish_after_minutes": 1.5}, "finish_after_minutes"),
         ({"target_minutes": 1.5}, "target_minutes"),
         ({"final_turn_calls": True}, "final_turn_calls"),
     ],

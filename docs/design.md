@@ -103,7 +103,8 @@ controller publishes whatever coherent result it last saved.
    unreadable → skip); bots only if allowlisted. Push proof: the head repo's
    activity for that branch (force-pushes included) shows a push whose
    `after` is the head SHA by a roster member; checked before the container
-   starts and again before publishing. A head without it is not run.
+   starts and again before publishing. A head without it is not run. That
+   push and who made it are stored with the job at launch.
 3. **Admission** (FR32–FR34). Estimate = base cost + per-changed-line cost
    + per-child cost for a PR that fans out; a delta session's base is
    `review.delta_base_usd`. The budget is `spend.runaway_factor` times the
@@ -111,29 +112,44 @@ controller publishes whatever coherent result it last saved.
    "waiting for funds". Estimate above 20% of the cap → wait for a comment
    `/columba go <head-sha>` from an account in `github.gate_approvers`.
 4. **Queue** (FR44). At most N running (1 on the current dedicated machine,
-   raised when the capacity figures allow); newest head per PR wins.
-5. **Publish start** (FR4, FR43). Started comment and a "Columba review"
-   check (queued → in progress, queue position while waiting).
-6. **Prepare** (FR23, FR31, FR41). Worktrees of the PR repo: `base/`,
-   `head/` and `pr/`, the head merged into the base (a merge conflict means
-   no end-to-end tests). The companion PRs, found from links in the PR
-   body and from the same branch name in the repos of `review.read_repos`
-   (story 7.3), each fetched at its pinned commit and merged into its own
-   base; one from outside the team, without push proof or not mergeable is
-   read only. Then the **environment** (story 7.2): the review's secrets
-   (role, Odoo admin, one per company-context user), recorded for the guard
-   before use; one PostgreSQL role and two databases, `anon` (a clone of
-   the anonymized template, wired for its port, staging and test
-   payments, crons and queued jobs off) and `scratch` (empty); the copy
-   state of each changed module (`behind`, `ahead`, `unknown`,
-   `not_installed`); and `env/`: `env.json` (no secret), `db.env` (the
-   secrets) and one Odoo config per database and code profile. The
-   container starts from the current review image with those trees and
-   `env/` read-only, and with `out/`, `evidence/` and the session
-   directory writable (transcripts survive the container). The Odoo stack
-   is held from before this step to the end of step 11: no sync replaces it
-   meanwhile. The attempt keeps the stack's revisions
-   (`attempts/<n>/stack.json`).
+   raised when the capacity figures allow); newest head per PR wins. A head
+   may start `review.settle_minutes` after its push (`jobs.runnable_at`; a
+   push GitHub gives no time for counts from its first observation). It is
+   not admitted while an older head of its PR runs, is paused or has a
+   publication in doubt, nor before its triage is made again after one was
+   published: it is then a delta on that review, priced as one. A triage that
+   could not read GitHub leaves the head to the next poll.
+5. **Publish start** (FR4, FR43). A "Columba review" check as soon as the
+   head is queued (when it can start, then its queue position, then in
+   progress), and the started comment when the review starts or waits for an
+   approver.
+6. **Prepare** (FR23, FR31, FR41). The **review base** is the tip of the PR's
+   base branch, read when the job is first claimed (story 8.1): GitHub's
+   recorded base of a PR can be weeks behind and only checks that its file
+   list is consistent. It is stored with the job, in `job.json` and beside the
+   archived findings (`base.json`), and kept by every resume; the mirror holds
+   it, and the companions' commits, under `refs/columba/review-<id>/` while
+   the review's directory exists, so a branch that is force-pushed takes
+   nothing away. Clones of the PR repo: `base/`, `head/` and `pr/`, the head
+   merged into the base, with or without end-to-end tests. A head that
+   conflicts has no `pr/` and no end-to-end tests: the readers compare `head/`
+   and `base/`, and the review names the files in conflict. The companion PRs,
+   found from links in the PR body and from the same branch name in the repos
+   of `review.read_repos` (story 7.3), each fetched at its pinned commit and
+   merged into its own base branch's tip; one from outside the team, without
+   push proof or not mergeable is read only. Then the **environment** (story
+   7.2): the review's secrets (role, Odoo admin, one per company-context
+   user), recorded for the guard before use; one PostgreSQL role and two
+   databases, `anon` (a clone of the anonymized template, wired for its port,
+   staging and test payments, crons and queued jobs off) and `scratch`
+   (empty); the copy state of each changed module (`behind`, `ahead`,
+   `unknown`, `not_installed`); and `env/`: `env.json` (no secret), `db.env`
+   (the secrets) and one Odoo config per database and code profile. The
+   container starts from the current review image with those trees and `env/`
+   read-only, and with `out/`, `evidence/` and the session directory writable
+   (transcripts survive the container). The Odoo stack is held from before
+   this step to the end of step 11: no sync replaces it meanwhile. The attempt
+   keeps the stack's revisions (`attempts/<n>/stack.json`).
 7. **Run** (FR14–FR28, FR42). The runner starts three things at minute 0:
    - **the session**: the orchestrator as the main Agent SDK session,
      `bypassPermissions`, `setting_sources=[]` (nothing from the checkout),
@@ -181,18 +197,21 @@ controller publishes whatever coherent result it last saved.
    appears, with the output capped and no web search, to bring the three
    files up to date.
 9. **Collect** (FR8, FR9, FR11, FR3). The controller takes the newest
-   attempt's last coherent checkpoint into `collected/`, with the test
-   records and database history it names, `env-status.json` (each
-   database's state, the copy state, the companions) and `stop.json` (why
-   the review stopped, if it did). It validates the files, adds any triage
-   area missing from the coverage as not reviewed, derives each test
-   case's outcome from `tests.jsonl` (never from the agent), checks the
-   required checks, applies the verdict rule, re-checks that the head is
-   still current and the push proof still holds, and runs the identifier
-   guard on every string the agent wrote, which also matches every secret
-   generated for the review, and the names check (story 8.3) on the same
-   strings and on the rendered review, against the index of every copy the
-   review was given.
+   attempt's last coherent checkpoint into `collected/`, with the test records
+   and database history it names, `env-status.json` (each database's state,
+   the copy state, the companions) and `stop.json` (why the review stopped, if
+   it did). It validates the files, adds any triage area missing from the
+   coverage as not reviewed, derives each test case's outcome from
+   `tests.jsonl` (never from the agent), checks the required checks, applies
+   the verdict rule, re-checks that the head is still current or an ancestor
+   of the current one (see "Newer commits"), that the PR still targets the
+   same branch (wherever that branch is now) and that the push proof still
+   holds, and runs the identifier guard on every string the agent wrote, which
+   also matches every secret generated for the review, and the names check
+   (story 8.3) on the same strings and on the rendered review, against the
+   index of every copy the review was given. The exemptions of both and the
+   inline positions come from the reviewed commit and its review base, read
+   from the mirror, never from the PR's current file list.
 10. **Publish** (FR5–FR7, FR10, FR12). The controller renders one `COMMENT`
     review in plain typography (Decisions Log 2026-12-10). It opens with
     the verdict line, ``**Changes requested** on `<sha7>` (2 must fix, 1
@@ -266,14 +285,34 @@ again with the same review id and the unspent part of its budget: its
 collected result is published, or, when the remainder holds one call and
 the final reserve, its session resumes as a new attempt in the same
 directory with the environment rebuilt and the checkpoint carried forward,
-or its last checkpoint is published unfinished (`interrupted`). A newer
-head supersedes the run and nothing is published for the old head.
+or its last checkpoint is published unfinished (`interrupted`). Publishing
+after a restart launches nothing: it needs no exact head, credential or
+session, and judges the PR against the branch and the push stored at the
+launch. A claim whose cleanup could not be confirmed keeps its slot and is
+recovered on a later iteration; one that never spent then counts as a worker
+retry.
 Columba never retries an unfinished head by itself; an approver's
 `/columba go <sha>` posted after the unfinished review buys one fresh full
 review of that head, never a delta (story 7.6). Whether a head was
 published unfinished is a flag on its job, not its reason's text. The
 agents' read-only GitHub token (1 hour) is a mounted file the controller renews every 40 minutes for the
 whole session.
+
+**Newer commits** (FR11, story 8.2). One judgement (`eligibility.ancestry`,
+GitHub's comparison status) says what a newer head is to a running review: the
+same, a descendant, a rewrite, or unreadable, which stops nothing and
+publishes nothing until it is read. A descendant does not stop a review that
+has run for `review.finish_after_minutes`; the job notes the head that
+overtook it, and the PR's newest head waits. The whole judgement (open, not a
+draft, same branches, roster, launch pusher and the current head's own proof)
+is made again right before every send, a rate-limited one and the fallback
+without inline comments included, and the text follows it. A newer head pushed
+by someone outside the roster stops the review at once, since it could not be
+published. Before the review has run that long, and on a rewrite, it stops and
+nothing is published. An overtaken review that a restart interrupted publishes
+its collected result when it has one, and is otherwise superseded without
+another model call. A create in doubt is always settled by looking for the
+review on its own commit, whatever became of the PR.
 
 **Replays** (`columba review-local`). A replay reviews a past commit as it
 was: the controller builds a dated copy of the stack in the review's

@@ -771,6 +771,7 @@ def test_container_options_and_mounts(remote, config, monkeypatch):
         "/columba/agents": (str(launcher.AGENTS_DIR), True),
         "/review/job.json": (str(dirs.job), True),
         "/review/github": (str(dirs.github), True),
+        "/review/pr": (str(dirs.pr), True),  # without E2E too (story 8.1 D8)
         "/review/companions": (str(dirs.companions), True),
         "/review/env": (str(dirs.env), True),
         "/review/evidence": (str(dirs.evidence), False),
@@ -1653,6 +1654,8 @@ def test_a_moved_pr_issues_nothing(remote, config, app):
 
 
 PR_PATH = "/repos/acme/site/pulls/7"
+TIP_PATH = "/repos/acme/site/git/ref/heads/18.0"
+TIP = "7" * 40  # 18.0 as it is now, past the base GitHub records for the PR
 TEAM_PATH = "/orgs/acme/teams/staff/members"
 ACTIVITY_PATH = "/repos/acme/site/activity"
 
@@ -1708,6 +1711,7 @@ def github(fake, remote, monkeypatch):
     # review-local recovers abandoned claims first: never the real daemon
     monkeypatch.setattr(launcher, "Docker", NoContainers)
     fake.on("GET", PR_PATH, api_pr(remote))
+    fake.on("GET", TIP_PATH, {"object": {"sha": TIP}})
     fake.on("GET", PR_PATH + "/files", changed_files())
     fake.on("GET", TEAM_PATH, [{"login": "alice"}])
     fake.on(
@@ -1961,6 +1965,7 @@ def test_review_local_runs_an_eligible_pr(remote, config, app, github, capsys):
     assert review_local(config, app, launches, model="opus") == 0
     ((head, cfg, kwargs),) = launches.calls
     assert head.number == 7 and head.head_sha == remote.head_sha
+    assert head.base_sha == TIP  # the branch's tip (story 8.1 D1)
     assert kwargs["model"] == "opus"
     out = capsys.readouterr().out
     assert "ok" in out
@@ -2209,6 +2214,7 @@ def test_an_interrupted_container_create_keeps_the_claim_for_recovery(
     Docker still held the container."""
     import functools
 
+    github.on("GET", TIP_PATH, {"object": {"sha": remote.base_sha}})
     docker = FakeDocker(fail="create-interrupted", down_cleanup=True)
     clock = Clock()
     real_launch = functools.partial(
