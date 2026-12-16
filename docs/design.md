@@ -114,23 +114,31 @@ controller publishes whatever coherent result it last saved.
    raised when the capacity figures allow); newest head per PR wins.
 5. **Publish start** (FR4, FR43). Started comment and a "Columba review"
    check (queued → in progress, queue position while waiting).
-6. **Prepare** (FR23, FR31, FR41). Worktrees of the PR repo: `base/`,
-   `head/` and `pr/`, the head merged into the base (a merge conflict means
-   no end-to-end tests). The companion PRs, found from links in the PR
-   body and from the same branch name in the repos of `review.read_repos`
-   (story 7.3), each fetched at its pinned commit and merged into its own
-   base; one from outside the team, without push proof or not mergeable is
-   read only. Then the **environment** (story 7.2): the review's secrets
-   (role, Odoo admin, one per company-context user), recorded for the guard
-   before use; one PostgreSQL role and two databases, `anon` (a clone of
-   the anonymized template, wired for its port, staging and test
-   payments, crons and queued jobs off) and `scratch` (empty); the copy
-   state of each changed module (`behind`, `ahead`, `unknown`,
-   `not_installed`); and `env/`: `env.json` (no secret), `db.env` (the
-   secrets) and one Odoo config per database and code profile. The
-   container starts from the current review image with those trees and
-   `env/` read-only, and with `out/`, `evidence/` and the session
-   directory writable (transcripts survive the container).
+6. **Prepare** (FR23, FR31, FR41). The **review base** is the tip of the PR's
+   base branch, read when the job is first claimed (story 8.1): GitHub's
+   recorded base of a PR can be weeks behind and only checks that its file
+   list is consistent. It is stored with the job, in `job.json` and beside the
+   archived findings (`base.json`), and kept by every resume; the mirror holds
+   it, and the companions' commits, under `refs/columba/review-<id>/` while
+   the review's directory exists, so a branch that is force-pushed takes
+   nothing away. Clones of the PR repo: `base/`, `head/` and `pr/`, the head
+   merged into the base, with or without end-to-end tests. A head that
+   conflicts has no `pr/` and no end-to-end tests: the readers compare `head/`
+   and `base/`, and the review names the files in conflict. The companion PRs,
+   found from links in the PR body and from the same branch name in the repos
+   of `review.read_repos` (story 7.3), each fetched at its pinned commit and
+   merged into its own base branch's tip; one from outside the team, without
+   push proof or not mergeable is read only. Then the **environment** (story
+   7.2): the review's secrets (role, Odoo admin, one per company-context
+   user), recorded for the guard before use; one PostgreSQL role and two
+   databases, `anon` (a clone of the anonymized template, wired for its port,
+   staging and test payments, crons and queued jobs off) and `scratch`
+   (empty); the copy state of each changed module (`behind`, `ahead`,
+   `unknown`, `not_installed`); and `env/`: `env.json` (no secret), `db.env`
+   (the secrets) and one Odoo config per database and code profile. The
+   container starts from the current review image with those trees and `env/`
+   read-only, and with `out/`, `evidence/` and the session directory writable
+   (transcripts survive the container).
 7. **Run** (FR14–FR28, FR42). The runner starts three things at minute 0:
    - **the session**: the orchestrator as the main Agent SDK session,
      `bypassPermissions`, `setting_sources=[]` (nothing from the checkout),
@@ -185,7 +193,8 @@ controller publishes whatever coherent result it last saved.
    area missing from the coverage as not reviewed, derives each test
    case's outcome from `tests.jsonl` (never from the agent), checks the
    required checks, applies the verdict rule, re-checks that the head is
-   still current and the push proof still holds, and runs the identifier
+   still current, that the PR still targets the same branch (wherever that
+   branch is now) and that the push proof still holds, and runs the identifier
    guard on every string the agent wrote, which also matches every secret
    generated for the review.
 10. **Publish** (FR5–FR7, FR10, FR12). The controller renders one `COMMENT`

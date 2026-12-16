@@ -32,12 +32,16 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   for review or a ready PR gets a new head.
 - **FR2** — Columba works on a PR only if its author is in the employee roster
   (a GitHub team, read through the API on every run), the PR is open and not a
-  draft, and its base is an approved branch (v1: `18.0`). Bots are refused
+  draft, and its base is an approved branch (v1: `18.0`). The review runs on
+  that branch's tip at the moment the review is first claimed; the branch
+  advancing afterwards changes nothing, while a PR that targets another
+  branch is triaged and reviewed again. Bots are refused
   unless allowlisted. If membership can't be read, Columba does nothing. An
   ineligible PR gets no model call and no comment.
 - **FR3** — Columba runs PR code (any E2E) only if, on top of FR2, the latest
   push of that exact repo, branch and head SHA came from a roster member; it
-  re-checks this before starting E2E and again before publishing.
+  re-checks this before starting E2E and again before publishing. Neither
+  check asks that the base branch stood still.
 
 ### What the PR receives
 
@@ -135,7 +139,11 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   full review of the same head with `/columba go <sha>`. A review held by
   the large-review gate waits for approval as before.
 - **FR11** — A result for an old head is never shown as valid for a newer
-  one; a new head supersedes unfinished work on the old one.
+  one; a new head supersedes unfinished work on the old one. A review says
+  which commit of the base branch it was made on and keeps that commit
+  through every resume. A head that conflicts with it is read without
+  tests: the review says so first, names the files and gives no clean
+  verdict, and the next head's review counts it as unfinished.
 - **FR12** — After a restart, Columba reconciles with the comments and
   reviews it already posted and never posts a duplicate.
 - **FR13** — The review flags **human needed**, with the reason, for changes to
