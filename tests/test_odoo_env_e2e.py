@@ -239,12 +239,42 @@ def test_fresh_install_with_demo_and_the_fixtures(box):
         "payu_provider",
         "funds",
         "child",
+        "currencies",
+        "titles",
+        "sale_taxes",
+        "departed_child",
     }
+    # Story 8.4: what the modules' own tests look up.
+    inactive = scalar(
+        "SELECT count(*) FROM res_currency WHERE NOT active AND (name = 'EUR'"
+        " OR id IN (SELECT currency_id FROM res_company"
+        " UNION SELECT currency_id FROM product_pricelist))"
+    )
+    assert inactive == "0"
+    titles = "SELECT count(*) FROM res_partner_title WHERE is_shown_on_public_forms"
+    assert scalar(titles) == "2"
+    assert scalar("SELECT count(account_sale_tax_id) FROM res_company") == "0"
+    assert scalar("SELECT count(*) FROM compassion_child WHERE state = 'F'") == "1"
+
+
+def content() -> dict[str, str]:
+    """Each table's row count and content, without its write stamps."""
+    tables = scalar("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+    union = " UNION ALL ".join(
+        f"SELECT '{t}', count(*) || ' ' || md5(coalesce(string_agg(h, ',' ORDER BY h),"
+        " '')) FROM (SELECT md5((to_jsonb(t) - 'write_date' - 'write_uid')::text) AS h"
+        f' FROM "{t}" t) x'
+        for t in tables.split()
+    )
+    return dict(row.split("|", 1) for row in scalar(union).splitlines())
 
 
 def test_the_fixtures_are_idempotent(box):
+    before = content()
     done = odoo_env("fixtures", "scratch")
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    after = content()
+    assert {t for t in after if after[t] != before.get(t)} == set()
     assert (
         scalar("SELECT count(DISTINCT company_id) FROM website WHERE is_my_compassion")
         == "2"

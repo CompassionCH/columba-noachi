@@ -567,8 +567,8 @@ def test_fixture_lines_are_parsed_into_made_and_skipped():
     made, skipped, failed = databases.parse_fixtures(text)
     assert made == ["pl_company", "languages", "funds"]
     assert skipped == ["payu_provider"]
-    # The last four printed no line.
-    assert failed == ["websites", "child", "currencies", "titles", "departed_child"]
+    # The last five printed no line.
+    assert failed == ["websites", *odoo_env.FIXTURES[5:]]
 
 
 def test_fixtures_command_installs_the_missing_modules_and_records(fake, capsys):

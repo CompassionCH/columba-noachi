@@ -65,6 +65,7 @@ FIXTURES = (
     "child",
     "currencies",
     "titles",
+    "sale_taxes",
     "departed_child",
 )
 

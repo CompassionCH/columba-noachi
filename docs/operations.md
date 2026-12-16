@@ -411,7 +411,7 @@ from the review id; the role cannot create other databases.
   `-i` with five languages, then the fixture script (invented values only:
   a Poland company, a MyCompassion website per company, a PayU test
   provider, funds, an available and a departed child, active currencies,
-  titles on the public forms), then the isolation. It carries
+  titles on the public forms, no default sales tax), then the isolation. It carries
   the PR's upgrade path when `anon` cannot (a replay, `ahead`, a failed
   base step, `unavailable`), the migration rehearsal when a migration needs
   one, deploy-order experiments and the modules' own tests (a `--demo`

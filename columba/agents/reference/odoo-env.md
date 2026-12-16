@@ -52,8 +52,8 @@ The fixtures on `scratch` hold invented values only: a Poland company, one
 MyCompassion website per company, the five languages, a PayU test provider
 with BLIK for the Poland company, a fund with suggested amounts per
 company, an available child and one no longer available, EUR and every
-company's and pricelist's currency active, and the titles Mister and Madam
-on the public forms. Do not rebuild them for the modules' own tests.
+company's and pricelist's currency active, the titles Mister and Madam on
+the public forms, and no default sales tax on new products. Do not rebuild them for the modules' own tests.
 
 `fresh`, `order` and `rehearse` reset `scratch`, so plan their sequence
 (for example the upgrade path first, then a `--demo` install for the

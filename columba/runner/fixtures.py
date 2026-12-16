@@ -9,7 +9,7 @@ on the Poland company with BLIK in test mode and obviously fake
 credentials, a fund with suggested amounts in each company, and an
 available child with an active web hold. Then what the modules' own tests
 look up in a database (story 8.4): active currencies, titles on the public
-forms, and a child no longer available.
+forms, no default sales tax, and a child no longer available.
 
 Idempotent: each step finds its record before it makes one. Each step runs
 in a savepoint (the company's creation commits instead: creating a company
@@ -36,6 +36,7 @@ STEPS = (
     "websites",
     "titles",
     "payu_provider",
+    "sale_taxes",
     "funds",
     "child",
     "departed_child",
@@ -255,6 +256,15 @@ class Fixtures:
         methods = ",".join(provider.payment_method_ids.mapped("code"))
         return f"provider {provider.id} methods {methods}"
 
+    def sale_taxes(self):
+        # The charts of accounts give every new product a sales tax; a
+        # donation carries none, so a gift of 50 must total 50.
+        self.need("res.company", "account_sale_tax_id")
+        companies = self.env["res.company"].sudo().search([])
+        companies = companies.filtered("account_sale_tax_id")
+        companies.account_sale_tax_id = False
+        return f"removed from {len(companies)} companies"
+
     def funds(self):
         self.need("product.template", "my_compassion_donation_type")
         products = self.env["product.template"].sudo()
@@ -350,6 +360,7 @@ class Fixtures:
         self.step("websites", self.websites)
         self.step("titles", self.titles)
         self.step("payu_provider", self.payu_provider)
+        self.step("sale_taxes", self.sale_taxes)
         self.step("funds", self.funds)
         self.step("child", self.child)
         self.step("departed_child", self.departed_child)
