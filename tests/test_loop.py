@@ -2682,7 +2682,7 @@ def live_launch(h, *, stop=None, wrap_up=None, notes=True):
             )
         )
         (collected.parent / "generated-secrets.json").write_text(
-            json.dumps({"attempts": {"1": ["fixture-role-pw-1"]}})
+            json.dumps({"attempts": {"1": ["fixture-role-pw-1"]}, "copies": {}})
         )
         if not notes:
             (collected / "notes.json").unlink()

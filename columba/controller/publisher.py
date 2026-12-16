@@ -34,6 +34,7 @@ from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubApp, GitHubError, Role, WriteTiming
 from columba.controller.guard import scan
 from columba.controller.jobs import Job
+from columba.controller.names import CopyCheck, rendered_texts
 from columba.controller.render import (
     SHA,
     Decision,
@@ -329,12 +330,16 @@ def guard_hits(
     secrets: Iterable[str],
     prose: dict[str, str] | None = None,
     published_titles: Collection[str] = (),
+    copy: CopyCheck | None = None,
 ) -> bool:
     """Whether the publication guard holds this review: a hit of `scan` in
-    the model's words. Also applied to a replay (story 6.1)."""
+    the model's words, or a name or an address of the copy (`copy`, story
+    8.3). Also applied to a replay (story 6.1)."""
     fields = dict(_model_fields(findings))
     fields.pop("head_sha", None)
     fields.update(prose or {})  # a live report's words (story 7.6 D8)
+    if copy is not None and copy.holds(fields):
+        return True
     fields = {path: raw for path, raw in fields.items() if raw not in published_titles}
     normalized = {}
     for path, raw in fields.items():
@@ -1350,8 +1355,16 @@ class Publisher:
         secrets: Iterable[str],
         prose: dict[str, str] | None = None,
         published_titles: Collection[str] = (),
+        copy: CopyCheck | None = None,
     ) -> bool:
-        return guard_hits(self.cfg, findings, diff, secrets, prose, published_titles)
+        return guard_hits(
+            self.cfg, findings, diff, secrets, prose, published_titles, copy
+        )
+
+    def _hold(self, head: PullHead) -> Outcome:
+        """A held result's end on GitHub: no verdict, and no reason given."""
+        finished = self._finalize(head, None, Reason.RESULT_HELD, status=Status.HELD)
+        return self._recheck_pending(head, finished) or Outcome.HELD
 
     def _create_review(
         self,
@@ -1475,15 +1488,19 @@ class Publisher:
                 {item["title"] for item in archive["findings"]} if archive else set()
             )
             prose = None
+            copy = None
             held = False
             if report is not None:
                 prose = report.prose()
+                copy = CopyCheck(self.cfg, report.collected.parent, head)
                 if report.secrets is None:  # gate A1: fail closed
                     log.error("generated secrets unreadable: result held")
                     held = True
                 else:
                     secrets = (*secrets, *report.secrets)
-            held = held or self._guard_hits(findings, diff, secrets, prose, titles)
+            held = held or self._guard_hits(
+                findings, diff, secrets, prose, titles, copy
+            )
             if held:
                 self._store_findings(
                     head, findings, live=live, held=True, report=report
@@ -1493,15 +1510,7 @@ class Publisher:
             if previous is not None:
                 return previous
             if held:
-                return (
-                    self._recheck_pending(
-                        head,
-                        self._finalize(
-                            head, None, Reason.RESULT_HELD, status=Status.HELD
-                        ),
-                    )
-                    or Outcome.HELD
-                )
+                return self._hold(head)
 
             if report is not None and archive is not None and since is not None:
                 previous_dir = self._findings_directory_of(
@@ -1522,6 +1531,11 @@ class Publisher:
                 since=since,
                 report=report,
             )
+            if copy is not None and copy.holds(rendered_texts(payload)):
+                self._store_findings(
+                    head, findings, live=live, held=True, report=report
+                )
+                return self._hold(head)
             if not live:
                 if outcome := self._target_outcome(head):
                     return outcome

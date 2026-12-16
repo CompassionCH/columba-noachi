@@ -15,9 +15,10 @@ import pytest
 
 from columba.config import RepoConfig
 from columba.controller.delta import Since
+from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHub, GitHubApp, GitHubError, role_scopes
-from columba.controller.publisher import Outcome, Publisher, step_label
+from columba.controller.publisher import Outcome, Publisher, guard_hits, step_label
 from columba.controller.render import PauseReason, Reason, Status, Verdict
 from columba.controller.sanitize import sanitize
 from columba.controller.state import State
@@ -2184,6 +2185,72 @@ def test_unreadable_generated_secrets_hold_a_live_result(setup, fake, tmp_path):
         Outcome.HELD
     )
     assert remote.reviews[1] == []
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "live"])
+@pytest.mark.parametrize(
+    ("file", "change"),
+    [
+        (
+            "findings.json",
+            lambda f: f["findings"][0].update(why="Wrong for Zélie Quartenoud."),
+        ),
+        (
+            "e2e.json",
+            lambda e: e["cases"][0].update(checked="Logged in as Quartenoud\nZélie."),
+        ),
+        # only the rendered text reads as the name: its link is dropped
+        (
+            "findings.json",
+            lambda f: f["findings"][0].update(
+                why="Shown to [Zélie](https://example.org) Quartenoud."
+            ),
+        ),
+    ],
+)
+def test_a_name_of_the_copy_holds_a_live_result(
+    setup, fake, tmp_path, caplog, mode, file, change
+):
+    """Story 8.3: nothing on GitHub or in the log says what matched."""
+    from columba.controller.environment import record_secrets
+    from tests.test_names import COPY, build
+
+    cfg, _, remote = setup
+    build(cfg)
+    remote.add_pr(1)
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup, mode)
+    pub.start(head, 1)
+    c = _live_report(tmp_path)
+    record_secrets(c.root, 1, [], copy=COPY)
+    c.edit(file, change)
+    report = c.load()
+    assert pub.publish_review(head, report.findings, secrets=(), report=report) == (
+        Outcome.HELD
+    )
+    assert pub.held_record(head)
+    assert remote.reviews[1] == []
+    written = json.dumps([remote.comments, remote.checks], ensure_ascii=False)
+    for text in (written, caplog.text):
+        assert "quartenoud" not in text.casefold()
+    assert "names check: name of the copy in" in caplog.text
+
+
+def test_a_published_title_is_still_checked_for_names(setup, tmp_path):
+    """Story 8.3 D3: the other guards skip a previous finding's title."""
+    from columba.controller.environment import record_secrets
+    from columba.controller.names import CopyCheck
+    from tests.test_names import COPY, build
+
+    cfg = setup[0]
+    build(cfg)
+    record_secrets(tmp_path, 1, [], copy=COPY)
+    title = "Wrong for Zélie Quartenoud"
+    found = result(finding(title=title))
+    copy = CopyCheck(cfg, tmp_path, PullHead.from_api("site", pr_data()))
+    diff = Diff.from_files([])
+    assert not guard_hits(cfg, found, diff, (), published_titles={title})
+    assert guard_hits(cfg, found, diff, (), published_titles={title}, copy=copy)
 
 
 def test_a_secret_in_a_filtered_question_still_holds(setup, fake, tmp_path):
