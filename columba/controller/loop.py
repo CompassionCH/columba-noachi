@@ -969,7 +969,8 @@ class _Worker:
                 companion_search=self.search,
             )
         except launcher.EnvironmentFailed as error:
-            self._report([incidents.of_preparation(error, self.review_id)])
+            if not self._cancelled():
+                self._report([incidents.of_preparation(error, self.review_id)])
             raise
         finally:
             try:
@@ -979,12 +980,24 @@ class _Worker:
 
         # 4. After the run.
         try:
-            return self.after(head, result)
+            ending = self.after(head, result)
         except Exception as error:  # never hold the slot as "cleanup unresolved"
             log.error("job %d: after the run: %s", claim.id, _describe(error))
-            return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
-        finally:
-            self._report_environment(result)  # whatever was published
+            ending = Ending(JobState.FAILED, PUBLICATION_FAILED, result)
+        # after the publication, which it never delays
+        if ending.state not in (JobState.CANCELLED, JobState.SUPERSEDED) and (
+            not self._cancelled()
+        ):
+            self._report_environment(result)
+        return ending
+
+    def _cancelled(self) -> bool:
+        """The scheduler wants this review stopped. Unreadable: no."""
+        try:
+            return self.scheduler_stop() is not None
+        except Exception as error:
+            log.warning("job %d: stop not read (%s)", self.claim.id, _describe(error))
+            return False
 
     def _report_environment(self, result: launcher.RunResult) -> None:
         """Story 8.5 D5: a database that did not come up for a reason that

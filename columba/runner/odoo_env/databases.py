@@ -1457,7 +1457,12 @@ END IF; END$web$;"""
         store = self.paths.data_dir / "filestore" / self.dbname(SCRATCH)
         shutil.rmtree(store, ignore_errors=True)
         self.set_state(
-            SCRATCH, state="empty", installed=False, profile=None, failed_step=None
+            SCRATCH,
+            state="empty",
+            installed=False,
+            profile=None,
+            failed_step=None,
+            failed_result=None,
         )
 
     def install_scratch(
@@ -2031,10 +2036,10 @@ def apply_outcome(
     if outcome.ok:
         changes: dict[str, Any] = {"installed": True, "profile": profile}
         if profile == PR or rt.state(db)["state"] in ("empty", "failed"):
-            changes.update(state="ready", failed_step=None)
+            changes.update(state="ready", failed_step=None, failed_result=None)
         rt.set_state(db, **changes)
     elif outcome.result == "stack_failed":
-        rt.set_state(db, state="failed", failed_step=step)
+        rt.set_state(db, state="failed", failed_step=step, failed_result=outcome.result)
 
 
 def cmd_upgrade(args: argparse.Namespace, rt: LocalRuntime) -> int:

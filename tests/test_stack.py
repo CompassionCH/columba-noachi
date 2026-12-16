@@ -585,6 +585,18 @@ def test_a_sync_killed_between_the_renames_is_repaired_by_the_next(live_stack):
     assert live_stack.model() == "fixed\n"
 
 
+def test_a_reader_after_a_killed_sync_gets_the_stack_back(live_stack):
+    """Gate 8.5, 2: killed between the renames, no sync since."""
+    root = live_stack.world.root
+    root.rename(root.with_name(".stack.old"))
+    with stack.using(live_stack.cfg):
+        assert live_stack.model() == "fixed\n"
+        assert stack.revisions(live_stack.cfg)
+        with pytest.raises(stack.StackInUse), stack._unused(live_stack.cfg):
+            pass
+    assert leftovers(live_stack) == []
+
+
 def test_a_review_that_starts_during_a_sync_keeps_its_stack(live_stack):
     """The sync is refused at the replacement; the next one passes."""
     live_stack.advance()

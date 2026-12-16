@@ -310,6 +310,17 @@ description states are checked against what it ships.
 - **Review image:** the team's Odoo 18 base image, plus Chrome, Node, Claude
   Code, the Agent SDK, `gh`, the plugins, linters and `odoo-env`. Rebuilt
   daily (auto-update, FR45).
+- **The Odoo stack** (FR41): Odoo (at production's pin when one is set) and
+  the addon repos at the tips of their branch, mounted read-only. When it
+  is older than `e2e.stack_max_age_hours` (12 h) and no review runs, the
+  controller syncs it before it claims anything. The next stack is built
+  beside the current one and replaces it whole, once complete and readable.
+  A sync that fails leaves the current one in use and is tried again after
+  an hour; one killed while it replaces the stack is undone before anyone
+  reads it. A launch holds the stack from its first look to the end of its
+  cleanup, and so do `review-local`, replays and `odoo-run`: the controller
+  and `columba stack sync` replace nothing meanwhile. The review says how
+  old its stack was.
 - **Anonymized template** (FR29, FR30): the sanitized dump arrives from the
   trusted side (built there with the anonymizer and its CI profile; raw
   production data never reaches this machine). Columba's import first runs
@@ -393,9 +404,7 @@ worst-case call plus the reserve left.
   coefficients. Secrets in an environment file on the machine, never in git.
 - **Refresh** (FR41, FR45): before it claims anything, and only when no
   review runs, the controller rebuilds a review image older than a day and
-  syncs an Odoo stack older than 12 h. The next stack is built beside the
-  current one and replaces it once complete; a refresh that fails leaves the
-  current one in use and is tried again after an hour.
+  syncs an older Odoo stack (§4).
 - **Alerts** (FR38, FR46): in live mode, issues in this repo, written by the
   controller, never containing infrastructure details or anonymized data; a
   local file in the other modes. The spend alert is raised once a month. An

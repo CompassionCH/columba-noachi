@@ -888,7 +888,8 @@ class Environment:
                 state = entry["state"]
                 if state == "failed":
                     profile = last.get("profile") if last is not None else None
-                    reason = _failed_reason(name, entry, profile)
+                    result = last.get("failed_result") if last is not None else None
+                    reason = _failed_reason(name, entry, profile, result)
                 elif state == "ready":
                     reason = None
             databases[name] = {"state": state, "reason": reason}
@@ -957,6 +958,9 @@ class Environment:
                 "state": data["state"],
                 "failed_step": failed if failed in _FAILED_STEPS else None,
                 "profile": profile if profile in session.PROFILES else None,
+                "failed_result": STACK_FAILED
+                if data.get("failed_result") == STACK_FAILED
+                else None,
             }
         return found
 
@@ -1069,12 +1073,24 @@ def _read_confined(root: Path, parts: tuple[str, ...]) -> bytes | None:
         os.close(fd)
 
 
+STACK_FAILED = "stack_failed"
+
+
 def _failed_reason(
-    name: str, entry: Mapping[str, Any], profile: str | None = None
+    name: str,
+    entry: Mapping[str, Any],
+    profile: str | None = None,
+    result: str | None = None,
 ) -> str:
-    """C3: why a database failed, from the failed step and the profile it
-    ran with (odoo-env's record, else the bring-up's step)."""
+    """C3: why a database failed: the stack when the failed step says so (a
+    module no pull request changes, at any profile), else from the step and
+    the profile it ran with (odoo-env's record, else the bring-up's step)."""
     failed = entry.get("failed_step")
+    if result == STACK_FAILED or any(
+        step.get("step") == failed and step.get("result") == STACK_FAILED
+        for step in entry.get("steps", ())
+    ):
+        return STACK_FAILED
     if profile is None:
         for step in entry.get("steps", ()):
             if step.get("step") == failed and step.get("result") != "ok":

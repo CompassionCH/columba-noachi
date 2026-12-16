@@ -101,9 +101,13 @@ def of_environment(status: Mapping[str, Any], review_id: str) -> list[Incident]:
         if entry["state"] == "failed" and reason in _NOT_THE_PRS:
             step = entry.get("step")
             words = _STEPS.get(step or "", "bring-up")
+            why = (
+                "in a module no pull request changes"
+                if reason == "stack_failed"
+                else "before any code of the pull request ran"
+            )
             lines = [
-                f"A review worked without {database}: its {words} failed before"
-                " any code of the pull request ran.",
+                f"A review worked without {database}: its {words} failed {why}.",
                 "",
                 f"- Step: `{step or 'unknown'}`",
                 f"- Module being loaded: {_code(entry.get('module'))}",

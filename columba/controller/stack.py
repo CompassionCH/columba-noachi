@@ -434,9 +434,34 @@ def _sync_pinned_odoo(
 @contextlib.contextmanager
 def using(cfg: Config) -> Iterator[None]:
     """Hold the stack as it is: no sync replaces it meanwhile. Waits for a
-    replacement under way (two renames)."""
-    with _lock(cfg, "stack.lock", fcntl.LOCK_SH):
-        yield
+    replacement under way (two renames), and first undoes one that was
+    killed between them."""
+    root, _, old = _places(cfg)
+    while True:
+        with _lock(cfg, "stack.lock", fcntl.LOCK_SH):
+            if root.exists() or not old.exists():
+                yield
+                return
+        with _lock(cfg, "stack.lock", fcntl.LOCK_EX):
+            _put_back(root, old)
+
+
+def _places(cfg: Config) -> tuple[Path, Path, Path]:
+    """The stack, the next one while a sync builds it, and the one it
+    replaces."""
+    root = Path(cfg.e2e.stack_dir).resolve()
+    return (
+        root,
+        root.with_name(f".{root.name}.next"),
+        root.with_name(f".{root.name}.old"),
+    )
+
+
+def _put_back(root: Path, old: Path) -> None:
+    """Undo a replacement killed between its two renames. The caller holds
+    the stack's lock alone."""
+    if old.exists() and not root.exists():
+        old.rename(root)
 
 
 @contextlib.contextmanager
@@ -473,9 +498,7 @@ def sync(cfg: Config, app, *, on_step: Callable[[str], None] = print) -> dict[st
     only the time is recorded. Raises StackInUse while something uses the
     stack."""
     pin = _read_odoo_pin(cfg.state_dir.resolve())
-    root = Path(cfg.e2e.stack_dir).resolve()
-    staged = root.with_name(f".{root.name}.next")
-    old = root.with_name(f".{root.name}.old")
+    root, staged, old = _places(cfg)
     with contextlib.ExitStack() as held:
         try:
             held.enter_context(
@@ -484,8 +507,7 @@ def sync(cfg: Config, app, *, on_step: Callable[[str], None] = print) -> dict[st
         except BlockingIOError:
             raise StackInUse("another stack sync is running") from None
         with _unused(cfg):
-            if old.exists() and not root.exists():
-                old.rename(root)  # stopped between the two renames
+            _put_back(root, old)
         for left in (staged, old):
             if left.exists():
                 shutil.rmtree(left)

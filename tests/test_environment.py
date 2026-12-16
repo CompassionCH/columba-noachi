@@ -1260,6 +1260,54 @@ def test_status_names_the_failed_step_and_a_module_the_stack_has(world):
     assert env.status(setup)["databases"]["anon"]["module"] is None
 
 
+def test_an_unchanged_dependency_that_fails_is_the_stack_s_at_any_profile(world):
+    """Gate 8.5, 1: the bring-up's PR install on scratch, and an agent's
+    `fresh`, whose record is odoo-env's state file only."""
+    env, _ = env_for(world)
+    env.prepare()
+    step = {
+        "step": "install",
+        "profile": "pr",
+        "result": "stack_failed",
+        "started_at": "2026-12-09T14:01:47+00:00",
+        "finished_at": "2026-12-09T14:05:04+00:00",
+        "module": "partner_x",
+    }
+    scratch = {
+        "state": "failed",
+        "path": "pr_install",
+        "steps": [step],
+        "failed_step": "install",
+    }
+    setup = {
+        "schema_version": 1,
+        "static_gate": "open",
+        "ended": True,
+        "databases": {
+            "anon": {"state": "ready", "path": "pr_upgrade", "steps": []},
+            "scratch": scratch,
+        },
+    }
+    status = env.status(setup)
+    assert status["databases"]["scratch"]["reason"] == "stack_failed"
+    from columba.controller import incidents
+
+    (found,) = incidents.of_environment(status, RID)
+    assert found.key == "scratch-install"
+    assert "no pull request changes" in found.text
+    assert "before any code" not in found.text
+
+    step["result"] = "failed"  # the PR's own module
+    assert env.status(setup)["databases"]["scratch"]["reason"] == "pr_step_failed"
+    states = world.dirs.odoo_data / ".odoo-env" / "databases"
+    states.mkdir(parents=True)
+    record = {"state": "failed", "failed_step": "install", "profile": None}
+    (states / "scratch.json").write_text(
+        json.dumps({**record, "failed_result": "stack_failed"})
+    )
+    assert env.status(setup)["databases"]["scratch"]["reason"] == "stack_failed"
+
+
 def test_probe_columns_are_capped_in_all_the_pr_s_first(world, monkeypatch, caplog):
     """Milestone 2 E4: 150 columns on each side would be 300, over the
     schema's 200: env.json keeps the PR's 150, then 50 of the companion's,

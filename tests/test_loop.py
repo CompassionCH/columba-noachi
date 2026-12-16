@@ -2145,6 +2145,39 @@ def test_a_stopped_review_raises_nothing(h, fake):
         c.close()
 
 
+@pytest.mark.parametrize("when", ["preparing", "finished", "closed"])
+def test_a_review_cancelled_meanwhile_raises_nothing(h, fake, when):
+    """Gate 8.5, 3: cancelled while its environment was prepared, or after
+    its container finished; `closed`: the PR's closing is first seen by the
+    check before publication."""
+    alerts = Alerts(fake)
+
+    def cancel():
+        h.world.prs[1]["state"] = "closed"
+        if when != "closed":
+            state = State(h.cfg.db_path)
+            with closing(state.db):
+                Queue(state).cancel_pr("site", 1, "PR closed")
+
+    def launch(head, cfg, **kw):
+        if when == "preparing":
+            cancel()
+            raise launcher.EnvironmentFailed("environment failed (PgError)")
+        result = h.launches(head, cfg, **kw)
+        assert result.outcome == "ok"
+        base_step_failed(h)
+        cancel()
+        return result
+
+    h.world.add(1)
+    c = h.started(launch=launch)
+    try:
+        cycle(c)
+        assert h.world.reviews[1] == [] and alerts.opened == []
+    finally:
+        c.close()
+
+
 def test_an_environment_that_cannot_be_prepared_is_told(h, fake):
     alerts = Alerts(fake)
 

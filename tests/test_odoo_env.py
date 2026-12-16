@@ -526,6 +526,7 @@ def test_a_stack_failure_on_scratch_exits_7_and_marks_it_failed(fake, capsys):
     assert (state["state"], state["failed_step"]) == ("failed", "install")
     record = fake.history()[-1]
     assert record["result"] == "stack_failed"
+    assert fake.runtime(verbose=False).state(SCRATCH)["failed_result"] == "stack_failed"
     assert record["requested"] == ["l10n_ch", *odoo_env.FIXTURE_MODULES]
     assert record["installed"] == ["l10n_ch"]
 
