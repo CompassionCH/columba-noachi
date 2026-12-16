@@ -41,14 +41,18 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 - **FR3** — Columba runs PR code (any E2E) only if, on top of FR2, the latest
   push of that exact repo, branch and head SHA came from a roster member; it
   re-checks this before starting E2E and again before publishing. Neither
-  check asks that the base branch stood still.
+  check asks that the base branch stood still. The push that proved the head
+  at launch is kept with the job. A review published after newer commits
+  (FR11) needs its author and that pusher still on the roster, and the PR's
+  current head, on the same branch, proven by its own push.
 
 ### What the PR receives
 
-- **FR4** — When work on a head starts, Columba posts one comment saying the
-  review has started, naming the head SHA. It edits that same comment to show
-  any wait or blocker (funds, the approver's OK, E2E blocked, superseded by a newer
-  head).
+- **FR4** — A waiting head has only its check: when its review can start, then
+  its place in the queue or the budget it waits for. When the review starts,
+  or when an approver must release it, Columba posts one comment naming the
+  head SHA. It edits that same comment from then on (paused, waiting again,
+  superseded by a newer head, finished) and never deletes it.
 - **FR5** — Columba publishes one final `COMMENT` review per completed head.
   It never approves, never uses GitHub's "request changes" state, and never
   merges; the pilot branch already requires one human approval to merge.
@@ -139,7 +143,13 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   full review of the same head with `/columba go <sha>`. A review held by
   the large-review gate waits for approval as before.
 - **FR11** — A result for an old head is never shown as valid for a newer
-  one; a new head supersedes unfinished work on the old one. A review says
+  one; a new head supersedes unfinished work on the old one. One exception: a
+  review that has run for `review.finish_after_minutes` (10) finishes when
+  the newer head's history contains its own. It is published on its own
+  commit, its verdict line says that newer commits exist and that it covers
+  only this one, and it has no inline comments. The newer head waits for it
+  and is then reviewed from the delta. A rewritten history, a closed PR, a
+  return to draft or a refusal stops it as before. A review says
   which commit of the base branch it was made on and keeps that commit
   through every resume. A head that conflicts with it is read without
   tests: the review says so first, names the files and gives no clean
@@ -306,8 +316,12 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   IT team, kept per FR39. While queued, the check shows the queue position.
   Step names carry nothing from the anonymized DB.
 - **FR44** — Reviews share one database server and run at most N at a time
-  (config; 1 on the current machine [H]); further reviews wait in a queue, newest head first
-  per PR. No deadline makes waiting acceptable.
+  (config; 1 on the current machine [H]); further reviews wait in a queue, newest head
+  first per PR. A head may start `review.settle_minutes` (20) after the push
+  that brought it, without holding back those behind it; a resume and a
+  `/columba go` rerun do not wait. A slot is freed only when the review's
+  cleanup is confirmed: an unconfirmed one is tried again on every iteration
+  and raises an alert after 30 minutes. No deadline makes waiting acceptable.
 - **FR45** — Claude Code, its plugins and the agents' tools update
   automatically (at least daily [H]); every review records the tool versions
   and models it used. Spend is priced per model from a price table in config;
@@ -322,8 +336,9 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 
 - **NFR1 — Spend.** Monthly Anthropic spend never exceeds the cap (250 USD
   since go-live, config). Alert at 75%, admission stops at 95%.
-- **NFR2 — Speed.** Started comment within 5 minutes of the trigger [H]
-  (default). No deadline for the full review: it is useful until the PR is
+- **NFR2 — Speed.** The head's check within 5 minutes of the trigger [H]
+  (default), saying when its review can start; the comment when it starts.
+  No deadline for the full review: it is useful until the PR is
   merged.
 - **NFR3 — Volume.** ≈24 merged PRs per 30 days on the pilot (87 merged
   2026-08-01 → 2026-11-18), plus unmerged PRs and repeated heads, not yet

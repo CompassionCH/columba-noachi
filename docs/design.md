@@ -103,7 +103,8 @@ controller publishes whatever coherent result it last saved.
    unreadable → skip); bots only if allowlisted. Push proof: the head repo's
    activity for that branch (force-pushes included) shows a push whose
    `after` is the head SHA by a roster member; checked before the container
-   starts and again before publishing. A head without it is not run.
+   starts and again before publishing. A head without it is not run. That
+   push and who made it are stored with the job at launch.
 3. **Admission** (FR32–FR34). Estimate = base cost + per-changed-line cost
    + per-child cost for a PR that fans out; a delta session's base is
    `review.delta_base_usd`. The budget is `spend.runaway_factor` times the
@@ -111,9 +112,17 @@ controller publishes whatever coherent result it last saved.
    "waiting for funds". Estimate above 20% of the cap → wait for a comment
    `/columba go <head-sha>` from an account in `github.gate_approvers`.
 4. **Queue** (FR44). At most N running (1 on the current dedicated machine,
-   raised when the capacity figures allow); newest head per PR wins.
-5. **Publish start** (FR4, FR43). Started comment and a "Columba review"
-   check (queued → in progress, queue position while waiting).
+   raised when the capacity figures allow); newest head per PR wins. A head
+   may start `review.settle_minutes` after its push (`jobs.runnable_at`; a
+   push GitHub gives no time for counts from its first observation). It is
+   not admitted while an older head of its PR runs, is paused or has a
+   publication in doubt, nor before its triage is made again after one was
+   published: it is then a delta on that review, priced as one. A triage that
+   could not read GitHub leaves the head to the next poll.
+5. **Publish start** (FR4, FR43). A "Columba review" check as soon as the
+   head is queued (when it can start, then its queue position, then in
+   progress), and the started comment when the review starts or waits for an
+   approver.
 6. **Prepare** (FR23, FR31, FR41). The **review base** is the tip of the PR's
    base branch, read when the job is first claimed (story 8.1): GitHub's
    recorded base of a PR can be weeks behind and only checks that its file
@@ -193,10 +202,13 @@ controller publishes whatever coherent result it last saved.
    area missing from the coverage as not reviewed, derives each test
    case's outcome from `tests.jsonl` (never from the agent), checks the
    required checks, applies the verdict rule, re-checks that the head is
-   still current, that the PR still targets the same branch (wherever that
+   still current or an ancestor of the current one (see "Newer commits"),
+   that the PR still targets the same branch (wherever that
    branch is now) and that the push proof still holds, and runs the identifier
    guard on every string the agent wrote, which also matches every secret
-   generated for the review.
+   generated for the review. The guard's exemptions and the inline
+   positions come from the diff of the reviewed commit against its review
+   base, read from the mirror, never from the PR's current file list.
 10. **Publish** (FR5–FR7, FR10, FR12). The controller renders one `COMMENT`
     review in plain typography (Decisions Log 2026-12-10). It opens with
     the verdict line, ``**Changes requested** on `<sha7>` (2 must fix, 1
@@ -255,14 +267,32 @@ again with the same review id and the unspent part of its budget: its
 collected result is published, or, when the remainder holds one call and
 the final reserve, its session resumes as a new attempt in the same
 directory with the environment rebuilt and the checkpoint carried forward,
-or its last checkpoint is published unfinished (`interrupted`). A newer
-head supersedes the run and nothing is published for the old head.
+or its last checkpoint is published unfinished (`interrupted`). Publishing
+after a restart launches nothing: it needs no exact head, credential or
+session, and judges the PR against the branch and the push stored at the
+launch. A claim whose cleanup could not be confirmed keeps its slot and is
+recovered on a later iteration; one that never spent then counts as a worker
+retry.
 Columba never retries an unfinished head by itself; an approver's
 `/columba go <sha>` posted after the unfinished review buys one fresh full
 review of that head, never a delta (story 7.6). Whether a head was
 published unfinished is a flag on its job, not its reason's text. The
 agents' read-only GitHub token (1 hour) is a mounted file the controller renews every 40 minutes for the
 whole session.
+
+**Newer commits** (FR11, story 8.2). One judgement
+(`eligibility.ancestry`, GitHub's comparison status) says what a newer head
+is to a running review: the same, a descendant, a rewrite, or unreadable,
+which stops nothing and publishes nothing until it is read. A descendant
+does not stop a review that has run for `review.finish_after_minutes`; the
+job notes the head that overtook it, and the PR's newest head waits. The
+judgement is made again right before every send, a rate-limited one and the
+fallback without inline comments included, and the text follows it. Before
+that time, and on a rewrite, the older review stops and nothing is
+published for it. An overtaken review that a restart interrupted publishes
+its collected result when it has one, and is otherwise superseded without
+another model call. A create in doubt is always settled by looking for the
+review on its own commit, whatever became of the PR.
 
 **Replays** (`columba review-local`). A replay reviews a past commit as it
 was: the controller builds a dated copy of the stack in the review's
