@@ -834,7 +834,8 @@ class Scheduler:
         # recovery revokes the GitHub token an abandoned attempt left behind
         self.revoke_github = revoke_github
         self.now = now
-        # Told once of a claim whose cleanup stays unresolved (story 8.2 D9).
+        # Told on every recovery of a claim whose cleanup stays unresolved
+        # for SLOT_LOST_AFTER (story 8.2 D9), outside the guard.
         self.slot_lost = slot_lost or (lambda job: None)
         self._unresolved: dict[str, datetime] = {}  # review id, first seen
         self._guard = Lock()
@@ -892,6 +893,7 @@ class Scheduler:
         confirmed cleanup frees the slot. `again`: the worker failed in this
         process, so a review that has not spent counts a worker retry, and
         one that can never start ends failed."""
+        lost: list[Job] = []
         with self._guard:
             self._lock_scheduler()
             state = State(self.state_path)
@@ -915,7 +917,8 @@ class Scheduler:
                             "could not revoke the proxy token for job %d", claim.id
                         )
                         problem = problem or "proxy_token_not_revoked"
-                    self._watch_slot(claim, resolved=problem is None)
+                    if self._slot_is_lost(claim.review_id, problem):
+                        lost.append(claim)
                     with _write(state):
                         job = queue._current_claim(claim)
                         if job is None:
@@ -945,18 +948,16 @@ class Scheduler:
                         else:
                             retries = job.worker_retries + int(again)
                             queue._requeue(job, worker_retries=retries)
+        for job in lost:
+            self.slot_lost(job)
 
-    def _watch_slot(self, claim: Job, *, resolved: bool) -> None:
-        """Tell `slot_lost` once of a claim unresolved for SLOT_LOST_AFTER."""
-        assert claim.review_id is not None
-        if resolved:
-            self._unresolved.pop(claim.review_id, None)
-            return
+    def _slot_is_lost(self, review_id: str, problem: str | None) -> bool:
+        """Whether its cleanup has been unresolved for SLOT_LOST_AFTER."""
+        if problem is None:
+            self._unresolved.pop(review_id, None)
+            return False
         now = self.now()
-        since = self._unresolved.setdefault(claim.review_id, now)
-        if now - since >= SLOT_LOST_AFTER:
-            self._unresolved[claim.review_id] = datetime.max.replace(tzinfo=UTC)  # told
-            self.slot_lost(claim)
+        return now - self._unresolved.setdefault(review_id, now) >= SLOT_LOST_AFTER
 
     def tick(self) -> TickResult:
         with self._guard:

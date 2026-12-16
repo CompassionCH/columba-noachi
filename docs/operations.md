@@ -231,8 +231,8 @@ interrupted review is superseded.
 
 A review whose container could not be confirmed removed, or whose proxy
 token not revoked, keeps its slot (`cleanup unresolved` in
-`uv run columba queue`). Columba tries again on every iteration and logs an
-error after 30 minutes; check that Docker answers.
+`uv run columba queue`). Columba tries again on every iteration and opens an
+incident after 30 minutes; check that Docker answers.
 
 Columba never retries an unfinished head by itself: the next push gets a
 delta session that reviews in full the areas the unfinished review did not

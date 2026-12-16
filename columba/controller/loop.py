@@ -366,15 +366,17 @@ class Controller:
 
     def _slot_lost(self, job: Job) -> None:
         """Story 8.2 D9: a review's cleanup could not be confirmed for 30
-        minutes; its slot stays taken. Called once per review: the incident
-        alert (story 8.5) belongs here."""
-        log.error(
-            "job %d %s#%d: the cleanup of its review has been unresolved for 30"
-            " minutes (%s); its review slot stays taken until it is confirmed",
-            job.id,
-            job.repo,
-            job.pr,
-            job.reason or "no reason recorded",
+        minutes; its slot stays taken. Called on every iteration from then
+        on, so that an alert GitHub refused is sent later; its issue is
+        opened once (story 8.5)."""
+        self.incident(
+            "review-slot-stuck",
+            "a review slot is stuck",
+            f"The cleanup of the review of {job.repo}#{job.pr} has not been"
+            " confirmed for more than 30 minutes: its container or its proxy"
+            " token may still be there. Its slot stays taken, and no other"
+            " review can use it, until Columba confirms the cleanup. It tries"
+            " again every few minutes; check that Docker answers.",
         )
 
     # --- process -------------------------------------------------------------

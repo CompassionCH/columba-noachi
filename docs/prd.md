@@ -310,7 +310,9 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 - **FR38** — Columba alerts when the anonymized-copy build fails, when a
   review's database does not come up for a reason other than the PR (even if
   its other database does), when the refresh of the Odoo stack or of the
-  review image has failed for a day, when the roster can't be read, and at
+  review image has failed for a day, when a review slot stays taken because
+  its cleanup has not been confirmed for 30 minutes, when the roster can't be
+  read, and at
   75% spend; an outside check notices when Columba itself has not polled for
   2 h. An environment problem has one open issue at a time, whatever the
   number of reviews it hits; if it comes back after its issue was closed, a

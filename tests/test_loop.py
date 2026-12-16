@@ -4191,9 +4191,11 @@ def test_a_branch_put_back_on_the_reviewed_head_is_no_newer_commit(h, day):
     assert "Newer commits" not in review["body"]
 
 
-def test_a_lost_slot_is_freed_only_by_a_confirmed_cleanup(h, day, monkeypatch, caplog):
-    """D9: retried on every iteration, told once after 30 minutes, and the
-    collected review is then published."""
+def test_a_lost_slot_is_freed_only_by_a_confirmed_cleanup(h, day, monkeypatch, fake):
+    """D9: retried on every iteration, told in one issue after 30 minutes
+    (sent later when GitHub refuses it), and the collected review is then
+    published."""
+    alerts = Alerts(fake)
     d = running(h, day, minutes=12)
     leave_result(h)
     h.launches.cleanup = ("container_not_removed",)
@@ -4203,9 +4205,13 @@ def test_a_lost_slot_is_freed_only_by_a_confirmed_cleanup(h, day, monkeypatch, c
     h.world.add(2, sha="d" * 40)
     h.world.pushed[2] = "2020-01-01T00:00:00Z"
     d.to(d.minute + 28)
-    assert "review slot stays taken" not in caplog.text
+    assert alerts.opened == []
+    fake.on("GET", alerts.path, 503)
+    d.to(d.minute + 10)
+    fake.on("GET", alerts.path, alerts.list)
     d.to(d.minute + 60)
-    assert caplog.text.count("review slot stays taken") == 1
+    assert alerts.titles() == ["Columba: a review slot is stuck"]
+    assert "site#1" in alerts.opened[0]["body"]
     assert len(h.launches.calls) == 1 and h.job(1).state == JobState.RUNNING
     monkeypatch.setattr(launcher, "Docker", NoContainers)
     h.launches.cleanup = ()
