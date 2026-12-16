@@ -216,27 +216,36 @@ def pbkdf2_hash(password: str, rounds: int = PBKDF2_ROUNDS) -> str:
     return f"$pbkdf2-sha512${rounds}${ab64(salt)}${ab64(digest)}"
 
 
-def record_secrets(
-    review_dir: Path, attempt: int, values: list[str], *, copy: str | None = None
-) -> None:
+def record_secrets(review_dir: Path, attempt: int, values: list[str]) -> None:
     """C3: append the attempt's generated secrets to
-    `generated-secrets.json` (0600, a new file renamed over the old), and
-    the identity of the copy it is about to be given, for the names check
-    (story 8.3 D7). A record begun without `copies`, before that check,
-    stays without: what the review has seen is unknown."""
+    `generated-secrets.json` (0600, a new file renamed over the old)."""
+    data = _guard_record(review_dir)
+    known = data["attempts"].get(str(attempt), [])
+    data["attempts"][str(attempt)] = [*known, *(v for v in values if v not in known)]
+    _atomic(review_dir / GENERATED_SECRETS, json.dumps(data) + "\n", 0o600)
+
+
+def record_copy(review_dir: Path, attempt: int, copy: str | None) -> None:
+    """Story 8.3 D7: in the same record, before the clone is made, the
+    identity of the copy the attempt gets, None for none. Every attempt
+    writes its own entry and nothing else does: a record without the first
+    attempt's was lost on the way (or predates the names check), and what
+    the review has seen is unknown (`names.copies_seen`)."""
+    data = _guard_record(review_dir)
+    data.setdefault("copies", {})[str(attempt)] = copy
+    _atomic(review_dir / GENERATED_SECRETS, json.dumps(data) + "\n", 0o600)
+
+
+def _guard_record(review_dir: Path) -> dict[str, Any]:
     path = review_dir / GENERATED_SECRETS
-    data: dict[str, Any] = {"attempts": {}, "copies": {}}
+    data: dict[str, Any] = {"attempts": {}}
     if path.exists():
         if path.is_symlink():
             raise EnvError("generated-secrets.json is a link")
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or not isinstance(data.get("attempts"), dict):
             raise EnvError("generated-secrets.json is not usable")
-    known = data["attempts"].get(str(attempt), [])
-    data["attempts"][str(attempt)] = [*known, *(v for v in values if v not in known)]
-    if copy is not None and "copies" in data:
-        data["copies"][str(attempt)] = copy
-    _atomic(path, json.dumps(data) + "\n", 0o600)
+    return data
 
 
 def generated_secrets(review_dir: Path) -> list[str]:
@@ -376,7 +385,10 @@ class Environment:
                 target.unlink()
             elif target.exists():
                 shutil.rmtree(target)
-        if not self.start.runs:
+        start = self.start
+        copy = start.template_identity if start.runs else None
+        record_copy(self.dirs.root, self.attempt, copy)
+        if not start.runs:
             # gate A2: the attempt's guard record and a minimal env.json
             # (the E2E reason, the changed modules as known) all the same
             record_secrets(self.dirs.root, self.attempt, [])
@@ -419,7 +431,6 @@ class Environment:
             dirs.root,
             self.attempt,
             [role_password, admin, *context_passwords.values()],
-            copy=start.template_identity if start.template_usable else None,
         )
         self.created = True
         self.dbs = self.pg.create_review_dbs(

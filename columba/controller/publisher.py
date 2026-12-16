@@ -110,6 +110,10 @@ class _TargetChanged(Exception):
         self.new_sha = new_sha
 
 
+class _Held(Exception):
+    """The review rendered again after a 422 holds a name of the copy."""
+
+
 def step_label(
     raw: object,
     *,
@@ -1380,6 +1384,7 @@ class Publisher:
         fan_out: bool = False,
         since: Since | None = None,
         report: Report | None = None,
+        copy: CopyCheck | None = None,
     ) -> Payload:
         archived = False
 
@@ -1404,20 +1409,21 @@ class Publisher:
         except GitHubError as error:
             if error.status != 422:
                 raise
-        return post(
-            self._render(
-                head,
-                findings,
-                diff,
-                blockers=blockers,
-                inline=False,
-                done_by=done_by,
-                decision=decision,
-                fan_out=fan_out,
-                since=since,
-                report=report,
-            )
+        payload = self._render(
+            head,
+            findings,
+            diff,
+            blockers=blockers,
+            inline=False,
+            done_by=done_by,
+            decision=decision,
+            fan_out=fan_out,
+            since=since,
+            report=report,
         )
+        if copy is not None and copy.holds(rendered_texts(payload)):
+            raise _Held
+        return post(payload)
 
     def _render(
         self,
@@ -1561,12 +1567,22 @@ class Publisher:
                     fan_out=fan_out,
                     since=since,
                     report=report,
+                    copy=copy,
                 )
 
             try:
                 review, created = self._ensure(head, "review", create)
             except _TargetChanged as change:
                 return self._record_change(head, change)
+            except _Held:
+                # GitHub refused the create: there is no review to look for
+                self._state.discard_pending_post(
+                    *_key(head), "review", rerun=self._rerun(head)
+                )
+                self._store_findings(
+                    head, findings, live=True, held=True, report=report
+                )
+                return self._hold(head)
             if review is None:
                 return self._target_outcome(head) or Outcome.PENDING
             if not created:

@@ -22,6 +22,15 @@ from tests.test_pg import FakeDocker, rows
 COPY, OTHER = "4711-aaaaaaaaaaaaaaaa", "4712-bbbbbbbbbbbbbbbb"
 PEOPLE = ["Zélie Quartenoud", "Quartenoud Zélie", "Orsolya Łabędzka-Roth", "Wilhelmina"]
 STREETS = ["Chemin des Orvets 14b", "Case postale 8812", "Case postale", "Orvets", "12"]
+# Post boxes and streets with a short name (gate 8.3, finding 2).
+SHORT = [
+    "CP 7319",
+    "B.P. 7320",
+    "Postfach 7321",
+    "skr. poczt. 7322",
+    "Au 73",
+    "Q 7, 24",
+]
 
 
 def server(people=PEOPLE, streets=STREETS, absent=()):
@@ -62,9 +71,15 @@ def review(tmp_path):
     """A review directory whose first attempt was given COPY."""
     root = tmp_path / "review"
     root.mkdir()
-    environment.record_secrets(root, 1, ["token"])
-    environment.record_secrets(root, 1, ["password"], copy=COPY)
+    given(root, 1, COPY)
     return root
+
+
+def given(root, attempt, copy):
+    """What an attempt records: a token, the copy it gets, more secrets."""
+    environment.record_secrets(root, attempt, ["token"])
+    environment.record_copy(root, attempt, copy)
+    environment.record_secrets(root, attempt, ["password"])
 
 
 def head(base="b" * 40, sha="a" * 40, author="contributor"):
@@ -160,6 +175,19 @@ def test_a_near_miss_does_not(cfg, review, text):
     assert not check(cfg, review).holds({"findings/0/title": text})
 
 
+@pytest.mark.parametrize(
+    "line", ["CP 7319", "BP. 7320", "postfach 7321", "Skr. poczt. 7322", "Au 73"]
+)
+def test_a_short_address_line_holds_the_review(cfg, review, line):
+    build(cfg, streets=["BP 7320", *SHORT])
+    assert check(cfg, review).holds({"summary": f"Sent to {line}, as stored."})
+    assert not check(cfg, review).holds({"summary": f"Sent to {line}9."})
+
+
+def test_the_initials_of_a_post_box_count_and_one_letter_does_not(cfg):
+    assert build(cfg, streets=SHORT) == {"name": 3, "address": 5}
+
+
 def test_the_log_names_the_kind_and_the_field_only(cfg, review, caplog):
     build(cfg)
     fields = {"e2e/cases/2/checked": "Chemin des Orvets 14b", "notes": "fine"}
@@ -183,7 +211,12 @@ def test_what_is_public_already_does_not_hold(cfg, review):
             "Commit Author",
             "Login Name",
             "Ana Fixture",
-            "Tree Diff",  # in two public texts, never as one phrase
+            # each in two public texts, never as one phrase: two files, an
+            # author and a committer, two files' ends
+            "Tree Diff",
+            "Author Other",
+            "Person Diff",
+            "Savepoint Detail",  # in the fixtures' source, not a value of it
             *PEOPLE,
         ],
     )
@@ -196,7 +229,8 @@ def test_what_is_public_already_does_not_hold(cfg, review):
         "Ana Fixture",
     ):
         assert not copy.holds({"summary": text}), text
-    assert copy.holds({"summary": "Tree Diff"})
+    for text in ("Tree Diff", "Author Other", "Person Diff", "savepoint detail"):
+        assert copy.holds({"summary": text}), text
     assert copy.holds({"summary": "Tree Person and Zélie Quartenoud"})
 
 
@@ -216,7 +250,8 @@ def _mirror(cfg):
         (repo / file).write_text(line + "\n")
         git("add", file)
         git(
-            *("-c", "user.name=Commit Author", "-c", "user.email=c@example.org"),
+            *("-c", "author.name=Commit Author", "-c", "committer.name=Other Hand"),
+            *("-c", "user.email=c@example.org"),
             *("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "change"),
         )
         shas.append(git("rev-parse", "HEAD"))
@@ -227,7 +262,7 @@ def _mirror(cfg):
 
 
 def test_a_review_that_had_no_copy_needs_no_index(cfg, tmp_path):
-    environment.record_secrets(tmp_path, 1, ["token"])
+    given(tmp_path, 1, None)
     assert not check(cfg, tmp_path).holds({"summary": "Zélie Quartenoud"})
 
 
@@ -237,10 +272,30 @@ def test_an_unknown_record_holds(cfg, review, tmp_path):
     assert not check(cfg, review).holds({"summary": "fine"})
     # a record begun before this check, also once resumed under it
     path.write_text(json.dumps({"attempts": {"1": ["token"]}}))
-    environment.record_secrets(review, 2, ["token"], copy=COPY)
+    given(review, 2, COPY)
     assert check(cfg, review).holds({"summary": "fine"})
     path.unlink()
     assert check(cfg, review).holds({"summary": "fine"})
+
+
+@pytest.mark.parametrize("attempt", [1, 2])
+def test_a_record_lost_on_the_way_holds(cfg, review, attempt):
+    """Gate 8.3, finding 1: a record made again, at a renewed token of the
+    first attempt or at the next one, does not claim to know the rest."""
+    build(cfg)
+    (review / "generated-secrets.json").unlink()
+    if attempt == 1:
+        environment.record_secrets(review, 1, ["renewed token"])
+    else:
+        given(review, 2, COPY)
+    assert check(cfg, review).holds({"summary": "fine"})
+
+
+def test_an_attempt_that_got_no_copy_keeps_what_is_known(cfg, review):
+    build(cfg)
+    environment.record_secrets(review, 2, ["token"])  # stopped before its clone
+    assert not check(cfg, review).holds({"summary": "fine"})
+    assert check(cfg, review).holds({"summary": "Zélie Quartenoud"})
 
 
 def _truncate(path: Path):
@@ -266,7 +321,7 @@ def test_an_unusable_index_holds(cfg, review, broken, caplog):
 
 def test_every_copy_of_every_attempt_is_checked(cfg, review):
     build(cfg)
-    environment.record_secrets(review, 2, ["token"], copy=OTHER)
+    given(review, 2, OTHER)
     assert check(cfg, review).holds({"summary": "fine"})  # OTHER's is missing
     build(cfg, OTHER, people=["Ysaline Broquet"])
     copy = check(cfg, review)

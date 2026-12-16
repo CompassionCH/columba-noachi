@@ -983,7 +983,10 @@ def test_without_e2e_no_database_but_a_guard_record_and_a_minimal_env_json(
         with pytest.raises(schemas.SchemaError):
             schemas.validate_env(broken)
     path = world.dirs.root / environment.GENERATED_SECRETS
-    assert json.loads(path.read_text()) == {"attempts": {"1": []}, "copies": {}}
+    assert json.loads(path.read_text()) == {
+        "attempts": {"1": []},
+        "copies": {"1": None},
+    }
     from columba.controller import report
 
     assert report.generated_secrets(world.dirs.root) == ()

@@ -2212,7 +2212,7 @@ def test_a_name_of_the_copy_holds_a_live_result(
     setup, fake, tmp_path, caplog, mode, file, change
 ):
     """Story 8.3: nothing on GitHub or in the log says what matched."""
-    from columba.controller.environment import record_secrets
+    from columba.controller.environment import record_copy
     from tests.test_names import COPY, build
 
     cfg, _, remote = setup
@@ -2222,7 +2222,7 @@ def test_a_name_of_the_copy_holds_a_live_result(
     pub = publisher(setup, mode)
     pub.start(head, 1)
     c = _live_report(tmp_path)
-    record_secrets(c.root, 1, [], copy=COPY)
+    record_copy(c.root, 1, COPY)
     c.edit(file, change)
     report = c.load()
     assert pub.publish_review(head, report.findings, secrets=(), report=report) == (
@@ -2236,15 +2236,48 @@ def test_a_name_of_the_copy_holds_a_live_result(
     assert "names check: name of the copy in" in caplog.text
 
 
+def test_the_review_rendered_again_after_a_422_is_checked(setup, fake, tmp_path):
+    """Gate 8.3, finding 4: other words meet without the inline comments."""
+    from columba.controller.environment import record_copy
+    from tests.test_names import COPY, build
+
+    cfg, _, remote = setup
+    build(cfg)
+    remote.add_pr(1)
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    c = _live_report(tmp_path)
+    record_copy(c.root, 1, COPY)
+    report = c.load()
+    render = pub._render
+
+    def rendered(*args, inline, **kw):
+        payload = render(*args, inline=inline, **kw)
+        return payload if inline else payload | {"body": "Zélie\nQuartenoud"}
+
+    pub._render = rendered
+    fake.on("POST", REVIEWS, lambda _: httpx.Response(422, json={"message": "line"}))
+    assert pub.publish_review(head, report.findings, secrets=(), report=report) == (
+        Outcome.HELD
+    )
+    assert len(fake.calls("POST", REVIEWS)) == 1
+    with closing(State(cfg.db_path).db) as db:  # the pending post is settled
+        kinds = {row["kind"] for row in db.execute("SELECT kind FROM posts")}
+    assert kinds == {"started", "check"}
+    assert pub.held_record(head) and pub.review_status(head) is None
+    assert remote.checks[0]["output"]["title"] == "No verdict: result held"
+
+
 def test_a_published_title_is_still_checked_for_names(setup, tmp_path):
     """Story 8.3 D3: the other guards skip a previous finding's title."""
-    from columba.controller.environment import record_secrets
+    from columba.controller.environment import record_copy
     from columba.controller.names import CopyCheck
     from tests.test_names import COPY, build
 
     cfg = setup[0]
     build(cfg)
-    record_secrets(tmp_path, 1, [], copy=COPY)
+    record_copy(tmp_path, 1, COPY)
     title = "Wrong for Zélie Quartenoud"
     found = result(finding(title=title))
     copy = CopyCheck(cfg, tmp_path, PullHead.from_api("site", pr_data()))

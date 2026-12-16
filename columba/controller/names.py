@@ -75,10 +75,11 @@ def _is_name(value: list[str]) -> bool:
 
 
 def _is_address(value: list[str]) -> bool:
-    """A street or a post box with its number."""
-    return any(w.isalpha() and len(w) > 2 for w in value) and any(
-        w[0].isdigit() for w in value
-    )
+    """A street or a post box with its number, however short its name
+    (`CP 12`, `B.P. 12`, `Au 3`). One letter and a number is no address:
+    reviews number things that way."""
+    letters = sum(len(w) for w in value if w.isalpha())
+    return letters >= 2 and any(w[0].isdigit() for w in value)
 
 
 # -- the index (D1) --------------------------------------------------------
@@ -244,10 +245,12 @@ def prune(cfg: Config, state: State) -> None:
 
 def copies_seen(review_dir: Path) -> set[str] | None:
     """The templates the review was given a clone of, all attempts; None
-    when unknown: the record is unreadable or older than this check."""
+    when unknown: the record is unreadable, or has no entry of the first
+    attempt, lost with an earlier file (`environment.record_copy`)."""
     try:
         data = json.loads((review_dir / GENERATED_SECRETS).read_text("utf-8"))
-        copies = set(data["copies"].values())
+        data["copies"]["1"]
+        copies = {copy for copy in data["copies"].values() if copy is not None}
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
     return copies if all(isinstance(copy, str) for copy in copies) else None
@@ -295,30 +298,38 @@ class CopyCheck:
 
     @cached_property
     def _public(self) -> str:
-        """What anyone can read already, as words: the trees of the PR's
-        base and head (so its diff too), the authors of its commits, and the
-        fixtures' invented values. Read only once something matched; what
-        cannot be read exempts nothing."""
-        repo, base, head = self._head.repo, self._head.base_sha, self._head.head_sha
-        mirror = self._cfg.state_dir.resolve() / "mirrors" / f"{repo}.git"
-        tree = ["grep", "-I", "--heading", "--break", "-e", ""]
-        texts = [self._head.author, Path(fixtures.__file__).read_text("utf-8")]
-        for args in (
-            [*tree, base],
-            [*tree, head],
-            ["log", "--format=%an%n%cn", head],
-        ):
-            try:
-                done = subprocess.run(
-                    ["git", "-C", str(mirror), *args],
-                    capture_output=True,
-                    timeout=300,
-                    env=_git_env(self._cfg.state_dir.resolve()),
-                    check=True,
-                )
-            except (OSError, subprocess.SubprocessError) as error:
-                log.warning("names check: git %s: %s", args[0], type(error).__name__)
-                continue
-            texts.append(done.stdout.decode("utf-8", "replace"))
-        # a word no text holds keeps two sources from making one phrase
+        """What anyone can read already, as words: each file of the PR's
+        base and head (so its diff too), each author and committer of its
+        commits, the PR's author and the fixtures' invented names. Read only
+        once something matched; what cannot be read exempts nothing."""
+        head = self._head
+        texts = [head.author, *fixtures.INVENTED_NAMES]
+        for sha in (head.base_sha, head.head_sha):
+            texts += self._files(sha)
+        texts += self._git("log", "--format=%an%n%cn", head.head_sha).splitlines()
+        # a sign no word holds: a phrase never spans two texts
         return f" {' | '.join(' '.join(words(text)) for text in texts)} "
+
+    def _files(self, sha: str) -> list[str]:
+        """The text of each file of a commit (`<file>NUL<line>` each line)."""
+        files: dict[str, list[str]] = {}
+        for line in self._git("grep", "-I", "-z", "-e", "", sha).split("\n"):
+            name, _, text = line.partition("\0")
+            files.setdefault(name, []).append(text)
+        return ["\n".join(lines) for lines in files.values()]
+
+    def _git(self, *args: str) -> str:
+        state_dir = self._cfg.state_dir.resolve()
+        mirror = state_dir / "mirrors" / f"{self._head.repo}.git"
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(mirror), *args],
+                capture_output=True,
+                timeout=300,
+                env=_git_env(state_dir),
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            log.warning("names check: git %s: %s", args[0], type(error).__name__)
+            return ""
+        return done.stdout.decode("utf-8", "replace")
