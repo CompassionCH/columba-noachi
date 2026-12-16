@@ -127,7 +127,10 @@ class Triage:
             data["full_review"] = {
                 "since": self.previous_head,
                 "reason": self.full_reason,
+                "findings_path": deltas.PREVIOUS_FINDINGS,
             }
+            if self.previous_unfinished:
+                data["full_review"]["unfinished"] = True
         return data
 
 

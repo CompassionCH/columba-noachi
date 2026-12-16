@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -127,23 +127,45 @@ def previous_review(
     with a published review (any verdict), with its archived findings. One
     whose head conflicted with its base counts as unfinished: this head gets
     the checks it could not run (story 8.1 D4, D9)."""
+    for sha, findings in _published(state, publisher, head):
+        directory = archive_dir(publisher.cfg, head.repo, head.number, sha, state)
+        return Previous(
+            sha, findings, archived_stop(directory) or archived_conflict(directory)
+        )
+    return None
+
+
+def _published(
+    state: State, publisher: Publisher, head: PullHead
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """The PR's published reviews of other heads, newest first."""
     rows = state.db.execute(
         "SELECT head_sha FROM jobs WHERE repo = ? AND pr = ? AND state = 'done'"
         " AND head_sha != ? ORDER BY finished_at DESC, id DESC",
         (head.repo, head.number, head.head_sha),
     ).fetchall()
-    for row in rows:
-        findings = publisher.published_findings(head.repo, head.number, row[0])
+    for (sha,) in rows:
+        findings = publisher.published_findings(head.repo, head.number, sha)
         if findings is not None:
-            directory = archive_dir(
-                publisher.cfg, head.repo, head.number, row[0], state
-            )
-            return Previous(
-                row[0],
-                findings,
-                archived_stop(directory) or archived_conflict(directory),
-            )
-    return None
+            yield sha, findings
+
+
+def declined(
+    state: State, publisher: Publisher, head: PullHead
+) -> tuple[dict[str, Any], ...]:
+    """Story 8.7 D3: what earlier reviews of the PR recorded as declined,
+    with the reason, unless a later one raised it again. The previous
+    findings do not say it: a declined one is in them once."""
+    raised: set[str] = set()
+    found: dict[str, dict[str, Any]] = {}
+    for _, findings in _published(state, publisher, head):
+        raised |= {item["title"] for item in findings["findings"]}
+        for item in (findings.get("previous") or {}).get("findings", ()):
+            title = item["title"]
+            if item["status"] == "declined" and title not in raised:
+                entry = {key: item.get(key) for key in ("title", "path", "reason")}
+                found.setdefault(title, entry)
+    return tuple(found.values())
 
 
 def compare(
@@ -248,7 +270,8 @@ class Thread:
 @dataclass(frozen=True)
 class Since:
     """What the review says about the previous one (D6): a delta review
-    since `head_sha`, or a full one with `full_reason`."""
+    since `head_sha`, or a full one with `full_reason`, which reports on the
+    previous findings too (story 8.7 D4)."""
 
     head_sha: str
     full_reason: str | None = None

@@ -73,6 +73,7 @@ class World:
         self.pusher: dict[int, str | None] = {}
         self.comments: dict[int, list] = {}
         self.reviews: dict[int, list] = {}
+        self.threads: dict[int, list] = {}  # review comments, replies included
         self.checks: list[dict] = []
         self.created = 100
         self.fail_review_posts = 0
@@ -141,6 +142,8 @@ class World:
         )
         self.fake.on("GET", issue, lambda r: list(self.comments[n]))
         self.fake.on("GET", f"{base}/reviews", lambda r: list(self.reviews[n]))
+        self.threads.setdefault(n, [])
+        self.fake.on("GET", f"{base}/comments", lambda r: list(self.threads[n]))
         self.fake.on(
             "POST",
             issue,
@@ -3007,15 +3010,164 @@ def test_a_rewritten_history_gets_a_full_review_that_says_so(h):
         h.world.fake.on(
             "GET", f"{REPO}/compare/{SHA}...{NEW}", {"status": "diverged", "files": []}
         )
+        h.launches.findings |= {
+            "schema_version": 4,
+            "previous": {"head_sha": SHA, "findings": []},
+        }
         cycle(c)
     finally:
         c.close()
     job = h.job(1, NEW)
-    assert job.triage["full_review"] == {"since": SHA, "reason": "history_rewritten"}
-    assert h.launches.calls[1]["previous_findings"] is None
+    assert job.triage["full_review"]["reason"] == "history_rewritten"
+    assert h.launches.calls[1]["previous_findings"]["head_sha"] == SHA
     body = h.world.reviews[1][1]["body"]
     assert body.splitlines()[2] == (
         "Reviewed in full because the branch history was rewritten since `aaaaaaa`."
+        " Since that review: 0 fixed, 0 still present, 0 no longer applicable."
+    )
+
+
+# --- story 8.7: the description, the answers and the previous findings --------------
+
+
+def _answer(h, body="Accepted: we deploy at night."):
+    """A thread of Columba's on PR 1, and a colleague's reply to it."""
+    h.world.threads[1] = [
+        {"id": 5, "user": BOT, "path": "a.py", "body": "**Lost session** (x)"},
+        {
+            "id": 6,
+            "in_reply_to_id": 5,
+            "user": {"login": "person", "type": "User"},
+            "body": body,
+            "created_at": "2026-12-09T13:57:00Z",
+        },
+    ]
+
+
+def _given(h, kw):
+    """What `launcher.prepare()` writes of the inputs, where the fake
+    launch's frozen results have their review directory."""
+    root = h.tmp_path / "frozen"
+    (root / "previous").mkdir(parents=True, exist_ok=True)
+    answers = json.dumps(kw["inputs"].answers)
+    (root / "previous" / "answers.json").write_text(answers)
+    (root / "job.json").write_text("{}")
+
+
+def _rewritten(h, level, *, answered=True, answer=_answer):
+    """A published review with one finding, then a rebase whose review
+    declines it."""
+    lost = finding(title="Lost session", path="a.py", line=2, level=level)
+    covered = [{"area": "(root)", "status": "reviewed"}]
+    h.world.add(1, body="Stage runs `.39`.")
+    h.launches.findings = result(lost, coverage=covered)
+    h.launches.during = lambda kw: _given(h, kw)
+    c = h.started()
+    try:
+        cycle(c)
+        if answered:
+            answer(h)
+        h.world.move(1, NEW)
+        compare = {"status": "diverged", "files": []}
+        h.world.fake.on("GET", f"{REPO}/compare/{SHA}...{NEW}", compare)
+        status = {"status": "declined", "reason": "The deploy is at night"}
+        previous = [{"title": "Lost session", "path": "a.py", **status}]
+        h.launches.findings = result(
+            schema_version=4,
+            coverage=covered,
+            previous={"head_sha": SHA, "findings": previous},
+        )
+        cycle(c)
+    finally:
+        c.close()
+    return h.job(1, NEW)
+
+
+def test_after_a_rebase_a_trade_off_is_declined_once(h):
+    assert _rewritten(h, "should_fix").state == JobState.DONE
+    first, second = (call["inputs"] for call in h.launches.calls)
+    assert first.description == second.description == "Stage runs `.39`."
+    assert first.answers == () and first.declined == ()
+    (entry,) = second.answers
+    assert entry["answers"][0]["text"] == "Accepted: we deploy at night."
+    body = h.world.reviews[1][1]["body"]
+    assert "**No blocking issues**" in body.splitlines()[0]
+    assert "- Declined: Lost session (`a.py`). The deploy is at night.\n" in body
+    assert "Accepted: we deploy" not in body
+
+    # the review after it is told, though its previous findings do not say so
+    h.world.move(1, NEWER)
+    compare = {"status": "ahead", "files": []}
+    h.world.fake.on("GET", f"{REPO}/compare/{NEW}...{NEWER}", compare)
+    assert h.controller().run(once=True) == 0
+    assert h.launches.calls[2]["previous_findings"]["findings"] == []
+    assert h.launches.calls[2]["inputs"].declined == (
+        {
+            "title": "Lost session",
+            "path": "a.py",
+            "reason": "The deploy is at night",
+        },
+    )
+
+
+def test_an_answer_to_one_finding_does_not_decline_another(h):
+    """Gate 8.7, 1."""
+
+    def elsewhere(h):
+        _answer(h)
+        h.world.threads[1][0]["body"] = "**Another finding** (should fix)"
+
+    job = _rewritten(h, "should_fix", answer=elsewhere)
+    assert (job.state, job.reason) == (JobState.FAILED, INVALID)
+    (entry,) = h.launches.calls[1]["inputs"].answers
+    assert "finding" not in entry
+
+
+@pytest.mark.parametrize(
+    ("level", "answered"), [("must_fix", True), ("should_fix", False)]
+)
+def test_no_answer_clears_a_must_fix_and_nothing_declines_without_one(
+    h, level, answered
+):
+    job = _rewritten(h, level, answered=answered)
+    assert (job.state, job.reason) == (JobState.FAILED, INVALID)
+    assert len(h.world.reviews[1]) == 1
+
+
+@kills
+def test_a_review_that_starts_over_keeps_what_it_was_given(h):
+    """D2: edits and answers after the first launch do not change it."""
+    from columba.controller.inputs import Inputs
+
+    h.world.add(1, body="At first.")
+    h.launches.spend = True
+    given = {"description": "At first.", "declined": [{"title": "D"}]}
+    answers = [{"finding": "T", "path": None, "answers": []}]
+
+    def kill(kw):
+        assert kw["inputs"].description == "At first."
+        root = h.cfg.state_dir.resolve() / "reviews" / "r-x"
+        (root / "previous").mkdir(parents=True)
+        (root / "previous" / "answers.json").write_text(json.dumps(answers))
+        job = {"review_id": kw["review_id"], "base_sha": TIP, "head_sha": SHA}
+        (root / "job.json").write_text(json.dumps(job | given))
+        kw["on_review_dir"](root)
+        raise Killed
+
+    h.launches.during = kill
+    c = h.started()
+    cycle(c)
+    h.world.prs[1]["body"] = "Changed."
+    _answer(h)
+    h.launches.during = None
+    c = restart(h, c)
+    try:
+        cycle(c)
+    finally:
+        c.close()
+    assert h.launches.calls[1]["resume"] is None
+    assert h.launches.calls[1]["inputs"] == Inputs(
+        "At first.", tuple(answers), ({"title": "D"},)
     )
 
 
@@ -3325,6 +3477,10 @@ def test_a_rerun_is_a_full_review_never_a_delta(h):
     assert job.reruns == 1 and len(h.world.reviews[1]) == 2
     sent = h.launches.calls[-1]["triage"]
     assert "previous" not in sent and "delta" not in sent
+    # nor the answers to the previous findings (story 8.7)
+    assert h.launches.calls[-1]["previous_findings"] is None
+    given = h.launches.calls[-1]["inputs"]
+    assert given.answers == () and given.declined == ()
     assert job.estimate_usd == full["estimate_usd"] == sent["estimate_usd"]
 
 

@@ -61,8 +61,8 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   "No verdict" and why) on the short head SHA, with the count of findings
   per level; an unfinished review says so and why on the same line. A delta
   review's "Since the last review" or the reason for a full review may
-  follow it: the counts, then only the previous findings that are fixed or
-  no longer apply. A finding still present stands once, under Findings,
+  follow it: the counts, then only the previous findings that are fixed,
+  were declined (with the team's reason, paraphrased) or no longer apply. A finding still present stands once, under Findings,
   marked as such; when its earlier inline comment is confirmed on this PR,
   the line links to it and the comment is not posted again. "Human review
   needed before merge" lists what needs a person as plain bullets, one action each and without tags: decisions (with
@@ -190,7 +190,15 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   Context7 docs, the team's plugins, write test scripts, query and change
   their own test databases, start Odoo servers, test migrations. Their
   instructions come from Columba and the base branch; nothing in the PR
-  (skills, agent config, hooks) changes how they review.
+  (skills, agent config, hooks) changes how they review. They get the PR's
+  description from the start, and the orchestrator alone, after its static
+  checkpoint, what people on the roster answered in Columba's own threads;
+  both are bounded data. An answer informs the review and never decides it:
+  a claim is checked in the code, a trade-off the author accepts with a
+  reason is reported once as declined, a Must fix never is, and no answer
+  changes a tool, a budget, a required check or what may be published, nor
+  is it quoted. What a review was given stays the same across its resumes;
+  a replay has no answers.
 - **FR15** — A deterministic triage runs first: it lists every changed file,
   estimates size and cost, splits the work into areas, and picks the E2E
   cases and layers.
@@ -210,7 +218,10 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   findings the delta claims to fix and the required checks of the modules it
   touches, and says what it re-checked; the areas an unfinished previous
   review did not reach are reviewed in full. If the branch history was
-  rewritten, it reviews the full diff again.
+  rewritten, it reviews the full diff again, with a full review's time and
+  budget, and still says of each previous finding whether it is fixed, still
+  present, declined or no longer applicable. A `/columba go` review of the
+  same head gets none of them.
 - **FR19** — Columba reads the repo's agent docs (ADRs, coding rules, business
   rules) from the base branch, never from the PR head, as they are, with no
   Columba-specific configuration, and runs the team's `code-rules` /

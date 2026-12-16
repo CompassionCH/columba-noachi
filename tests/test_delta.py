@@ -10,7 +10,13 @@ from columba import config
 from columba.controller import delta
 from columba.controller.github import GitHub
 from columba.controller.state import State
-from columba.controller.triage import complete_coverage, fetch_triage, triage
+from columba.controller.triage import (
+    complete_coverage,
+    fetch_triage,
+    full_review,
+    triage,
+)
+from columba.schemas import previous_review_head
 from tests.conftest import BASE_CONFIG, orchestrator_instructions
 from tests.test_triage import HEAD, PR
 
@@ -168,7 +174,12 @@ def test_a_rewritten_history_is_a_full_review_that_names_the_previous_head(cfg):
     result = triage(PR_FILES, cfg, previous, delta.HISTORY_REWRITTEN)
     assert result.estimate_usd == triage(PR_FILES, cfg).estimate_usd
     data = result.to_json()
-    assert data["full_review"] == {"since": PREVIOUS, "reason": "history_rewritten"}
+    assert data["full_review"] == {
+        "since": PREVIOUS,
+        "reason": "history_rewritten",
+        "findings_path": delta.PREVIOUS_FINDINGS,
+    }
+    assert previous_review_head(data) == PREVIOUS  # story 8.7 D4
     assert "previous" not in data and "delta" not in data
     assert delta.since(data) == delta.Since(PREVIOUS, "history_rewritten")
     assert "full_review" not in triage(PR_FILES, cfg).to_json()
@@ -306,6 +317,9 @@ def test_the_orchestrator_names_the_delta_keys_and_the_title_rule():
         "fixed",
         "still_present",
         "not_applicable",
+        "declined",
+        "previous_review.declined",
+        "previous_review.answers",
     ):
         assert f"`{key}`" in prompt, key
     assert delta.PREVIOUS_FINDINGS in prompt
@@ -452,3 +466,65 @@ def test_a_delta_session_gets_the_delta_deadline_and_target(cfg):
     # after an unfinished review, the full limits
     unfinished = {"previous": {"head_sha": "e" * 40, "unfinished": True}}
     assert session_limits(cfg, unfinished) == full
+    # story 8.7 D4: a full review that is given its previous findings too
+    rewritten = {"full_review": {"since": "e" * 40, "findings_path": "x"}}
+    assert previous_review_head(rewritten) == "e" * 40
+    assert session_limits(cfg, rewritten) == full
+
+
+# --- story 8.7: the previous findings after a rewrite, what was declined ------
+
+
+def test_a_rerun_or_an_older_triage_has_no_previous_findings(cfg):
+    previous = delta.Previous(PREVIOUS, previous_findings(sale="reviewed"))
+    data = triage(PR_FILES, cfg, previous, delta.HISTORY_REWRITTEN).to_json()
+    assert previous_review_head(full_review(data, cfg)) is None
+    del data["full_review"]["findings_path"]  # triaged before 8.7
+    assert previous_review_head(data) is None
+    assert delta.since(data) == delta.Since(PREVIOUS, "history_rewritten")
+
+
+@pytest.mark.parametrize("unfinished", [True, False])
+def test_a_rewritten_history_keeps_that_the_review_was_unfinished(cfg, unfinished):
+    """Gate 8.7, 5."""
+    findings = previous_findings(sale="reviewed")
+    previous = delta.Previous(PREVIOUS, findings, unfinished=unfinished)
+    data = triage(PR_FILES, cfg, previous, delta.HISTORY_REWRITTEN).to_json()
+    assert data["full_review"].get("unfinished", False) is unfinished
+
+
+def test_what_earlier_reviews_declined_is_told_until_raised_again(tmp_path):
+    """D3: a declined finding is in one archive only; the reviews after it
+    still know it, one review without `previous` in between included."""
+
+    def archive(*raised, declined=()):
+        items = [
+            {"title": t, "path": "a.py", "status": "declined", "reason": f"why {t}"}
+            for t in declined
+        ]
+        found = {"findings": [{"title": t} for t in raised]}
+        if declined:
+            items.append({"title": "Gone", "status": "fixed"})
+            found["previous"] = {"head_sha": "0" * 40, "findings": items}
+        return found
+
+    state = State(tmp_path / "state.sqlite3")
+    with state.db:
+        for n in range(1, 4):
+            state.db.execute(
+                "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
+                " estimate_usd, changed_lines, triage_json, enqueued_at,"
+                " finished_at) VALUES ('site', 12, ?, ?, 'dev', 'done', 1, 1, '{}',"
+                " '2026-11-20', ?)",
+                (str(n) * 40, "b" * 40, f"2026-11-2{n}T10:00:00"),
+            )
+    published = {
+        "1" * 40: archive("X", declined=["Quiet", "Again"]),
+        "2" * 40: archive("Again"),
+        "3" * 40: archive(declined=["New"]),
+    }
+    assert delta.declined(state, FakePublisher(published), HEAD) == (
+        {"title": "New", "path": "a.py", "reason": "why New"},
+        {"title": "Quiet", "path": "a.py", "reason": "why Quiet"},
+    )
+    assert delta.declined(state, FakePublisher({}), HEAD) == ()

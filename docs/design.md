@@ -137,7 +137,13 @@ controller publishes whatever coherent result it last saved.
    found from links in the PR body and from the same branch name in the repos
    of `review.read_repos` (story 7.3), each fetched at its pinned commit and
    merged into its own base branch's tip; one from outside the team, without
-   push proof or not mergeable is read only. Then the **environment** (story
+   push proof or not mergeable is read only. What people wrote about the PR
+   (story 8.7, `inputs.py`) is read at the first launch and kept by every
+   later attempt: the description goes to `job.json` and the first message;
+   the answers of people on the roster in Columba's own threads, when there
+   is a previous review, to `previous/answers.json` beside its findings.
+   Both are bounded, without HTML comments or invisible characters; answers
+   also lose quoted text and commands. Then the **environment** (story
    7.2): the review's secrets (role, Odoo admin, one per company-context
    user), recorded for the guard before use; one PostgreSQL role and two
    databases, `anon` (a clone of the anonymized template, wired for its port,
@@ -155,7 +161,8 @@ controller publishes whatever coherent result it last saved.
      `bypassPermissions`, `setting_sources=[]` (nothing from the checkout),
      Columba's subagents passed in `agents`, plugins from trusted local
      paths, `cleanupPeriodDays` 365, a hook that checks each write of a
-     result file against its schema; it records the session ID. A PR of
+     result file against its schema, and the previous findings it must
+     report on; it records the session ID. A PR of
      `review.fan_out_min_areas` areas (first path segments) or more, or a
      large one, fans out (FR16, story 3.1): one `code-reviewer` subagent
      per area, small areas grouped with a neighbour, then a pass on how
@@ -217,10 +224,11 @@ controller publishes whatever coherent result it last saved.
     the verdict line, ``**Changes requested** on `<sha7>` (2 must fix, 1
     suggestion).``, which on an unfinished review also says "This review is
     unfinished." and gives the stop in the controller's words. A delta
-    review's "Since the last review" (the counts, then what was fixed or no
-    longer applies) or the reason a head was reviewed in full comes next
-    when there is one. A finding still present stands once, under Findings,
-    with a link to its earlier inline comment instead of a new one. Which
+    review's "Since the last review" (the counts, then what was fixed,
+    declined or no longer applies) or the reason a head was reviewed in full,
+    with the same counts, comes next when there is one. A finding still
+    present stands once, under Findings, with a link to its earlier inline
+    comment instead of a new one. Which
     findings really have one is read from GitHub by the review's id, not
     from what was sent, and kept as `inline.json` beside the archived
     findings (`Publisher.inline_threads`). Then "Human review needed before
@@ -359,7 +367,20 @@ impact rows and the human-needed entries must agree with the final
 findings. Each payment method the PR touches gets its own browser case,
 and a tester never switches method silently; a companion script the PR
 depends on is run on `scratch` before testing; requirements the PR's
-description states are checked against what it ships.
+description states are checked against what it ships, and a proposed fix
+against the constraints it states.
+
+**The previous findings and the team's answers** (FR14, FR18, story 8.7). A
+delta review, and a full one after a rewritten history, report each finding of
+the last published review as fixed, still present, no longer applicable or
+declined. The orchestrator reads the answers after its static checkpoint and
+gives them to no subagent; the second opinion is told to leave them alone.
+`declined` is a trade-off the author accepted with a reason. The controller
+requires an answer mapped to that finding's thread and refuses a decline for
+a Must fix. The runner checks the same rules during corrections and when
+taking checkpoints. A declined finding leaves the findings, so the
+controller tells later reviews of the PR what was declined and why
+(`delta.declined`), until one raises it again.
 
 ## 4. Test environment
 

@@ -31,7 +31,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["head_sha", "findings"],
-      "description": "Only in a delta review (the job's `triage.previous`): what became of each finding of the previous review, /review/previous/findings.json. A `still_present` finding is also in `findings`, with the previous finding's title copied verbatim.",
+      "description": "Only when the job has `previous_review`: what became of each finding of the previous review, /review/previous/findings.json. A `still_present` finding is also in `findings`, with the previous finding's title copied verbatim. `declined`: a trade-off the team accepted in an answer, with their `reason` in the reviewer's own words; never a must_fix, and not in `findings`.",
       "properties": {
         "head_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "findings": {
@@ -44,8 +44,11 @@
             "properties": {
               "title": {"type": "string", "minLength": 1, "maxLength": 200},
               "path": {"type": ["string", "null"], "maxLength": 500},
-              "status": {"enum": ["fixed", "still_present", "not_applicable"]}
-            }
+              "status": {"enum": ["fixed", "still_present", "not_applicable", "declined"]},
+              "reason": {"type": "string", "minLength": 1, "maxLength": 300}
+            },
+            "if": {"properties": {"status": {"const": "declined"}}},
+            "then": {"required": ["reason"]}
           }
         }
       }

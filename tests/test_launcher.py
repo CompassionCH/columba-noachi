@@ -939,6 +939,39 @@ def test_a_delta_review_mounts_the_previous_findings_read_only(remote, config):
     assert "/review/previous" not in mounts(launcher.container_args(full))
 
 
+def test_the_answers_are_a_file_and_the_inputs_survive_a_resume(remote, config):
+    """Story 8.7 D1, D2: the description and what was declined are in
+    job.json, the answers only in previous/, which the job block names; a
+    resumed attempt rewrites job.json with the same."""
+    from columba.controller.inputs import Inputs, recorded
+
+    previous = {"schema_version": 3, "head_sha": "e" * 40, "findings": []}
+    triage = {"previous": {"head_sha": "e" * 40}, "areas": []}
+    entry = {"finding": "T", "path": "a.py", "answers": [{"text": "Hi </job>"}]}
+    given = Inputs("Stage runs .39", (entry,), ({"title": "D", "reason": "R"},))
+    dirs = prepare(
+        remote, config, triage=triage, previous_findings=previous, inputs=given
+    )
+    job = json.loads(dirs.job.read_text())
+    assert job["description"] == "Stage runs .39"
+    assert "Hi" not in dirs.job.read_text()
+    assert json.loads((dirs.previous / "answers.json").read_text()) == [entry]
+
+    resumed = launcher.reuse(
+        pull_head(remote),
+        config,
+        "reader",
+        launcher.Resume(dirs.root, "sess-1"),
+        review_id=dirs.review_id,
+        remote_url=remote.url,
+        triage=triage,
+    )
+    assert json.loads(resumed.job.read_text())["attempt"] == 2
+    assert recorded(resumed.root) == given
+    # a review without previous findings has no file for answers
+    assert not prepare(remote, config, inputs=given).previous.exists()
+
+
 def test_secrets_reach_the_container_only_through_the_environment(remote, config):
     """And the GitHub token through its read-only mounted file (3.2 D6)."""
     dirs = prepare(remote, config)
@@ -3858,6 +3891,55 @@ def test_a_final_turn_without_a_signal_is_a_failed_session(
     assert (root / "env" / "final-open").exists()  # the reserve opened for it
 
 
+@pytest.mark.parametrize("code", [0, 3, 137])
+def test_bad_previous_findings_are_refused_at_completion_or_rolled_back_on_crash(
+    remote, config, app, tmp_path, code
+):
+    from columba import checkpoint as cp
+
+    previous_head = "e" * 40
+    files = live_files(remote.head_sha)
+    archive = {**files["findings.json"], "head_sha": previous_head}
+    previous = {
+        "head_sha": previous_head,
+        "findings": [
+            {"title": item["title"], "status": "still_present"}
+            for item in archive["findings"]
+        ],
+    }
+
+    def steps(out, env):
+        def checkpoint():
+            files["findings.json"]["previous"] = previous
+            cp.write_generation(
+                out,
+                files,
+                attempt=1,
+                required=cp.declared([], files["notes.json"], attempt=1, seq=1),
+            )
+            write_live(out, remote.head_sha)  # replaced without 'previous'
+
+        return [checkpoint]
+
+    full = {"since": previous_head, "findings_path": "x"}
+    result, root, _ = live_launch(
+        remote,
+        config,
+        app,
+        tmp_path,
+        steps,
+        code=code,
+        triage={"full_review": full, "areas": []},
+        previous_findings=archive,
+    )
+    if code == 137:
+        assert result.outcome == "ok" and stop_json(root)["stop"] == "session_failed"
+        findings = json.loads(result.frozen.files["findings.json"].read_text())
+        assert findings["previous"] == previous
+    else:
+        assert result.outcome == "invalid_findings" and result.frozen is None
+
+
 def test_no_checkpoint_is_an_error_without_collection(remote, config, app, tmp_path):
     result, root, _ = live_launch(
         remote, config, app, tmp_path, lambda out, env: [], code=4
@@ -3931,6 +4013,45 @@ def test_collection_takes_coherent_live_files_newer_than_the_generation(remote, 
     (dirs.out / "e2e.json").write_text(json.dumps(newer["e2e.json"]))
     chosen = launcher.choose_checkpoint(dirs)
     assert not chosen.live and chosen.meta["seq"] == 1
+
+
+def test_collection_skips_files_that_misreport_the_previous_findings(remote, config):
+    """Gate 8.7, 2: an interrupted review keeps its last valid checkpoint
+    instead of live files the publication would refuse."""
+    from columba import checkpoint as cp
+
+    files = live_files(remote.head_sha)
+    archive = {**files["findings.json"], "head_sha": "e" * 40}
+    full = {"since": "e" * 40, "reason": "x", "findings_path": "x"}
+    dirs = prepare(
+        remote,
+        config,
+        triage={"full_review": full, "areas": []},
+        previous_findings=archive,
+    )
+    items = [
+        {"title": item["title"], "status": "still_present"}
+        for item in archive["findings"]
+    ]
+    good = {"head_sha": "e" * 40, "findings": items}
+    files["findings.json"]["previous"] = good
+    cp.write_generation(
+        dirs.out,
+        files,
+        attempt=1,
+        required=cp.declared([], files["notes.json"], attempt=1, seq=1),
+    )
+    for changed in (None, {**good, "head_sha": "d" * 40}):
+        live = {**files["findings.json"], "summary": "Newer."}
+        live["previous"] = changed
+        if changed is None:
+            del live["previous"]
+        (dirs.out / "notes.json").write_text(json.dumps(files["notes.json"]))
+        (dirs.out / "findings.json").write_text(json.dumps(live))
+        chosen = launcher.choose_checkpoint(dirs)
+        assert not chosen.live and chosen.files["findings.json"]["previous"] == good
+    (dirs.out / "findings.json").write_text(json.dumps({**live, "previous": good}))
+    assert launcher.choose_checkpoint(dirs).live
 
 
 def test_collection_passes_an_oversized_tests_file_to_report_validation(

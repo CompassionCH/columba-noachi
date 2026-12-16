@@ -16,6 +16,8 @@ import os
 import re
 from pathlib import Path
 
+RUNNER_EXIT_INVALID = 3
+
 # --- databases (C3) ------------------------------------------------------------
 
 # The two databases of a review, in the order of `e2e.http_ports`. `anon`
@@ -154,8 +156,12 @@ OUT_FILES = (
     "progress.jsonl",
     "phases.jsonl",
 )
-# What launcher.prepare() writes in /review/previous/ for a delta (C11).
+# What launcher.prepare() writes in /review/previous/ for a delta (C11), or a
+# full review after a rewritten history (story 8.7).
 PREVIOUS_FILES = (FINDINGS, NOTES, E2E)
+# The team's answers to earlier findings, beside them (story 8.7). Read after
+# the static checkpoint, so it is named apart from PREVIOUS_FILES.
+ANSWERS = "answers.json"
 
 # --- ids (C7) -----------------------------------------------------------------
 

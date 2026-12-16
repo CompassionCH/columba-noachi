@@ -37,12 +37,14 @@ class Watcher:
         env_path: Path,
         carried: Collection[str] = (),
         poll_seconds: float = session.CHECKPOINT_POLL_SECONDS,
+        previous: cp.PreviousReview | None = None,
     ) -> None:
         self.out = out
         self.attempt = attempt
         self.env_path = env_path
         self.carried = frozenset(carried)
         self.poll_seconds = poll_seconds
+        self.previous = previous
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -88,7 +90,11 @@ class Watcher:
         changes = self.changes()
         invocations = self.invocations()
         if cp.problems(
-            files, invocations=invocations, required=required, changes=changes
+            files,
+            invocations=invocations,
+            required=required,
+            changes=changes,
+            previous=self.previous,
         ):
             return None
         carried = current.meta.get("carried_from") if current is not None else None
@@ -99,6 +105,7 @@ class Watcher:
                 invocations=invocations,
                 required=generation.required,
                 changes=changes,
+                previous=self.previous,
             )
 
         taken = cp.write_generation(
