@@ -7,6 +7,7 @@ push proof before running PR code (FR3) comes on top of this.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -33,6 +34,9 @@ class PullHead:
     author: str
     author_is_bot: bool
     base: str
+    # The base GitHub records for the PR, which stays behind when the branch
+    # advances. The head a review runs on and publishes has the review's own
+    # base here (story 8.1: the branch's tip at its first claim).
     base_sha: str
     draft: bool
     title: str
@@ -156,6 +160,22 @@ def push_proof(gh: GitHub, head: PullHead, roster: frozenset[str]) -> PushProof:
     return PushProof(True, f"pushed by {pusher}")
 
 
+_COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def branch_tip(reader: GitHub, cfg: Config, repo: str, branch: str) -> str:
+    """The commit a branch points at now (story 8.1 D1: the base a review
+    runs on). Raises GitHubError or httpx.HTTPError when it cannot be read."""
+    path = f"/repos/{cfg.github.org}/{repo}/git/ref/heads/{branch}"
+    try:
+        sha = reader.get(path)["object"]["sha"]
+    except (KeyError, TypeError):
+        sha = None
+    if not isinstance(sha, str) or not _COMMIT.fullmatch(sha):
+        raise GitHubError(502, "GET", path, "not a commit")
+    return sha
+
+
 @dataclass(frozen=True)
 class Recheck:
     """The PR read again right before PR code runs or a result is published
@@ -177,12 +197,13 @@ def recheck(
     number: int,
     *,
     head_sha: str,
-    base_sha: str | None = None,
+    base_ref: str | None = None,
     roster: frozenset[str] | None = None,
 ) -> Recheck:
-    """Read the PR again: the same head (and base, when given), still open
-    and eligible, and its latest push proven (FR3). The roster is read
-    again unless given. Shared by `review-local` and the controller."""
+    """Read the PR again: the same head (and target branch, when given),
+    still open and eligible, and its latest push proven (FR3). A base branch
+    that advanced changes nothing (story 8.1 D3). The roster is read again
+    unless given. Shared by `review-local` and the controller."""
     path = f"/repos/{cfg.github.org}/{repo.name}/pulls/{number}"
     try:
         head = PullHead.from_api(repo.name, reader.get(path))
@@ -192,8 +213,8 @@ def recheck(
         return Recheck("closed", head.state, head)
     if head.head_sha != head_sha:
         return Recheck("moved", "the PR head moved", head)
-    if base_sha is not None and head.base_sha != base_sha:
-        return Recheck("moved", "the PR base moved", head)
+    if base_ref is not None and head.base != base_ref:
+        return Recheck("moved", "the PR targets another branch", head)
     if roster is None:
         try:
             roster = read_roster(reader, cfg.github.org, cfg.github.roster_team)

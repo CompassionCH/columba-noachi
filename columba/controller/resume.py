@@ -9,7 +9,7 @@ resumed (D1).
 
 Where it resumes from is read here, from the review directory of its last
 launch (`jobs.review_dir`), and only when that directory was laid out for
-the job's current base and head (D4):
+the job's review base and head (D4, story 8.1 D2):
 
 - `live` (story 7.5 D7): a live session's directory: its collected result
   is published, or its session resumed in a next attempt, or its last
@@ -113,7 +113,8 @@ def _checkpoint(job: Job, cfg: Config) -> Checkpoint:
         root is None
         or recorded is None
         or recorded.get("review_id") != job.review_id
-        or recorded.get("base_sha") != job.base_sha
+        # the base its first attempt ran on, whatever the branch became
+        or recorded.get("base_sha") != job.review_base
         or recorded.get("head_sha") != job.head_sha
     ):
         return START_OVER  # no checkpoint, or one for another base or head

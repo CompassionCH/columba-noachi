@@ -136,7 +136,7 @@ def test_migration_18_restarts_after_interruption(tmp_path):
     assert result.returncode == 42
 
     with closing(State(path).db) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 18
+        assert db.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
         row = db.execute("SELECT state, worker_retries FROM jobs").fetchone()
         assert tuple(row) == ("running", 0)
 

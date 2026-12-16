@@ -618,7 +618,7 @@ def test_unresolved_claim_cannot_lose_its_only_slot_through_set_state(
 
 
 @pytest.mark.parametrize("replacement_verified", [True, False])
-def test_same_head_new_base_uses_only_the_new_revision_at_dispatch(
+def test_same_head_new_target_branch_uses_only_the_new_revision_at_dispatch(
     state, cfg, tmp_path, schedulers, replacement_verified
 ):
     store = Queue(state)
@@ -637,7 +637,7 @@ def test_same_head_new_base_uses_only_the_new_revision_at_dispatch(
         )
 
     old = store.enqueue(HEAD, size(1))
-    updated = replace(HEAD, base_sha="c" * 40)
+    updated = replace(HEAD, base="17.0", base_sha="c" * 40)
     failure = TriageIncomplete("incomplete new base")
     new_triage = size(1000) if replacement_verified else failure
     store.enqueue(updated, new_triage)
@@ -880,7 +880,7 @@ def test_ended_job_reappearing_on_an_unverified_base_records_the_failed_revision
         store.enqueue(replace(HEAD, head_sha="e" * 40), size)
     assert load_job(state, job.id).state == ended
 
-    current = replace(HEAD, base_sha="d" * 40)
+    current = replace(HEAD, base="17.0", base_sha="d" * 40)
     saved = store.enqueue(current, TriageIncomplete("new base cannot be verified"))
     assert (saved.state, saved.base_sha, saved.reason) == (
         JobState.FAILED,

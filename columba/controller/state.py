@@ -273,6 +273,16 @@ MIGRATIONS = [
     """,
     # 18: retries granted after an unexpected background worker exception.
     "ALTER TABLE jobs ADD COLUMN worker_retries INTEGER NOT NULL DEFAULT 0;",
+    # 19: the live base (story 8.1). `base_sha` stays the base GitHub records
+    # for the PR. `base_ref` is the branch the PR targets (NULL on an older
+    # row until its next enqueue); `review_base` the branch's tip read at the
+    # first claim and kept by every resume, NULL until then. A review claimed
+    # before this migration ran on its recorded base.
+    """
+    ALTER TABLE jobs ADD COLUMN base_ref TEXT;
+    ALTER TABLE jobs ADD COLUMN review_base TEXT;
+    UPDATE jobs SET review_base = base_sha WHERE review_id IS NOT NULL;
+    """,
 ]
 
 
@@ -295,10 +305,11 @@ class State:
         version = self.db.execute("PRAGMA user_version").fetchone()[0]
         for number, script in enumerate(MIGRATIONS[version:], start=version + 1):
             with self.db:
-                if number == 18:
-                    # Keep the column and version together if startup is interrupted.
+                if number >= 18:
+                    # Keep the columns and version together if startup is interrupted.
                     self.db.execute("BEGIN IMMEDIATE")
-                    self.db.execute(script)
+                    for statement in filter(str.strip, script.split(";")):
+                        self.db.execute(statement)
                 else:
                     self.db.executescript(script)
                 self.db.execute(f"PRAGMA user_version = {number}")

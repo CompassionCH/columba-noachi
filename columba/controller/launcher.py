@@ -185,6 +185,9 @@ class ReviewDirs:
     live: bool = False
     attempt: int = 1
     replay: bool = False
+    # Story 8.1 D4: the paths in conflict when the head does not merge into
+    # the review's base; there is then no `pr/`.
+    conflicts: tuple[str, ...] = ()
 
     @property
     def base(self) -> Path:
@@ -372,10 +375,11 @@ def prepare(
 ) -> ReviewDirs:
     """Lay out a private directory for a live session's first attempt
     (story 7.2 D7): `attempts/1/out/`, `env/`, `evidence/`, `odoo-data/`,
-    `companions/`. `e2e` (an `environment.E2EStart`, default: E2E off):
-    with E2E, also the PR merged into `base_sha` (`pr/`, story 2.8); a PR
-    that does not merge cleanly gets no E2E (`merge_conflict`), its code
-    review still runs. `previous_findings`: a delta review's previous
+    `companions/`, and the PR merged into the review's base (`pr/`, story
+    2.8), with or without E2E (story 8.1 D8). `e2e` (an
+    `environment.E2EStart`, default: E2E off): a PR that does not merge
+    cleanly gets no E2E (`merge_conflict`) and no `pr/`, its code review
+    still runs. `previous_findings`: a delta review's previous
     findings (story 3.3), written to `previous/findings.json` with the
     previous review's notes and E2E report from its archive. `replay`
     (story 6.1): the head is a commit of the PR's history, not necessarily
@@ -426,6 +430,7 @@ def prepare(
             replay_date=replay_date,
             roster=companion_search.roster,
             token=reader_token,
+            review_id=review_id,
         )
         found.checkout(dirs.companions, git_env=env)
         dirs = dataclasses.replace(dirs, companion_set=found)
@@ -463,10 +468,10 @@ def prepare(
 def _checkout(
     dirs: ReviewDirs, reader_token: str, remote_url: str | None
 ) -> tuple[ReviewDirs, datetime | None]:
-    """The base and the head cloned from the mirror, and with E2E the PR
-    merged into its base (`pr/`); a PR that does not merge gets no E2E.
-    Returns the dirs (their E2E decision updated) and, for a replay, the
-    reviewed commit's date."""
+    """The base and the head cloned from the mirror, and the PR merged into
+    its base (`pr/`); a PR that does not merge has no `pr/` and no E2E.
+    Returns the dirs (their E2E decision and conflicts updated) and, for a
+    replay, the reviewed commit's date."""
     cfg, head = dirs.cfg, dirs.pull
     state_dir = cfg.state_dir.resolve()
     url = remote_url or f"https://github.com/{cfg.github.org}/{head.repo}.git"
@@ -474,18 +479,20 @@ def _checkout(
     env = _git_env(state_dir)
     with _mirror_lock(mirror):
         _fetch(mirror, url, head, env, reader_token)
-        _verify(mirror, head, env, replay=dirs.replay)
+        _verify(mirror, head, env, replay=dirs.replay, review_id=dirs.review_id)
         _clone(mirror, dirs.base, head.base_sha, env)
         _clone(mirror, dirs.head, head.head_sha, env)
-        if dirs.e2e.runs:
-            _clone(mirror, dirs.pr, head.base_sha, env)
-            if not _merge(dirs.pr, head.head_sha, env):
-                log.info(
-                    "review %s: the PR does not merge cleanly into %s; no E2E",
-                    dirs.review_id,
-                    head.base,
-                )
-                dirs = dataclasses.replace(dirs, e2e=_merge_conflict(dirs.e2e))
+        _clone(mirror, dirs.pr, head.base_sha, env)
+        conflicts = _merge(dirs.pr, head.head_sha, env)
+        if conflicts:
+            log.info(
+                "review %s: the PR does not merge cleanly into %s; no E2E",
+                dirs.review_id,
+                head.base,
+            )
+            dirs = dataclasses.replace(
+                dirs, e2e=_merge_conflict(dirs.e2e), conflicts=conflicts
+            )
         replay_date = _commit_date(mirror, head.head_sha, env) if dirs.replay else None
     return dirs, replay_date
 
@@ -673,6 +680,11 @@ def _write_job(
             "agent_docs": _agent_docs(dirs, triage, env),
             **impact.context(cfg, state, head, mirror, env, triage),
         }
+    if dirs.conflicts:
+        job["merge_conflict"] = {
+            "paths": list(dirs.conflicts[:MAX_CONFLICT_PATHS]),
+            "count": len(dirs.conflicts),
+        }
     timeout, target = session_limits(cfg, triage)
     job |= {
         "env": f"{session.ENV_DIR}/{session.ENV_JSON}",
@@ -701,6 +713,9 @@ def _write_job(
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(json.dumps(job, indent=2) + "\n")
+
+
+MAX_CONFLICT_PATHS = 20  # recorded by name in job.json; the rest counted
 
 
 def session_limits(cfg: Config, triage: dict[str, Any] | None) -> tuple[int, int]:
@@ -867,6 +882,7 @@ def _reuse_live(
             roster=companion_search.roster,
             pinned=pinned,
             token=reader_token,
+            review_id=dirs.review_id,
         )
         found.checkout(dirs.companions, git_env=_git_env(dirs.cfg.state_dir.resolve()))
         dirs = dataclasses.replace(dirs, companion_set=found)
@@ -1070,9 +1086,62 @@ def _commit_date(mirror: Path, sha: str, env: Mapping[str, str]) -> datetime:
     return datetime.fromtimestamp(int(stamp), UTC)
 
 
-def _verify(
-    mirror: Path, head: PullHead, env: Mapping[str, str], *, replay: bool = False
+PINS = "refs/columba"  # in a mirror: the commits a review must keep
+
+
+def _pin_owner(name: str) -> str:
+    """A review id, or the name of its directory, as a ref's component."""
+    return f"review-{name.replace('.', '_')}"
+
+
+def _pin_ref(review_id: str, name: str) -> str:
+    return f"{PINS}/{_pin_owner(review_id)}/{name}"
+
+
+def _pin(
+    mirror: Path, review_id: str, name: str, sha: str, env: Mapping[str, str]
 ) -> None:
+    """Story 8.1 D7: keep `sha` reachable in the mirror while the review's
+    directory exists, so a resume finds it after its branch was rewritten.
+    The pins of reviews whose directory is gone (retention) are dropped."""
+    at = ["-C", str(mirror)]
+    _git([*at, "update-ref", _pin_ref(review_id, name), sha], env=env)
+    reviews = mirror.parent.parent / "reviews"
+    laid_out = [_pin_owner(path.name) for path in reviews.glob("*")]
+    refs = _git([*at, "for-each-ref", "--format=%(refname)", PINS], env=env)
+    for ref in filter(None, refs.splitlines()):
+        owner = ref.removeprefix(f"{PINS}/").split("/", 1)[0]
+        if owner != _pin_owner(review_id) and not any(
+            name.startswith(owner) for name in laid_out
+        ):
+            _git([*at, "update-ref", "-d", ref], env=env)
+
+
+def _pinned(
+    mirror: Path, review_id: str, name: str, sha: str, env: Mapping[str, str]
+) -> bool:
+    """Whether this review pinned exactly `sha` under `name` before."""
+    if not review_id:
+        return False
+    ref = _pin_ref(review_id, name)
+    try:
+        return _git(["-C", str(mirror), "rev-parse", "--verify", ref], env=env) == sha
+    except LaunchError:
+        return False
+
+
+def _verify(
+    mirror: Path,
+    head: PullHead,
+    env: Mapping[str, str],
+    *,
+    replay: bool = False,
+    review_id: str = "",
+) -> None:
+    """The fetched PR is the one judged: its head, and its base in the
+    branch it targets. The base is then pinned for the review; a base this
+    review pinned before is accepted as it is, whatever became of the
+    branch (story 8.1 D2, D7)."""
     pull_ref = f"refs/pull/{head.number}/head"
     if replay:
         # story 6.1: one of the PR's commits, in the history of its head
@@ -1083,6 +1152,8 @@ def _verify(
         pulled = _git(["-C", str(mirror), "rev-parse", "--verify", pull_ref], env=env)
         if pulled != head.head_sha:
             raise PRMoved("the PR head moved since it was judged eligible")
+    if _pinned(mirror, review_id, "base", head.base_sha, env):
+        return
     contains = [
         "-C",
         str(mirror),
@@ -1093,6 +1164,8 @@ def _verify(
     ]
     if not _git_ok(contains, env):
         raise PRMoved(f"the base branch {head.base} no longer contains base_sha")
+    if review_id:
+        _pin(mirror, review_id, "base", head.base_sha, env)
 
 
 def _clone(mirror: Path, dest: Path, sha: str, env: Mapping[str, str]) -> None:
@@ -1108,11 +1181,12 @@ def _clone(mirror: Path, dest: Path, sha: str, env: Mapping[str, str]) -> None:
 MERGE_IDENTITY = ("Columba", "columba@users.noreply.github.com")
 
 
-def _merge(repo: Path, head_sha: str, env: Mapping[str, str]) -> bool:
+def _merge(repo: Path, head_sha: str, env: Mapping[str, str]) -> tuple[str, ...]:
     """Story 2.8 D1-D3: merge the PR's head into the checkout of its base,
-    with the built-in strategy only. False when it stops with conflicts:
-    the merge is aborted and the tree deleted. The merge commit has a fixed
-    identity and date (the head's commit date) and stays local."""
+    with the built-in strategy only. Returns the paths in conflict, none
+    when it merged; with conflicts the merge is aborted and the tree
+    deleted. The merge commit has a fixed identity and date (the head's
+    commit date) and stays local."""
     _refuse_drivers(repo, env)
     stamp = _git(["-C", str(repo), "log", "-1", "--format=%ct", head_sha], env=env)
     if not stamp.isdigit():
@@ -1148,13 +1222,15 @@ def _merge(repo: Path, head_sha: str, env: Mapping[str, str]) -> bool:
     try:
         _git(merge, env=merge_env)
     except LaunchError:
-        unmerged = _git(["-C", str(repo), "ls-files", "--unmerged"], env=env)
-        if not unmerged:
+        # git quotes a name that is not plain ASCII: one path per line
+        unmerged = ["diff", "--name-only", "--diff-filter=U"]
+        paths = _git(["-C", str(repo), *unmerged], env=env).splitlines()
+        if not paths:
             raise  # not a conflict: git itself failed
         _git_ok(["-C", str(repo), "merge", "--abort"], env)
         shutil.rmtree(repo)
-        return False
-    return True
+        return tuple(dict.fromkeys(paths))
+    return ()
 
 
 def _refuse_drivers(repo: Path, env: Mapping[str, str]) -> None:

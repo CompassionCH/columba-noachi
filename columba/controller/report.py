@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 COLLECTED = "collected"
 ENV_STATUS = "env-status.json"
 STOP = "stop.json"
+BASE = "base.json"  # in the archive only (story 8.1 D9)
 GENERATED_SECRETS = "generated-secrets.json"
 ATTEMPT_DIR = "a{n}"
 INVALID_FINDINGS = "invalid_findings"
@@ -124,6 +125,18 @@ class Check:
     state: str  # met | missing | unresolved
 
 
+@dataclass(frozen=True)
+class Base:
+    """The branch and the commit of it a review ran on (story 8.1 D1), and
+    the paths in conflict when the head does not merge into it (D4): the
+    first ones by name, and how many in all."""
+
+    ref: str
+    sha: str
+    conflicts: tuple[str, ...] = ()
+    conflict_count: int = 0
+
+
 @dataclass
 class Report:
     collected: Path
@@ -152,6 +165,8 @@ class Report:
     # The agent's files as collected, before any reference was dropped or
     # any question filtered: what the guard scans (gate A2).
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
+    # Story 8.1: the base the review ran on, and what conflicted with it.
+    base: Base | None = None
 
     @property
     def head_sha(self) -> str:
@@ -214,6 +229,19 @@ class Report:
             "minutes": self.minutes,
         }
 
+    def base_record(self) -> dict[str, Any] | None:
+        """base.json, archived beside the published findings: a conflict is
+        a fact of its own, not an interruption (story 8.1 D9)."""
+        if self.base is None:
+            return None
+        return {
+            "schema_version": 1,
+            "base_ref": self.base.ref,
+            "base_sha": self.base.sha,
+            "conflicts": list(self.base.conflicts),
+            "conflict_count": self.base.conflict_count,
+        }
+
     def _files(self) -> dict[str, Any]:
         files: dict[str, Any] = {session.NOTES: self.notes}
         if self.findings is not None:
@@ -236,6 +264,10 @@ class Report:
                     for path, value in _strings(data)
                     if path != "head_sha"  # checked against the head
                 )
+        if self.base is not None:  # file names of the repository, posted too
+            found.update(
+                (f"conflicts/{n}", path) for n, path in enumerate(self.base.conflicts)
+            )
         return found
 
     def checks(self) -> list[Check]:
@@ -411,6 +443,22 @@ def read_env(collected: Path) -> dict[str, Any] | None:
     return data
 
 
+def read_base(review_dir: Path) -> Base | None:
+    """The base and the conflict of the review's job.json (written by the
+    controller, read-only to the container); None when it is unreadable."""
+    try:
+        job = _read_json(review_dir / "job.json")
+        conflict = job.get("merge_conflict") or {"paths": [], "count": 0}
+        return Base(
+            str(job["base_ref"]),
+            str(job["base_sha"]),
+            tuple(str(path) for path in conflict["paths"]),
+            int(conflict["count"]),
+        )
+    except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def generated_secrets(review_dir: Path) -> tuple[str, ...] | None:
     """Every secret the controller generated for the review, all attempts
     (C3), or None when the file is missing, unreadable or not
@@ -583,6 +631,7 @@ def load(
         secrets=generated_secrets(collected.parent),
         modules_known=env_triage is not None,
         raw=raw,
+        base=read_base(collected.parent),
     )
     report.cases = [
         _case_result(case, invocations) for case in (e2e or {}).get("cases", ())

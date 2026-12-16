@@ -38,7 +38,7 @@ from columba.controller import image, launcher, money, retention, rules
 from columba.controller import report as reports
 from columba.controller import resume as resumes
 from columba.controller.diff import Diff
-from columba.controller.eligibility import PullHead, recheck
+from columba.controller.eligibility import PullHead, branch_tip, recheck
 from columba.controller.github import GitHubApp, GitHubError, Role
 from columba.controller.guard import scan
 from columba.controller.jobs import (
@@ -464,7 +464,7 @@ class Controller:
             or (
                 job.state in UNFINISHED_STATES
                 and job.stop_reason is None
-                and job.base_sha == head.base_sha
+                and job.base_ref == head.base
                 and _verified(job)
             )
         ):
@@ -511,6 +511,7 @@ class Controller:
             command.comment_id,
             triage=full,
             base_sha=head.base_sha,
+            base_ref=head.base,
         ):
             log.info(
                 "job %d: fresh review of an unfinished head (rerun %d)",
@@ -576,7 +577,12 @@ class Controller:
             pr = cache[(job.repo, job.pr)]
         if pr is None:
             return None
-        return replace(pr, head_sha=job.head_sha, base_sha=job.base_sha)
+        return replace(
+            pr,
+            head_sha=job.head_sha,
+            base=job.base_ref or pr.base,
+            base_sha=job.review_base or job.base_sha,
+        )
 
     def pause_reason(self, job: Job, state: State | None = None) -> PauseReason:
         latched = job.review_id is not None and TokenStore(
@@ -944,7 +950,7 @@ class _Worker:
             repo,
             claim.pr,
             head_sha=claim.head_sha,
-            base_sha=claim.base_sha,
+            base_ref=claim.base_ref,
         )
         match fresh.kind:
             case "unreadable":
@@ -958,7 +964,10 @@ class _Worker:
             case "no_proof":
                 return Ending(JobState.CANCELLED, f"no push proof: {fresh.problem}")
         assert fresh.head is not None
-        head = fresh.head
+        try:
+            head = self._on_review_base(fresh.head)
+        except (GitHubError, httpx.HTTPError):
+            return Ending(JobState.QUEUED, "GitHub unreadable before launch")
 
         # 2. Started comment and check, status running; the recheck above is
         # the evidence that allows creating them.
@@ -977,6 +986,18 @@ class _Worker:
         if shown is not None:
             return Ending(JobState.QUEUED, f"publication {shown} before launch")
         return head, reader_token
+
+    def _on_review_base(self, head: PullHead) -> PullHead:
+        """Story 8.1 D1, D2: the head on the base its review runs on, the
+        base branch's tip read at the first claim; a resumed review keeps
+        the one it started on, wherever the branch is now."""
+        base = self.claim.review_base
+        if base is not None:
+            return replace(head, base_sha=base)
+        base = branch_tip(self.c.reader, self.cfg, head.repo, head.base)
+        head = replace(head, base_sha=base)
+        Queue(self.state).record_launch(self.claim, head)
+        return head
 
     # --- story 3.2: a resumed claim ----------------------------------------
 
@@ -1356,7 +1377,7 @@ class _Worker:
                 repo,
                 head.number,
                 head_sha=head.head_sha,
-                base_sha=head.base_sha,
+                base_ref=head.base,
             )
             match fresh.kind:
                 case "unreadable":

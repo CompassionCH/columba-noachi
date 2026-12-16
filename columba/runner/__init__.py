@@ -170,6 +170,9 @@ class Job:
     # Earlier attempts' invocation ids the carried checkpoint may name
     # (`a1:T3`), from their tests.jsonl on the host.
     carried_invocations: tuple[str, ...] = ()
+    # Story 8.1: the head does not merge into its base: the first paths in
+    # conflict and their count. There is then no /review/pr.
+    merge_conflict: dict[str, Any] | None = None
 
 
 def load_job(path: Path) -> Job:
@@ -206,6 +209,9 @@ def _live_job(data: dict[str, Any], triage: dict[str, Any] | None) -> Job:
             raise TypeError("databases is not valid")
         if not all(isinstance(c, str) and _INVOCATION.match(c) for c in carried):
             raise TypeError("carried_invocations is not valid")
+        conflict = data.get("merge_conflict")
+        if conflict is not None and not isinstance(conflict, dict):
+            raise TypeError("merge_conflict is not valid")
         job = Job(
             review_id=_str(data, "review_id", _NAME),
             owner=_str(data, "owner", _NAME),
@@ -234,6 +240,7 @@ def _live_job(data: dict[str, Any], triage: dict[str, Any] | None) -> Job:
             ),
             max_output_tokens=_int({"m": data.get("max_output_tokens", 32000)}, "m"),
             carried_invocations=tuple(carried),
+            merge_conflict=conflict,
         )
     except (KeyError, TypeError) as e:
         raise JobError(f"job.json: {e}") from e
@@ -545,6 +552,8 @@ def first_message(
         "base_sha": job.base_sha,
         "head_sha": job.head_sha,
     }
+    if job.merge_conflict is not None:
+        data["merge_conflict"] = job.merge_conflict
     if job.triage is not None:
         data["triage"] = job.triage
     data.update(_environment(job, _read_valid(env_path, schemas.validate_env)))

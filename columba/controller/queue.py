@@ -103,8 +103,8 @@ class Queue:
                 job_id = self.state.db.execute(
                     "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
                     " reason, estimate_usd, changed_lines, triage_json, enqueued_at,"
-                    " finished_at, mode, reruns)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " finished_at, mode, reruns, base_ref)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         head.repo,
                         head.number,
@@ -120,6 +120,7 @@ class Queue:
                         now if incomplete else None,
                         mode,
                         rerun,
+                        head.base,
                     ),
                 ).lastrowid
                 _log_transition(
@@ -156,8 +157,8 @@ class Queue:
             job_id = self.state.db.execute(
                 "INSERT INTO jobs (repo, pr, head_sha, base_sha, author, state,"
                 " reason, estimate_usd, changed_lines, triage_json, enqueued_at,"
-                " finished_at, reruns)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, '{}', ?, ?, ?)",
+                " finished_at, reruns, base_ref)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, '{}', ?, ?, ?, ?)",
                 (
                     head.repo,
                     head.number,
@@ -169,6 +170,7 @@ class Queue:
                     stamp,
                     stamp,
                     rerun,
+                    head.base,
                 ),
             ).lastrowid
             self.state.save_post(
@@ -222,12 +224,14 @@ class Queue:
             return
         incomplete = isinstance(triage, TriageIncomplete)
         ended = job.state in {JobState.SUPERSEDED, JobState.CANCELLED}
-        new_base = head.base_sha != job.base_sha
+        # Story 8.1 D3: a base branch that advanced disturbs nothing; only a
+        # PR that targets another branch is triaged and reviewed again.
+        retargeted = job.base_ref is not None and head.base != job.base_ref
         verified = _verified(job)
-        # A failed repeat read leaves verified triage usable for this base.
+        # A failed repeat read leaves verified triage usable for this branch.
         # The current head still needs its lifecycle transition.
-        fields = {}
-        if new_base or not verified:
+        fields: dict[str, Any] = {}
+        if retargeted or not verified:
             if incomplete:
                 data = (
                     {_INCOMPLETE_REASON: triage.reason}
@@ -244,9 +248,16 @@ class Queue:
                     triage_json=json.dumps(triage.to_json()),
                 )
             fields["base_sha"] = head.base_sha
+            fields["base_ref"] = head.base
+        elif job.base_ref is None:  # a row older than the column
+            self.state.db.execute(
+                "UPDATE jobs SET base_ref = ? WHERE id = ?", (head.base, job.id)
+            )
+        if retargeted:
+            fields["review_base"] = None  # the new branch's tip at its claim
 
         if job.state == JobState.RUNNING:
-            if new_base or (
+            if retargeted or (
                 job.stop_reason is not None
                 and (job.superseded_by != job.head_sha or fields)
             ):
@@ -276,6 +287,7 @@ class Queue:
         *,
         triage: dict[str, Any] | None = None,
         base_sha: str | None = None,
+        base_ref: str | None = None,
     ) -> bool:
         """Story 7.6 D11: reopen a head published unfinished (the job's
         `published_unfinished` flag, milestone 2 V4, whatever its reason
@@ -285,8 +297,9 @@ class Queue:
         nothing changed, when the job is not done and flagged or the
         command is not newer than the one that bought its current rerun.
         `triage`: the full review's triage (`triage.full_review`), stored
-        with its estimate in the same statement; `base_sha` the current base
-        (gate O1: a moved base does not make it a delta)."""
+        with its estimate in the same statement; `base_sha` and `base_ref`
+        the PR's recorded base and target branch now. The branch's tip is
+        read again at the claim (story 8.1 D2)."""
         if type(comment_id) is not int or comment_id < 1:
             raise ValueError("a comment id is a positive integer")
         with _write(self.state):
@@ -302,7 +315,8 @@ class Queue:
                 " published_unfinished = 0, enqueued_at = :stamp,"
                 " triage_json = COALESCE(:triage, triage_json),"
                 " estimate_usd = COALESCE(:estimate, estimate_usd),"
-                " base_sha = COALESCE(:base, base_sha)"
+                " base_sha = COALESCE(:base, base_sha),"
+                " base_ref = COALESCE(:ref, base_ref), review_base = NULL"
                 " WHERE id = :job AND state = 'done' AND published_unfinished = 1"
                 " AND (rerun_comment_id IS NULL OR rerun_comment_id < :comment)",
                 {
@@ -312,6 +326,7 @@ class Queue:
                     "triage": None if triage is None else json.dumps(triage),
                     "estimate": None if triage is None else triage["estimate_usd"],
                     "base": base_sha,
+                    "ref": base_ref,
                 },
             ).rowcount
         if changed:
@@ -412,6 +427,14 @@ class Queue:
             if resumes.valid_session_id(session_id) is None:
                 return False
             fields["session_id"] = session_id
+        return self._record(claim, fields)
+
+    def record_launch(self, claim: Job, head: PullHead) -> bool:
+        """Story 8.1 D1: what the claim's review is about to run on, written
+        before its launch: the base branch's tip read for it."""
+        return self._record(claim, {"review_base": head.base_sha})
+
+    def _record(self, claim: Job, fields: dict[str, str]) -> bool:
         if not fields:
             return False
         with _write(self.state):
@@ -537,7 +560,7 @@ class Queue:
             session_id=None,
             resumes=0,
             resume_from=None,
-            **fields,
+            **{"review_base": None, **fields},
         )
 
     def _current_claim(self, claim: Job) -> Job | None:
@@ -955,6 +978,7 @@ class Scheduler:
                         session_id=None,
                         resumes=0,
                         resume_from=None,
+                        review_base=None,
                     )
                     claimed = load_job(state, job.id)
                     assert claimed is not None

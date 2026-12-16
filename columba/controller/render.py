@@ -331,7 +331,8 @@ def started_is_final(body: str) -> bool:
     return body.startswith(
         (
             "A newer commit ",
-            "The base branch moved ",
+            "The base branch moved ",  # posted before story 8.1
+            "The target branch changed ",
             "Columba did not publish ",
             "Columba finished reviewing ",
             "Columba could not finish ",
@@ -407,7 +408,8 @@ def started_body(
             )
         case Status.BASE_CHANGED:
             body = (
-                f"The base branch moved since {short} was queued; this review stopped."
+                f"The target branch changed since {short} was queued; "
+                "this review stopped."
             )
         case Status.CANCELLED:
             if Reason(reason) not in (Reason.PR_CLOSED, Reason.NOT_ELIGIBLE):
@@ -709,6 +711,37 @@ FULL_REVIEW_TEXT = {  # controller text (story 3.3 D6)
     PREVIOUS_UNAVAILABLE: "the comparison with {sha} could not be read",
     DELTA_TOO_LARGE: "too many files changed since {sha} for a delta review",
 }
+
+
+CONFLICTS_NAMED = 5  # paths in conflict named in the review; the rest counted
+
+
+def _conflict(report: Any) -> list[str]:
+    """Story 8.1 D4: right after the verdict line, that the PR conflicts
+    with its base branch, and in which files."""
+    base = report.base
+    if base is None or not base.conflict_count:
+        return []
+    named = [
+        _fit(path, 120, code_span, code=True)
+        for path in base.conflicts[:CONFLICTS_NAMED]
+    ]
+    if more := base.conflict_count - len(named):
+        named.append(f"{more} more {'file' if more == 1 else 'files'}")
+    files = " and ".join(filter(None, (", ".join(named[:-1]), named[-1])))
+    return [
+        f"This PR conflicts with {code_span(base.ref)} at `{base.sha[:7]}` in"
+        f" {files}. Its code was read but not tested; merge or rebase it and push.",
+        "",
+    ]
+
+
+def _base_line(report: Any) -> list[str]:
+    """Story 8.1 D1: the base commit the PR was reviewed on."""
+    base = report.base
+    if base is None or base.conflict_count:  # a conflict names it above
+        return []
+    return [f"Reviewed on top of {code_span(base.ref)} at `{base.sha[:7]}`.", ""]
 
 
 def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
@@ -1539,7 +1572,8 @@ def decide_live(report: Any, findings: dict[str, Any]) -> Decision:
     if not report.modules_known:  # gate A6: no clean verdict without them
         reasons.append(Reason.MODULES_UNKNOWN)
     status = report.env_status
-    if status is not None and status["e2e"] == "merge_conflict":
+    conflict = report.base is not None and report.base.conflict_count > 0
+    if conflict or (status is not None and status["e2e"] == "merge_conflict"):
         reasons.append(Reason.E2E_MERGE_CONFLICT)  # story 7.2 gate A2
     if status is not None and status["e2e"] == "no_stack":
         reasons.append(Reason.E2E_NO_STACK)  # milestone 2, V2
@@ -1811,6 +1845,7 @@ def render_live_review(
     headline = [
         _verdict_line(sha, decision, findings, len(uncited), stop),
         "",
+        *_conflict(report),
         *_since(findings, since),
     ]
     human = human_items(
@@ -1866,7 +1901,7 @@ def render_live_review(
         headline=headline,
         human=human,
         optional=optional,
-        footer=[*([done_by] if done_by else [])],
+        footer=[*_base_line(report), *([done_by] if done_by else [])],
         steps=steps,
         extra=extra,
     )

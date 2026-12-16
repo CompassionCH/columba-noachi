@@ -986,6 +986,18 @@ def test_a_merge_conflict_withholds_no_blocking_issues_but_not_a_must_fix(c, tmp
     assert decide(blocking.load()).verdict == Verdict.CHANGES_REQUESTED
 
 
+def test_a_conflict_in_job_json_withholds_the_verdict_without_env_status(c):
+    """Story 8.1 D4: an interrupted review has no env-status.json."""
+    complete_verdict(c)
+    job = {
+        "base_ref": "18.0",
+        "base_sha": "b" * 40,
+        "merge_conflict": {"paths": ["a.py"], "count": 1},
+    }
+    (c.root / "job.json").write_text(json.dumps(job))
+    assert Reason.E2E_MERGE_CONFLICT in reasons(decide(c.load()))
+
+
 def test_a_schema_invalid_file_at_a_stop_is_refused_not_a_crash(tmp_path):
     """Story 7.5 (7.6 follow-up): _drop_dangling never sees a broken file."""
     import json as _json

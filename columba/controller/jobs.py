@@ -76,6 +76,11 @@ class Job:
     # reopen it), whatever its reason's text says.
     published_unfinished: bool = False
     worker_retries: int = 0
+    # Story 8.1: the branch the PR targets (None on an older row), and the
+    # tip of it the review runs on, read at its first claim. `base_sha` is
+    # the base GitHub records for the PR.
+    base_ref: str | None = None
+    review_base: str | None = None
 
     @classmethod
     def from_row(cls, row: Any) -> Job:
@@ -107,6 +112,8 @@ class Job:
             rerun_comment_id=row["rerun_comment_id"],
             published_unfinished=bool(row["published_unfinished"]),
             worker_retries=int(row["worker_retries"]),
+            base_ref=row["base_ref"],
+            review_base=row["review_base"],
         )
 
 

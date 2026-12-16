@@ -379,6 +379,20 @@ def test_the_previous_review_is_unfinished_when_its_archive_names_a_stop(
     assert found == delta.Previous(PREVIOUS, {"n": 1}, unfinished=unfinished)
 
 
+@pytest.mark.parametrize("count", [0, 2])
+def test_a_previous_review_of_a_conflicting_head_counts_as_unfinished(tmp_path, count):
+    """Story 8.1 D9: its archive has no stop, only the conflict."""
+    cfg = config.parse({**BASE_CONFIG, "state_dir": str(tmp_path / "var")})
+    archive = delta.archive_dir(cfg, "site", 12, PREVIOUS)
+    archive.mkdir(parents=True)
+    (archive / "stop.json").write_text(json.dumps({"stop": None, "wrap_up": None}))
+    (archive / "base.json").write_text(json.dumps({"conflict_count": count}))
+    found = delta.previous_review(
+        _published_state(tmp_path), FakePublisher({PREVIOUS: {"n": 1}}, cfg), HEAD
+    )
+    assert found.unfinished is bool(count)
+
+
 def test_previous_files_are_the_archived_notes_and_e2e_report_when_present(tmp_path):
     cfg = config.parse({**BASE_CONFIG, "state_dir": str(tmp_path / "var")})
     archive = delta.archive_dir(cfg, "site", 12, PREVIOUS)

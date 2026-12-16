@@ -54,7 +54,7 @@ from columba.controller.render import (
     unfinished_review,
     verdict_title,
 )
-from columba.controller.report import STOP, Report
+from columba.controller.report import BASE, STOP, Report
 from columba.controller.sanitize import plain_text, sanitize
 from columba.controller.state import BUSY_TIMEOUT_SECONDS, State
 from columba.schemas import SchemaError, read_findings_archive, validate_findings
@@ -1240,7 +1240,8 @@ class Publisher:
         new_sha = pr["head"]["sha"]
         if new_sha != head.head_sha:
             raise _TargetChanged(Outcome.SUPERSEDED, new_sha)
-        if pr["base"]["sha"] != head.base_sha:
+        # A base branch that advanced blocks nothing (story 8.1 D3).
+        if pr["base"]["ref"] != head.base:
             raise _TargetChanged(Outcome.SUPERSEDED)
 
     def _record_change(self, head: PullHead, change: _TargetChanged) -> Outcome:
@@ -1305,6 +1306,7 @@ class Publisher:
                 ("notes.json", report.notes),
                 ("e2e.json", report.e2e),
                 (STOP, report.stop_record()),
+                (BASE, report.base_record()),
             ):
                 if data is not None:
                     _write_file(directory / name, json.dumps(data, indent=2) + "\n")

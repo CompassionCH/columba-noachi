@@ -48,7 +48,8 @@ from tests.test_render import finding, result
 
 SHA = "a" * 40
 NEW = "c" * 40
-BASE = "b" * 40
+BASE = "b" * 40  # the base GitHub records for each PR
+TIP = "9" * 40  # the base branch as it is now
 REPO = "/repos/acme/site"
 URL = "https://github.com/acme/site/pull/{n}#pullrequestreview-{id}"
 BOT = {"login": "columba[bot]", "type": "Bot"}
@@ -75,6 +76,9 @@ class World:
         self.fail_review_posts = 0
         self.fail_activity = 0
         self.unreachable_activity: set[int] = set()
+        self.tips = {"18.0": TIP, "17.0": "8" * 40}
+        for branch in self.tips:
+            fake.on("GET", f"{REPO}/git/ref/heads/{branch}", self.tip)
         fake.on("GET", "/app", {"id": 42, "slug": "columba"})
         fake.on("GET", "/orgs/acme/installation", {"id": 7})
         fake.on(
@@ -90,6 +94,9 @@ class World:
             f"{REPO}/check-runs",
             lambda r: self.create(r, self.checks, f"{REPO}/check-runs", app=True),
         )
+
+    def tip(self, request):
+        return {"object": {"sha": self.tips[request.url.path.rsplit("/", 1)[1]]}}
 
     def open_prs(self):
         return [pr for pr in self.prs.values() if pr["state"] == "open"]
@@ -449,6 +456,13 @@ def test_live_prs_all_covers_every_pr_of_its_repo(base_cfg):
 
 def go_live(h):
     h.cfg = replace(h.cfg, repos=(RepoConfig("site", ("18.0",), live_prs=None),))
+
+
+def two_branches(h):
+    h.cfg = replace(h.cfg, repos=(replace(h.cfg.repos[0], base_branches=BRANCHES),))
+
+
+BRANCHES = ("18.0", "17.0")
 
 
 def test_after_go_live_an_unlisted_eligible_pr_gets_a_job(h):
@@ -1606,7 +1620,7 @@ def test_every_state_is_shown_and_a_missed_transition_is_corrected(h):
     ("fields", "text"),
     [
         ({"state": "superseded", "superseded_by": NEW}, "A newer commit `ccccccc`"),
-        ({"state": "superseded", "superseded_by": None}, "The base branch moved"),
+        ({"state": "superseded", "superseded_by": None}, "The target branch changed"),
         (
             {"state": "cancelled", "reason": "PR closed"},
             "stopped reviewing `aaaaaaa`: PR",
@@ -2963,10 +2977,12 @@ def test_a_rerun_is_a_full_review_never_a_delta(h):
     assert job.estimate_usd == full["estimate_usd"] == sent["estimate_usd"]
 
 
-def test_a_rerun_stays_a_full_review_when_the_base_moved(h, monkeypatch):
-    """Gate O1: a queued rerun re-triaged for a moved base reads no
+def test_a_rerun_stays_a_full_review_when_the_pr_is_retargeted(h, monkeypatch):
+    """Gate O1: a queued rerun re-triaged for another target branch reads no
     previous review, so it never turns into a delta."""
     from columba.controller import delta as deltas
+
+    two_branches(h)
 
     h.world.add(1)
     assert h.controller().run(once=True) == 0
@@ -2976,7 +2992,7 @@ def test_a_rerun_stays_a_full_review_when_the_base_moved(h, monkeypatch):
         raise AssertionError("a rerun read a previous review")
 
     monkeypatch.setattr(deltas, "previous_review", forbidden)
-    h.world.prs[1]["base"] = {"sha": "d" * 40, "ref": "18.0"}
+    h.world.prs[1]["base"] = {"sha": "d" * 40, "ref": "17.0"}
     c = h.started()
     try:
         c.poll()
@@ -3006,5 +3022,192 @@ def test_a_budget_stop_says_funds_when_the_month_cut_the_grant(
         (review,) = h.world.reviews[1]
         assert "This review is unfinished." in review["body"].split("\n")[0]
         assert text in review["body"]
+    finally:
+        c.close()
+
+
+# --- story 8.1: the review's base is the base branch's tip at its first claim -------
+
+
+def advance(h, tip="7" * 40, recorded="d" * 40, n=1):
+    """The base branch gets a commit; GitHub may record a newer base too."""
+    h.world.tips["18.0"] = tip
+    h.world.prs[n]["base"] = {"sha": recorded, "ref": "18.0"}
+
+
+def test_the_review_runs_on_the_tip_of_the_base_branch(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert (job.base_sha, job.base_ref, job.review_base) == (BASE, "18.0", TIP)
+        assert h.launches.calls[0]["head"].base_sha == TIP
+        assert len(h.world.reviews[1]) == 1
+    finally:
+        c.close()
+
+
+def test_a_base_that_advances_while_the_job_waits_keeps_its_place(h):
+    h.world.add(1)
+    c = h.started()
+    try:
+        c.poll()
+        before = h.job(1)
+        advance(h)
+        c.poll()
+        assert h.job(1) == before
+        cycle(c)
+        assert h.launches.calls[0]["head"].base_sha == "7" * 40  # read at the claim
+        assert h.job(1).state == JobState.DONE
+    finally:
+        c.close()
+
+
+def test_a_base_that_advances_during_the_run_stops_and_blocks_nothing(h):
+    h.world.add(1)
+    h.launches.during = lambda kw: (advance(h), c.poll())
+    c = h.started()
+    try:
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.review_base) == (JobState.DONE, TIP)
+        assert len(h.launches.calls) == len(h.world.reviews[1]) == 1
+        cycle(c)
+        assert len(h.launches.calls) == 1
+    finally:
+        c.close()
+
+
+def test_a_base_that_advances_before_the_review_is_sent_blocks_nothing(h):
+    h.world.add(1)
+    h.launches.during = lambda kw: advance(h)  # no poll sees it
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE and len(h.world.reviews[1]) == 1
+    finally:
+        c.close()
+
+
+def test_a_pr_retargeted_during_the_run_is_reviewed_again_on_the_new_branch(h):
+    two_branches(h)
+    h.world.add(1)
+
+    def retarget(kw):
+        h.launches.during = None
+        h.world.prs[1]["base"] = {"sha": BASE, "ref": "17.0"}
+        c.poll()
+
+    h.launches.during = retarget
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.world.reviews[1] == []
+        cycle(c)
+        job = h.job(1)
+        assert (job.state, job.base_ref) == (JobState.DONE, "17.0")
+        assert [call["head"].base_sha for call in h.launches.calls] == [
+            TIP,
+            h.world.tips["17.0"],
+        ]
+        assert len(h.world.reviews[1]) == 1
+    finally:
+        c.close()
+
+
+def test_a_tip_that_cannot_be_read_issues_nothing_and_waits(h, fake):
+    h.world.add(1)
+    fake.on("GET", f"{REPO}/git/ref/heads/18.0", 503)
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.launches.calls == [] and h.job(1).state == JobState.QUEUED
+        fake.on("GET", f"{REPO}/git/ref/heads/18.0", h.world.tip)
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+    finally:
+        c.close()
+
+
+@kills
+def test_a_resumed_review_keeps_the_base_of_its_first_attempt(h):
+    h.world.add(1)
+    h.launches.spend = True
+    session = "11111111-2222-3333-4444-555555555555"
+
+    def die(kw):
+        root = checkpointed(h, kw, h.launches.calls[-1]["head"], session=session)
+        transcripts = root / "session" / "claude" / "projects" / "-review"
+        transcripts.mkdir(parents=True)
+        (transcripts / f"{session}.jsonl").write_text("{}\n")
+        raise Killed
+
+    h.launches.during = die
+    c = h.started()
+    cycle(c)
+    c = restart(h, c)
+    try:
+        h.launches.during = None
+        advance(h)
+        cycle(c)
+        first, second = h.launches.calls
+        assert second["resume"] is not None  # the same session, not a new start
+        assert first["head"].base_sha == second["head"].base_sha == TIP
+        assert h.job(1).state == JobState.DONE
+    finally:
+        c.close()
+
+
+def test_a_bought_rerun_reads_the_tip_again(h):
+    h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("approver",)))
+    _graphql(h)
+    h.world.add(1)
+    assert h.controller().run(once=True) == 0
+    set_job(h, 1, reason=UNFINISHED, published_unfinished=1)
+    advance(h)
+    h.world.comments[1].append(_go(900, AFTER))
+    assert h.controller().run(once=True) == 0
+    assert [call["head"].base_sha for call in h.launches.calls] == [TIP, "7" * 40]
+
+
+def conflicting_launch(h):
+    """A live result whose checkout said that the head does not merge."""
+    live = live_launch(h)
+
+    def launch(head, cfg, **kw):
+        ran = live(head, cfg, **kw)
+        job = {
+            "base_ref": head.base,
+            "base_sha": head.base_sha,
+            "merge_conflict": {"paths": ["crm/a.py", "crm/b.py"], "count": 2},
+        }
+        (ran.frozen.dir.parent / "job.json").write_text(json.dumps(job))
+        return ran
+
+    return launch
+
+
+def test_a_conflict_is_said_first_and_the_next_head_gets_the_full_review(h):
+    """D4, D9: the review names the files, its archive remembers the
+    conflict, and the next delta is estimated and limited as after an
+    unfinished review, after a restart too. A rerun cannot be bought."""
+    h.world.add(1)
+    c = h.started(launch=conflicting_launch(h))
+    cycle(c)
+    (review,) = h.world.reviews[1]
+    lines = review["body"].split("\n")
+    assert lines[2].startswith(
+        "This PR conflicts with `18.0` at `9999999` in `crm/a.py` and `crm/b.py`."
+    )
+    assert not h.job(1).published_unfinished
+    c = restart(h, c)
+    try:
+        h.world.move(1, NEW)
+        compare = {"status": "ahead", "files": []}
+        h.world.fake.on("GET", f"{REPO}/compare/{SHA}...{NEW}", compare)
+        c.poll()
+        assert h.job(1, NEW).triage["previous"]["unfinished"] is True
+        assert h.job(1, NEW).estimate_usd == h.job(1).estimate_usd
     finally:
         c.close()

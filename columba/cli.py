@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 import sys
 import time
@@ -12,7 +13,11 @@ import httpx
 
 from columba import config as config_mod
 from columba.config import Config
-from columba.controller.eligibility import RosterUnreadable, read_roster
+from columba.controller.eligibility import (
+    RosterUnreadable,
+    branch_tip,
+    read_roster,
+)
 from columba.controller.github import (
     GitHubApp,
     GitHubError,
@@ -545,6 +550,8 @@ def _review_local(
     try:
         # story 7.5: the companion PRs, found with the reader's client
         search = launcher.companion_search(reader, cfg, head)
+        # story 8.1 D1: a live head is reviewed on its base branch's tip
+        review_base = None if replay else branch_tip(reader, cfg, head.repo, head.base)
     except (GitHubError, RosterUnreadable, httpx.HTTPError) as e:
         print(f"Cannot read the PR: {e}")
         return 1
@@ -569,11 +576,15 @@ def _review_local(
     def start(claim, should_stop):
         worker = State(cfg.db_path)
         try:
+            reviewed = head
+            if review_base is not None:
+                reviewed = dataclasses.replace(head, base_sha=review_base)
+                Queue(worker).record_launch(claim, reviewed)
             # the claim's issuance joins the worker's own transaction
             issuer = tokens if tokens is not None else TokenStore(worker)
             print(f"Reviewing {head.repo}#{number} at {head.head_sha[:7]} ({what}).")
             return (launch_fn or launcher.launch)(
-                head,
+                reviewed,
                 cfg,
                 app=app,
                 tokens=ClaimTokens(worker, claim, issuer),

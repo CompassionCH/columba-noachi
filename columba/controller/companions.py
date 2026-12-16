@@ -105,8 +105,8 @@ class CompanionSet:
                 if c.trial_merge_ok is True:
                     merged = _host(dest, c.repo, "merged")
                     launcher._clone(mirror, merged, c.base_sha, git_env)
-                    ok = launcher._merge(merged, c.head_sha, git_env)
-                    sha = _rev(merged, git_env) if ok else None
+                    conflicts = launcher._merge(merged, c.head_sha, git_env)
+                    sha = None if conflicts else _rev(merged, git_env)
                     if sha != c.merged_sha:
                         raise launcher.LaunchError(
                             f"companion {c.repo}: the merge is not the pinned one"
@@ -356,13 +356,15 @@ def find(
     roster: frozenset[str],
     pinned: list[dict] | None = None,
     token: str = "",
+    review_id: str = "",
 ) -> CompanionSet:
     """The companions of the PR `head`, decided (D3), fetched into the
     controller's mirrors and verified (D4); `replay_date` (a replay) is the
     reviewed commit's committer date. With `pinned` (job.json's
     `companions`, a resume) nothing is searched: the pinned repos and SHAs
     are fetched again and verified. `token` is the reader's installation
-    token, for git only."""
+    token, for git only; `review_id` the review that pins them in the
+    mirrors (story 8.1 D7)."""
     root = cfg.state_dir.resolve()
     mirrors = root / "mirrors"
     mirrors.mkdir(parents=True, exist_ok=True)
@@ -371,7 +373,18 @@ def find(
     readable = _readable(cfg)
     if pinned is not None:
         companions = tuple(
-            _repin(gh, cfg, entry, replay_date, roster, readable, env, token, mirrors)
+            _repin(
+                gh,
+                cfg,
+                entry,
+                replay_date,
+                roster,
+                readable,
+                env,
+                token,
+                mirrors,
+                review_id,
+            )
             for entry in pinned
         )
         return CompanionSet(companions, (), mirrors)
@@ -388,6 +401,7 @@ def find(
             env,
             token,
             mirrors,
+            review_id,
         )
         if companion is not None:
             resolved.append(companion)
@@ -405,6 +419,7 @@ def _resolve(
     env: Mapping[str, str],
     token: str,
     mirrors: Path,
+    review_id: str,
 ) -> Companion | None:
     """One candidate decided and fetched; None when it is not a PR or, in a
     replay, had no commit yet at the reviewed commit's date."""
@@ -450,7 +465,15 @@ def _resolve(
     mirror = _mirror(mirrors, repo)
     with launcher._mirror_lock(mirror):
         base = _fetch_and_verify(
-            mirror, org, pull, sha, None, env, token, replay=replay_date is not None
+            mirror,
+            org,
+            pull,
+            sha,
+            None,
+            env,
+            token,
+            replay=replay_date is not None,
+            review_id=review_id,
         )
         merged_sha = _trial_merge(mirror, base, sha, env, mirrors) if stacked else None
     if reason is None and stacked and pull.base != cfg.e2e.stack_branch:
@@ -485,6 +508,7 @@ def _repin(
     env: Mapping[str, str],
     token: str,
     mirrors: Path,
+    review_id: str,
 ) -> Companion:
     """A pinned companion (a resume), its SHAs unchanged, fetched again and
     verified; a replay's D2 is checked again."""
@@ -531,7 +555,15 @@ def _repin(
     mirror = _mirror(mirrors, c.repo)
     with launcher._mirror_lock(mirror):
         _fetch_and_verify(
-            mirror, org, pull, c.head_sha, c.base_sha, env, token, replay=True
+            mirror,
+            org,
+            pull,
+            c.head_sha,
+            c.base_sha,
+            env,
+            token,
+            replay=True,
+            review_id=review_id,
         )
     return c
 
@@ -591,12 +623,14 @@ def _fetch_and_verify(
     token: str,
     *,
     replay: bool,
+    review_id: str,
 ) -> str:
     """Fetch the companion's base branch and pull ref into its mirror and
     verify `sha` (its head, live; one of its commits, replay) and its own
-    base, which is `base_sha` when pinned, else the PR's base (live) or the
-    merge-base of `sha` with the base GitHub recorded (replay). Returns the
-    base."""
+    base, which is `base_sha` when pinned, else its branch's tip (live,
+    story 8.1 D6) or the merge-base of `sha` with the base GitHub recorded
+    (replay). Both are pinned for the review; a resume whose two pins are
+    kept in the mirror takes them as they are. Returns the base."""
     launcher._fetch(mirror, remote_url(org, pull.repo), pull, env, token)
     if base_sha is None:
         if replay:
@@ -604,15 +638,24 @@ def _fetch_and_verify(
                 ["-C", str(mirror), "merge-base", sha, pull.base_sha], env=env
             )
         else:
-            base_sha = pull.base_sha
+            tip = f"refs/heads/{pull.base}"
+            base_sha = launcher._git(
+                ["-C", str(mirror), "rev-parse", "--verify", tip], env=env
+            )
     if not _SHA.fullmatch(base_sha):
         raise launcher.LaunchError("no base for a companion")
+    pins = (("head", sha), ("base", base_sha))
+    if all(launcher._pinned(mirror, review_id, name, at, env) for name, at in pins):
+        return base_sha
     launcher._verify(
         mirror,
         dataclasses.replace(pull, head_sha=sha, base_sha=base_sha),
         env,
         replay=replay,
     )
+    if review_id:
+        for name, at in pins:
+            launcher._pin(mirror, review_id, name, at, env)
     return base_sha
 
 
@@ -625,7 +668,7 @@ def _trial_merge(
     try:
         tree = work / "merged"
         launcher._clone(mirror, tree, base, env)
-        if not launcher._merge(tree, head, env):
+        if launcher._merge(tree, head, env):
             return None
         return _rev(tree, env)
     finally:

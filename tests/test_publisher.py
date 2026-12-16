@@ -92,11 +92,11 @@ class Clock:
                 callback()
 
 
-def pr_data(number=1, sha=SHA, base=BASE, state="open", **fields):
+def pr_data(number=1, sha=SHA, ref="18.0", state="open", **fields):
     return {
         "number": number,
         "head": {"sha": sha, "ref": "branch", "repo": {"full_name": "acme/site"}},
-        "base": {"sha": base, "ref": "18.0"},
+        "base": {"sha": BASE, "ref": ref},
         "user": {"login": "person", "type": "User"},
         "state": state,
         **fields,
@@ -413,7 +413,7 @@ def test_check_has_one_run_and_coalesces_to_latest_valid_step(setup, fake):
     [
         ({"state": "closed"}, Outcome.CLOSED, "Waiting in the queue"),
         ({"sha": "c" * 40}, Outcome.SUPERSEDED, "A newer commit `ccccccc` replaced"),
-        ({"base": "c" * 40}, Outcome.SUPERSEDED, "The base branch moved"),
+        ({"ref": "17.0"}, Outcome.SUPERSEDED, "The target branch changed"),
     ],
 )
 def test_review_rechecks_pr_and_marks_the_old_head(
@@ -437,12 +437,12 @@ def test_pr_is_refetched_after_files_and_review_reconciliation(setup, fake):
     pub.start(head, 1)
 
     def list_reviews(request):
-        fake.on("GET", PR, pr_data(base="c" * 40))
+        fake.on("GET", PR, pr_data(ref="17.0"))
         return []
 
     fake.on("GET", REVIEWS, list_reviews)
     assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.SUPERSEDED
-    assert "The base branch moved" in remote.comments[1][0]["body"]
+    assert "The target branch changed" in remote.comments[1][0]["body"]
     assert not fake.calls("POST", REVIEWS)
 
 
@@ -796,13 +796,13 @@ def test_rate_limit_retry_rechecks_the_target_before_sending_again(setup, fake):
     pub.start(head, 1)
 
     def limited(request):
-        fake.on("GET", PR, pr_data(base="c" * 40))
+        fake.on("GET", PR, pr_data(ref="17.0"))
         return httpx.Response(429, headers={"retry-after": "1"})
 
     fake.on("POST", REVIEWS, limited)
     assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.SUPERSEDED
     assert len(fake.calls("POST", REVIEWS)) == 1
-    assert "The base branch moved" in remote.comments[1][0]["body"]
+    assert "The target branch changed" in remote.comments[1][0]["body"]
     state = State(cfg.db_path)
     with closing(state.db):
         assert state.get_post("site", 1, SHA, "review")["state"] == "pending"
@@ -1030,7 +1030,7 @@ def test_cli_refuses_if_roster_read_disconnects(setup, fake, publish_test, capsy
     [
         ({"state": "closed"}, "No verdict: PR closed", "Columba is reviewing"),
         ({"sha": "c" * 40}, "No verdict: superseded", "A newer commit"),
-        ({"base": "c" * 40}, "No verdict: superseded", "The base branch moved"),
+        ({"ref": "17.0"}, "No verdict: superseded", "The target branch changed"),
     ],
 )
 def test_cli_finishes_when_the_pr_changes(
@@ -1051,7 +1051,7 @@ def test_cli_finishes_when_the_pr_changes(
     [
         ({"state": "closed"}, Reason.PR_CLOSED, "Columba is reviewing"),
         ({"sha": "c" * 40}, Reason.SUPERSEDED, "A newer commit"),
-        ({"base": "c" * 40}, Reason.SUPERSEDED, "The base branch moved"),
+        ({"ref": "17.0"}, Reason.SUPERSEDED, "The target branch changed"),
     ],
 )
 @pytest.mark.parametrize("lookup_fails", [False, True])
@@ -1377,7 +1377,7 @@ def test_cli_resumes_unconfirmed_check_completion_before_marking_done(
     [
         ({"state": "closed"}, Outcome.CLOSED, "Columba started"),
         ({"sha": "c" * 40}, Outcome.SUPERSEDED, "A newer commit"),
-        ({"base": "c" * 40}, Outcome.SUPERSEDED, "The base branch moved"),
+        ({"ref": "17.0"}, Outcome.SUPERSEDED, "The target branch changed"),
     ],
 )
 def test_pending_review_rechecks_target_and_keeps_its_reservation(
@@ -1432,11 +1432,11 @@ def test_blocked_finish_reports_the_changed_target_and_keeps_the_review_pending(
     fake.on("POST", REVIEWS, 503)
     with pytest.raises(GitHubError):
         pub.publish_review(head, result(finding()), secrets=())
-    fake.on("GET", PR, pr_data(base="c" * 40))
+    fake.on("GET", PR, pr_data(ref="17.0"))
 
     assert pub.finish(head, None, Reason.SUPERSEDED) == Outcome.SUPERSEDED
     assert remote.checks[0]["status"] == "queued"
-    assert remote.comments[1][0]["body"].startswith("The base branch moved")
+    assert remote.comments[1][0]["body"].startswith("The target branch changed")
     fake.on("GET", PR, pr_data())
     assert pub.review_status(head) == Outcome.PENDING
 
