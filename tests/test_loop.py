@@ -3054,7 +3054,7 @@ def _given(h, kw):
     (root / "job.json").write_text("{}")
 
 
-def _rewritten(h, level, *, answered=True):
+def _rewritten(h, level, *, answered=True, answer=_answer):
     """A published review with one finding, then a rebase whose review
     declines it."""
     lost = finding(title="Lost session", path="a.py", line=2, level=level)
@@ -3066,7 +3066,7 @@ def _rewritten(h, level, *, answered=True):
     try:
         cycle(c)
         if answered:
-            _answer(h)
+            answer(h)
         h.world.move(1, NEW)
         compare = {"status": "diverged", "files": []}
         h.world.fake.on("GET", f"{REPO}/compare/{SHA}...{NEW}", compare)
@@ -3108,6 +3108,19 @@ def test_after_a_rebase_a_trade_off_is_declined_once(h):
             "reason": "The deploy is at night",
         },
     )
+
+
+def test_an_answer_to_one_finding_does_not_decline_another(h):
+    """Gate 8.7, 1."""
+
+    def elsewhere(h):
+        _answer(h)
+        h.world.threads[1][0]["body"] = "**Another finding** (should fix)"
+
+    job = _rewritten(h, "should_fix", answer=elsewhere)
+    assert (job.state, job.reason) == (JobState.FAILED, INVALID)
+    (entry,) = h.launches.calls[1]["inputs"].answers
+    assert "finding" not in entry
 
 
 @pytest.mark.parametrize(

@@ -31,6 +31,7 @@ from typing import Any
 
 import httpx
 
+from columba import checkpoint as cp
 from columba import phases
 from columba.config import REVIEW_EFFORTS, Config
 from columba.controller import delta as deltas
@@ -1107,9 +1108,9 @@ def _with_collected(result: launcher.RunResult, collected: Path) -> launcher.Run
     return replace(result, frozen=launcher.Frozen(collected, files, {}, ()))
 
 
-def _answered(review_dir: Path) -> bool:
-    """Whether the review was given answers of the team (story 8.7)."""
-    return bool(texts.recorded(review_dir).answers)
+def _answered(review_dir: Path) -> frozenset[str]:
+    """The findings with replies in the launch's snapshot (story 8.7)."""
+    return cp.answered_findings(texts.recorded(review_dir).answers)
 
 
 def _areas(triage: dict[str, Any] | None) -> tuple[str, ...]:

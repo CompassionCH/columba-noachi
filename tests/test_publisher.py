@@ -2268,7 +2268,7 @@ def test_an_answer_is_given_with_the_title_of_its_finding(setup, fake):
         "created_at": "2026-12-09T13:57:00Z",
     }
     path = "/repos/acme/site/pulls/1/comments"
-    fake.on("GET", path, [ours | {"body": "**TTT…** (must fix)"}, reply])
+    fake.on("GET", path, [ours | {"body": "**An earlier title** (must fix)"}, reply])
     head = PullHead.from_api("site", pr_data(sha=HEADS[2]))
     (entry,) = delta.pub.answers(head, HEADS[1], frozenset({"person"}))
     assert entry["finding"] == title

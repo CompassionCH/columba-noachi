@@ -284,6 +284,7 @@ class Live:
             env_path=self.env_path,
             carried=job.carried_invocations,
             poll_seconds=watcher_poll,
+            previous=cp.read_previous(job.triage, paths.previous),
         )
         self.bringup: Any = _Null()
         self.failure: str | None = None
@@ -332,6 +333,7 @@ class Live:
             invocations=self.watcher.invocations(),
             required=required,
             changes=self.watcher.changes(),
+            previous=self.watcher.previous,
         )
 
     def phase(self, name: str, started_at: str, outcome: str | None = None) -> None:

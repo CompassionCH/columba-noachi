@@ -1010,11 +1010,13 @@ class Publisher:
         if not self.may_write(head.repo, head.number):
             return ()  # a dry run has no threads
         threads = self.inline_threads(head.repo, head.number, previous_sha)
+        archive = self.published_findings(head.repo, head.number, previous_sha)
         path = f"{self._repo(head)}/pulls/{head.number}/comments"
         return inputs.answers(
             self._reader.paginate(path),
             ours=self._is_app_post,
             titles={thread.comment_id: thread.title for thread in threads},
+            previous=archive["findings"] if archive is not None else [],
             roster=roster,
             author=head.author,
         )

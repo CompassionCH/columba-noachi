@@ -54,7 +54,7 @@ from columba.schemas import LIVE_FINDINGS_VERSION, _validator
 
 RUNNER_VERSION = "0.1.0"
 
-EXIT_OK, EXIT_INVALID, EXIT_ERROR = 0, 3, 4
+EXIT_OK, EXIT_INVALID, EXIT_ERROR = 0, session.RUNNER_EXIT_INVALID, 4
 SESSION_STEP = "session"  # the progress line that reports the session id
 PROGRESS_MAX_LINES = 10_000
 STEP_MAX_CHARS = 150  # keeps a progress line under the controller's 1 KB
@@ -501,16 +501,10 @@ def output_problems(paths: Paths, name: str, job: Job | None = None) -> list[str
         and data.get("schema_version") != LIVE_FINDINGS_VERSION
     ):
         problems.append(f"schema_version: must be {LIVE_FINDINGS_VERSION}")
-    if name == session.FINDINGS and not problems and job is not None:
-        head = schemas.previous_review_head(job.triage)
-        archive = schemas.read_findings_archive(paths.previous / session.FINDINGS)
-        if head is None or archive is not None:
-            problems += schemas.previous_findings_problems(
-                data,
-                head,
-                archive,
-                answered=(paths.previous / session.ANSWERS).is_file(),
-            )
+    if name == session.FINDINGS and not problems:
+        problems += schemas.findings_rule_problems(data)
+        if job is not None:
+            problems += cp.read_previous(job.triage, paths.previous).problems(data)
     return problems
 
 
@@ -673,7 +667,8 @@ def _previous_review(job: Job, previous_dir: Path) -> dict[str, Any] | None:
     head = schemas.previous_review_head(job.triage)
     if head is None:
         return None
-    previous = (job.triage or {}).get("previous") or {}
+    triage = job.triage or {}
+    previous = triage.get("previous") or triage.get("full_review") or {}
     files = [
         str(previous_dir / name)
         for name in session.PREVIOUS_FILES

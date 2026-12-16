@@ -19,9 +19,11 @@ from claude_agent_sdk import (
     TaskStartedMessage,
 )
 
+from columba import checkpoint as cp
 from columba import session
 from columba.controller.launcher import AGENTS_DIR
 from columba.runner import Paths, build_options, live, load_job, output_hook
+from columba.runner.checkpoint import Watcher
 from tests.test_runner import PROXY_ENV, SESSION, init_message, result_message
 
 SAMPLES = Path("columba/schemas")
@@ -304,6 +306,68 @@ def test_incoherent_files_get_corrections(paths, tmp_path):
     assert sessions.options[1].resume == sessions.options[0].session_id
 
 
+def rewritten(paths):
+    """A job after a rebase, whose previous review had FINDINGS."""
+    paths.previous.mkdir()
+    archive = {**FINDINGS, "head_sha": "c" * 40}
+    (paths.previous / session.FINDINGS).write_text(json.dumps(archive))
+    full = {"since": "c" * 40, "findings_path": "x", "areas": []}
+    paths.job.write_text(json.dumps({**JOB, "triage": {"full_review": full}}))
+    items = [
+        {"title": i["title"], "status": "still_present"} for i in FINDINGS["findings"]
+    ]
+    return {"head_sha": "c" * 40, "findings": items}
+
+
+def with_previous(previous):
+    def write(out):
+        write_files(out)
+        data = json.loads((out / session.FINDINGS).read_text())
+        (out / session.FINDINGS).write_text(json.dumps({**data, "previous": previous}))
+
+    return write
+
+
+def test_findings_written_through_the_shell_are_corrected_too(paths, tmp_path):
+    """Gate 8.7, 2: no Write hook sees them. The set without `previous` is
+    no checkpoint, and the session is told why while it can correct it."""
+    previous = rewritten(paths)
+    taken = []
+
+    def correct(out):
+        taken.append(session.current_checkpoint(out))
+        with_previous(previous)(out)
+
+    sessions = Sessions(paths, [Turn(write=write_files), Turn(write=correct)])
+    code, record, *_ = run(paths, sessions, tmp_path)
+    assert code == 0 and record["corrections"] == 1
+    assert "previous: required" in sessions.prompts[1]
+    assert taken == [None]
+    assert session.current_checkpoint(paths.out) is not None
+
+
+def test_a_set_never_corrected_leaves_the_last_valid_checkpoint(paths, tmp_path):
+    """ADR 0011: the review then publishes that one, as unfinished."""
+    previous = rewritten(paths)
+    bad = {**previous, "findings": previous["findings"][1:]}
+
+    def first(out):
+        with_previous(previous)(out)
+        Watcher(
+            out,
+            attempt=1,
+            env_path=paths.env / session.ENV_JSON,
+            previous=cp.read_previous(load_job(paths.job).triage, paths.previous),
+        ).poll()
+        with_previous(bad)(out)
+
+    turns = [Turn(write=first)] + [Turn()] * session.MAX_CORRECTIONS
+    code, *_ = run(paths, Sessions(paths, turns), tmp_path)
+    assert code == 3
+    kept = session.current_checkpoint(paths.out) / session.FINDINGS
+    assert json.loads(kept.read_text())["previous"] == previous
+
+
 def test_corrections_are_bounded(paths, tmp_path):
     bad = Turn(write=lambda out: write_files(out, coherent=False))
     sessions = Sessions(paths, [bad, *(Turn() for _ in range(session.MAX_CORRECTIONS))])
@@ -453,7 +517,12 @@ def test_the_hook_says_what_the_controller_would_refuse_of_the_previous(paths):
     assert "SECRET" not in told
     for item in previous:
         item |= {"status": "fixed"}
-    assert not answer(previous={"head_sha": FINDINGS["head_sha"], "findings": previous})
+    assert "also in findings" in answer(
+        previous={"head_sha": FINDINGS["head_sha"], "findings": previous}
+    )
+    assert not answer(
+        findings=[], previous={"head_sha": FINDINGS["head_sha"], "findings": previous}
+    )
 
 
 # --- subagents and background tasks still running at the result -------------------

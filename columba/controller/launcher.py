@@ -2179,6 +2179,15 @@ def _live_result(
     chosen = choose_checkpoint(dirs)
     stop = stop_reason(ended, wrap_up, latched, live.final_turn, chosen)
     code = ended.code if ended.kind == "exited" else None
+    if (
+        code in (0, session.RUNNER_EXIT_INVALID)
+        and stop == "session_failed"
+        and not live.final_turn
+        and _invalid_previous_findings(dirs)
+    ):
+        return result(
+            "invalid_findings", report.INVALID_FINDINGS, code, cleanup=problems
+        )
     if chosen is None:
         if ended.kind == "stopped":
             return result("stopped", ended.reason, cleanup=problems, stop=stop)
@@ -2188,6 +2197,18 @@ def _live_result(
         dirs, chosen, stop=stop, wrap_up=wrap_up, minutes=live.minutes
     )
     return result("ok", None, code, frozen, problems, stop=stop)
+
+
+def _invalid_previous_findings(dirs: ReviewDirs) -> bool:
+    """A completed session must account for the previous review in its final files."""
+    files = cp.read_set(dirs.out) or {}
+    if session.FINDINGS not in files:
+        return False
+    findings = files[session.FINDINGS]
+    if schemas.error_paths("findings", findings):
+        return False
+    previous = cp.read_previous(job_triage(dirs), dirs.previous)
+    return bool(previous.problems(findings) or schemas.findings_rule_problems(findings))
 
 
 def stop_reason(
@@ -3056,6 +3077,7 @@ def choose_checkpoint(dirs: ReviewDirs) -> Chosen | None:
     generation = cp.current(out)
     invocations = cp.invocations_of(out) | carried_invocations(dirs.root, dirs.attempt)
     changes = cp.changes_modules(_env_data(dirs))
+    previous = cp.read_previous(job_triage(dirs), dirs.previous)
     files = cp.read_set(out)
     if (
         files
@@ -3070,7 +3092,11 @@ def choose_checkpoint(dirs: ReviewDirs) -> Chosen | None:
             seq=(generation.seq + 1) if generation is not None else 1,
         )
         if not cp.problems(
-            files, invocations=invocations, required=required, changes=changes
+            files,
+            invocations=invocations,
+            required=required,
+            changes=changes,
+            previous=previous,
         ):
             meta = {
                 "seq": (generation.seq + 1) if generation is not None else 1,
@@ -3090,6 +3116,7 @@ def choose_checkpoint(dirs: ReviewDirs) -> Chosen | None:
         invocations=invocations,
         required=generation.required,
         changes=changes,
+        previous=previous,
     ):
         return None
     return Chosen(

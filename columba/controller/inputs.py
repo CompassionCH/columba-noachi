@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from columba import session
+from columba.controller.render import inline_finding
 
 log = logging.getLogger(__name__)
 
@@ -30,8 +31,12 @@ TITLE_CHARS = 240
 
 _HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 _QUOTE = re.compile(r" {0,3}>")
-# A command to a bot: `/columba go <sha>`, `/review`; not a route (`/web/login`).
-_COMMAND = re.compile(r"\s*/[a-z][a-z-]*(?:\s|$)", re.IGNORECASE)
+_COMMAND = re.compile(r"\s*/columba(?:\s|$)", re.IGNORECASE)
+_QUOTE_HTML = re.compile(
+    r"(?P<code>(?<!`)(?P<ticks>`+)[^\n]*?(?P=ticks)(?!`))"
+    r"""|<(?P<end>/)?blockquote(?=\s|>)(?:[^>"']|"[^"]*"|'[^']*')*>""",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -64,10 +69,38 @@ def description(body: str) -> str:
     return _cut(_visible(body), DESCRIPTION_CHARS)
 
 
+def _without_html_quotes(text: str) -> str:
+    kept = []
+    depth = start = 0
+    for tag in _QUOTE_HTML.finditer(text):
+        if tag["code"]:
+            continue
+        if tag["end"]:
+            if depth:
+                depth -= 1
+                if not depth:
+                    start = tag.end()
+        else:
+            if not depth:
+                kept.append(text[start : tag.start()])
+            depth += 1
+    if not depth:
+        kept.append(text[start:])
+    return "".join(kept)
+
+
 def _own_words(body: str) -> str:
     """An answer without the text it quotes and its commands."""
-    lines = _visible(body).split("\n")
-    kept = [line for line in lines if not (_QUOTE.match(line) or _COMMAND.match(line))]
+    kept = []
+    quoting = False
+    for line in _without_html_quotes(_visible(body)).split("\n"):
+        if marker := _QUOTE.match(line):
+            quoting = bool(line[marker.end() :].strip())
+            continue
+        if not line.strip():
+            quoting = False
+        if not quoting and not _COMMAND.match(line):
+            kept.append(line)
     return _cut("\n".join(kept).strip(), ANSWER_CHARS)
 
 
@@ -76,13 +109,15 @@ def answers(
     *,
     ours: Callable[[dict[str, Any]], bool],
     titles: Mapping[int, str],
+    previous: list[dict[str, Any]],
     roster: frozenset[str],
     author: str,
 ) -> tuple[dict[str, Any], ...]:
     """D2: what people on the roster replied in Columba's threads, by
     thread. `comments`: the PR's review comments; `ours`: one the App
     posted; `titles`: the previous review's findings by their thread (story
-    8.6). Another thread is named by the first line of Columba's comment.
+    8.6). For an older thread, match the posted comment to the previous
+    findings when unambiguous, otherwise keep its first line as context.
     The threads of the previous findings come first, then the newest
     answers, until a limit is reached."""
     comments = list(comments)
@@ -111,13 +146,24 @@ def answers(
             break
         room -= len(text)
         given += 1
-        title = titles.get(thread["id"]) or _cut(
-            _visible(thread.get("body") or "").split("\n")[0].replace("**", ""),
-            TITLE_CHARS,
+        title = titles.get(thread["id"])
+        if title is None:
+            matches = [item for item in previous if inline_finding(thread, [item])]
+            if len(matches) == 1:
+                title = matches[0]["title"]
+        label = (
+            {"finding": title}
+            if title is not None
+            else {
+                "older_finding": _cut(
+                    _visible(thread.get("body") or "").split("\n")[0].replace("**", ""),
+                    TITLE_CHARS,
+                )
+            }
         )
         entry = found.setdefault(
             thread["id"],
-            {"finding": title, "path": thread.get("path"), "answers": []},
+            {**label, "path": thread.get("path"), "answers": []},
         )
         by_author = comment["user"]["login"].lower() == author.lower()
         entry["answers"].insert(

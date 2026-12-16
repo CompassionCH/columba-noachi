@@ -39,25 +39,33 @@ def validate(name: str, data: Any) -> None:
         raise SchemaError(f"{name}: {problems}")
 
 
-def validate_findings(data: Any) -> None:
+def validate_findings(data: Any, *, archived: bool = False) -> None:
     validate("findings", data)
-    if problems := findings_rule_problems(data):
+    if problems := findings_rule_problems(data, archived=archived):
         raise SchemaError(f"findings: {'; '.join(problems)}")
 
 
-def findings_rule_problems(data: dict[str, Any]) -> list[str]:
+def findings_rule_problems(
+    data: dict[str, Any], *, archived: bool = False
+) -> list[str]:
     """What the findings schema cannot say (story 3.3 D5): a previous
     finding marked `still_present` is also in `findings`, under the
-    previous title verbatim. Field paths only, never values; `data` must
-    already match the schema."""
+    previous title verbatim. New results must omit settled findings.
+    Field paths only, never values; `data` must already match the schema."""
     titles = {item["title"] for item in data["findings"]}
     previous = data.get("previous") or {"findings": []}
-    return [
-        f"previous/findings/{index}/title: a still_present finding must also"
-        " be in findings with this title, copied verbatim"
-        for index, item in enumerate(previous["findings"])
-        if item["status"] == "still_present" and item["title"] not in titles
-    ]
+    problems = []
+    for index, item in enumerate(previous["findings"]):
+        where = f"previous/findings/{index}"
+        listed = item["title"] in titles
+        if item["status"] == "still_present" and not listed:
+            problems.append(
+                f"{where}/title: a still_present finding must also"
+                " be in findings with this title, copied verbatim"
+            )
+        elif item["status"] != "still_present" and listed and not archived:
+            problems.append(f"{where}/status: a settled finding is also in findings")
+    return problems
 
 
 def previous_review_head(triage: dict[str, Any] | None) -> str | None:
@@ -77,7 +85,7 @@ def previous_review_head(triage: dict[str, Any] | None) -> str | None:
 def read_findings_archive(path: Path) -> dict[str, Any] | None:
     try:
         data = json.loads(path.read_bytes())
-        validate_findings(data)
+        validate_findings(data, archived=True)
     except (OSError, ValueError, RecursionError):
         return None
     return data
@@ -88,12 +96,12 @@ def previous_findings_problems(
     previous_head: str | None,
     archive: dict[str, Any] | None,
     *,
-    answered: bool = False,
+    answered: Collection[str] = (),
 ) -> list[str]:
     """Check a schema-valid result against the job and its published archive.
-    `answered`: the review was given answers of the team. Only they can make
-    a finding `declined`, and never a Must fix: no text a colleague pastes
-    clears a blocking finding (story 8.7 D3)."""
+    `answered`: the titles of findings with answers from the team.
+    A decline needs a reply to that finding and can never clear a Must fix
+    (story 8.7 D3)."""
     previous = data.get("previous")
     if previous_head is None:
         if previous is not None:
@@ -120,8 +128,8 @@ def previous_findings_problems(
         where = f"previous/findings/{index}/status"
         if item["title"] in blocking:
             problems.append(f"{where}: a must_fix finding is never declined")
-        elif not answered:
-            problems.append(f"{where}: declined needs an answer of the team")
+        elif item["title"] not in answered or published[item["title"]] != 1:
+            problems.append(f"{where}: declined needs an answer to this finding")
     return problems
 
 

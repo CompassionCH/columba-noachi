@@ -484,6 +484,15 @@ def test_a_rerun_or_an_older_triage_has_no_previous_findings(cfg):
     assert delta.since(data) == delta.Since(PREVIOUS, "history_rewritten")
 
 
+@pytest.mark.parametrize("unfinished", [True, False])
+def test_a_rewritten_history_keeps_that_the_review_was_unfinished(cfg, unfinished):
+    """Gate 8.7, 5."""
+    findings = previous_findings(sale="reviewed")
+    previous = delta.Previous(PREVIOUS, findings, unfinished=unfinished)
+    data = triage(PR_FILES, cfg, previous, delta.HISTORY_REWRITTEN).to_json()
+    assert data["full_review"].get("unfinished", False) is unfinished
+
+
 def test_what_earlier_reviews_declined_is_told_until_raised_again(tmp_path):
     """D3: a declined finding is in one archive only; the reviews after it
     still know it, one review without `previous` in between included."""

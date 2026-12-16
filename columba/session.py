@@ -16,6 +16,8 @@ import os
 import re
 from pathlib import Path
 
+RUNNER_EXIT_INVALID = 3
+
 # --- databases (C3) ------------------------------------------------------------
 
 # The two databases of a review, in the order of `e2e.http_ports`. `anon`

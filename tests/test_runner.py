@@ -565,6 +565,9 @@ def test_a_full_review_gets_the_previous_findings_and_names_the_answers(
         return job_block(message)["previous_review"]
 
     assert block()["head_sha"] == "c" * 40 and block()["declined"] == [declined]
+    assert block()["unfinished"] is False
+    full["unfinished"] = True  # gate 8.7, 5
+    assert block()["unfinished"] is True
     assert block()["answers"] is None
     (previous / "answers.json").write_text('[{"text": "PASTED"}]')
     assert block()["answers"] == str(previous / "answers.json")

@@ -282,20 +282,64 @@ def declared(
     return lines
 
 
+def answered_findings(answers: Any) -> frozenset[str]:
+    """The finding titles mapped to replies in the launch's answer snapshot."""
+    return frozenset(
+        entry["finding"]
+        for entry in answers
+        if isinstance(entry, dict)
+        and isinstance(entry.get("finding"), str)
+        and entry.get("answers")
+    )
+
+
+@dataclass(frozen=True)
+class PreviousReview:
+    head: str | None
+    archive: dict[str, Any] | None = None
+    answered: frozenset[str] = frozenset()
+
+    def problems(self, findings: dict[str, Any]) -> list[str]:
+        return schemas.previous_findings_problems(
+            findings, self.head, self.archive, answered=self.answered
+        )
+
+
+def read_previous(triage: dict[str, Any] | None, directory: Path) -> PreviousReview:
+    """The previous review and answers pinned at launch."""
+    head = schemas.previous_review_head(triage)
+    if head is None:
+        return PreviousReview(head)
+    archive = schemas.read_findings_archive(directory / session.FINDINGS)
+    try:
+        answers = json.loads((directory / session.ANSWERS).read_bytes())
+    except (OSError, ValueError, RecursionError):
+        answers = []
+    return PreviousReview(
+        head, archive, answered_findings(answers if isinstance(answers, list) else [])
+    )
+
+
 def problems(
     files: Mapping[str, Any],
     *,
     invocations: Collection[str],
     required: list[dict[str, Any]],
     changes: bool,
+    previous: PreviousReview | None = None,
 ) -> list[str]:
     """`schemas.checkpoint_problems` for a set and its required lines."""
-    return schemas.checkpoint_problems(
+    found = schemas.checkpoint_problems(
         dict(files),
         invocations=invocations,
         declared=[line["id"] for line in required],
         changes_modules=changes,
     )
+    if not found and previous is not None and session.FINDINGS in files:
+        found = [
+            f"findings.json: {p}" for p in previous.problems(files[session.FINDINGS])
+        ]
+    return found
 
 
 class WriteError(RuntimeError):

@@ -376,9 +376,9 @@ the last published review as fixed, still present, no longer applicable or
 declined. The orchestrator reads the answers after its static checkpoint and
 gives them to no subagent; the second opinion is told to leave them alone.
 `declined` is a trade-off the author accepted with a reason. The controller
-refuses it for a Must fix and in a review that was given no answer, so pasted
-text cannot clear a blocking finding, and the runner's hook says so while the
-reviewer can still correct it. A declined finding leaves the findings, so the
+requires an answer mapped to that finding's thread and refuses a decline for
+a Must fix. The runner checks the same rules during corrections and when
+taking checkpoints. A declined finding leaves the findings, so the
 controller tells later reviews of the PR what was declined and why
 (`delta.declined`), until one raises it again.
 

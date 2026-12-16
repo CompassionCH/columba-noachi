@@ -6,6 +6,7 @@ import pytest
 from columba.schemas import (
     SchemaError,
     previous_findings_problems,
+    read_findings_archive,
     validate_findings,
 )
 
@@ -96,7 +97,8 @@ def test_a_delta_review_reports_each_previous_finding_and_what_it_rechecked():
     """Story 3.3 D5: version 4 adds `previous` and `rechecked`; versions 1
     to 3 stay readable for archives."""
     data = {**sample(), "schema_version": 4}
-    validate_findings(_delta(data, ["still_present", "fixed", "not_applicable"]))
+    reviewed = _delta(data, ["still_present", "fixed", "not_applicable"])
+    validate_findings({**reviewed, "findings": reviewed["findings"][:1]})
     for version in (1, 2, 3):
         validate_findings({**data, "schema_version": version})
     broken = _delta(data, ["gone"])
@@ -106,18 +108,19 @@ def test_a_delta_review_reports_each_previous_finding_and_what_it_rechecked():
 
 def test_a_still_present_finding_missing_from_findings_is_invalid():
     """D5: the previous title, copied verbatim, is the match key."""
-    data = _delta(sample(), ["fixed", "still_present"])
+    data = _delta(sample(), ["still_present", "still_present"])
     data["previous"]["findings"][1]["title"] = "Missing translation wrapper!"
     with pytest.raises(SchemaError, match="previous/findings/1/title"):
         validate_findings(data)
     # a fixed finding needs no entry in findings
     data["previous"]["findings"][1]["status"] = "fixed"
-    validate_findings(data)
+    validate_findings({**data, "findings": data["findings"][:1]})
 
 
 def test_a_declined_finding_needs_its_reason():
     """Story 8.7 D3."""
     data = _delta(sample(), ["declined"])
+    data["findings"].pop(0)
     with pytest.raises(SchemaError, match="reason"):
         validate_findings(data)
     data["previous"]["findings"][0]["reason"] = "The maintainer accepts it."
@@ -130,9 +133,10 @@ def test_a_declined_finding_needs_its_reason():
 @pytest.mark.parametrize(
     ("level", "answered", "problem"),
     [
-        ("should_fix", True, None),
-        ("should_fix", False, "needs an answer"),
-        ("must_fix", True, "never declined"),
+        ("should_fix", {"T"}, None),
+        ("should_fix", (), "needs an answer"),
+        ("should_fix", {"Another finding"}, "needs an answer"),  # gate 8.7, 1
+        ("must_fix", {"T"}, "never declined"),
     ],
 )
 def test_only_an_answer_declines_and_never_a_must_fix(level, answered, problem):
@@ -140,12 +144,31 @@ def test_only_an_answer_declines_and_never_a_must_fix(level, answered, problem):
     cleared by it."""
     archive = {"head_sha": "f" * 40, "findings": [{"title": "T", "level": level}]}
     item = {"title": "T", "status": "declined", "reason": "SECRET"}
-    data = {"previous": {"head_sha": "f" * 40, "findings": [item]}}
+    previous = {"head_sha": "f" * 40, "findings": [item]}
+    data = {"previous": previous, "findings": []}
     found = previous_findings_problems(data, "f" * 40, archive, answered=answered)
     if problem is None:
         assert found == []
     else:
         assert len(found) == 1 and problem in found[0] and "SECRET" not in found[0]
+
+
+@pytest.mark.parametrize("status", ["declined", "fixed", "not_applicable"])
+def test_a_settled_finding_is_not_also_a_finding(status, tmp_path):
+    """Gate 8.7, 3: it would still weigh on the verdict. Archives written
+    before the rule stay readable."""
+    data = _delta(sample(), [status])
+    if status == "declined":
+        data["previous"]["findings"][0]["reason"] = "The maintainer accepts it."
+    with pytest.raises(
+        SchemaError, match="previous/findings/0/status: .*also in findings"
+    ):
+        validate_findings(data)
+    archive = tmp_path / "findings.json"
+    archive.write_text(json.dumps(data))
+    assert read_findings_archive(archive) == data
+    data["findings"].pop(0)
+    validate_findings(data)
 
 
 def test_delta_findings_from_version_four_allow_empty_coverage():
@@ -176,4 +199,5 @@ def test_impact_is_optional_in_version_5_and_older_archives_still_read():
             validate_findings({**data, "impact": [{**impact[0], field: ""}]})
     with pytest.raises(SchemaError):
         validate_findings({**data, "impact": [impact[0], impact[0]]})
-    validate_findings(_delta({**data, "coverage": []}, ["fixed"] * 3))
+    reviewed = _delta({**data, "coverage": []}, ["fixed"] * 3)
+    validate_findings({**reviewed, "findings": []})
