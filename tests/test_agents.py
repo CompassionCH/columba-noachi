@@ -128,6 +128,25 @@ def test_reading_agents_read_rules_from_the_base(name):
     assert "never from `/review/head/`" in text(name)
 
 
+@pytest.mark.parametrize("name", ["orchestrator", "code-reviewer", "second-opinion"])
+def test_reading_agents_judge_the_integrated_code(name):
+    """Story 8.1 D5, D8 (gate finding 3)."""
+    body = text(name)
+    assert re.search(r"(finding must hold|only when it holds) in `/review/pr/`", body)
+    assert re.search(
+        r"drop it when the branch already fixed it"
+        r"|when the branch already fixed it, it is refuted",
+        body,
+    )
+    assert re.search(r"there is no `/review/pr/`|`/review/pr/` does not exist", body)
+    assert re.search(
+        r"[Rr]ead (the head and the base|`/review/head/` and `/review/base/`)"
+        r" separately",
+        body,
+    )
+    assert "uncertain" in body
+
+
 def test_the_tester_holds_serves_and_releases_with_its_own_holder():
     meta, _ = runner.load_agent(AGENTS / "e2e-tester.md")
     assert meta["name"] == "e2e-tester" and meta["model"] == "opus"
