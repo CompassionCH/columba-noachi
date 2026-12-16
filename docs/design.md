@@ -244,13 +244,13 @@ the PR's counts only when the same failure shows on the base (same test
 method, outcome and normalized failure with `--code base` on the same
 database). For tests the records decide it alone: a failed method the base
 matches is not the PR's in its module's own check, cited or not, and a test
-case left unknown is settled when all its runs completed and the base
-matches every failure it cites. A tour that never became ready counts as
+case marked `no` or left unknown is settled when all its runs completed and
+the base matches every failure it cites. A tour that never became ready counts as
 one failure whether Odoo reported a falsy ready code (`fail`) or a timeout
-of the same `isTourReady` probe (`error`), for the same tour only. A later
+of the same `isTourReady` probe (`error`), for the same exact tour only. A later
 pass clears nothing. When every open check is blocked by a database that
 failed for a reason other than the PR's own step (or by a missing stack),
-with no failure of unknown cause beside it, the reason says that it is
+with no failure of unknown cause in any case or test run beside it, the reason says that it is
 Columba's test environment. Else the verdict of the most severe finding.
 
 **Stops and resumes** (FR10, FR35). A review stopped by time, budget, the

@@ -615,6 +615,25 @@ def test_an_unknown_test_case_the_base_matches_is_not_the_prs(c):
     assert module_states(report) == {"website_compassion": "met"}
 
 
+@pytest.mark.parametrize("caused", ["no", "unknown"])
+def test_an_interrupted_run_never_gives_a_clean_verdict(c, caused):
+    """Gate 8.6, finding 1: the completed run's failure shows on the base,
+    but the other run the case cites stopped before its end."""
+    one = [("test_minimum", "fail", REFUSED)]
+    two_revisions(c, one, one, caused_by_pr=caused, test_refs=["T1", "T3"])
+    c.tests(
+        [
+            *c.lines("a1/tests.jsonl"),
+            invocation("T3", completion="interrupted"),
+            method("T3", "test_mail"),
+        ]
+    )
+    report = c.load()
+    assert report.cases[0].cause == "unknown"
+    assert decide(report).verdict is None
+
+
+@pytest.mark.parametrize("caused", ["no", "unknown"])
 @pytest.mark.parametrize(
     "case",
     [
@@ -623,9 +642,10 @@ def test_an_unknown_test_case_the_base_matches_is_not_the_prs(c):
         {"code": "base", "test_refs": ["T2"]},  # the PR's code never ran
     ],
 )
-def test_an_unknown_test_case_the_base_matches_in_part_stays_unknown(c, case):
+def test_a_test_case_the_base_matches_in_part_stays_unknown(c, case, caused):
     one = [("test_minimum", "fail", REFUSED)]
-    two_revisions(c, case.pop("pr", one), one, **case)
+    fields = {"pr": one, "caused_by_pr": caused} | case
+    two_revisions(c, fields.pop("pr"), one, **fields)
     report = c.load()
     assert report.cases[0].cause == "unknown"
     assert module_states(report) == {"website_compassion": "unresolved"}
@@ -677,6 +697,11 @@ def test_an_unknown_case_keeps_open_only_the_module_it_leaves_unexplained(c):
         (("error", TIMEOUT, "shop"), ("fail", FALSY, "shop"), "no"),
         (("fail", FALSY, "shop"), ("error", TIMEOUT, "cart"), "unknown"),
         (("fail", FALSY, "shop"), ("fail", FALSY, "cart"), "unknown"),
+        # gate 8.6, finding 2: a name recorded with its digits normalized
+        (("fail", FALSY, "shop_v<n>"), ("error", TIMEOUT, "shop_v<n>"), "unknown"),
+        (("fail", FALSY, "shop_v<n>"), ("fail", FALSY, "shop_v<n>"), "unknown"),
+        (("fail", FALSY, "shop_v1"), ("error", TIMEOUT, "shop_v1"), "no"),
+        (("fail", FALSY, "shop_v1"), ("error", TIMEOUT, "shop_v2"), "unknown"),
         (("fail", "E: {tour}", "shop"), ("error", "E: {tour}", "shop"), "unknown"),
         (
             ("fail", FALSY, "shop"),
@@ -763,6 +788,25 @@ def test_the_environment_is_never_blamed_without_the_records(c, change):
     blocked_on_the_copy(c)
     change(c)
     report = c.load()
+    assert Reason.E2E_REQUIRED_CHECK_UNRESOLVED in reasons(decide(report))
+    assert "Nothing found blocks" not in headline(report)
+
+
+def test_a_later_environment_failure_never_hides_an_unexplained_one(c):
+    """Gate 8.6, finding 3: a suite failed, uncited, before scratch's
+    rebuild failed on the stack."""
+    complete_verdict(c)
+    c.drop_case("E2")
+    c.tests([invocation(), method(), method(name="test_minimum", outcome="fail")])
+    c.case("E1", test_refs=["T1/TestCheckout.test_amount"])
+
+    def down(status):
+        for entry in status["databases"].values():
+            entry.update(state="failed", reason="stack_failed")
+
+    c.edit("env-status.json", down)
+    report = c.load()
+    assert module_states(report) == {"website_compassion": "unresolved"}
     assert Reason.E2E_REQUIRED_CHECK_UNRESOLVED in reasons(decide(report))
     assert "Nothing found blocks" not in headline(report)
 

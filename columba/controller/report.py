@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -387,9 +386,18 @@ class Report:
         open because Columba's test environment could not run it: the stack
         is missing, no database was ready and the PR broke none, or each case
         of a declared check is blocked on such a database. Never beside a
-        failure of unknown cause."""
+        failure of unknown cause, in a case or in any test run of the PR's
+        code: the databases' last state does not explain an earlier one."""
         if self.env_status is None or any(
             c.outcome == "fail" and c.cause == "unknown" for c in self.cases
+        ):
+            return False
+        if any(
+            record["outcome"] in ("fail", "error")
+            and not self._attributed(invocation, record)
+            for invocation in self.invocations.values()
+            if invocation.record["profile"] in (session.PR, session.PR_ONLY)
+            for record in invocation.methods
         ):
             return False
         if self.env_status["e2e"] == "no_stack":
@@ -834,32 +842,17 @@ def derive_outcome(case: dict[str, Any], invocations: dict[str, Invocation]) -> 
     return "blocked" if blocked else "pass"
 
 
-# A tour that never became ready (story 8.6 D2). Odoo reports it as a failed
-# assertion or as a timeout of the same probe, at random, so for these two
-# texts only the outcome (`fail` or `error`) may differ too.
-_DEAD_TOUR = re.compile(
-    r"AssertionError: False is not true : The ready"
-    r" \"odoo\.isTourReady\('(?P<falsy>[^']+)'\)\" code was always falsy$"
-    r"|TimeoutError: Runtime\.evaluate\(\{'expression':"
-    r" \"try \{ odoo\.isTourReady\('(?P<timeout>[^']+)'\) \} catch \{\}\""
-)
-
-
-def _dead_tour(failure: str) -> str | None:
-    """The tour a failure says never became ready, or None."""
-    match = _DEAD_TOUR.match(failure)
-    return None if match is None else match["falsy"] or match["timeout"]
-
-
 def _same_failure(one: dict[str, Any], other: dict[str, Any]) -> bool:
     """Two records of one method failed the same way: the same outcome and
-    normalized failure, or the same tour that never became ready."""
+    normalized failure, or the same tour that never became ready, whatever
+    the outcome (story 8.6 D2). A tour's name recorded with its digits
+    normalized (`<n>`) may be another tour's: it matches nothing."""
     failures = one.get("failure"), other.get("failure")
     if None in failures:
         return False
-    tour = _dead_tour(failures[0])
-    if tour is not None and tour == _dead_tour(failures[1]):
-        return True
+    tour = session.dead_tour(failures[0])
+    if tour is not None:
+        return "<" not in tour and tour == session.dead_tour(failures[1])
     return one["outcome"] == other["outcome"] and failures[0] == failures[1]
 
 
@@ -883,26 +876,23 @@ def _base_shows_method(
     )
 
 
-def _base_shows_test(
-    case: dict[str, Any], invocations: dict[str, Invocation], *, cause: str
-) -> bool:
-    """D5 for a test case: the base shows every failing method it cites.
-    When the reviewer left the cause unknown (story 8.6 D1), each run it
-    cites must also have completed on the case's own database and code, the
-    PR's, so that nothing that never ran is cleared with the others."""
-    failing = list(_failing(case, invocations))
-    if cause == "unknown":
-        if case["code"] == session.BASE:
+def _base_shows_test(case: dict[str, Any], invocations: dict[str, Invocation]) -> bool:
+    """D5 for a test case: the base shows every failing method it cites,
+    and each run it cites completed on the case's own database and code, the
+    PR's, so that nothing that never ran is cleared with the others (story
+    8.6 D1)."""
+    if case["code"] == session.BASE:
+        return False
+    for ref in case["test_refs"]:
+        resolved = _resolve(ref, invocations)
+        if (
+            resolved is None
+            or not resolved[0].completed
+            or resolved[0].record["database"] != case["database"]
+            or resolved[0].record["profile"] != case["code"]
+        ):
             return False
-        for ref in case["test_refs"]:
-            resolved = _resolve(ref, invocations)
-            if (
-                resolved is None
-                or not resolved[0].completed
-                or resolved[0].record["database"] != case["database"]
-                or resolved[0].record["profile"] != case["code"]
-            ):
-                return False
+    failing = list(_failing(case, invocations))
     return bool(failing) and all(
         _base_shows_method(invocation, record, invocations)
         for invocation, record in failing
@@ -934,7 +924,7 @@ def _case_result(
         published["issue"] = None
     cause = case["caused_by_pr"]
     if outcome == "fail" and case["kind"] == "test" and cause != "yes":
-        confirmed = _base_shows_test(case, invocations, cause=cause)
+        confirmed = _base_shows_test(case, invocations)
         cause = "no" if confirmed else "unknown"
     elif outcome == "fail" and cause == "no":
         cause = "no" if _base_shows_case(case) else "unknown"

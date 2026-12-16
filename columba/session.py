@@ -182,11 +182,34 @@ _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 _HEX = re.compile(r"\b[0-9a-fA-F]{12,}\b")
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
 FAILURE_MAX = 300
+# A tour that never became ready (story 8.6 D2). Odoo reports it as a failed
+# assertion or as a timeout of the same probe, at random. Its name stays
+# exact in the identifier: `checkout_v1` is not `checkout_v2`.
+_DEAD_TOUR = re.compile(
+    r"AssertionError: False is not true : The ready"
+    r" \"(?P<falsy>odoo\.isTourReady\('[^']+'\))\" code was always falsy$"
+    r"|TimeoutError: Runtime\.evaluate\(\{'expression':"
+    r" \"try \{ (?P<timeout>odoo\.isTourReady\('[^']+'\)) \} catch \{\}\""
+)
+
+
+def _dead_tour_probe(failure: str) -> str | None:
+    match = _DEAD_TOUR.match(failure)
+    return None if match is None else match["falsy"] or match["timeout"]
+
+
+def dead_tour(failure: str) -> str | None:
+    """The tour a failure identifier says never became ready, or None."""
+    probe = _dead_tour_probe(failure)
+    return None if probe is None else probe.split("'")[1]
 
 
 def failure_id(exception: str, message: str) -> str:
     """`<ExceptionClass>: <first line, normalized>`, at most FAILURE_MAX."""
     first = (message.strip().splitlines() or [""])[0]
+    probe = _dead_tour_probe(f"{exception.strip()}: {first}")
+    if probe is not None:
+        first = first.replace(probe, "\0")
     for pattern, token in (
         (_ADDRESS, "<addr>"),
         (_UUID, "<uuid>"),
@@ -194,6 +217,8 @@ def failure_id(exception: str, message: str) -> str:
         (_NUMBER, "<n>"),
     ):
         first = pattern.sub(token, first)
+    if probe is not None:
+        first = first.replace("\0", probe)
     text = f"{exception.strip()}: {' '.join(first.split())}"
     return text[:FAILURE_MAX]
 
