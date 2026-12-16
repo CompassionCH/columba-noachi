@@ -47,10 +47,12 @@ is unresolved in `notes.json` `left`.
 
 ## Running tests
 
-- Before a `fresh`, look at what the bring-up already installed on
-  `scratch` (`odoo-env status`): an installation with the changed
-  modules and demo data is ready for their tests, and installing it
-  again only spends time the review is short of.
+- Before a `fresh`, look at `odoo-env status`: when the bring-up's
+  `pr_install` step left `scratch` ready at `pr` and nothing replaced
+  that installation since, it already has demo data and is ready for
+  the tests, so installing again only spends time; wait while that
+  step still runs. An upgrade rehearsal leaves `scratch` without demo
+  data, so after one the tests still need the `fresh`.
 - Run the changed modules' relevant tests (progress step "running the
   modules' tests") on a `scratch` installed with demo data
   (`odoo-env fresh scratch -i <modules> --demo`). Use `odoo-env test scratch`
