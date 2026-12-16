@@ -3159,6 +3159,39 @@ def test_a_resumed_review_keeps_the_base_of_its_first_attempt(h):
         c.close()
 
 
+@kills
+@pytest.mark.parametrize("retargeted", [False, True])
+def test_a_review_that_starts_over_keeps_its_companions(h, retargeted):
+    """Gate 8.1, finding 1: it spent, and left no transcript nor checkpoint.
+    On another target branch it is another review: searched again."""
+    two_branches(h)
+    h.world.add(1)
+    h.launches.spend = True
+    pins = [{"repo": "tools", "number": 3, "head_sha": "a" * 40}]
+
+    def die(kw):
+        root = checkpointed(h, kw, h.launches.calls[-1]["head"])
+        job = json.loads((root / "job.json").read_text())
+        (root / "job.json").write_text(json.dumps({**job, "companions": pins}))
+        raise Killed
+
+    h.launches.during = die
+    c = h.started()
+    cycle(c)
+    c = restart(h, c)
+    try:
+        h.launches.during = None
+        if retargeted:
+            h.world.prs[1]["base"] = {"sha": BASE, "ref": "17.0"}
+        cycle(c)
+        first, second = h.launches.calls
+        assert first["companion_pins"] is None
+        assert second["review_id"] == first["review_id"] and second["resume"] is None
+        assert second["companion_pins"] == (None if retargeted else pins)
+    finally:
+        c.close()
+
+
 def test_a_bought_rerun_reads_the_tip_again(h):
     h.cfg = replace(h.cfg, github=replace(h.cfg.github, gate_approvers=("approver",)))
     _graphql(h)

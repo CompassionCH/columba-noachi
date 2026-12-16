@@ -901,6 +901,7 @@ class _Worker:
                 previous_findings=previous,
                 staging=self.c.staging,
                 companion_search=self.search,
+                companion_pins=self._companion_pins(),
             )
         finally:
             try:
@@ -1013,6 +1014,23 @@ class _Worker:
         if session is None or resumes.transcript(root, session) is None:
             return None  # the transcript is gone: the review again
         return launcher.Resume(root, session)
+
+    def _companion_pins(self) -> list[dict[str, Any]] | None:
+        """The companions this review's last launch pinned, for an attempt
+        that starts over in a new directory: the same code as before,
+        whatever was pushed to them since (story 8.1 D7). None on a first
+        attempt, and for a review now on another base (a PR that targets
+        another branch)."""
+        claim = self.claim
+        root = resumes.review_root(claim, self.cfg)
+        recorded = resumes.recorded_job(root) if root is not None else None
+        if (
+            recorded is None
+            or recorded.get("review_id") != claim.review_id
+            or recorded.get("base_sha") != claim.review_base
+        ):
+            return None
+        return launcher.pinned_companions(recorded)
 
     def _record_review_dir(self, root: Path) -> None:
         Queue(self.state).record_checkpoint(self.claim, review_dir=str(root))

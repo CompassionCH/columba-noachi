@@ -372,6 +372,7 @@ def prepare(
     state: State | None = None,
     replay: bool = False,
     companion_search: Any = None,
+    companion_pins: list[dict[str, Any]] | None = None,
 ) -> ReviewDirs:
     """Lay out a private directory for a live session's first attempt
     (story 7.2 D7): `attempts/1/out/`, `env/`, `evidence/`, `odoo-data/`,
@@ -385,7 +386,8 @@ def prepare(
     (story 6.1): the head is a commit of the PR's history, not necessarily
     its latest. `companion_search` (story 7.3, a `companions.Search`): find
     the PR's companions, check them out under `companions/` and pin them in
-    `job.json`."""
+    `job.json`. `companion_pins`: those an earlier attempt of this review
+    pinned; they are taken again and nothing is searched (story 8.1 D7)."""
     if e2e is None:
         e2e = _no_e2e()
     _check_launchable(head, cfg, e2e)
@@ -429,6 +431,7 @@ def prepare(
             companion_search.body,
             replay_date=replay_date,
             roster=companion_search.roster,
+            pinned=companion_pins,
             token=reader_token,
             review_id=review_id,
         )
@@ -749,6 +752,11 @@ def job_companions(dirs: ReviewDirs) -> list[dict[str, Any]] | None:
         data = json.loads(dirs.job.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
+    return pinned_companions(data)
+
+
+def pinned_companions(data: Any) -> list[dict[str, Any]] | None:
+    """The companions a recorded `job.json` pins, or None."""
     pinned = data.get("companions") if isinstance(data, dict) else None
     if not isinstance(pinned, list) or not all(isinstance(c, dict) for c in pinned):
         return None
@@ -2461,6 +2469,7 @@ def launch(
     staging: Staging | None = None,
     replay: bool = False,
     companion_search: Any = None,
+    companion_pins: list[dict[str, Any]] | None = None,
     final_signals: Any = None,
     **run_kwargs: Any,
 ) -> RunResult:
@@ -2475,7 +2484,8 @@ def launch(
     runner reports. `staging`: the controller's staging proxy, when it runs
     (story 5.2). `replay`: a past commit of the PR (story 6.1).
     `companion_search` (a `companions.Search`) finds and checks out the
-    companion PRs, or fetches them again at their pinned SHAs on a resume;
+    companion PRs, or fetches them again at their pinned SHAs on a resume
+    (`companion_pins` when that resume starts the review over);
     `final_signals` (default: the ledger at `cfg.db_path`) the proxy's
     final reserve the supervisor watches."""
     db = state.db if state is not None else None
@@ -2508,6 +2518,7 @@ def launch(
                     state=state,
                     replay=replay,
                     companion_search=companion_search,
+                    companion_pins=companion_pins,
                 )
             else:
                 assert review_id is not None

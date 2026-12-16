@@ -658,3 +658,51 @@ def test_prepare_checks_out_and_pins_the_companions(gh, fake, config, repos, tmp
     assert (dirs.companions / "accounting" / "merged" / "a.txt").is_file()
     assert isinstance(dirs.companion_set, CompanionSet)
     assert launcher.job_companions(dirs) == job["companions"]
+
+
+def test_a_review_that_starts_over_takes_its_pinned_companions(
+    gh, fake, config, tmp_path, monkeypatch
+):
+    """Gate 8.1, finding 1: the companion is pushed to between two attempts
+    of one review; the second, in a new directory, gets the first's code."""
+    from tests.test_launcher import make_remote
+
+    acc = make_repo(tmp_path, "accounting", 298)
+    monkeypatch.setattr(
+        "columba.controller.companions.remote_url", lambda org, repo: acc.url
+    )
+    serve(fake, acc)
+    no_branch_matches(fake, "tools", "clash", "empty")
+    root = tmp_path / "pr"
+    root.mkdir()
+    bare, pr = make_remote(root, {"x.txt": "base\n"}, {"x.txt": "pr\n"})
+
+    def attempt(**kwargs):
+        dirs = launcher.prepare(
+            pr,
+            config,
+            "t",
+            remote_url=str(bare),
+            review_id="r-1",
+            companion_search=Search(gh, "acme/accounting#298", ROSTER),
+            **kwargs,
+        )
+        return dirs, launcher.job_companions(dirs)
+
+    first, pins = attempt()
+    work = tmp_path / "pushed"
+    git("clone", "-q", acc.url, str(work))
+    git("fetch", "-q", "origin", "refs/pull/298/head", cwd=work)
+    git("checkout", "-q", "FETCH_HEAD", cwd=work)
+    (work / "a.txt").write_text("pushed since\n")
+    git("commit", "-q", "-am", "pushed since", cwd=work)
+    pushed = git("rev-parse", "HEAD", cwd=work)
+    git("push", "-q", acc.url, "HEAD:refs/pull/298/head", cwd=work)
+    serve(fake, dataclasses.replace(acc, head_sha=pushed))
+
+    second, again = attempt(companion_pins=pins)
+    assert second.root != first.root and again == pins
+    merged = second.companions / "accounting" / "merged"
+    assert git("rev-parse", "HEAD", cwd=merged) == pins[0]["merged_sha"]
+    _, searched = attempt()  # what the second attempt did before
+    assert searched[0]["head_sha"] == pushed
