@@ -256,6 +256,8 @@ class BringUp:
         entry["result"] = outcome.result
         if outcome.log is not None:
             entry["log"] = rt.display(outcome.log)
+        if outcome.module is not None:
+            entry["module"] = outcome.module
         rt.record(db, "bring_up", entry["profile"], outcome, step=step)
         if outcome.result == "cancelled":
             raise Cancelled("cancelled")

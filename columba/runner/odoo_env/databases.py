@@ -350,14 +350,18 @@ class Outcome:
         return self.result == "ok"
 
 
-def failed_module(log: Path) -> str | None:
-    """The module Odoo was loading last (from its INFO lines)."""
+def loaded_modules(log: Path) -> list[str]:
+    """The modules Odoo loaded, in order (from its INFO lines)."""
     try:
         text = log.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None
-    found = LOADING.findall(text)
-    return found[-1] if found else None
+        return []
+    return LOADING.findall(text)
+
+
+def failed_module(log: Path) -> str | None:
+    """The module Odoo was loading last."""
+    return next(reversed(loaded_modules(log)), None)
 
 
 def log_failed(log: Path) -> bool:
@@ -580,30 +584,20 @@ class LocalRuntime:
 
     @contextlib.contextmanager
     def lease_port(self) -> Iterator[int]:
+        # The spare only (story 8.4): tests have 8069 hard-coded, and on
+        # another port they would talk to whatever answers there. So one
+        # test run at a time, and never on a database's own port.
         deadline = time.monotonic() + contract.BUSY_WAIT_SECONDS
-        served = {self.port(db) for db in session.DATABASES}
-        pool = [int(p) for p in self.env["ports"]]
-        # The spares first: a database's own port only when nothing else is
-        # free (its server cannot start while it is leased).
-        ordered = [p for p in pool if p not in served]
-        ordered += [p for p in pool if p in served]
-        while True:
-            running = {rec["port"] for rec in self.servers().values()}
-            for port in ordered:
-                if port in running:
-                    continue
-                fd = self._try_lock(self.port_lock(port))
-                if fd is None:
-                    continue
-                try:
-                    yield port
-                finally:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                    os.close(fd)
-                return
+        port = int(self.env["ports"][len(session.DATABASES)])
+        while (fd := self._try_lock(self.port_lock(port))) is None:
             if time.monotonic() >= deadline:
-                raise Busy("every port of the pool is in use")
+                raise Busy(f"another odoo-env test is using port {port}")
             self.sleep(POLL_SECONDS)
+        try:
+            yield port
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
 
     def partition(
         self,
@@ -1391,17 +1385,23 @@ END IF; END$web$;"""
         """ok, timeout, failed, or stack_failed (an install on scratch that
         failed in a module no PR or companion changes, D7). A `-u` with the
         PR's or a companion's code also upgrades the changed modules'
-        unchanged dependents: one failing there is the change's, `failed`."""
+        unchanged dependents: one failing there is the change's, `failed`.
+        So is one that fails in an install with that code after a changed
+        module was loaded: it may depend on it."""
         if code is None:
-            return Outcome("timeout", log)
+            return Outcome("timeout", log, failed_module(log))
         if code == 0 and not log_failed(log):
             return Outcome("ok", log)
         module = failed_module(log)
+        changed = self.env["changed_modules"]
         if (
             database == SCRATCH
             and module is not None
-            and module not in self.env["changed_modules"]
-            and not (upgrading and profile != BASE)
+            and module not in changed
+            and (
+                profile == BASE
+                or not (upgrading or any(m in changed for m in loaded_modules(log)))
+            )
         ):
             return Outcome("stack_failed", log, module)
         return Outcome("failed", log, module)
@@ -1457,7 +1457,12 @@ END IF; END$web$;"""
         store = self.paths.data_dir / "filestore" / self.dbname(SCRATCH)
         shutil.rmtree(store, ignore_errors=True)
         self.set_state(
-            SCRATCH, state="empty", installed=False, profile=None, failed_step=None
+            SCRATCH,
+            state="empty",
+            installed=False,
+            profile=None,
+            failed_step=None,
+            failed_result=None,
         )
 
     def install_scratch(
@@ -1499,7 +1504,7 @@ END IF; END$web$;"""
                     stop=stop,
                     on_start=partial(requested.extend, step),
                 )
-                judged = self.judge(SCRATCH, code, log)
+                judged = self.judge(SCRATCH, code, log, profile=profile)
                 if not judged.ok:
                     judged.installed = requested
                     self.isolate_partial(SCRATCH, profile)
@@ -2031,10 +2036,10 @@ def apply_outcome(
     if outcome.ok:
         changes: dict[str, Any] = {"installed": True, "profile": profile}
         if profile == PR or rt.state(db)["state"] in ("empty", "failed"):
-            changes.update(state="ready", failed_step=None)
+            changes.update(state="ready", failed_step=None, failed_result=None)
         rt.set_state(db, **changes)
     elif outcome.result == "stack_failed":
-        rt.set_state(db, state="failed", failed_step=step)
+        rt.set_state(db, state="failed", failed_step=step, failed_result=outcome.result)
 
 
 def cmd_upgrade(args: argparse.Namespace, rt: LocalRuntime) -> int:

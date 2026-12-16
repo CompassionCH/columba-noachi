@@ -75,6 +75,9 @@ class PushProof:
     # The push that proves the head: who, and when as GitHub says it.
     pusher: str | None = None
     pushed_at: str | None = None
+    # The latest push is someone's outside the roster: no later read of it
+    # can prove the head.
+    outsider: bool = False
 
 
 def read_roster(gh: GitHub, org: str, team: str) -> frozenset[str]:
@@ -119,7 +122,7 @@ def author_refusal(
     return None
 
 
-def _transient(error: GitHubError) -> bool:
+def transient(error: GitHubError) -> bool:
     """A server error, a timeout or a rate limit may pass; a refusal (a fork
     outside the installation, a missing repo) is a completed answer."""
     if error.status in (408, 429) or error.status >= 500:
@@ -148,7 +151,7 @@ def push_proof(gh: GitHub, head: PullHead, roster: frozenset[str]) -> PushProof:
             {"ref": f"refs/heads/{head.head_ref}", "per_page": 30},
         )
     except GitHubError as e:
-        return PushProof(False, f"push history unreadable ({e.status})", _transient(e))
+        return PushProof(False, f"push history unreadable ({e.status})", transient(e))
     except httpx.HTTPError:
         return PushProof(False, "push history unreadable (connection)", True)
     latest = next((a for a in activities if a["activity_type"] in PUSH_TYPES), None)
@@ -160,7 +163,9 @@ def push_proof(gh: GitHub, head: PullHead, roster: frozenset[str]) -> PushProof:
     if not pusher:
         return PushProof(False, "the pusher is unknown")
     if pusher.lower() not in roster:
-        return PushProof(False, f"pushed by {pusher}, who is not in the roster")
+        return PushProof(
+            False, f"pushed by {pusher}, who is not in the roster", outsider=True
+        )
     when = latest.get("timestamp")
     return PushProof(
         True,

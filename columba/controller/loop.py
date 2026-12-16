@@ -34,7 +34,15 @@ import httpx
 from columba import phases
 from columba.config import REVIEW_EFFORTS, Config
 from columba.controller import delta as deltas
-from columba.controller import image, launcher, money, retention, rules
+from columba.controller import (
+    image,
+    incidents,
+    launcher,
+    money,
+    retention,
+    rules,
+    stack,
+)
 from columba.controller import inputs as texts
 from columba.controller import report as reports
 from columba.controller import resume as resumes
@@ -44,6 +52,7 @@ from columba.controller.eligibility import (
     Launched,
     PullHead,
     PushProof,
+    Recheck,
     ancestry,
     branch_tip,
     recheck,
@@ -105,7 +114,8 @@ _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,199}")
 _CODE_VERSION = re.compile(r"(?:[0-9]{1,4}\.){2}[0-9]{1,4}")
 _CENT = Decimal("0.01")
 PUBLICATION_WINDOW_SECONDS = 15 * 60
-IMAGE_RETRY_SECONDS = 60 * 60
+REFRESH_RETRY_SECONDS = 60 * 60
+REFRESH_ALERT_AFTER = timedelta(days=1)  # FR38: failing that long, people are told
 FIRST_RETRY_SECONDS = 5.0
 MAX_RETRY_SECONDS = 120.0
 INVALID_FINDINGS = "findings_invalid"
@@ -188,6 +198,8 @@ class Controller:
         context7_key: str = "",
         image_is_stale: Callable[[Config], bool] = image.image_is_stale,
         build_image: Callable[[Config], None] = image.build_image,
+        stack_is_stale: Callable[[Config], bool] = stack.is_stale,
+        sync_stack: Callable[..., Any] = stack.sync,
         proxy_factory: Callable[[Config], Any] | None = None,
         publisher_factory: Callable[[State], Publisher] | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -205,6 +217,8 @@ class Controller:
         self.context7_key = context7_key
         self.image_is_stale = image_is_stale
         self.build_image = build_image
+        self.stack_is_stale = stack_is_stale
+        self.sync_stack = sync_stack
         if proxy_factory is None:
             from columba.controller.proxy import ProxyThread
 
@@ -245,7 +259,9 @@ class Controller:
             now=lambda: self.now(),
             slot_lost=self._slot_lost,
         )
-        self._image_retry_at = float("-inf")
+        # when a failed refresh (image, stack) is tried again
+        self._retry_at: dict[str, float] = {}
+        self._failing = incidents.Failing(cfg.state_dir / "failing.json")
         # Story 7.9 D3: the last UTC day swept; a restart may sweep again.
         self._retention_day: date | None = None
         # Caches only: what they hold is found again from durable records
@@ -351,15 +367,17 @@ class Controller:
 
     def _slot_lost(self, job: Job) -> None:
         """Story 8.2 D9: a review's cleanup could not be confirmed for 30
-        minutes; its slot stays taken. Called once per review: the incident
-        alert (story 8.5) belongs here."""
-        log.error(
-            "job %d %s#%d: the cleanup of its review has been unresolved for 30"
-            " minutes (%s); its review slot stays taken until it is confirmed",
-            job.id,
-            job.repo,
-            job.pr,
-            job.reason or "no reason recorded",
+        minutes; its slot stays taken. Called on every iteration from then
+        on, so that an alert GitHub refused is sent later; its issue is
+        opened once (story 8.5)."""
+        self.incident(
+            "review-slot-stuck",
+            "a review slot is stuck",
+            f"The cleanup of the review of {job.repo}#{job.pr} has not been"
+            " confirmed for more than 30 minutes: its container or its proxy"
+            " token may still be there. Its slot stays taken, and no other"
+            " review can use it, until Columba confirms the cleanup. It tries"
+            " again every few minutes; check that Docker answers.",
         )
 
     # --- process -------------------------------------------------------------
@@ -497,6 +515,7 @@ class Controller:
         only; every other step runs, and none stops the loop."""
         poll = self._step("poll", self.poll) or NO_POLL
         self._step("image", self.refresh_image)
+        self._step("stack", self.refresh_stack)
         if not self.stopping.is_set():
             self._step("recovery", self.scheduler.recover, again=True)  # 8.2 D9
             self._step("scheduler tick", self.tick)
@@ -549,7 +568,11 @@ class Controller:
                         head.repo,
                         head.number,
                         head.head_sha,
-                        self._finishing(queue, head),
+                        # a review that could never be published stops now; a
+                        # push GitHub does not show yet may still be proven
+                        ()
+                        if found.proof is not None and found.proof.outsider
+                        else self._finishing(queue, head),
                     )
                 elif self._enqueue(queue, head, found.proof):
                     creatable.add((head.repo, head.number, head.head_sha))
@@ -709,23 +732,79 @@ class Controller:
             self._settled.discard(job.id)
             self._no_review.discard(job.id)
 
-    # --- D3.2: image -------------------------------------------------------------
+    # --- D3.2: image and stack ----------------------------------------------------
 
     def refresh_image(self) -> None:
-        if self.scheduler.active() or self.monotonic() < self._image_retry_at:
+        self._refresh(
+            "image build",
+            stale=lambda: self.image_is_stale(self.cfg),
+            refresh=lambda: self.build_image(self.cfg),
+        )
+
+    def refresh_stack(self) -> None:
+        """Story 8.5 D1: the Odoo stack, before anything is claimed."""
+        if not self.cfg.e2e.enabled:
             return
-        if not self.image_is_stale(self.cfg):
+        self._refresh(
+            "stack sync",
+            stale=lambda: self.stack_is_stale(self.cfg),
+            refresh=lambda: self.sync_stack(
+                self.cfg, self.app, on_step=lambda step: log.info("stack: %s", step)
+            ),
+        )
+
+    def _refresh(
+        self, name: str, *, stale: Callable[[], bool], refresh: Callable[[], Any]
+    ) -> None:
+        """When no review runs and it is stale; after a failure, again in an
+        hour, and people are told once it has failed for a day (D5)."""
+        if self.scheduler.active() or self.monotonic() < self._retry_at.get(
+            name, float("-inf")
+        ):
+            return
+        if not stale():
+            self._failing.worked(name)  # also when refreshed by hand
             return
         try:
-            self.build_image(self.cfg)
+            refresh()
+        except stack.StackInUse as error:
+            log.debug("%s: %s", name, error)  # not a failure: the next iteration
         except Exception as error:
-            self._image_retry_at = self.monotonic() + IMAGE_RETRY_SECONDS
+            self._retry_at[name] = self.monotonic() + REFRESH_RETRY_SECONDS
+            ours = isinstance(error, image.ImageBuildError | stack.StackError)
             log.error(
-                "image build failed (%s): the current image stays; retried in an hour",
-                error if isinstance(error, image.ImageBuildError) else _describe(error),
+                "%s failed (%s): the current one stays; retried in an hour",
+                name,
+                error if ours else _describe(error),
             )
+            if self._failing.failed(name, self.now()) >= REFRESH_ALERT_AFTER:
+                self.incident(
+                    f"{name.replace(' ', '-')}-failing",
+                    f"the {name} has been failing for a day",
+                    f"The {name} has failed for more than a day. Reviews go on"
+                    " with the last good one, which gets older.",
+                )
         else:
-            log.info("review image rebuilt")
+            self._failing.worked(name)
+            log.info("%s done", name)
+
+    # --- incidents (FR38, story 8.5) -----------------------------------------------
+
+    def incident(
+        self, key: str, title: str, text: str, *, state: State | None = None
+    ) -> None:
+        """Tell people about a problem of Columba's own: one open issue per
+        `key`, however often this is called. Never raises. A worker thread
+        passes its own `state`. `title` and `text` are controller text: no
+        data, no machine or database name."""
+        self._step(
+            "incident",
+            incidents.report,
+            self.cfg,
+            state or self.state,
+            self.app,
+            incidents.Incident(key, title, text),
+        )
 
     # --- D3.5: spend alert ---------------------------------------------------------
 
@@ -734,7 +813,7 @@ class Controller:
             self.state,
             self.cfg,
             now=self.now(),
-            sink=money.alert_sink(self.cfg, self.state),
+            sink=money.alert_sink(self.cfg, self.state, self.app),
         )
 
     # --- AC4: status display ------------------------------------------------------
@@ -812,11 +891,7 @@ class Controller:
                 key in poll.creatable
                 and job.state != JobState.RUNNING
                 and not ended
-                and not (
-                    publisher.has_started(*key)
-                    if comment
-                    else publisher.has_check(*key)
-                )
+                and not publisher.shown(*key, comment=comment)
             )
             if not create and not publisher.has_check(*key):
                 if ended:
@@ -1147,6 +1222,10 @@ class _Worker:
                 companion_pins=self._companion_pins(),
                 inputs=self.inputs,
             )
+        except launcher.EnvironmentFailed as error:
+            if not self._cancelled():
+                self._report([incidents.of_preparation(error, self.review_id)])
+            raise
         finally:
             try:
                 self.publisher.cancel_progress(head)
@@ -1155,10 +1234,40 @@ class _Worker:
 
         # 4. After the run.
         try:
-            return self.after(head, result)
+            ending = self.after(head, result)
         except Exception as error:  # never hold the slot as "cleanup unresolved"
             log.error("job %d: after the run: %s", claim.id, _describe(error))
-            return Ending(JobState.FAILED, PUBLICATION_FAILED, result)
+            ending = Ending(JobState.FAILED, PUBLICATION_FAILED, result)
+        # after the publication, which it never delays
+        if ending.state not in (JobState.CANCELLED, JobState.SUPERSEDED) and (
+            not self._cancelled()
+        ):
+            self._report_environment(result)
+        return ending
+
+    def _cancelled(self) -> bool:
+        """The scheduler wants this review stopped. Unreadable: no."""
+        try:
+            return self.scheduler_stop() is not None
+        except Exception as error:
+            log.warning("job %d: stop not read (%s)", self.claim.id, _describe(error))
+            return False
+
+    def _report_environment(self, result: launcher.RunResult) -> None:
+        """Story 8.5 D5: a database that did not come up for a reason that
+        is not the PR's. A stopped review's databases prove nothing."""
+        if "stopped" in (result.outcome, result.stop):
+            return
+        collected = result.session_dir.parent / reports.COLLECTED
+        if not (collected / reports.ENV_STATUS).is_file():
+            return
+        status = reports.read_env_status(collected)
+        if status is not None:
+            self._report(incidents.of_environment(status, self.review_id))
+
+    def _report(self, found: list[incidents.Incident]) -> None:
+        for one in found:
+            self.c.incident(one.key, one.title, one.text, state=self.state)
 
     def _record_queue(self) -> None:
         """D5 (story 2.6): the wait from enqueue to this claim. A resumed
@@ -1682,35 +1791,27 @@ class _Worker:
         if not self.published:
             repo = self.cfg.repo(head.repo)
             launched = self._launched()
-            fresh = recheck(
-                self.c.reader,
-                self.cfg,
-                repo,
-                head.number,
-                head_sha=head.head_sha,
-                base_ref=head.base,
-                launched=launched,
-            )
-            match fresh.kind:
-                case "unreadable":
-                    return None
-                case "moved":
-                    assert fresh.head is not None
-                    new = fresh.head.head_sha
-                    return Ending(
-                        JobState.SUPERSEDED,
-                        "newer head",
-                        result,
-                        superseded_by=new if new != head.head_sha else None,
-                    )
-                case "closed":
-                    return Ending(JobState.CANCELLED, "PR closed", result)
-                case "refused":
-                    return Ending(JobState.CANCELLED, fresh.problem, result)
-                case "no_proof":
-                    return Ending(
-                        JobState.FAILED, f"no push proof: {fresh.problem}", result
-                    )
+
+            def judge() -> Recheck:
+                """Story 8.2 D4, D5: here, and in the publisher before every
+                send."""
+                nonlocal fresh
+                fresh = recheck(
+                    self.c.reader,
+                    self.cfg,
+                    repo,
+                    head.number,
+                    head_sha=head.head_sha,
+                    base_ref=head.base,
+                    launched=launched,
+                )
+                return fresh
+
+            fresh = judge()
+            if fresh.kind == "unreadable":
+                return None
+            if not fresh.ok:
+                return self._not_published(head, fresh, result)
             if self.diff is None:
                 self.diff = self.c.reviewed_diff(self.cfg, head)
             if self.scheduler_stop() is not None:
@@ -1727,7 +1828,7 @@ class _Worker:
                 since=deltas.since(self.claim.triage),
                 report=self.live,
                 diff=self.diff,
-                finish=launched is not None,
+                judge=judge,
             )
             match outcome:
                 case Outcome.PUBLISHED | Outcome.ALREADY_PUBLISHED:
@@ -1736,15 +1837,8 @@ class _Worker:
                     return Ending(JobState.DONE, "result held", result)
                 case Outcome.PENDING:
                     return None
-                case Outcome.SUPERSEDED:
-                    return Ending(
-                        JobState.SUPERSEDED,
-                        "newer head",
-                        result,
-                        superseded_by=self._new_head(head),
-                    )
-                case Outcome.CLOSED:
-                    return Ending(JobState.CANCELLED, "PR closed", result)
+                case Outcome.SUPERSEDED | Outcome.CLOSED | Outcome.REFUSED:
+                    return self._not_published(head, fresh, result)
                 case Outcome.INVALID:
                     return Ending(JobState.FAILED, INVALID_FINDINGS, result)
         url = publisher.review_url(head) or publisher.published_review_url(head)
@@ -1780,13 +1874,26 @@ class _Worker:
             return None
         return Launched(job.head_repo, job.head_ref, job.pushed_by)
 
-    def _new_head(self, head: PullHead) -> str | None:
-        path = f"/repos/{self.cfg.github.org}/{head.repo}/pulls/{head.number}"
-        try:
-            sha = self.c.reader.get(path)["head"]["sha"]
-        except (GitHubError, httpx.HTTPError, KeyError, TypeError):
-            return None
-        return sha if isinstance(sha, str) and sha != head.head_sha else None
+    def _not_published(
+        self, head: PullHead, fresh: Recheck, result: launcher.RunResult
+    ) -> Ending:
+        """How a review ends that the PR, judged again, no longer accepts."""
+        match fresh.kind:
+            case "closed":
+                return Ending(JobState.CANCELLED, "PR closed", result)
+            case "refused":
+                return Ending(JobState.CANCELLED, fresh.problem, result)
+            case "no_proof":
+                return Ending(
+                    JobState.FAILED, f"no push proof: {fresh.problem}", result
+                )
+        new = fresh.head.head_sha if fresh.head is not None else head.head_sha
+        return Ending(
+            JobState.SUPERSEDED,
+            "newer head",
+            result,
+            superseded_by=new if new != head.head_sha else None,
+        )
 
 
 @dataclass(frozen=True)

@@ -232,13 +232,13 @@ def test_with_install_the_database_is_locked_partitioned_and_isolated(env, monke
     assert runtime.names() == [
         "require",
         "partition",
-        "lease",
         "changing",
+        "lease",
         "odoo_argv",
         "isolate",
         "history",
-        "changed",
         "unlease",
+        "changed",
     ]
     assert ("require", "scratch", "change") in runtime.calls
     assert ("changing", "scratch", "pr", "mine") in runtime.calls  # the caller's
@@ -276,12 +276,12 @@ def test_without_modules_a_shared_lock_no_partition_no_isolation(env):
     assert code == odoo_env.EXIT_OK
     assert env.runtime.names() == [
         "require",
-        "lease",
         "using",
+        "lease",
         "odoo_argv",
         "history",
-        "used",
         "unlease",
+        "used",
     ]
     assert ("using", "anon") in env.runtime.calls
     assert ("require", "anon", "serve") in env.runtime.calls
@@ -391,7 +391,7 @@ def test_sigterm_stops_odoo_and_still_writes_the_records(env):
     assert env.runtime.histories[0]["result"] == "cancelled"
     # Isolated even when signalled, and db-history written before the
     # server's restart (`changed`).
-    assert env.runtime.names()[-4:] == ["isolate", "history", "changed", "unlease"]
+    assert env.runtime.names()[-4:] == ["isolate", "history", "unlease", "changed"]
     assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL  # restored
 
 

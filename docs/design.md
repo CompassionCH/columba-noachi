@@ -153,7 +153,9 @@ controller publishes whatever coherent result it last saved.
    (the secrets) and one Odoo config per database and code profile. The
    container starts from the current review image with those trees and `env/`
    read-only, and with `out/`, `evidence/` and the session directory writable
-   (transcripts survive the container).
+   (transcripts survive the container). The Odoo stack is held from before
+   this step to the end of step 11: no sync replaces it meanwhile. The attempt
+   keeps the stack's revisions (`attempts/<n>/stack.json`).
 7. **Run** (FR14–FR28, FR42). The runner starts three things at minute 0:
    - **the session**: the orchestrator as the main Agent SDK session,
      `bypassPermissions`, `setting_sources=[]` (nothing from the checkout),
@@ -304,16 +306,18 @@ published unfinished is a flag on its job, not its reason's text. The
 agents' read-only GitHub token (1 hour) is a mounted file the controller renews every 40 minutes for the
 whole session.
 
-**Newer commits** (FR11, story 8.2). One judgement
-(`eligibility.ancestry`, GitHub's comparison status) says what a newer head
-is to a running review: the same, a descendant, a rewrite, or unreadable,
-which stops nothing and publishes nothing until it is read. A descendant
-does not stop a review that has run for `review.finish_after_minutes`; the
-job notes the head that overtook it, and the PR's newest head waits. The
-judgement is made again right before every send, a rate-limited one and the
-fallback without inline comments included, and the text follows it. Before
-that time, and on a rewrite, the older review stops and nothing is
-published for it. An overtaken review that a restart interrupted publishes
+**Newer commits** (FR11, story 8.2). One judgement (`eligibility.ancestry`,
+GitHub's comparison status) says what a newer head is to a running review: the
+same, a descendant, a rewrite, or unreadable, which stops nothing and
+publishes nothing until it is read. A descendant does not stop a review that
+has run for `review.finish_after_minutes`; the job notes the head that
+overtook it, and the PR's newest head waits. The whole judgement (open, not a
+draft, same branches, roster, launch pusher and the current head's own proof)
+is made again right before every send, a rate-limited one and the fallback
+without inline comments included, and the text follows it. A newer head pushed
+by someone outside the roster stops the review at once, since it could not be
+published. Before the review has run that long, and on a rewrite, it stops and
+nothing is published. An overtaken review that a restart interrupted publishes
 its collected result when it has one, and is otherwise superseded without
 another model call. A create in doubt is always settled by looking for the
 review on its own commit, whatever became of the PR.
@@ -383,6 +387,17 @@ controller tells later reviews of the PR what was declined and why
 - **Review image:** the team's Odoo 18 base image, plus Chrome, Node, Claude
   Code, the Agent SDK, `gh`, the plugins, linters and `odoo-env`. Rebuilt
   daily (auto-update, FR45).
+- **The Odoo stack** (FR41): Odoo (at production's pin when one is set) and
+  the addon repos at the tips of their branch, mounted read-only. When it
+  is older than `e2e.stack_max_age_hours` (12 h) and no review runs, the
+  controller syncs it before it claims anything. The next stack is built
+  beside the current one and replaces it whole, once complete and readable.
+  A sync that fails leaves the current one in use and is tried again after
+  an hour; one killed while it replaces the stack is undone before anyone
+  reads it. A launch holds the stack from its first look to the end of its
+  cleanup, and so do `review-local`, replays and `odoo-run`: the controller
+  and `columba stack sync` replace nothing meanwhile. The review says how
+  old its stack was.
 - **Anonymized template** (FR29, FR30): the sanitized dump arrives from the
   trusted side (built there with the anonymizer and its CI profile; raw
   production data never reaches this machine). Columba's import first runs
@@ -464,8 +479,14 @@ worst-case call plus the reserve left.
   allowlist, base branches, roster team, bot allowlist, mode (dry-run /
   replay / live), concurrency, retention days, price table, estimate
   coefficients. Secrets in an environment file on the machine, never in git.
-- **Alerts** (FR38, FR46): issues in this repo, written by the controller,
-  never containing infrastructure details or anonymized data. A health status
+- **Refresh** (FR41, FR45): before it claims anything, and only when no
+  review runs, the controller rebuilds a review image older than a day and
+  syncs an older Odoo stack (§4).
+- **Alerts** (FR38, FR46): in live mode, issues in this repo, written by the
+  controller, never containing infrastructure details or anonymized data; a
+  local file in the other modes. The spend alert is raised once a month. An
+  environment problem (`columba/controller/incidents.py`) has one open issue
+  at a time and opens a new one if it comes back after that. A health status
   (last successful poll) for the team's existing monitoring.
 - **Capacity** (FR46): per review, queue wait, run time, peak CPU, memory and
   disk; an alert issue when waits pass one working day.

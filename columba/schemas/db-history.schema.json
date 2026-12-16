@@ -139,7 +139,11 @@
                   "languages",
                   "payu_provider",
                   "funds",
-                  "child"
+                  "child",
+                  "currencies",
+                  "titles",
+                  "sale_taxes",
+                  "departed_child"
                 ]
               }
             },
@@ -153,7 +157,11 @@
                   "languages",
                   "payu_provider",
                   "funds",
-                  "child"
+                  "child",
+                  "currencies",
+                  "titles",
+                  "sale_taxes",
+                  "departed_child"
                 ]
               }
             }

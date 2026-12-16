@@ -16,6 +16,8 @@ import yaml
 
 MODES = ("dry-run", "replay", "live")
 DEFAULT_SECRETS_DIR = "~/.config/columba"
+# The port of `odoo-env test`, the third of e2e.http_ports (story 8.4).
+TEST_PORT = 8069
 ReviewEffort = Literal["low", "medium", "high", "xhigh", "max"]
 REVIEW_EFFORTS = get_args(ReviewEffort)
 DEFAULT_REVIEW_EFFORT: ReviewEffort = "high"
@@ -236,14 +238,16 @@ class E2EConfig:
     # odoo/ and the two parent addon repos with their submodules (story 2.2).
     stack_dir: Path = Path("var/stack")
     stack_branch: str = "18.0"
+    # The controller syncs an older stack when no review runs (story 8.5).
+    stack_max_age_hours: int = 12
     # A review container gets this memory (E7: two Odoo servers and a live
     # session, spike 7.0).
     memory: str = "9g"
     # E7: the port pool. The first two serve the review databases, in the
     # order of columba.session.DATABASES (anon, scratch), fixed for the
-    # review; `odoo-env test` takes any port of the pool no running server
-    # uses (the third when both databases are served).
-    http_ports: tuple[int, ...] = (8069, 8070, 8071)
+    # review; `odoo-env test` runs on the third only, one run at a
+    # time: 8069, which some tours have hard-coded.
+    http_ports: tuple[int, ...] = (8070, 8071, 8069)
     # At most this many Odoo servers at once in a review container.
     max_servers: int = 2
     # Bring-up step timeouts, in minutes (spike 7.0): the clone of the
@@ -650,6 +654,7 @@ _E2E_INT = (
 )
 # E7: at least 1 (story 7.2, 7.4a and 7.4b read them).
 _E2E_POSITIVE = (
+    "stack_max_age_hours",
     "max_servers",
     "clone_timeout_minutes",
     "catch_up_timeout_minutes",
@@ -692,9 +697,15 @@ def _e2e(data: dict[str, Any]) -> E2EConfig:
     e2e = E2EConfig(**kwargs)
     ports = e2e.http_ports
     # One port per review database (columba.session.DATABASES), then the
-    # spare ports for `odoo-env test`.
-    if not 2 <= len(ports) <= 5 or len(set(ports)) != len(ports) or max(ports) > 65535:
-        raise ConfigError("e2e.http_ports must be 2 to 5 different ports, 1024-65535")
+    # spare one for `odoo-env test`: on another port, a tour with 8069
+    # hard-coded would talk to a database's server.
+    if len(ports) != 3 or len(set(ports)) != 3 or max(ports) > 65535:
+        raise ConfigError("e2e.http_ports must be 3 different ports, 1024-65535")
+    if ports[2] != TEST_PORT:
+        raise ConfigError(
+            f"e2e.http_ports must end with {TEST_PORT}, the port of `odoo-env"
+            " test` (for example [8070, 8071, 8069])"
+        )
     if e2e.max_servers > 2:
         raise ConfigError("e2e.max_servers must not exceed 2 (one per database)")
     return e2e

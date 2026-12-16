@@ -686,17 +686,17 @@ def test_prepare_writes_a_valid_env_json_without_secrets(world):
     anon, scratch = data["databases"]["anon"], data["databases"]["scratch"]
     assert (anon["name"], anon["port"], anon["state"], anon["reason"]) == (
         ROLE,
-        8069,
+        8070,
         "empty",
         None,
     )
     assert anon["template_age_days"] == 26.0
     assert (scratch["name"], scratch["port"], scratch["state"]) == (
         SCRATCH,
-        8070,
+        8071,
         "empty",
     )
-    assert data["ports"] == [8069, 8070, 8071]
+    assert data["ports"] == [8070, 8071, 8069]
     assert data["contexts"] == list(contexts.LIVE_CONTEXTS)
     assert data["catch_up"] == ["partner_x"]
     assert data["not_installed"] == ["new_mod"]
@@ -820,7 +820,7 @@ def test_eight_confs_with_their_ports_and_addons_paths(world):
     env.prepare()
     confs = sorted(p.name for p in world.dirs.env.glob("odoo-*.conf"))
     assert len(confs) == 8
-    for database, port, name in (("anon", 8069, ROLE), ("scratch", 8070, SCRATCH)):
+    for database, port, name in (("anon", 8070, ROLE), ("scratch", 8071, SCRATCH)):
         for profile in session.PROFILES:
             text = (world.dirs.env / session.conf_name(database, profile)).read_text()
             options = dict(line.split(" = ", 1) for line in text.splitlines()[1:])
@@ -1205,6 +1205,8 @@ def test_status_takes_odoo_env_s_runtime_state_over_env_setup(world):
     assert env.status(sample)["databases"]["scratch"] == {
         "state": "failed",
         "reason": "pr_step_failed",
+        "step": "upgrade",
+        "module": None,
     }
 
     # untrusted: off-enum values and links are ignored
@@ -1215,6 +1217,102 @@ def test_status_takes_odoo_env_s_runtime_state_over_env_setup(world):
     target.write_text(json.dumps({"state": "ready"}))
     (states / "scratch.json").symlink_to(target)
     assert env.status(sample)["databases"]["scratch"]["state"] == "empty"
+
+
+def test_status_says_how_old_the_stack_was_at_launch(world):
+    """Story 8.5 D3; a replay's stack is dated, not synced."""
+    start = dataclasses.replace(world.dirs.e2e, stack_age_hours=5.04)
+    dirs = dataclasses.replace(world.dirs, e2e=start)
+    env, _ = env_for(world, dirs=dirs)
+    assert env.status(None)["stack_age_hours"] == 5.0
+    env, _ = env_for(world, dirs=dataclasses.replace(dirs, replay=True))
+    assert env.status(None)["stack_age_hours"] is None
+
+
+def test_status_names_the_failed_step_and_a_module_the_stack_has(world):
+    """Story 8.5 D5: what the incident says. The container wrote the module:
+    a name no tree of Columba's has is dropped."""
+    env, _ = env_for(world)
+    env.prepare()
+    step = {
+        "step": "catch_up",
+        "profile": "base",
+        "result": "failed",
+        "started_at": "2026-12-09T14:01:47+00:00",
+        "finished_at": "2026-12-09T14:05:04+00:00",
+        "module": "partner_x",
+    }
+    setup = {
+        "schema_version": 1,
+        "static_gate": "open",
+        "ended": True,
+        "databases": {
+            "anon": {
+                "state": "failed",
+                "path": "pr_upgrade",
+                "steps": [step],
+                "failed_step": "catch_up",
+            },
+            "scratch": {"state": "ready", "path": "pr_upgrade", "steps": []},
+        },
+    }
+    status = env.status(setup)
+    assert status["databases"]["anon"] == {
+        "state": "failed",
+        "reason": "base_step_failed",
+        "step": "catch_up",
+        "module": "partner_x",
+    }
+    step["module"] = "jane_doe"
+    assert env.status(setup)["databases"]["anon"]["module"] is None
+
+
+def test_an_unchanged_dependency_that_fails_is_the_stack_s_at_any_profile(world):
+    """Gate 8.5, 1: the bring-up's PR install on scratch, and an agent's
+    `fresh`, whose record is odoo-env's state file only."""
+    env, _ = env_for(world)
+    env.prepare()
+    step = {
+        "step": "install",
+        "profile": "pr",
+        "result": "stack_failed",
+        "started_at": "2026-12-09T14:01:47+00:00",
+        "finished_at": "2026-12-09T14:05:04+00:00",
+        "module": "partner_x",
+    }
+    scratch = {
+        "state": "failed",
+        "path": "pr_install",
+        "steps": [step],
+        "failed_step": "install",
+    }
+    setup = {
+        "schema_version": 1,
+        "static_gate": "open",
+        "ended": True,
+        "databases": {
+            "anon": {"state": "ready", "path": "pr_upgrade", "steps": []},
+            "scratch": scratch,
+        },
+    }
+    status = env.status(setup)
+    assert status["databases"]["scratch"]["reason"] == "stack_failed"
+    from columba.controller import incidents
+
+    (found,) = incidents.of_environment(status, RID)
+    assert found.key == "scratch-install"
+    assert "no pull request changes" in found.text
+    assert "before any code" not in found.text
+
+    step["result"] = "failed"  # the PR's own module
+    assert env.status(setup)["databases"]["scratch"]["reason"] == "pr_step_failed"
+    states = world.dirs.odoo_data / ".odoo-env" / "databases"
+    states.mkdir(parents=True)
+    record = {"state": "failed", "failed_step": "install", "profile": None}
+    (states / "scratch.json").write_text(
+        json.dumps({**record, "failed_result": "stack_failed"})
+    )
+    assert env.status(setup)["databases"]["scratch"]["reason"] == "stack_failed"
 
 
 def test_probe_columns_are_capped_in_all_the_pr_s_first(world, monkeypatch, caplog):
