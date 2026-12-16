@@ -127,6 +127,7 @@ class Triage:
             data["full_review"] = {
                 "since": self.previous_head,
                 "reason": self.full_reason,
+                "findings_path": deltas.PREVIOUS_FINDINGS,
             }
         return data
 

@@ -35,6 +35,7 @@ from columba import phases
 from columba.config import REVIEW_EFFORTS, Config
 from columba.controller import delta as deltas
 from columba.controller import image, launcher, money, retention, rules
+from columba.controller import inputs as texts
 from columba.controller import report as reports
 from columba.controller import resume as resumes
 from columba.controller.diff import Diff
@@ -1031,6 +1032,11 @@ def _with_collected(result: launcher.RunResult, collected: Path) -> launcher.Run
     return replace(result, frozen=launcher.Frozen(collected, files, {}, ()))
 
 
+def _answered(review_dir: Path) -> bool:
+    """Whether the review was given answers of the team (story 8.7)."""
+    return bool(texts.recorded(review_dir).answers)
+
+
 def _areas(triage: dict[str, Any] | None) -> tuple[str, ...]:
     """The triage areas a progress label may name (story 7.7 D5)."""
     areas = (triage or {}).get("areas") or ()
@@ -1070,6 +1076,7 @@ class _Worker:
         self.review_id = claim.review_id
         self.live: reports.Report | None = None  # story 7.6: a live result
         self.search: Any = None  # story 7.5: the companion search
+        self.inputs: texts.Inputs | None = None  # story 8.7
         self.diff: Diff | None = None  # story 8.2 D6: the reviewed commit's
         self.finishes = True  # story 8.2: it may, before newer commits
 
@@ -1097,7 +1104,7 @@ class _Worker:
         previous_head = previous_review_head(claim.triage)
         previous = None
         if previous_head is not None:
-            # story 3.3 D3: the delta review priced at triage, or none
+            # story 3.3 D3: the review priced at triage, or none
             previous = self._previous_findings(previous_head)
             if previous is None:
                 return Ending(JobState.FAILED, PREVIOUS_UNAVAILABLE)
@@ -1138,6 +1145,7 @@ class _Worker:
                 staging=self.c.staging,
                 companion_search=self.search,
                 companion_pins=self._companion_pins(),
+                inputs=self.inputs,
             )
         finally:
             try:
@@ -1217,6 +1225,7 @@ class _Worker:
             # story 7.5: the companion PRs found (or fetched again at their
             # pinned SHAs on a resume) with the reader's client
             self.search = launcher.companion_search(self.c.reader, self.cfg, head)
+            self.inputs = self._inputs(head)
         except Exception as error:
             log.warning("job %d: not started (%s)", claim.id, _describe(error))
             return Ending(JobState.QUEUED, "GitHub unavailable before launch")
@@ -1256,6 +1265,12 @@ class _Worker:
         whatever was pushed to them since (story 8.1 D7). None on a first
         attempt, and for a review now on another base (a PR that targets
         another branch)."""
+        root = self._last_launch()
+        return root and launcher.pinned_companions(resumes.recorded_job(root))
+
+    def _last_launch(self) -> Path | None:
+        """The directory of this review's last launch, if it was on the
+        same base."""
         claim = self.claim
         root = resumes.review_root(claim, self.cfg)
         recorded = resumes.recorded_job(root) if root is not None else None
@@ -1265,7 +1280,24 @@ class _Worker:
             or recorded.get("base_sha") != claim.review_base
         ):
             return None
-        return launcher.pinned_companions(recorded)
+        return root
+
+    def _inputs(self, head: PullHead) -> texts.Inputs:
+        """Story 8.7: what people wrote about the PR, read at the review's
+        first launch and kept by the next ones. The answers and what was
+        declined go with the previous findings, so a review without them (a
+        first one, a `/columba go` rerun) has none."""
+        if (root := self._last_launch()) is not None:
+            return texts.recorded(root)
+        description = texts.description(self.search.body)
+        previous = previous_review_head(self.claim.triage)
+        if previous is None:
+            return texts.Inputs(description)
+        return texts.Inputs(
+            description,
+            self.publisher.answers(head, previous, self.search.roster),
+            deltas.declined(self.state, self.publisher, head),
+        )
 
     def _record_review_dir(self, root: Path) -> None:
         Queue(self.state).record_checkpoint(self.claim, review_dir=str(root))
@@ -1535,7 +1567,10 @@ class _Worker:
             else None
         )
         if findings is None or previous_findings_problems(
-            findings, previous_head, previous
+            findings,
+            previous_head,
+            previous,
+            answered=_answered(result.frozen.dir.parent),
         ):
             return None
         # story 3.3 D4b: areas the delta left alone keep their review
@@ -1566,7 +1601,10 @@ class _Worker:
             else None
         )
         if report.findings is not None and previous_findings_problems(
-            findings, previous_head, previous
+            findings,
+            previous_head,
+            previous,
+            answered=_answered(report.collected.parent),
         ):
             return None
         if previous is not None and report.findings is not None:

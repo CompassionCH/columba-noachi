@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import json
 import shutil
 from pathlib import Path
@@ -398,14 +399,14 @@ def test_the_hook_is_on_write_and_edit(paths):
     assert isinstance(matcher, HookMatcher) and matcher.matcher == "Write|Edit"
 
 
-def hook(paths, file_path: str) -> dict:
+def hook(paths, file_path: str, job=None) -> dict:
     data = {
         "hook_event_name": "PostToolUse",
         "tool_name": "Write",
         "tool_input": {"file_path": file_path},
         "cwd": str(paths.review),
     }
-    return asyncio.run(output_hook(paths)(data, "tool-1", {"signal": None}))
+    return asyncio.run(output_hook(paths, job)(data, "tool-1", {"signal": None}))
 
 
 def test_the_hook_answers_schema_errors_by_path_never_value(paths):
@@ -427,6 +428,32 @@ def test_the_hook_answers_schema_errors_by_path_never_value(paths):
     assert hook(paths, "/review/head/notes.json") == {}
     (out / session.E2E).write_text("{")
     assert "not valid JSON" in hook(paths, "out/e2e.json")["reason"]
+
+
+def test_the_hook_says_what_the_controller_would_refuse_of_the_previous(paths):
+    """Story 8.7 D3, D4: while the agent can still correct it."""
+    path = paths.out / session.FINDINGS
+    target = str(path)
+    previous = [
+        {"title": item["title"], "status": "declined", "reason": "SECRET"}
+        for item in FINDINGS["findings"]
+    ]
+    paths.previous.mkdir()
+    (paths.previous / session.FINDINGS).write_text(json.dumps(FINDINGS))
+    full = {"since": FINDINGS["head_sha"], "findings_path": "x"}
+    job = dataclasses.replace(load_job(paths.job), triage={"full_review": full})
+
+    def answer(**changes):
+        path.write_text(json.dumps({**FINDINGS, **changes}))
+        return hook(paths, target, job).get("reason", "")
+
+    assert "previous: required" in answer()
+    told = answer(previous={"head_sha": FINDINGS["head_sha"], "findings": previous})
+    assert "never declined" in told and "needs an answer" in told
+    assert "SECRET" not in told
+    for item in previous:
+        item |= {"status": "fixed"}
+    assert not answer(previous={"head_sha": FINDINGS["head_sha"], "findings": previous})
 
 
 # --- subagents and background tasks still running at the result -------------------

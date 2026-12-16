@@ -707,6 +707,38 @@ def test_a_full_review_after_a_previous_one_says_why(reason, text):
     assert "Since the last review" not in render_review(result(), Diff({}, ""))["body"]
 
 
+def test_a_declined_finding_is_said_once_with_its_reason():
+    """Story 8.7 D3: counted only when there is one; the reason is prose of
+    the agent and rendered as such."""
+    from columba.controller.delta import Since
+
+    data = delta_result(["fixed", "declined"])
+    data["previous"]["findings"][1]["reason"] = "Deployed at night, says @bob."
+    validate_findings(data)
+    body = render_review(data, Diff({}, ""), since=Since("e" * 40))["body"]
+    assert (
+        "1 fixed, 0 still present, 0 no longer applicable, 1 declined.\n"
+        "- Fixed: Finding 0 (`m/f0.py`).\n"
+        "- Declined: Finding 1 (`m/f1.py`). Deployed at night, says @\u200bbob.\n"
+    ) in body
+    assert body.count("Finding 1") == 1
+
+
+def test_a_full_review_given_the_previous_findings_says_what_became_of_them():
+    """Story 8.7 D4."""
+    from columba.controller.delta import Since
+
+    data = delta_result(["still_present", "not_applicable"])
+    since = Since("e" * 40, "history_rewritten")
+    body = render_review(data, Diff({}, ""), since=since)["body"]
+    assert body.splitlines()[2:4] == [
+        "Reviewed in full because the branch history was rewritten since `eeeeeee`."
+        " Since that review: 0 fixed, 1 still present, 1 no longer applicable.",
+        "- No longer applicable: Finding 1 (`m/f1.py`).",
+    ]
+    assert "- Finding 0 (`checkout.py:42`, still present).\n" in body
+
+
 def test_expected_impact_follows_findings_and_escapes_table_prose():
     findings = result(
         finding(),

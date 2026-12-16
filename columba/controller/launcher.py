@@ -52,6 +52,7 @@ import httpx
 from columba import checkpoint as cp
 from columba import phases, schemas, session
 from columba.config import Config
+from columba.controller import inputs as texts
 from columba.controller import report, rules
 from columba.controller.delta import PREVIOUS_DIR
 from columba.controller.diff import Diff
@@ -232,7 +233,7 @@ class ReviewDirs:
 
     @property
     def previous(self) -> Path:
-        """The previous review's findings in a delta review (story 3.3 D3),
+        """The previous review's findings (story 3.3 D3, 8.7 D4),
         read-only to the container."""
         return self.root / "previous"
 
@@ -374,6 +375,7 @@ def prepare(
     replay: bool = False,
     companion_search: Any = None,
     companion_pins: list[dict[str, Any]] | None = None,
+    inputs: texts.Inputs | None = None,
 ) -> ReviewDirs:
     """Lay out a private directory for a live session's first attempt
     (story 7.2 D7): `attempts/1/out/`, `env/`, `evidence/`, `odoo-data/`,
@@ -381,9 +383,10 @@ def prepare(
     2.8), with or without E2E (story 8.1 D8). `e2e` (an
     `environment.E2EStart`, default: E2E off): a PR that does not merge
     cleanly gets no E2E (`merge_conflict`) and no `pr/`, its code review
-    still runs. `previous_findings`: a delta review's previous
-    findings (story 3.3), written to `previous/findings.json` with the
-    previous review's notes and E2E report from its archive. `replay`
+    still runs. `previous_findings`: the previous review's findings (story
+    3.3; also after a rewritten history, 8.7), written to
+    `previous/findings.json` with its notes and E2E report from its
+    archive, and the team's answers of `inputs` beside them. `replay`
     (story 6.1): the head is a commit of the PR's history, not necessarily
     its latest. `companion_search` (story 7.3, a `companions.Search`): find
     the PR's companions, check them out under `companions/` and pin them in
@@ -464,7 +467,10 @@ def prepare(
         for name, data in files.items():
             text = json.dumps(data, indent=2) + "\n"
             (dirs.previous / name).write_text(text, encoding="utf-8")
-    _write_job(dirs, model=model, triage=triage, state=state)
+        if inputs is not None and inputs.answers:
+            text = json.dumps(inputs.answers, indent=2, ensure_ascii=False) + "\n"
+            (dirs.previous / session.ANSWERS).write_text(text, encoding="utf-8")
+    _write_job(dirs, model=model, triage=triage, state=state, inputs=inputs)
     _grant_reviewer(dirs)
     return dirs
 
@@ -650,6 +656,7 @@ def _write_job(
     state: State | None,
     resume_session: str | None = None,
     carried_invocations: tuple[str, ...] = (),
+    inputs: texts.Inputs | None = None,
 ) -> None:
     """`job.json`: what the runner reads (controller-written, mounted
     read-only; story 7.5 D1): beside the PR, env.json's path, the
@@ -710,6 +717,12 @@ def _write_job(
     )
     if pinned is not None:
         job["companions"] = pinned
+    # taken once too (story 8.7 D2)
+    inputs = texts.recorded(dirs.root) if inputs is None else inputs
+    if inputs.description is not None:
+        job["description"] = inputs.description
+    if inputs.declined:
+        job["declined"] = list(inputs.declined)
     if resume_session is not None:
         job["resume_session"] = resume_session
     path = dirs.job
@@ -724,14 +737,13 @@ MAX_CONFLICT_PATHS = 20  # recorded by name in job.json; the rest counted
 
 def session_limits(cfg: Config, triage: dict[str, Any] | None) -> tuple[int, int]:
     """D3, C11: the session's hard deadline and target, in minutes. A delta
-    review gets `review.delta_timeout_minutes` and its target, unless the
-    review it follows was unfinished (`triage.previous.unfinished`): then
-    the full review's."""
+    review (`triage.previous`) gets `review.delta_timeout_minutes` and its
+    target, unless the review it follows was unfinished: then the full
+    review's, as a full review that is given its previous findings (story
+    8.7 D4)."""
     review = cfg.review
     previous = (triage or {}).get("previous")
-    if previous_review_head(triage) is not None and not (
-        isinstance(previous, dict) and previous.get("unfinished") is True
-    ):
+    if isinstance(previous, dict) and previous.get("unfinished") is not True:
         return review.delta_timeout_minutes, review.delta_target_minutes
     return review.timeout_minutes, review.target_minutes
 
@@ -1403,7 +1415,7 @@ def container_args(dirs: ReviewDirs) -> list[str]:
         (dirs.job, "/review/job.json", True),
         (dirs.github, GITHUB_DIR, True),
     ]
-    if dirs.previous.is_dir():  # a delta review (story 3.3 D3)
+    if dirs.previous.is_dir():  # the previous review's files (story 3.3 D3)
         mounts.append((dirs.previous, PREVIOUS_DIR, True))
     for i, plugin in enumerate(review.plugin_dirs):
         mounts.append((Path(plugin).resolve(), f"/columba/plugins/{i}", True))
@@ -2493,6 +2505,7 @@ def launch(
     replay: bool = False,
     companion_search: Any = None,
     companion_pins: list[dict[str, Any]] | None = None,
+    inputs: texts.Inputs | None = None,
     final_signals: Any = None,
     **run_kwargs: Any,
 ) -> RunResult:
@@ -2508,7 +2521,8 @@ def launch(
     (story 5.2). `replay`: a past commit of the PR (story 6.1).
     `companion_search` (a `companions.Search`) finds and checks out the
     companion PRs, or fetches them again at their pinned SHAs on a resume
-    (`companion_pins` when that resume starts the review over);
+    (`companion_pins` when that resume starts the review over); `inputs`
+    what people wrote about the PR (story 8.7), for a new directory only;
     `final_signals` (default: the ledger at `cfg.db_path`) the proxy's
     final reserve the supervisor watches."""
     db = state.db if state is not None else None
@@ -2542,6 +2556,7 @@ def launch(
                     replay=replay,
                     companion_search=companion_search,
                     companion_pins=companion_pins,
+                    inputs=inputs,
                 )
             else:
                 assert review_id is not None

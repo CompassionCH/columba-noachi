@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -702,6 +703,7 @@ PREVIOUS_STATUSES = (
     ("fixed", "fixed", "Fixed"),
     ("still_present", "still present", "Still present"),
     ("not_applicable", "no longer applicable", "No longer applicable"),
+    ("declined", "declined", "Declined"),
 )
 
 
@@ -776,7 +778,7 @@ def still_present(
     """Story 8.6 D6: the findings, by index, that the previous review
     already had (their titles are copied verbatim), each with its inline
     comment on this PR when one is confirmed."""
-    if since is None or since.full_reason is not None:
+    if since is None:
         return {}
     titles = [
         item["title"]
@@ -832,15 +834,20 @@ def inline_finding(
 def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
     """Story 3.3 D6: what became of the previous review's findings, or why
     this head got a full review. Story 8.6 D6: counts first, then only the
-    findings that are settled; one still present is under Findings."""
+    findings that are settled; one still present is under Findings. Story
+    8.7 D4: a full review that was given them says both."""
     if since is None:
         return []
     sha = code_span(since.head_sha[:7])
+    opening = f"Since the last review of {sha}:"
     if since.full_reason is not None:
         text = FULL_REVIEW_TEXT.get(
             since.full_reason, FULL_REVIEW_TEXT[HISTORY_REWRITTEN]
         )
-        return [f"Reviewed in full because {text.format(sha=sha)}.", ""]
+        why = f"Reviewed in full because {text.format(sha=sha)}."
+        if not findings.get("previous"):
+            return [why, ""]
+        opening = f"{why} Since that review:"
     previous = [
         *((findings.get("previous") or {}).get("findings") or ()),
         *(
@@ -848,11 +855,13 @@ def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
             for case_id, status in since.cases
         ),
     ]
+    numbers = Counter(item["status"] for item in previous)
     counts = ", ".join(
-        f"{sum(item['status'] == status for item in previous)} {words}"
+        f"{numbers[status]} {words}"
         for status, words, _ in PREVIOUS_STATUSES
+        if numbers[status] or status != "declined"
     )
-    line = f"Since the last review of {sha}: {counts}."
+    line = f"{opening} {counts}."
     unconfirmed = sum(status == "unconfirmed" for _, status in since.cases)
     if unconfirmed:
         noun = "failure" if unconfirmed == 1 else "failures"
@@ -875,6 +884,8 @@ def _since(findings: dict[str, Any], since: Since | None) -> list[str]:
         if item.get("path"):
             row += f" ({_fit(item['path'], 120, code_span, code=True)})"
         row += "."
+        if item["status"] == "declined":
+            row += f" {_fit(item['reason'].rstrip().rstrip('.'), 300)}."
         remaining -= _wire_size(row)
         if remaining < 0:
             rows.append(f"- {len(settled) - index} more omitted.")

@@ -61,8 +61,16 @@ def findings_rule_problems(data: dict[str, Any]) -> list[str]:
 
 
 def previous_review_head(triage: dict[str, Any] | None) -> str | None:
-    previous = triage.get("previous") if isinstance(triage, dict) else None
-    head = previous.get("head_sha") if isinstance(previous, dict) else None
+    """The head whose findings this review gets and reports on: a delta
+    review's `previous`, or a `full_review`'s that names their file (story
+    8.7 D4; one triaged before it has none)."""
+    triage = triage if isinstance(triage, dict) else {}
+    previous, full = triage.get("previous"), triage.get("full_review")
+    head = None
+    if isinstance(previous, dict):
+        head = previous.get("head_sha")
+    elif isinstance(full, dict) and full.get("findings_path"):
+        head = full.get("since")
     return head if isinstance(head, str) else None
 
 
@@ -76,18 +84,25 @@ def read_findings_archive(path: Path) -> dict[str, Any] | None:
 
 
 def previous_findings_problems(
-    data: dict[str, Any], previous_head: str | None, archive: dict[str, Any] | None
+    data: dict[str, Any],
+    previous_head: str | None,
+    archive: dict[str, Any] | None,
+    *,
+    answered: bool = False,
 ) -> list[str]:
-    """Check a schema-valid result against the job and its published archive."""
+    """Check a schema-valid result against the job and its published archive.
+    `answered`: the review was given answers of the team. Only they can make
+    a finding `declined`, and never a Must fix: no text a colleague pastes
+    clears a blocking finding (story 8.7 D3)."""
     previous = data.get("previous")
     if previous_head is None:
         if previous is not None:
-            return ["previous: only in a delta review (triage.previous)"]
+            return ["previous: only when the job has the previous findings"]
         return []
     if previous is None:
-        return ["previous: required in a delta review (triage.previous)"]
+        return ["previous: required, the job has the previous findings"]
     if previous["head_sha"] != previous_head:
-        return ["previous/head_sha: must equal triage.previous.head_sha"]
+        return ["previous/head_sha: must equal the job's previous_review.head_sha"]
     if archive is None or archive["head_sha"] != previous_head:
         return ["previous/findings: published archive unavailable"]
     reported = Counter(item["title"] for item in previous["findings"])
@@ -97,7 +112,17 @@ def previous_findings_problems(
             "previous/findings: report one status per finding in"
             " /review/previous/findings.json, copying every title verbatim"
         ]
-    return []
+    blocking = {i["title"] for i in archive["findings"] if i["level"] == "must_fix"}
+    problems = []
+    for index, item in enumerate(previous["findings"]):
+        if item["status"] != "declined":
+            continue
+        where = f"previous/findings/{index}/status"
+        if item["title"] in blocking:
+            problems.append(f"{where}: a must_fix finding is never declined")
+        elif not answered:
+            problems.append(f"{where}: declined needs an answer of the team")
+    return problems
 
 
 def error_paths(name: str, data: Any) -> list[str]:

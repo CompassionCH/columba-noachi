@@ -3,7 +3,11 @@ from importlib.resources import files
 
 import pytest
 
-from columba.schemas import SchemaError, validate_findings
+from columba.schemas import (
+    SchemaError,
+    previous_findings_problems,
+    validate_findings,
+)
 
 SAMPLE = files("columba.schemas").joinpath("findings-sample.json")
 
@@ -109,6 +113,39 @@ def test_a_still_present_finding_missing_from_findings_is_invalid():
     # a fixed finding needs no entry in findings
     data["previous"]["findings"][1]["status"] = "fixed"
     validate_findings(data)
+
+
+def test_a_declined_finding_needs_its_reason():
+    """Story 8.7 D3."""
+    data = _delta(sample(), ["declined"])
+    with pytest.raises(SchemaError, match="reason"):
+        validate_findings(data)
+    data["previous"]["findings"][0]["reason"] = "The maintainer accepts it."
+    validate_findings(data)
+    data["previous"]["findings"][0]["reason"] = "x" * 301
+    with pytest.raises(SchemaError, match="previous/findings/0/reason"):
+        validate_findings(data)
+
+
+@pytest.mark.parametrize(
+    ("level", "answered", "problem"),
+    [
+        ("should_fix", True, None),
+        ("should_fix", False, "needs an answer"),
+        ("must_fix", True, "never declined"),
+    ],
+)
+def test_only_an_answer_declines_and_never_a_must_fix(level, answered, problem):
+    """Story 8.7 D3: whatever a colleague pasted, a blocking finding is not
+    cleared by it."""
+    archive = {"head_sha": "f" * 40, "findings": [{"title": "T", "level": level}]}
+    item = {"title": "T", "status": "declined", "reason": "SECRET"}
+    data = {"previous": {"head_sha": "f" * 40, "findings": [item]}}
+    found = previous_findings_problems(data, "f" * 40, archive, answered=answered)
+    if problem is None:
+        assert found == []
+    else:
+        assert len(found) == 1 and problem in found[0] and "SECRET" not in found[0]
 
 
 def test_delta_findings_from_version_four_allow_empty_coverage():

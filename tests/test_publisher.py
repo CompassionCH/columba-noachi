@@ -1832,10 +1832,11 @@ def test_held_findings_are_not_a_published_review(setup, fake):
     assert pub.published_findings("site", 1, SHA) is None
 
 
+@pytest.mark.parametrize("full", [None, "history_rewritten"])  # story 8.7 D4
 @pytest.mark.parametrize(
-    "field", ["fixed", "still_present", "summary", "path", "title"]
+    "field", ["fixed", "still_present", "summary", "path", "title", "reason"]
 )
-def test_delta_guard_exempts_verbatim_published_titles_only(setup, fake, field):
+def test_delta_guard_exempts_verbatim_published_titles_only(setup, fake, field, full):
     _, _, remote = setup
     pub = publisher(setup)
     address = "reader@hidden.test"
@@ -1878,9 +1879,11 @@ def test_delta_guard_exempts_verbatim_published_titles_only(setup, fake, field):
             data["summary"] = f"Earlier issue was {title}."
         case "path":
             previous["path"] = address
+        case "reason":
+            previous |= {"status": "declined", "reason": f"They use {address}"}
         case "title":
             data["findings"] = [finding(title=f" {title}")]
-    outcome = pub.publish_review(new_head, data, secrets=(), since=Since(SHA))
+    outcome = pub.publish_review(new_head, data, secrets=(), since=Since(SHA, full))
 
     posts = fake.calls("POST", REVIEWS)
     if field in {"fixed", "still_present"}:
@@ -2247,6 +2250,34 @@ def test_a_create_that_ended_in_doubt_still_gives_its_threads(setup, fake):
     Delta(setup, fake)
     _, second = delta.review(1, finding(), statuses=still("Unvalidated amount"))
     assert "comments" not in second and "[explained here]" in second["body"]
+
+
+def test_an_answer_is_given_with_the_title_of_its_finding(setup, fake):
+    """Story 8.7 D2: the thread of the first review still names the finding
+    of the second, in the archive's words."""
+    delta = Delta(setup, fake)
+    title = "T" * 190  # shortened in the comment when space is short
+    _, first = delta.review(0, finding(title=title))
+    delta.review(1, finding(title=title), statuses=still(title))
+    ours = {"id": first["id"] * 1000, "user": BOT, "path": "checkout.py"}
+    reply = {
+        "id": 7,
+        "in_reply_to_id": ours["id"],
+        "user": {"login": "person", "type": "User"},
+        "body": "Not before January.",
+        "created_at": "2026-12-09T13:57:00Z",
+    }
+    path = "/repos/acme/site/pulls/1/comments"
+    fake.on("GET", path, [ours | {"body": "**TTT…** (must fix)"}, reply])
+    head = PullHead.from_api("site", pr_data(sha=HEADS[2]))
+    (entry,) = delta.pub.answers(head, HEADS[1], frozenset({"person"}))
+    assert entry["finding"] == title
+    assert entry["answers"][0]["from"] == "the PR's author"
+    fake.on("GET", path, 502)
+    with pytest.raises(GitHubError):
+        delta.pub.answers(head, HEADS[1], frozenset({"person"}))
+    dry = publisher(setup, mode="dry-run")
+    assert dry.answers(head, HEADS[1], frozenset({"person"})) == ()
 
 
 def test_unreadable_comments_are_not_recorded_as_none(setup, fake):

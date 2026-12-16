@@ -23,6 +23,7 @@ from uuid import uuid4
 import httpx
 
 from columba.config import Config, GuardConfig
+from columba.controller import inputs
 from columba.controller.delta import (
     UNCITED_CASES,
     Since,
@@ -982,6 +983,24 @@ class Publisher:
             _write_file(path, contents + "\n")
         return tuple(threads), complete
 
+    def answers(
+        self, head: PullHead, previous_sha: str, roster: frozenset[str]
+    ) -> tuple[dict[str, Any], ...]:
+        """Story 8.7 D2: the team's answers in the App's threads of this PR,
+        with the findings of the review of `previous_sha` they are about.
+        Raises on a GitHub failure: the launch waits."""
+        if not self.may_write(head.repo, head.number):
+            return ()  # a dry run has no threads
+        threads = self.inline_threads(head.repo, head.number, previous_sha)
+        path = f"{self._repo(head)}/pulls/{head.number}/comments"
+        return inputs.answers(
+            self._reader.paginate(path),
+            ours=self._is_app_post,
+            titles={thread.comment_id: thread.title for thread in threads},
+            roster=roster,
+            author=head.author,
+        )
+
     def archived_decision(self, head: PullHead) -> Decision | None:
         """The verdict archived with the findings (story 2.6), or None for an
         archive made before verdicts were stored."""
@@ -1621,7 +1640,8 @@ class Publisher:
                 diff = Diff.from_files(self._reader.paginate(path))
             archive = (
                 self.published_findings(head.repo, head.number, since.head_sha)
-                if since is not None and since.full_reason is None
+                if since is not None
+                and (since.full_reason is None or findings.get("previous"))
                 else None
             )
             titles = (

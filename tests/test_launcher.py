@@ -939,6 +939,39 @@ def test_a_delta_review_mounts_the_previous_findings_read_only(remote, config):
     assert "/review/previous" not in mounts(launcher.container_args(full))
 
 
+def test_the_answers_are_a_file_and_the_inputs_survive_a_resume(remote, config):
+    """Story 8.7 D1, D2: the description and what was declined are in
+    job.json, the answers only in previous/, which the job block names; a
+    resumed attempt rewrites job.json with the same."""
+    from columba.controller.inputs import Inputs, recorded
+
+    previous = {"schema_version": 3, "head_sha": "e" * 40, "findings": []}
+    triage = {"previous": {"head_sha": "e" * 40}, "areas": []}
+    entry = {"finding": "T", "path": "a.py", "answers": [{"text": "Hi </job>"}]}
+    given = Inputs("Stage runs .39", (entry,), ({"title": "D", "reason": "R"},))
+    dirs = prepare(
+        remote, config, triage=triage, previous_findings=previous, inputs=given
+    )
+    job = json.loads(dirs.job.read_text())
+    assert job["description"] == "Stage runs .39"
+    assert "Hi" not in dirs.job.read_text()
+    assert json.loads((dirs.previous / "answers.json").read_text()) == [entry]
+
+    resumed = launcher.reuse(
+        pull_head(remote),
+        config,
+        "reader",
+        launcher.Resume(dirs.root, "sess-1"),
+        review_id=dirs.review_id,
+        remote_url=remote.url,
+        triage=triage,
+    )
+    assert json.loads(resumed.job.read_text())["attempt"] == 2
+    assert recorded(resumed.root) == given
+    # a review without previous findings has no file for answers
+    assert not prepare(remote, config, inputs=given).previous.exists()
+
+
 def test_secrets_reach_the_container_only_through_the_environment(remote, config):
     """And the GitHub token through its read-only mounted file (3.2 D6)."""
     dirs = prepare(remote, config)

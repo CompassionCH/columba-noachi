@@ -515,7 +515,7 @@ def _review_local(
 ) -> int:
     from decimal import Decimal
 
-    from columba.controller import launcher
+    from columba.controller import inputs, launcher
     from columba.controller import replay as replays
     from columba.controller.jobs import REPLAY, JobState, load_job
     from columba.controller.ledger import TokenStore
@@ -607,6 +607,7 @@ def _review_local(
                 state=worker,
                 staging=staging,
                 companion_search=search,
+                inputs=inputs.Inputs(inputs.description(search.body)),
                 **({"replay": True} if replay else {}),
             )
         finally:
