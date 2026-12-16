@@ -567,6 +567,22 @@ class TemplateStatus:
     # The approved row's database OID, read with its dataset and age: a
     # review checks its clone came from this database (story 2.3).
     oid: int | None = None
+    # The copy's identity (story 8.3); None for a fixture, which holds no
+    # person.
+    identity: str | None = None
+
+
+def copy_identity(oid: int, sha256: str) -> str:
+    """Names one restored copy: its database and the dump it came from."""
+    return f"{oid}-{sha256[:16]}"
+
+
+def template_identity(row: sqlite3.Row) -> str | None:
+    """The identity of a `templates` row's copy; None for a fixture's."""
+    oid = json.loads(row["check_json"]).get("oid")
+    if row["dataset"] != "anonymized" or oid is None:
+        return None
+    return copy_identity(oid, row["source_sha256"] or "")
 
 
 def current_template(state: State, name: str) -> sqlite3.Row | None:
@@ -613,4 +629,5 @@ def template_status(
         approved_at=row["approved_at"],
         age_days=age,
         oid=approved_oid,
+        identity=template_identity(row),
     )

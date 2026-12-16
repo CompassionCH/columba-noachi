@@ -15,9 +15,10 @@ import pytest
 
 from columba.config import RepoConfig
 from columba.controller.delta import Since
+from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHub, GitHubApp, GitHubError, role_scopes
-from columba.controller.publisher import Outcome, Publisher, step_label
+from columba.controller.publisher import Outcome, Publisher, guard_hits, step_label
 from columba.controller.render import PauseReason, Reason, Status, Verdict
 from columba.controller.sanitize import sanitize
 from columba.controller.state import State
@@ -170,6 +171,22 @@ class Remote:
 
         self.fake.on("PATCH", f"{patch_base}/{self.created}", update)
         self.fake.on("GET", f"{patch_base}/{self.created}", item)
+        if patch_base.endswith("/reviews"):
+            self.fake.on(
+                "GET",
+                f"{patch_base}/{self.created}/comments",
+                [
+                    {
+                        "id": 1000 * self.created + index,
+                        "user": BOT,
+                        "path": comment["path"],
+                        "body": comment["body"],
+                        "html_url": f"https://github.com/acme/site/pull/1"
+                        f"#discussion_r{1000 * self.created + index}",
+                    }
+                    for index, comment in enumerate(item.get("comments", ()))
+                ],
+            )
         return item
 
 
@@ -1962,12 +1979,8 @@ def test_required_check_uses_only_guarded_checkpoint_wording(
     )
     body = remote.reviews[1][0]["body"]
     assert "hidden.test" not in body
-    row = (
-        f"- Run on the PR's code the required check with no result yet: {final_what}"
-        if final_what
-        else "- Run required check R1 on the PR's code; it has no result yet."
-    )
-    assert row in body
+    row = f"- Required check R1 has no result. {final_what or ''}".rstrip()
+    assert f"{row}\n" in body
 
 
 @pytest.mark.parametrize(
@@ -2114,6 +2127,199 @@ def test_a_case_only_should_fix_is_compared_on_the_next_head(
     assert delta_text in delta_line
 
 
+# --- story 8.6 D6: what really went inline ------------------------------------
+
+HEADS = (SHA, "c" * 40, "d" * 40)
+
+
+class Delta:
+    """One PR reviewed head after head, every finding on a line of the diff."""
+
+    def __init__(self, setup, fake):
+        self.fake = fake
+        self.cfg, _, self.remote = setup
+        self.pub = publisher(setup)
+        patch = "@@ -1 +1,60 @@\n prior\n" + "\n".join("+x" for _ in range(59))
+        fake.on("GET", FILES, [{"filename": "checkout.py", "patch": patch}])
+
+    def review(self, n, *findings, statuses=None):
+        """Publish the review of head `n`, `statuses` the previous titles'."""
+        sha = HEADS[n]
+        data = pr_data(sha=sha)
+        self.fake.on("GET", PR, data)
+        path = f"/repos/acme/site/commits/{sha}/check-runs"
+        self.fake.on("GET", path, {"check_runs": self.remote.checks})
+        head = PullHead.from_api("site", data)
+        self.pub.start(head, 1)
+        found = {**result(*findings), "head_sha": sha}
+        since = None
+        if n:
+            previous = [{"title": t, "status": s} for t, s in statuses.items()]
+            found |= {
+                "schema_version": 6,
+                "previous": {"head_sha": HEADS[n - 1], "findings": previous},
+            }
+            since = Since(HEADS[n - 1])
+        read = {"verified": {"state": "read", "how": None, "cases": []}}
+        found["findings"] = [item | read if n else item for item in found["findings"]]
+        outcome = self.pub.publish_review(head, found, secrets=(), since=since)
+        return outcome, self.remote.reviews[1][-1]
+
+    def record(self, n):
+        path = self.cfg.state_dir / "findings/site/1" / HEADS[n] / "inline.json"
+        return json.loads(path.read_text()) if path.is_file() else None
+
+
+def still(*titles):
+    return dict.fromkeys(titles, "still_present")
+
+
+def test_a_finding_still_present_keeps_its_first_inline_comment(setup, fake):
+    delta = Delta(setup, fake)
+    amount, name = finding(), finding(title="Unchecked name", line=50)
+    _, first = delta.review(0, amount, name)
+    assert len(first["comments"]) == 2
+    thread = f"https://github.com/acme/site/pull/1#discussion_r{first['id']}000"
+
+    new = finding(title="Lost refund", line=44)
+    statuses = {"Unvalidated amount": "still_present", "Unchecked name": "fixed"}
+    _, second = delta.review(1, amount | {"line": 43}, new, statuses=statuses)
+    (comment,) = second["comments"]
+    assert comment["body"].startswith("**Lost refund** (")
+    line = f"still present, [explained here]({thread}))."
+    assert f"- Unvalidated amount (`checkout.py:43`, {line}\n" in second["body"]
+    assert second["body"].count("Unvalidated amount") == 1
+    assert "What happened" not in second["body"]
+    assert "- Fixed: Unchecked name." in second["body"]
+    assert [row["title"] for row in delta.record(0)] == [
+        "Unvalidated amount",
+        "Unchecked name",
+    ]
+
+    # two reviews later, the thread of the first one still serves
+    _, third = delta.review(
+        2, amount, new, statuses=still("Unvalidated amount", "Lost refund")
+    )
+    assert "comments" not in third
+    assert line in third["body"] and third["body"].count("[explained here]") == 2
+    assert {row["title"]: row["url"] for row in delta.record(1)} == {
+        "Lost refund": f"https://github.com/acme/site/pull/1"
+        f"#discussion_r{second['id']}000",
+        "Unvalidated amount": thread,
+    }
+
+
+def test_a_review_that_fell_back_to_no_comments_has_no_thread(setup, fake):
+    delta = Delta(setup, fake)
+    sent = []
+
+    def create(request):
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            return httpx.Response(422, json={"message": "line cannot be resolved"})
+        extra = {"user": BOT, "state": "COMMENTED", "html_url": URL}
+        return delta.remote.create(request, delta.remote.reviews[1], REVIEWS, extra)
+
+    fake.on("POST", REVIEWS, create)
+    delta.review(0, finding())
+    _, second = delta.review(1, finding(), statuses=still("Unvalidated amount"))
+    assert delta.record(0) == []
+    assert len(second["comments"]) == 1  # posted now, for the first time
+    assert "- Unvalidated amount (`checkout.py:42`, still present).\n" in second["body"]
+
+
+def test_a_create_that_ended_in_doubt_still_gives_its_threads(setup, fake):
+    delta = Delta(setup, fake)
+
+    def lost(request):
+        extra = {"user": BOT, "state": "COMMENTED", "html_url": URL}
+        delta.remote.create(request, delta.remote.reviews[1], REVIEWS, extra)
+        raise httpx.ReadError("lost")
+
+    fake.on("POST", REVIEWS, lost)
+    with pytest.raises(httpx.ReadError):
+        delta.review(0, finding())
+    outcome, _ = delta.review(0, finding())
+    assert outcome == Outcome.ALREADY_PUBLISHED
+    delta.remote.add_pr(1)  # the plain create again
+    Delta(setup, fake)
+    _, second = delta.review(1, finding(), statuses=still("Unvalidated amount"))
+    assert "comments" not in second and "[explained here]" in second["body"]
+
+
+def test_unreadable_comments_are_not_recorded_as_none(setup, fake):
+    delta = Delta(setup, fake)
+    _, first = delta.review(0, finding())
+    path = f"{REVIEWS}/{first['id']}/comments"
+    fake.on("GET", path, 502)
+    _, second = delta.review(1, finding(), statuses=still("Unvalidated amount"))
+    assert len(second["comments"]) == 1  # no confirmed thread
+    assert delta.record(0) is None
+
+
+def test_an_unreadable_older_review_keeps_the_threads_just_confirmed(setup, fake):
+    """Gate 8.6, finding 4: three reviews, the first one's comments
+    unreadable at the third."""
+    delta = Delta(setup, fake)
+    amount, new = finding(), finding(title="Lost refund", line=44)
+    _, first = delta.review(0, amount)
+    _, second = delta.review(1, amount, new, statuses=still("Unvalidated amount"))
+    assert len(second["comments"]) == 1
+    (delta.cfg.state_dir / "findings/site/1" / SHA / "inline.json").unlink()
+    path = f"{REVIEWS}/{first['id']}/comments"
+    fake.on("GET", path, 502)
+
+    both = still("Unvalidated amount", "Lost refund")
+    _, third = delta.review(2, amount, new, statuses=both)
+    (comment,) = third["comments"]
+    assert comment["body"].startswith("**Unvalidated amount** (")
+    assert "- Lost refund (`checkout.py:44`, still present, [explained" in third["body"]
+    assert delta.record(0) is None and delta.record(1) is None
+
+
+def test_older_reviews_are_read_only_for_what_is_still_present(setup, fake):
+    delta = Delta(setup, fake)
+    amount, new = finding(), finding(title="Lost refund", line=44)
+    _, first = delta.review(0, amount)
+    delta.review(1, new, statuses={"Unvalidated amount": "fixed"})
+    (delta.cfg.state_dir / "findings/site/1" / SHA / "inline.json").unlink()
+    fake.on("GET", f"{REVIEWS}/{first['id']}/comments", 502)
+    _, third = delta.review(2, new, statuses=still("Lost refund"))
+    assert "comments" not in third
+    assert [row["title"] for row in delta.record(1)] == ["Lost refund"]
+
+
+def test_only_our_comment_with_the_findings_title_is_its_thread(setup, fake):
+    delta = Delta(setup, fake)
+    _, first = delta.review(0, finding(title="T" * 190))
+    title = "T" * 190
+    ours = {"user": BOT, "path": "checkout.py", "html_url": URL, "id": 1}
+    comments = [
+        ours | {"body": f"**{title}** (must fix)", "user": {"login": "x"}},
+        ours | {"body": f"**{title}** (must fix)", "path": "other.py"},
+        ours | {"body": "**Another** (must fix)"},
+    ]
+    path = f"{REVIEWS}/{first['id']}/comments"
+    fake.on("GET", path, comments)
+    assert delta.pub.inline_threads("site", 1, SHA) == ()
+    (delta.cfg.state_dir / "findings/site/1" / SHA / "inline.json").unlink()
+    # shortened to fit, and the wording before 2026-12-10
+    for body in (f"**{'T' * 119}…** (must fix)", f"**Must fix: {title}**"):
+        fake.on("GET", path, [*comments, ours | {"body": f"{body}\n\nWhat"}])
+        (thread,) = delta.pub.inline_threads("site", 1, SHA)
+        assert (thread.title, thread.level, thread.url) == (title, "must_fix", URL)
+        (delta.cfg.state_dir / "findings/site/1" / SHA / "inline.json").unlink()
+
+
+def test_a_finding_whose_level_changed_has_its_new_details_in_the_review(setup, fake):
+    delta = Delta(setup, fake)
+    delta.review(0, finding(level="suggestion"))
+    _, second = delta.review(1, finding(), statuses=still("Unvalidated amount"))
+    assert "comments" not in second
+    assert "[explained here]" in second["body"]
+    assert second["body"].count("What happened") == 1
+
+
 # --- story 7.6 D11: a fresh review of an unfinished head ----------------------
 
 
@@ -2184,6 +2390,105 @@ def test_unreadable_generated_secrets_hold_a_live_result(setup, fake, tmp_path):
         Outcome.HELD
     )
     assert remote.reviews[1] == []
+
+
+@pytest.mark.parametrize("mode", ["dry-run", "live"])
+@pytest.mark.parametrize(
+    ("file", "change"),
+    [
+        (
+            "findings.json",
+            lambda f: f["findings"][0].update(why="Wrong for Zélie Quartenoud."),
+        ),
+        (
+            "e2e.json",
+            lambda e: e["cases"][0].update(checked="Logged in as Quartenoud\nZélie."),
+        ),
+        # only the rendered text reads as the name: its link is dropped
+        (
+            "findings.json",
+            lambda f: f["findings"][0].update(
+                why="Shown to [Zélie](https://example.org) Quartenoud."
+            ),
+        ),
+    ],
+)
+def test_a_name_of_the_copy_holds_a_live_result(
+    setup, fake, tmp_path, caplog, mode, file, change
+):
+    """Story 8.3: nothing on GitHub or in the log says what matched."""
+    from columba.controller.environment import record_copy
+    from tests.test_names import COPY, build
+
+    cfg, _, remote = setup
+    build(cfg)
+    remote.add_pr(1)
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup, mode)
+    pub.start(head, 1)
+    c = _live_report(tmp_path)
+    record_copy(c.root, 1, COPY)
+    c.edit(file, change)
+    report = c.load()
+    assert pub.publish_review(head, report.findings, secrets=(), report=report) == (
+        Outcome.HELD
+    )
+    assert pub.held_record(head)
+    assert remote.reviews[1] == []
+    written = json.dumps([remote.comments, remote.checks], ensure_ascii=False)
+    for text in (written, caplog.text):
+        assert "quartenoud" not in text.casefold()
+    assert "names check: name of the copy in" in caplog.text
+
+
+def test_the_review_rendered_again_after_a_422_is_checked(setup, fake, tmp_path):
+    """Gate 8.3, finding 4: other words meet without the inline comments."""
+    from columba.controller.environment import record_copy
+    from tests.test_names import COPY, build
+
+    cfg, _, remote = setup
+    build(cfg)
+    remote.add_pr(1)
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1)
+    c = _live_report(tmp_path)
+    record_copy(c.root, 1, COPY)
+    report = c.load()
+    render = pub._render
+
+    def rendered(*args, inline, **kw):
+        payload = render(*args, inline=inline, **kw)
+        return payload if inline else payload | {"body": "Zélie\nQuartenoud"}
+
+    pub._render = rendered
+    fake.on("POST", REVIEWS, lambda _: httpx.Response(422, json={"message": "line"}))
+    assert pub.publish_review(head, report.findings, secrets=(), report=report) == (
+        Outcome.HELD
+    )
+    assert len(fake.calls("POST", REVIEWS)) == 1
+    with closing(State(cfg.db_path).db) as db:  # the pending post is settled
+        kinds = {row["kind"] for row in db.execute("SELECT kind FROM posts")}
+    assert kinds == {"started", "check"}
+    assert pub.held_record(head) and pub.review_status(head) is None
+    assert remote.checks[0]["output"]["title"] == "No verdict: result held"
+
+
+def test_a_published_title_is_still_checked_for_names(setup, tmp_path):
+    """Story 8.3 D3: the other guards skip a previous finding's title."""
+    from columba.controller.environment import record_copy
+    from columba.controller.names import CopyCheck
+    from tests.test_names import COPY, build
+
+    cfg = setup[0]
+    build(cfg)
+    record_copy(tmp_path, 1, COPY)
+    title = "Wrong for Zélie Quartenoud"
+    found = result(finding(title=title))
+    copy = CopyCheck(cfg, tmp_path, PullHead.from_api("site", pr_data()))
+    diff = Diff.from_files([])
+    assert not guard_hits(cfg, found, diff, (), published_titles={title})
+    assert guard_hits(cfg, found, diff, (), published_titles={title}, copy=copy)
 
 
 def test_a_secret_in_a_filtered_question_still_holds(setup, fake, tmp_path):

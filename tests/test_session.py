@@ -35,6 +35,7 @@ def test_new_e2e_reasons_do_not_clash_with_todays():
         "stack_failed",
         "required_check_missing",
         "required_check_unresolved",
+        "required_check_environment",
     }
     # story 7.6 adds them to render's, with the session's texts
     for key, text in session.E2E_REASON_TEXTS.items():
@@ -137,6 +138,24 @@ def test_the_e2e_tester_is_registered():
 
     assert "e2e-tester.md" in launcher.AGENT_FILES
     assert (launcher.AGENTS_DIR / "e2e-tester.md").is_file()
+
+
+def test_a_dead_tours_failure_keeps_its_exact_name():
+    """Gate 8.6, finding 2: `checkout_v1` is not `checkout_v2`."""
+    falsy = (
+        "False is not true : The ready \"odoo.isTourReady('checkout_v1')\""
+        " code was always falsy"
+    )
+    timeout = (
+        "Runtime.evaluate({'expression': \"try { odoo.isTourReady('checkout_v1')"
+        " } catch {}\", 'awaitPromise': True, 'timeout': 900})"
+    )
+    for exception, message in (("AssertionError", falsy), ("TimeoutError", timeout)):
+        failure = session.failure_id(exception, message)
+        assert session.dead_tour(failure) == "checkout_v1"
+    assert failure.endswith("'timeout': <n>})")  # the rest is normalized
+    other = session.failure_id("AssertionError", f"page 2: {falsy}")
+    assert "checkout_v<n>" in other and session.dead_tour(other) is None
 
 
 def test_failure_ids_normalize_numbers_ids_and_addresses():

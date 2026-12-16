@@ -645,6 +645,7 @@ def world(cfg, tmp_path):
         dataset="anonymized",
         template_age_days=26.04,
         template_oid=42,
+        template_identity="42-copy",
     )
     dirs = launcher.ReviewDirs(
         RID, review, head, cfg, start, live=True, companion_set=companions
@@ -932,6 +933,7 @@ def test_generated_secrets_grow_across_attempts_and_stale_signals_go(world):
     path = world.dirs.root / environment.GENERATED_SECRETS
     data = json.loads(path.read_text())
     assert set(data["attempts"]) == {"1", "2"}
+    assert data["copies"] == {"1": "42-copy", "2": "42-copy"}  # story 8.3 D7
     assert data["attempts"]["1"] == first
     assert len(environment.generated_secrets(world.dirs.root)) == 2 * len(first)
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -981,7 +983,10 @@ def test_without_e2e_no_database_but_a_guard_record_and_a_minimal_env_json(
         with pytest.raises(schemas.SchemaError):
             schemas.validate_env(broken)
     path = world.dirs.root / environment.GENERATED_SECRETS
-    assert json.loads(path.read_text()) == {"attempts": {"1": []}}
+    assert json.loads(path.read_text()) == {
+        "attempts": {"1": []},
+        "copies": {"1": None},
+    }
     from columba.controller import report
 
     assert report.generated_secrets(world.dirs.root) == ()
@@ -1061,12 +1066,14 @@ def test_decide_runs_unless_the_stack_is_missing(world, cfg):
             "dataset": "anonymized",
             "age_days": 3.0,
             "oid": 42,
+            "identity": "42-copy",
         },
     )
     start = environment.decide(
         world.cfg, None, lambda s, c: usable(), revisions=lambda: {"a/b": "1" * 40}
     )
     assert (start.template_oid, start.template_revisions) == (42, {"a/b": "1" * 40})
+    assert start.template_identity == "42-copy"
 
 
 def test_launcher_mounts_the_e7_trees(world):

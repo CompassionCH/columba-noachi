@@ -4,7 +4,6 @@
 
 - Changes the public donation flow.
 - `website_compassion/controllers/checkout.py:42`: Line 42 reads `amount = float(post.get('amount'))`. Is a donation below 10 CHF allowed for a one-off gift? docs/rules/donations.md gives the minimum only for sponsorships.
-- Run the module tests of `account_compassion` on the PR's code; they have no result yet.
 - BLIK payment. The PayU sandbox did not answer.
 
 ### Findings
@@ -65,6 +64,8 @@ Databases: the anonymized copy: ready (26 days old); the scratch database: ready
 Whether the test copy already holds `account_compassion`'s change is unknown.
 Reviewed with CompassionCH/compassion-accounting#298 (open on GitHub) at `bbbbbbb`.
 Deploy orders tried: this pull request first; companions first.
+
+- The module tests of `account_compassion` have no result on the PR's code.
 
 ### Expected impact (untested)
 

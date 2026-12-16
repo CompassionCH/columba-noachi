@@ -57,6 +57,7 @@ from columba.controller.jobs import (
     load_jobs,
 )
 from columba.controller.ledger import TokenStore, usd
+from columba.controller.names import CopyCheck, rendered_texts
 from columba.controller.poller import poll_once
 from columba.controller.publisher import Outcome, Publisher, guard_hits
 from columba.controller.queue import (
@@ -1626,7 +1627,8 @@ def _replay_live(
         return None
     held = loaded.secrets is None  # gate A1: fail closed
     secrets = (*result.secrets, *(loaded.secrets or ()))
-    if held or guard_hits(cfg, findings, diff, secrets, loaded.prose()):
+    copy = CopyCheck(cfg, collected.parent, head)
+    if held or guard_hits(cfg, findings, diff, secrets, loaded.prose(), copy=copy):
         return Replayed(None, findings, worker.decision)
     payload = render_live_review(
         loaded,
@@ -1638,4 +1640,6 @@ def _replay_live(
         fan_out=claim.triage.get("fan_out") is True,
         org=cfg.github.org,
     )
+    if copy.holds(rendered_texts(payload)):
+        return Replayed(None, findings, worker.decision)
     return Replayed(payload, findings, worker.decision)
