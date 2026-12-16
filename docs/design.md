@@ -193,12 +193,18 @@ controller publishes whatever coherent result it last saved.
     the verdict line, ``**Changes requested** on `<sha7>` (2 must fix, 1
     suggestion).``, which on an unfinished review also says "This review is
     unfinished." and gives the stop in the controller's words. A delta
-    review's "Since the last review" or the reason a head was reviewed in
-    full comes next when there is one. Then "Human review needed before
+    review's "Since the last review" (the counts, then what was fixed or no
+    longer applies) or the reason a head was reviewed in full comes next
+    when there is one. A finding still present stands once, under Findings,
+    with a link to its earlier inline comment instead of a new one. Which
+    findings really have one is read from GitHub by the review's id, not
+    from what was sent, and kept as `inline.json` beside the archived
+    findings (`Publisher.inline_threads`). Then "Human review needed before
     merge", plain bullets with one action each (or one line saying nothing
-    is needed); a not-tested or left entry linked to an open required check
-    is one item with it. A "Deploy" section follows when there are typed
-    deployment steps. Next comes "Findings", grouped by level (in full
+    is needed): decisions, and flows at risk nobody tested. A not-tested or
+    left entry linked to an open required check stands for it. What only
+    Columba can repair or rerun is in the environment's details. A "Deploy"
+    section follows when there are typed deployment steps. Next comes "Findings", grouped by level (in full
     inline on diff lines, collapsed under their line otherwise), coverage,
     and one collapsed "Agent details" block with the summary, the whole
     text of human items the section shortened, the cases, the environment
@@ -235,8 +241,17 @@ case passes only when the invocations it cites ran on the case's own
 database and code profile and at least one cited method passed; methods
 that were all skipped prove nothing. A failure the reviewer says is not
 the PR's counts only when the same failure shows on the base (same test
-method and normalized failure with `--code base` on the same database).
-Else the verdict of the most severe finding.
+method, outcome and normalized failure with `--code base` on the same
+database). For tests the records decide it alone: a failed method the base
+matches is not the PR's in its module's own check, cited or not, and a test
+case left unknown is settled when all its runs completed and the base
+matches every failure it cites. A tour that never became ready counts as
+one failure whether Odoo reported a falsy ready code (`fail`) or a timeout
+of the same `isTourReady` probe (`error`), for the same tour only. A later
+pass clears nothing. When every open check is blocked by a database that
+failed for a reason other than the PR's own step (or by a missing stack),
+with no failure of unknown cause beside it, the reason says that it is
+Columba's test environment. Else the verdict of the most severe finding.
 
 **Stops and resumes** (FR10, FR35). A review stopped by time, budget, the
 month's funds, the runaway guard or a crashed session is published
