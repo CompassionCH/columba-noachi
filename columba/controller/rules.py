@@ -36,6 +36,7 @@ TOUR_EDITS_REASON = (  # story 5.4 D3
     " A tour that passes may no longer test what it did."
 )
 _REASON_MAX = 1000  # findings.schema.json, human_needed[].reason
+_TOUCHES = re.compile(r"The PR changes ([^.]+)\.")  # a critical path's reason
 
 
 @cache
@@ -121,13 +122,45 @@ def _paths_reason(template: str, paths: list[str]) -> str:
     return text(shown)
 
 
+def _critical_paths(
+    triage: Mapping[str, Any], rules: Iterable[HumanNeededRule]
+) -> list[str]:
+    """D4: the reasons of the config's paths this change touches, each
+    once."""
+    paths = _changed_paths(triage)
+    return list(
+        dict.fromkeys(
+            rule.reason
+            for rule in rules
+            if any(glob_match(path, rule.pattern) for path in paths)
+        )
+    )
+
+
+def _one_line(reasons: list[str]) -> str:
+    """Story 8.6 D5: "The PR changes X, Y and Z.", then any reason worded
+    another way, as many as fit the schema's reason length."""
+    touched = [m[1] for r in reasons if (m := _TOUCHES.fullmatch(r))]
+    others = [r for r in reasons if not _TOUCHES.fullmatch(r)]
+    parts = []
+    if touched:
+        listed = " and ".join(filter(None, (", ".join(touched[:-1]), touched[-1])))
+        parts.append(f"The PR changes {listed}.")
+    line = ""
+    for part in [*parts, *others]:
+        longer = f"{line} {part}".strip()
+        if len(longer) <= _REASON_MAX:
+            line = longer
+    return line or reasons[0]
+
+
 def controller_reasons(
     triage: Mapping[str, Any], rules: Iterable[HumanNeededRule]
 ) -> list[str]:
     """D1 and D4: the controller's human-needed reasons for this change, in
     a fixed order, each once: changed agent docs, edited tours (story 5.4
-    D3, `tour_edits` from the recorded `job.json`), then the config's
-    paths."""
+    D3, `tour_edits` from the recorded `job.json`), then one line for the
+    config's paths (story 8.6 D5)."""
     reasons = []
     changed_docs = triage.get("agent_docs_changed") or []
     if changed_docs:
@@ -135,11 +168,9 @@ def controller_reasons(
     tour_edits = triage.get("tour_edits") or []
     if tour_edits:
         reasons.append(_paths_reason(TOUR_EDITS_REASON, list(tour_edits)))
-    paths = _changed_paths(triage)
-    for rule in rules:
-        if any(glob_match(path, rule.pattern) for path in paths):
-            reasons.append(rule.reason)
-    return list(dict.fromkeys(reasons))
+    if touched := _critical_paths(triage, rules):
+        reasons.append(_one_line(touched))
+    return reasons
 
 
 def add_human_needed(
@@ -149,11 +180,13 @@ def add_human_needed(
 ) -> dict[str, Any]:
     """The controller's reasons first, then the model's; a model reason that
     repeats one is kept once. Returns `findings` or a copy."""
+    rules = list(rules)
     added = controller_reasons(triage, rules)
     if not added:
         return findings
+    known = {*added, *_critical_paths(triage, rules)}
     model = [
-        item for item in findings.get("human_needed", []) if item["reason"] not in added
+        item for item in findings.get("human_needed", []) if item["reason"] not in known
     ]
     return {
         **findings,

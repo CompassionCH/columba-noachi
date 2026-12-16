@@ -22,6 +22,13 @@ Each finding carries `verified`: `reproduced` with `how` and `cases`, `read`
 for a finding from reading only, or `not_reproduced` with a `why` that says
 it is uncertain.
 
+In a delta review, a previous finding that is still present is written once,
+as an entry of `findings` with its title copied exactly; its entry in
+`previous` only carries the status. The review marks it as still present
+and points to its first inline comment, so leave the earlier review out of
+its text. Columba shows the fixed and no longer applicable ones itself, so
+leave them out of the summary.
+
 Write the `summary` in one or two sentences about what changed, naming the
 database state your results proved. Since the controller derives and shows
 the verdict, keep verdicts, severity judgments such as "no blocking issue"
@@ -51,26 +58,41 @@ or product call a person must make. Use `deploy` for instructions to whoever
 deploys, whether an agent or a person: in one or two sentences, give the
 order of merges and upgrades, each companion as `owner/repo#number`, the
 modules to upgrade together, and what fails if the order is wrong. Use
-`environment` for a problem of Columba's test environment independent of
-the PR. The controller shows those entries with the test environment
-details. When the author or their agent can fix an issue in code, write a
-finding at the appropriate level. Columba adds its own reasons for changes
-to critical paths.
+`environment` for anything about Columba's own test environment: what
+failed in it and why, a failure the base shows too, a check Columba should
+repair or run again. The controller shows those entries with the test
+environment details, where no developer has to read them. When the author
+or their agent can fix an issue in code, write a finding at the
+appropriate level. Columba adds its own reasons for changes to critical
+paths.
 
 A person reads every `decision` and `not_tested` entry before the merge,
 and every `left` entry when the review is unfinished (a finished review
 shows no `left`), so write each as one action: start with a verb (test,
-check, rerun, decide) and give at most one short reason Columba could not
-settle it. Only a product decision, a changed or at-risk flow Columba could
-not exercise, and an unresolved check need a person; leave out
-integrations the change does not touch, even when they lack test
-credentials. Put a manual check a person must still see after a finished
-run in `not_tested`, not only in `left`. When a `not_tested` or `left`
-entry leaves a declared required check open, set its `required_check` to
-that check's id, and the review shows the two as one item. The review also
-shows finding titles and required checks' `what`, so keep internal ids
-(`R1`, `E8`), `odoo-env` flags such as `--code pr` and status phrases such
-as "no clear result" out of all these texts.
+check, decide) and give at most one short reason Columba could not settle
+it. Only two things need a person: a product decision, and a flow the
+change puts at risk that nobody tested. Leave out integrations the change
+does not touch, even when they lack test credentials.
+
+Write a `not_tested` entry as what to try in the product and what should
+happen, for example "Upgrade a database where a donor has two open carts
+and check that both stay open". When Columba's environment failed but
+another run covered the same risk (the copy did not come up, the same
+upgrade passed on `scratch`, and no production data can change its
+result), write one `environment` entry and no `not_tested` one. When
+production data can change the result, the `not_tested` entry names that
+data. Never use `decision` or `not_tested` to ask a developer to rerun
+Columba's tests, repair its copy or look at a failure the base shows too.
+
+Put a manual check a person must still see after a finished run in
+`not_tested`, not only in `left`. When a `not_tested` or `left` entry
+leaves a declared required check open, set its `required_check` to that
+check's id, and the review shows the entry in place of the check; without
+one, it asks a person to try the check's `what`, or for a check of kind
+`test` only lists it with the environment's details. The review also shows
+finding titles and required checks' `what`, so keep internal ids (`R1`,
+`E8`), `odoo-env` flags such as `--code pr` and status phrases such as "no
+clear result" out of all these texts.
 
 ## Cases
 

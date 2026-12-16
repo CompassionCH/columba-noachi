@@ -53,14 +53,22 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   "No verdict" and why) on the short head SHA, with the count of findings
   per level; an unfinished review says so and why on the same line. A delta
   review's "Since the last review" or the reason for a full review may
-  follow it. "Human review needed before merge" lists what needs a person
-  as plain bullets, one action each and without tags: decisions (with
-  legacy items without a kind), questions, required checks with no clear
-  result (with what to rerun), what was not tested and an unfinished
-  review's work left. A not-tested or left entry linked to an open
-  required check through its `required_check` is one item with it; any
-  other entry stays its own item. Agent text there is cut after a whole
-  sentence, never inside a word; the whole text goes to the collapsed
+  follow it: the counts, then only the previous findings that are fixed or
+  no longer apply. A finding still present stands once, under Findings,
+  marked as such; when its earlier inline comment is confirmed on this PR,
+  the line links to it and the comment is not posted again. "Human review
+  needed before merge" lists what needs a person as plain bullets, one action each and without tags: decisions (with
+  legacy items without a kind), questions, the flows at risk that nobody
+  tested (what to try, also for a declared check without a clear result
+  that is not a test) and an unfinished review's work left. A not-tested or
+  left entry linked to an open required check through its `required_check`
+  stands for it; any other entry stays its own item. The critical paths of
+  `review.human_needed` are one line naming what the PR touches. What only
+  Columba can repair or run again (its environment, a failure the base
+  shows too, module tests without a clear result) is in the test
+  environment's details of FR7, never here; when nothing else is asked and
+  such a check is open, the one item is to decide whether to merge without
+  it. Agent text there is cut after a whole sentence, never inside a word; the whole text goes to the collapsed
   block, also when the review is shortened to fit. Shortening to fit
   GitHub's size limit cuts human items only when they alone exceed it. When there is nothing, the review shows "No human
   review needed before merge." Typed deployment instructions appear as
@@ -87,9 +95,10 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   shortened or merged; the cases failing because of the PR, in full with
   their steps; the other cases, one plain sentence each where the data
   allows; the environment (head SHA, each database's state, the anonymized
-  copy's age and copy state, the companion PRs at their pinned commits and
-  the deploy orders tried); and the expected impact per instance. Each case
-  gives its kind (test, browser, shell, script, upgrade, deploy order),
+  copy's age and copy state, the companion PRs at their pinned commits, the
+  deploy orders tried, the required checks without a clear result and the
+  reviewer's notes on the environment); and the expected impact per
+  instance. Each case gives its kind (test, browser, shell, script, upgrade, deploy order),
   database (anonymized copy or scratch), code profile and company context;
   outcome (pass, fail, blocked) or "not applicable" with the reason; and
   which database state a result proved (the copy's or a fresh install's).
@@ -111,7 +120,13 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   interrupted or failed with an unknown cause, if no database was brought
   up, or if the review is unfinished, Columba publishes no verdict and says
   why. A failure the base comparison shows is not the PR's is reported and
-  does not withhold the verdict.
+  does not withhold the verdict. For a test this is read from the records:
+  the same method failing the same way at the base on the same database,
+  whether or not a case cites it or the reviewer left its cause unknown. A
+  later pass never clears a failure. When the records show that only
+  Columba's test environment kept the open checks from running, the verdict
+  line says so, and that nothing found blocks the merge when nothing else
+  is open.
 - **FR9** — Nothing copied from the anonymized DB reaches GitHub: not in
   reviews, comments, alert issues, logs or artifacts. The reviewer is told
   never to copy a value read from a database into its result files (counts,
@@ -119,10 +134,17 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   it writes passes the identifier guard, which also matches exactly every
   secret the controller generated for the review, and a hit holds the
   result on the machine. Screenshots, logs and transcripts never reach
-  GitHub. Before posting a review on a public PR, the controller must hold
-  it locally if its prose contains a personal name or postal address taken
-  from the anonymized copy. This check is still open
-  ([ADR 0011](adr/0011-one-live-review-session.md)).
+  GitHub. Before posting a review, the controller holds it locally if its
+  prose or its rendered text contains a complete personal name (a partner
+  who is a person, a child, in either order) or a street or post-box line
+  with its number taken from any copy the review was given, unless the
+  phrase is public already in the repository. The check compares keyed
+  hashes and holds when it cannot run. It does not catch a single first or
+  family name, part of a longer name, a nickname or a misspelling, a street
+  or post box without its number, a street named by one letter, a town, a
+  company's name, or a name kept in another record (a lead, an employee, a
+  free text)
+  ([ADR 0011](adr/0011-one-live-review-session.md), story 8.3).
 - **FR10** — If a review can't finish (time limit, budget, the month's
   funds, runaway guard, crash, an interruption it cannot resume from),
   Columba publishes it as an unfinished review from its last coherent
@@ -424,6 +446,24 @@ from the code).
   maintainer).
 
 ## Decisions Log
+
+- 2026-12-16 — (Build) **After the first live week (E8).** Decided from the
+  first 13 live reviews and the push history of 68 PRs. A review starts 20
+  minutes after the last push of its branch, and once it has run for 10
+  minutes a newer push that builds on it no longer stops it: it finishes
+  for its own commit and says that newer commits exist. It is made against
+  the tip of the base branch, pinned for the whole review; a PR in conflict
+  with it is read without tests and says so. The stack is refreshed by the
+  controller twice a day, beside the current one, and an environment that
+  fails opens an alert issue. A failure the records show on the base too no
+  longer blocks the verdict; a later pass still never clears a failure. The
+  reviewer gets the PR's description, the team's answers in Columba's
+  threads (as data, after its own reading) and its previous findings after
+  a rebase. A review whose text holds a name or an address from the copy is
+  held (FR9). Considered and left out: carrying a review over to a push that
+  only merges the base (an empty delta does not prove identical code), a
+  spare clone of the template, two reviews at once, WAL. Open for the
+  maintainer: reviewing drafts that are already on staging.
 
 - 2026-12-10 — (Build) **A review a person can read in one pass.** The
   maintainer found the reviews too long and hard to digest and approved a

@@ -80,7 +80,7 @@ def _live(tmp_path, secret_attempts):
 
     c = Collected(tmp_path)
     (c.root / "generated-secrets.json").write_text(
-        _json.dumps({"attempts": secret_attempts})
+        _json.dumps({"attempts": secret_attempts, "copies": {"1": None}})
     )
     return c
 
