@@ -553,6 +553,23 @@ def test_an_unchanged_dependent_failing_in_a_pr_upgrade_is_the_prs(fake):
     assert fake.history()[-1]["result"] == "stack_failed"
 
 
+def test_an_unchanged_module_failing_after_a_changed_one_is_not_the_stack_s(fake):
+    """Gate 8.5, 1: the review would say "not because of this PR" on it. An
+    install at the PR that breaks a dependent of the changed module is the
+    PR's; one that fails before any changed module was loaded is not."""
+    argv = ["fresh", SCRATCH, "-i", "my_compassion", "--code"]
+    rule = {"fail_module": "partner_compassion", "loaded": ["website_compassion"]}
+    fake.rule("-i my_compassion", **rule)
+    assert odoo(fake, *argv, "pr") == odoo_env.EXIT_FAILED
+    assert odoo(fake, *argv, "base") == odoo_env.EXIT_STACK_FAILED
+
+
+def test_an_unchanged_dependency_failing_at_the_pr_is_the_stack_s(fake):
+    fake.rule("-i my_compassion", fail_module="partner_compassion")
+    argv = ["fresh", SCRATCH, "-i", "my_compassion", "--code", "pr"]
+    assert odoo(fake, *argv) == odoo_env.EXIT_STACK_FAILED
+
+
 def test_fixture_lines_are_parsed_into_made_and_skipped():
     text = "\n".join(
         [
