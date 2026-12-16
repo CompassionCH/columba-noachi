@@ -130,7 +130,10 @@ controller publishes whatever coherent result it last saved.
    secrets) and one Odoo config per database and code profile. The
    container starts from the current review image with those trees and
    `env/` read-only, and with `out/`, `evidence/` and the session
-   directory writable (transcripts survive the container).
+   directory writable (transcripts survive the container). The Odoo stack
+   is held from before this step to the end of step 11: no sync replaces it
+   meanwhile. The attempt keeps the stack's revisions
+   (`attempts/<n>/stack.json`).
 7. **Run** (FR14–FR28, FR42). The runner starts three things at minute 0:
    - **the session**: the orchestrator as the main Agent SDK session,
      `bypassPermissions`, `setting_sources=[]` (nothing from the checkout),
@@ -388,8 +391,16 @@ worst-case call plus the reserve left.
   allowlist, base branches, roster team, bot allowlist, mode (dry-run /
   replay / live), concurrency, retention days, price table, estimate
   coefficients. Secrets in an environment file on the machine, never in git.
-- **Alerts** (FR38, FR46): issues in this repo, written by the controller,
-  never containing infrastructure details or anonymized data. A health status
+- **Refresh** (FR41, FR45): before it claims anything, and only when no
+  review runs, the controller rebuilds a review image older than a day and
+  syncs an Odoo stack older than 12 h. The next stack is built beside the
+  current one and replaces it once complete; a refresh that fails leaves the
+  current one in use and is tried again after an hour.
+- **Alerts** (FR38, FR46): in live mode, issues in this repo, written by the
+  controller, never containing infrastructure details or anonymized data; a
+  local file in the other modes. The spend alert is raised once a month. An
+  environment problem (`columba/controller/incidents.py`) has one open issue
+  at a time and opens a new one if it comes back after that. A health status
   (last successful poll) for the team's existing monitoring.
 - **Capacity** (FR46): per review, queue wait, run time, peak CPU, memory and
   disk; an alert issue when waits pass one working day.
