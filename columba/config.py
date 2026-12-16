@@ -232,6 +232,8 @@ class E2EConfig:
     # odoo/ and the two parent addon repos with their submodules (story 2.2).
     stack_dir: Path = Path("var/stack")
     stack_branch: str = "18.0"
+    # The controller syncs an older stack when no review runs (story 8.5).
+    stack_max_age_hours: int = 12
     # A review container gets this memory (E7: two Odoo servers and a live
     # session, spike 7.0).
     memory: str = "9g"
@@ -644,6 +646,7 @@ _E2E_INT = (
 )
 # E7: at least 1 (story 7.2, 7.4a and 7.4b read them).
 _E2E_POSITIVE = (
+    "stack_max_age_hours",
     "max_servers",
     "clone_timeout_minutes",
     "catch_up_timeout_minutes",

@@ -146,6 +146,7 @@ e2e:
   network: columba-e2e
   stack_dir: var/stack
   stack_branch: "18.0"
+  stack_max_age_hours: 12 # synced again when older and no review runs
   memory: 9g # two Odoo servers and a live session (spike 7.0)
   # E7: the port pool: anon's, scratch's, then a spare for `odoo-env test`
   # while both are served; at most max_servers Odoo servers at once (spike

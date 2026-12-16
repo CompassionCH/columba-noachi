@@ -5,20 +5,26 @@ repos `addons-compassion-base` and `addons-compassion-switzerland`, whose
 immediate subfolders are git submodules, each one `addons_path` entry. The
 review container sees the stack read-only at `/stack`. The Nordic checkout
 is also available for the controller's manifest inventory (story 3.5).
+
+A sync builds the next stack beside the current one and replaces it whole
+(story 8.5). Whoever reads the stack for longer than a moment holds it with
+`using`: the replacement never happens meanwhile.
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
@@ -32,6 +38,7 @@ from columba.controller.launcher import (
     _git_env,
     review_scope,
 )
+from columba.controller.state import State
 
 CONTAINER_STACK = "/stack"
 CONTAINER_PR = "/review/pr"  # the read-only checkout of the PR's head (2.3)
@@ -42,6 +49,10 @@ NORDIC = "compassion-nordic"
 REVISIONS = "revisions.json"
 # A replay's dated stack (`dated`) records its date in its revisions.json.
 STACK_AS_OF = "stack_as_of"
+ODOO_SOURCE = "odoo_source"  # `branch` or `pinned`
+# When a sync last found the stack current (ISO, UTC); a dated stack and one
+# synced before story 8.5 have none.
+SYNCED_AT = "synced_at"
 
 # Some submodules are pinned with SSH URLs; this process reads them over
 # HTTPS (never written into a config file).
@@ -52,6 +63,10 @@ _GIT_TIMEOUT = 3600
 class StackError(RuntimeError):
     """The stack is missing, incomplete, or git failed (no URL or token in
     the message)."""
+
+
+class StackInUse(StackError):
+    """A review or another command uses the stack: it is not replaced."""
 
 
 # --- the addons path ----------------------------------------------------------
@@ -224,8 +239,9 @@ def nordic_addons_paths(cfg: Config) -> list[Path]:
 # --- revisions ----------------------------------------------------------------
 
 
-def revisions(cfg: Config) -> dict[str, str]:
-    """Recorded checkout paths and their SHAs, excluding sync metadata."""
+def record(cfg: Config) -> dict[str, str]:
+    """The stack's whole revisions.json: each checkout's SHA and the sync's
+    metadata."""
     path = Path(cfg.e2e.stack_dir) / REVISIONS
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -237,9 +253,30 @@ def revisions(cfg: Config) -> dict[str, str]:
         isinstance(k, str) and isinstance(v, str) for k, v in data.items()
     ):
         raise StackError("revisions.json is not a map of strings to strings")
-    data.pop("odoo_source", None)
-    data.pop(STACK_AS_OF, None)
     return data
+
+
+def revisions(cfg: Config) -> dict[str, str]:
+    """Recorded checkout paths and their SHAs, excluding sync metadata."""
+    data = record(cfg)
+    for key in (ODOO_SOURCE, STACK_AS_OF, SYNCED_AT):
+        data.pop(key, None)
+    return data
+
+
+def age_hours(cfg: Config, now: datetime | None = None) -> float | None:
+    """Hours since a sync last found the stack current; None when unknown."""
+    try:
+        synced = datetime.fromisoformat(record(cfg)[SYNCED_AT])
+        age = (now or datetime.now(UTC)) - synced
+    except (StackError, KeyError, ValueError, TypeError):
+        return None
+    return max(0.0, age.total_seconds() / 3600)
+
+
+def is_stale(cfg: Config) -> bool:
+    age = age_hours(cfg)
+    return age is None or age > cfg.e2e.stack_max_age_hours
 
 
 def read_revisions(root: Path, git: Callable[..., str]) -> dict[str, str]:
@@ -302,6 +339,12 @@ def _auth_env(env: dict[str, str], org: str, token: str) -> dict[str, str]:
             ),
             ("credential.helper", ""),
             _SSH_TO_HTTPS,
+            # no cleanup left running in a tree that is about to move
+            ("gc.autoDetach", "false"),
+            ("maintenance.autoDetach", "false"),
+            # a hard link has a new change time: still the same file
+            ("core.checkStat", "minimal"),
+            ("core.trustctime", "false"),
         ]
     )
 
@@ -372,6 +415,10 @@ def _sync_pinned_odoo(
         git(["init", "--quiet", str(dest)])
     tree = ["-C", str(dest)]
     git([*tree, "config", "remote.origin.url", _ODOO_URL])
+    with contextlib.suppress(StackError):
+        git([*tree, "cat-file", "-e", f"{pin}^{{commit}}"])
+        _checkout(git, dest, pin)  # the pin did not move: nothing to fetch
+        return
     fetch = [*tree, "fetch", "--quiet", "--no-tags"]
     try:
         git([*fetch, "--depth", "1", "origin", pin])
@@ -384,58 +431,206 @@ def _sync_pinned_odoo(
     _checkout(git, dest, pin)
 
 
+@contextlib.contextmanager
+def using(cfg: Config) -> Iterator[None]:
+    """Hold the stack as it is: no sync replaces it meanwhile. Waits for a
+    replacement under way (two renames)."""
+    with _lock(cfg, "stack.lock", fcntl.LOCK_SH):
+        yield
+
+
+@contextlib.contextmanager
+def _unused(cfg: Config) -> Iterator[None]:
+    """Nobody uses the stack and nobody starts to. Raises StackInUse. A job
+    still `running` counts, whoever runs it: its container may be up until
+    its cleanup is confirmed."""
+    try:
+        with _lock(cfg, "stack.lock", fcntl.LOCK_EX | fcntl.LOCK_NB):
+            if cfg.db_path.exists():
+                with contextlib.closing(State(cfg.db_path).db) as db:
+                    if db.execute(
+                        "SELECT 1 FROM jobs WHERE state = 'running'"
+                    ).fetchone():
+                        raise StackInUse("a review is running: sync once it has ended")
+            yield
+    except BlockingIOError:
+        raise StackInUse("the stack is in use: sync once it is free") from None
+
+
+@contextlib.contextmanager
+def _lock(cfg: Config, name: str, how: int) -> Iterator[None]:
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    with (cfg.state_dir / name).open("a") as lock:
+        fcntl.flock(lock, how)  # closing releases it
+        yield
+
+
 def sync(cfg: Config, app, *, on_step: Callable[[str], None] = print) -> dict[str, str]:
-    """Sync the Odoo stack and the Nordic 18.0 checkout, then record revisions."""
-    state = cfg.state_dir.resolve()
-    pin = _read_odoo_pin(state)
+    """Bring the Odoo stack and the Nordic 18.0 checkout to their branches'
+    tips and return the recorded revisions. The next stack is built beside
+    the current one, which it replaces only once complete and readable: a
+    sync that fails leaves the current stack as it was. With nothing new,
+    only the time is recorded. Raises StackInUse while something uses the
+    stack."""
+    pin = _read_odoo_pin(cfg.state_dir.resolve())
     root = Path(cfg.e2e.stack_dir).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    branch = cfg.e2e.stack_branch
-    org = cfg.github.org
-    state.mkdir(parents=True, exist_ok=True)
-    base_env = _git_env(state)
-    # Until this sync completes, the stack has no recorded revisions.
-    (root / REVISIONS).unlink(missing_ok=True)
+    staged = root.with_name(f".{root.name}.next")
+    old = root.with_name(f".{root.name}.old")
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(
+                _lock(cfg, "stack-sync.lock", fcntl.LOCK_EX | fcntl.LOCK_NB)
+            )
+        except BlockingIOError:
+            raise StackInUse("another stack sync is running") from None
+        with _unused(cfg):
+            if old.exists() and not root.exists():
+                old.rename(root)  # stopped between the two renames
+        for left in (staged, old):
+            if left.exists():
+                shutil.rmtree(left)
+        try:
+            return _sync(cfg, app, pin, root, staged, old, on_step)
+        finally:
+            shutil.rmtree(staged, ignore_errors=True)
+
+
+def _sync(
+    cfg: Config,
+    app,
+    pin: str | None,
+    root: Path,
+    staged: Path,
+    old: Path,
+    on_step: Callable[[str], None],
+) -> dict[str, str]:
+    base_env = _git_env(cfg.state_dir.resolve())
     token = app.mint(_scope(cfg))
     try:
-        git = _run_git(_auth_env(base_env, org, token))
-        if pin is None:
-            on_step(f"{ODOO} ({branch})")
-            _sync_tree(git, root / ODOO, _ODOO_URL, branch)
-        else:
-            on_step(f"{ODOO} (pinned)")
-            _sync_pinned_odoo(git, root / ODOO, branch, pin)
-        on_step(f"{NORDIC} (18.0)")
-        _sync_tree(git, root / NORDIC, f"https://github.com/{org}/{NORDIC}.git", "18.0")
-        for parent in PARENTS:
-            on_step(f"{parent} ({branch}) and its submodules")
-            tree = root / parent
-            _sync_tree(git, tree, f"https://github.com/{org}/{parent}.git", branch)
-            git(["-C", str(tree), "submodule", "sync", "--quiet"])
-            git(
-                [
-                    "-C",
-                    str(tree),
-                    "submodule",
-                    "update",
-                    "--quiet",
-                    "--init",
-                    "--force",
-                    "--depth",
-                    "1",
-                    "--jobs",
-                    "8",
-                ]
-            )
+        git = _run_git(_auth_env(base_env, cfg.github.org, token))
+        if _current(cfg, git, root, pin):
+            on_step("nothing new")
+            found = record(cfg) | {SYNCED_AT: _stamp()}
+            _write_json(root / REVISIONS, found)
+            return found
+        _copy_stack(root, staged)
+        _fetch_stack(cfg, git, staged, pin, on_step)
     finally:
         app.revoke(token)
-    found = read_revisions(root, _run_git(base_env))
+    git = _run_git(base_env)
+    found = read_revisions(staged, git)
     if pin is not None and found[ODOO] != pin:
         raise StackError("the Odoo pin in stack-pins.yaml must identify a commit")
-    found["odoo_source"] = "branch" if pin is None else "pinned"
-    _write_json(root / REVISIONS, found)
-    _readable(root)
+    if not _checked_out_at(git, staged, found):
+        raise StackError("the synced stack is incomplete")
+    found[ODOO_SOURCE] = "branch" if pin is None else "pinned"
+    found[SYNCED_AT] = _stamp()
+    _write_json(staged / REVISIONS, found)
+    _readable(staged)
+    with _unused(cfg):
+        _replace(root, staged, old)
+    shutil.rmtree(old, ignore_errors=True)  # else the next sync does
     return found
+
+
+def _stamp() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _replace(root: Path, staged: Path, old: Path) -> None:
+    if root.exists():
+        root.rename(old)
+    try:
+        staged.rename(root)
+    except OSError:
+        if old.exists():
+            old.rename(root)
+        raise
+
+
+def _trees(cfg: Config) -> list[tuple[str, str, str]]:
+    """(name, url, branch) of each tree that follows a branch, Odoo first."""
+    org, branch = cfg.github.org, cfg.e2e.stack_branch
+    return [
+        (ODOO, _ODOO_URL, branch),
+        (NORDIC, f"https://github.com/{org}/{NORDIC}.git", "18.0"),
+        *((p, f"https://github.com/{org}/{p}.git", branch) for p in PARENTS),
+    ]
+
+
+def _current(cfg: Config, git: Callable[..., str], root: Path, pin: str | None) -> bool:
+    """The stack is complete, and each tree is at its branch's tip or at its
+    pin (the submodules follow their parents' commits)."""
+    try:
+        known, found = record(cfg), revisions(cfg)
+        if not _checked_out_at(git, root, found):
+            return False
+    except StackError:
+        return False
+    if known.get(ODOO_SOURCE) != ("branch" if pin is None else "pinned"):
+        return False
+    for name, url, branch in _trees(cfg):
+        if name == ODOO and pin is not None:
+            tip = pin
+        else:
+            tip = git(["ls-remote", url, f"refs/heads/{branch}"]).split("\t")[0]
+        if found.get(name) != tip:
+            return False
+    return True
+
+
+def _checked_out_at(
+    git: Callable[..., str], root: Path, found: Mapping[str, str]
+) -> bool:
+    return all(
+        (root / path / ".git").exists()
+        and git(["-C", str(root / path), "rev-parse", "HEAD"]) == sha
+        for path, sha in found.items()
+    )
+
+
+def _copy_stack(root: Path, staged: Path) -> None:
+    """The current stack in `staged`, for git to bring up to date. The
+    checkouts' files and git's objects are hard links: git replaces such a
+    file and never writes into it, so the current stack stays whole and the
+    copy takes little disk. The rest of git's own files are copied."""
+    for top, dirs, files in os.walk(root, followlinks=False):
+        rel = Path(top).relative_to(root)
+        (staged / rel).mkdir(parents=True)
+        own = ".git" in rel.parts and "objects" not in rel.parts
+        for name in list(dirs):
+            if os.path.islink(os.path.join(top, name)):
+                dirs.remove(name)
+                files.append(name)
+        for name in files:
+            source, dest = os.path.join(top, name), staged / rel / name
+            if own or name == ".git" or os.path.islink(source):
+                shutil.copy2(source, dest, follow_symlinks=False)
+            else:
+                os.link(source, dest)
+    staged.mkdir(parents=True, exist_ok=True)  # no stack yet
+
+
+def _fetch_stack(
+    cfg: Config,
+    git: Callable[..., str],
+    root: Path,
+    pin: str | None,
+    on_step: Callable[[str], None],
+) -> None:
+    for name, url, branch in _trees(cfg):
+        tree = root / name
+        if name == ODOO and pin is not None:
+            on_step(f"{name} (pinned)")
+            _sync_pinned_odoo(git, tree, branch, pin)
+            continue
+        also = " and its submodules" if name in PARENTS else ""
+        on_step(f"{name} ({branch}){also}")
+        _sync_tree(git, tree, url, branch)
+        if name in PARENTS:
+            git(["-C", str(tree), "submodule", "sync", "--quiet"])
+            update = ["submodule", "update", "--quiet", "--init", "--force"]
+            git(["-C", str(tree), *update, "--depth", "1", "--jobs", "8"])
 
 
 def _write_json(path: Path, data: dict[str, str]) -> None:
