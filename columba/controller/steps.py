@@ -119,7 +119,6 @@ class Facts:
     started: datetime  # the claim
     phases: Sequence[Span] = ()  # the controller's, since the claim
     steps: Sequence[Span] = ()  # the container's
-    gate: datetime | None = None  # the static gate open
     labels: Sequence[tuple[datetime, str]] = ()  # the agent's, as received
     e2e: bool = True
     tests: Mapping[str, int] = field(default_factory=dict)  # run, per module
@@ -207,9 +206,10 @@ def _reached(
         if session.end is not None:
             first[Step.PUBLISH].append(session.end)
         first[Step.WRITE] = [s.start for s in steps if s.phase == "final_turn"]
-        # Until the gate opens the agent reads: a catch-up runs beside it, and
-        # the findings it writes then are those of its reading.
-        gate = facts.gate if facts.e2e else session.start
+        # Until the static gate opens the agent reads: a catch-up runs beside
+        # it, and the findings it writes then are those of its reading.
+        read = (s.end for s in steps if s.phase == "reading" and s.end)
+        gate = min(read, default=None) if facts.e2e else session.start
         if gate is not None:
             gate = max(gate, session.start)
             said = [

@@ -305,11 +305,12 @@ uv run columba stats --review <id>   # one review's phases
 ```
 
 `stats` lists the controller's phases (`queue`, `prepare`, `environment`,
-`review`, `check`, `publish`, `cleanup`, `resume`) and the container's, each
-one run of Odoo with its database or test run (`catch_up`, `upgrade`,
-`install`, `fixtures`, `rehearsal`, `order`, `test`), then `final_turn` and
-`wait_tasks`. A step killed before its end has no duration. Phases only older
-reviews recorded are listed after them.
+`review`, `check`, `publish`, `cleanup`, `resume`) and the container's:
+`reading` (until the static checkpoint), the runs of Odoo, each with its
+database or test run (`catch_up`, `upgrade`, `install`, `fixtures`,
+`rehearsal`, `order`, `test`), then `final_turn` and `wait_tasks`. A step that
+never reached its end has no duration. Phases only older reviews recorded are
+listed after them.
 
 `spend` shows settled and incomplete calls apart. An incomplete call's
 answer did not finish. When the proxy saw the call's usage before the cut

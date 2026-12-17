@@ -38,9 +38,10 @@ LIVE_CONTROLLER_PHASES = (
     "cleanup",  # remove the container, drop the databases and the role
     "resume",  # an interrupted review claimed again: its next attempt (3.2)
 )
-# Steps the runner times inside the container; case_id names the database
-# (`anon`, `scratch`) or the invocation (`T<n>`). Each is one Odoo run.
+# Steps the runner times inside the container. Those with a case_id are one
+# Odoo run each, on a database (`anon`, `scratch`) or of a test (`T<n>`).
 LIVE_CONTAINER_PHASES = (
+    "reading",  # from the session's start to the static gate's opening (9.4)
     "catch_up",  # odoo-bin -u of the installed modules behind the stack (2.7)
     "upgrade",  # odoo-bin -u/-i of the PR's modules, --stop-after-init
     "install",  # scratch installed from nothing

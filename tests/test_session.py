@@ -89,6 +89,7 @@ def session_phases():
 
 def test_live_phase_lists_match_the_plan():
     assert phases.LIVE_CONTAINER_PHASES == (
+        "reading",
         "catch_up",
         "upgrade",
         "install",

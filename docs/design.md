@@ -130,8 +130,8 @@ controller publishes whatever coherent result it last saved.
    started comment when the review starts or waits for an approver. From the
    claim to its end, a thread of its own (`live_page.py`) keeps the check's
    page current (story 9.4): `steps.py` words what was recorded (the
-   controller's phases, the container's `phases.jsonl` and `tests.jsonl`, the
-   static gate) and, where nothing is, the agent's last label. It is sent
+   controller's phases, the container's `phases.jsonl` and `tests.jsonl`) and,
+   where nothing is, the agent's last label. It is sent
    outside the publisher lock, so GitHub can hold back neither the supervision
    nor the review; only the check's verdict waits for a page on its way.
 6. **Prepare** (FR23, FR31, FR41). The **review base** is the tip of the PR's
@@ -201,7 +201,8 @@ controller publishes whatever coherent result it last saved.
    scripts, upgrades, deploy orders and browser checks through the
    `e2e-tester` subagent, in each relevant company context (FR26). It
    keeps its three files current. The bring-up and `odoo-env` record each
-   step that takes minutes in `out/phases.jsonl`, as it starts and as it ends;
+   step that takes minutes in `out/phases.jsonl`, as it starts and as it ends,
+   and the checkpoint watcher the reading, which ends as the static gate opens;
    the agent's own progress steps go to `out/progress.jsonl`. The check shows
    only the controller's phrases for them.
    Ending its turn ends the review and stops whatever it left running, so

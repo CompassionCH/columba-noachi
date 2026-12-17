@@ -23,9 +23,12 @@ class Timeline:
     """What a review had recorded at any moment of its life."""
 
     def __init__(self, started, *, phases, steps=(), gate=None, labels=(), tests=()):
-        self.started, self.gate = at(started), gate and at(gate)
+        self.started = at(started)
         self.phases = [self.span(*row) for row in phases]
         self.steps = [self.span(*row) for row in steps]
+        if gate:  # the end of the reading, which starts with the session
+            (review,) = (s for s in self.phases if s.phase == "review")
+            self.steps.append(Span("reading", review.start, at(gate)))
         self.labels = [(at(when), label) for when, label in labels]
         self.tests = [(at(when), module, count) for when, module, count in tests]
 
@@ -49,7 +52,6 @@ class Timeline:
             started=self.started,
             phases=known(self.phases),
             steps=known(self.steps),
-            gate=self.gate if self.gate and self.gate <= now else None,
             labels=[row for row in self.labels if row[0] <= now],
             tests=counts,
             **{"modules": {MODULE}, **extra},
@@ -244,7 +246,7 @@ def test_a_resumed_review_says_so_and_starts_its_steps_again():
         phases=[("resume", "12:00", "12:00"), ("environment", "12:00:20", "12:05"),
                 ("review", "12:05")],
         steps=[("catch_up", "12:05", "12:10"), ("upgrade", "12:10", "12:11")],
-        gate="11:20",  # in the attempt before
+        gate="12:05",  # since the attempt before
     )  # fmt: skip
     page = timeline.page("12:03", attempt=2)
     assert page.title == "Preparing the code and databases (step 1 of 6), 3 min"
@@ -361,7 +363,8 @@ def test_how_long_it_usually_takes():
 
 # --- D4, D10: what it can say -------------------------------------------------------
 
-SILENT = {"queue", "prepare", "review", "resume", "final_turn", "wait_tasks"}
+SILENT = {"queue", "prepare", "review", "resume"}
+SILENT |= {"reading", "final_turn", "wait_tasks"}
 
 
 def test_every_phase_and_every_label_has_its_phrase():
@@ -378,8 +381,7 @@ def live(*running, labels=(), **extra):
     facts = Facts(
         started=at("10:00"),
         phases=[Span("review", at("10:05"))],
-        steps=running,
-        gate=at("10:10"),
+        steps=[Span("reading", at("10:05"), at("10:10")), *running],
         labels=labels,
         **extra,
     )

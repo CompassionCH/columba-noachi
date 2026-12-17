@@ -7,13 +7,12 @@ hands it what it learns (`say`, `follow`), so neither a slow GitHub nor a busy
 database ever holds back the supervision or the publication; a round that
 fails is logged and the next one shows a newer page. It reads the state on a
 connection of its own, for a moment, and never writes it. What the container
-wrote is read like its other result files, and only as phase names, times,
-counts and the gate's state.
+wrote is read like its other result files, and only as phase names, times and
+counts.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import sqlite3
 import threading
@@ -71,7 +70,6 @@ class LivePage:
         self._thread = threading.Thread(target=self._main, name="page", daemon=True)
         self._labels: list[tuple[datetime, str]] = []
         self._root: Path | None = None
-        self._gate: datetime | None = None
         self._tests: tuple[object, dict[str, int]] = (None, {})
         self._usual: tuple[float, float] | None = None
         self._usual_read = False
@@ -187,7 +185,6 @@ class LivePage:
             "steps": [
                 steps.Span.of(event) for event in launcher.container_events(dirs.out)[0]
             ],
-            "gate": self._gate_opened(dirs.out),
             "tests": self._tests_run(dirs.out),
         }
         env = launcher.env_data(dirs)
@@ -200,51 +197,25 @@ class LivePage:
             )
         return facts
 
-    def _gate_opened(self, out: Path) -> datetime | None:
-        """When the static gate opened: the time of the first checkpoint seen
-        that opens it."""
-        if self._gate is None and (path := session.current_checkpoint(out)):
-            raw, _ = cp.read_bytes(path, session.CHECKPOINT_META, cp.MAX_BYTES)
-            try:
-                meta = json.loads(raw or b"{}")
-                if meta["kind"] in ("static", "full"):
-                    self._gate = now = self._now()
-                    taken = datetime.fromisoformat(meta["taken_at"])
-                    self._gate = min(now, taken)
-            except (ValueError, KeyError, TypeError, RecursionError):
-                pass  # not written yet, or not the watcher's
-        return self._gate
-
     def _tests_run(self, out: Path) -> dict[str, int]:
-        """The tests recorded so far, skipped ones left out, per module. Read
-        again only when the file has changed."""
+        """The valid records of tests that ran, per module: neither a skipped
+        one nor a class that never started. Read again only when the file has
+        changed."""
         try:
             info = (out / session.TESTS).lstat()
         except OSError:
             return {}
         version = (out, info.st_size, info.st_mtime_ns)
         if self._tests[0] != version:
-            raw, _ = cp.read_bytes(out, session.TESTS, cp.JSONL_MAX_BYTES)
-            self._tests = (version, dict(count_tests(raw or b"")))
+            ran = Counter(
+                record["module"]
+                for record in cp.read_jsonl(out, session.TESTS)
+                if record["record"] == "method"
+                and record["method"] is not None
+                and record["outcome"] != "skipped"
+            )
+            self._tests = (version, dict(ran))
         return self._tests[1]
-
-
-def count_tests(raw: bytes) -> Counter[str]:
-    found: Counter[str] = Counter()
-    for line in raw.splitlines():
-        try:
-            record = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if (
-            isinstance(record, dict)
-            and record.get("record") == "method"
-            and isinstance(record.get("method"), str)
-            and isinstance(record.get("module"), str)
-            and record.get("outcome") != "skipped"
-        ):
-            found[record["module"]] += 1
-    return found
 
 
 def usual(db: sqlite3.Connection, repo: str) -> tuple[float, float] | None:

@@ -32,6 +32,21 @@ def after(minutes: float) -> str:
     return when.isoformat(timespec="milliseconds")
 
 
+def method(module, name, outcome="pass", **fields):
+    return {
+        "record": "method",
+        "invocation": "T1",
+        "module": module,
+        "class": "TestPay",
+        "method": name,
+        "phase": "post_install",
+        "outcome": outcome,
+        "duration_s": 0.1,
+        "failure": "KeyError: 'x'" if outcome in ("fail", "error") else None,
+        **fields,
+    }
+
+
 class World:
     """One claimed review: its state, its directory and its page."""
 
@@ -102,21 +117,10 @@ class World:
         }
         (self.root / "env" / "env.json").write_text(json.dumps(data))
 
-    def gate(self, taken_at, kind="static"):
-        root = self.out / session.CHECKPOINT_DIR
-        seq = len(list(root.glob("gen-*"))) + 1 if root.exists() else 1
-        path = root / session.generation_name(seq)
-        path.mkdir(parents=True)
-        meta = {"kind": kind, "taken_at": taken_at}
-        (path / session.CHECKPOINT_META).write_text(json.dumps(meta))
-        (root / session.CHECKPOINT_CURRENT).unlink(missing_ok=True)
-        (root / session.CHECKPOINT_CURRENT).symlink_to(path.name)
-
     def tests(self, module, count, outcome="pass", first=1):
         with (self.out / session.TESTS).open("a") as f:
             for n in range(first, first + count):
-                record = {"record": "method", "module": module, "method": f"test_{n}"}
-                f.write(json.dumps({**record, "outcome": outcome}) + "\n")
+                f.write(json.dumps(method(module, f"test_{n}", outcome)) + "\n")
 
     def call(self, start, end=None):
         with self.state.db:
@@ -150,16 +154,15 @@ def test_the_facts_come_from_the_records(world):
     world.state.db.execute("DELETE FROM phases WHERE phase = 'environment'")
     world.phase("environment", 0.3, 6.5)
     world.phase("review", 6.5)
+    world.step("reading", 6.6, case_id=None)
     world.step("catch_up", 6.6, case_id="anon")
     page.say("reading the diff")
     assert world.at(7).news[1] == (
         "reading the diff, meanwhile bringing the copy up to date"
     )
-    world.gate(after(8.4), kind="notes")
     assert world.at(8.5).news[0] == steps.Step.READ
-    world.gate(after(8.6))
+    phases.append(world.out, phases.Event("reading", after(6.6), after(8.6), "ok"))
     assert world.at(9).news[0] == steps.Step.SET_UP
-    world.gate(after(15), kind="full")  # a later checkpoint opens nothing again
     phases.append(
         world.out,
         phases.Event("catch_up", after(6.6), after(12), "ok", "anon"),
@@ -179,6 +182,26 @@ def test_the_facts_come_from_the_records(world):
     assert "| Read the changes | done | 2 min |" in world.at(26).summary
     world.tests("my_compassion", 1, first=9)
     assert "7 run so far" in world.at(26).news[1]
+
+
+def test_only_valid_records_of_tests_that_ran_count(world):
+    """A bad line costs itself only."""
+    world.page.follow(world.root)
+    lines = [
+        method("my_compassion", "test_a"),
+        method("my_compassion", "test_b", "error"),
+        method("my_compassion", "test_c", "skipped"),
+        method("my_compassion", None, "error"),  # its setUpClass failed
+        method("my_compassion", "test_d", "invented"),
+        {"record": "method", "module": "my_compassion", "method": "test_e"},
+        method("my_compassion", "test_f", failure="x" * 9000),
+        method("../../etc", "test_g"),
+    ]
+    with (world.out / session.TESTS).open("w") as f:
+        f.write("[" * 50_000 + "\n")
+        f.writelines(json.dumps(line) + "\n" for line in lines)
+        f.write(json.dumps(method("my_compassion", "test_h")) + "\n")
+    assert world.page.facts().tests == {"my_compassion": 3}
 
 
 def test_without_a_database_the_page_has_four_steps(world):
@@ -259,7 +282,7 @@ def test_nothing_the_container_plants_reaches_the_page(world):
     page = world.page
     page.follow(world.root)
     world.phase("review", 1)
-    world.gate(after(2))
+    world.step("reading", 1, 2, case_id=None)
     world.step("install", 3, 8, "failed")
     world.tests("sale_private", 2, "fail")
     world.tests(secret, 1, "error")

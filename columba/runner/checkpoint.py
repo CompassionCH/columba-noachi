@@ -6,7 +6,8 @@ at most 1 MB each), the invocation ids of `out/tests.jsonl` and of the
 carried attempts, the declared checks of the current generation and
 `changes_modules` from env.json. When the set is coherent
 (`schemas.checkpoint_problems` empty) and differs from the current
-generation's, it becomes the next generation (`columba.checkpoint`). A
+generation's, it becomes the next generation (`columba.checkpoint`). The
+first one that opens the static gate ends the `reading` phase. A
 broken write, a dangling reference or an unchanged set is left alone: the
 current generation stands. The bring-up's static gate, the controller's
 collection and a resume all read the current generation only.
@@ -23,7 +24,8 @@ from pathlib import Path
 from typing import Any
 
 from columba import checkpoint as cp
-from columba import schemas, session
+from columba import phases, schemas, session
+from columba.runner.odoo_env import static_gate_open
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +51,7 @@ class Watcher:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self.taken = 0  # generations written by this watcher
+        self._reading: str | None = None  # since when, until the gate opens
 
     def changes(self) -> bool:
         try:
@@ -117,11 +120,21 @@ class Watcher:
             check=check,
         )
         self.taken += 1
+        self._end_reading(taken.meta["taken_at"])
         return taken
+
+    def _end_reading(self, at: str) -> None:
+        if self._reading is not None and static_gate_open(self.out):
+            event = phases.Event("reading", self._reading, at, "ok")
+            phases.append(self.out, event)
+            self._reading = None
 
     # --- the thread -------------------------------------------------------------
 
     def start(self) -> None:
+        self._reading = started = phases.now()
+        phases.append(self.out, phases.Event("reading", started))
+        self._end_reading(started)  # a resumed attempt's gate is open already
         self._thread = threading.Thread(
             target=self._main, name="checkpoint", daemon=True
         )
