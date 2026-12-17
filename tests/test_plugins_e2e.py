@@ -67,10 +67,9 @@ def test_the_image_loads_the_rules_plugins(tmp_path):
     given = tmp_path / "plugins"
     plugins.give(cfg, given)
     names, _ = plugins.given(given)
-    # the folders the orchestrator gives to rules-reviewer
-    for skill in ("code-rules/skills/rules", "code-rules/skills/adr"):
-        assert (given / skill / "SKILL.md").is_file()
-    assert (given / "odoo-rules/skills/rules/SKILL.md").is_file()
+    for name, used in plugins.USED.items():
+        for file in used:
+            assert (given / name / file).is_file()
     mounts = [(given, launcher.PLUGINS_DIR), (launcher.AGENTS_DIR, "/columba/agents")]
     done = subprocess.run(
         [

@@ -13,6 +13,7 @@ from tests.stack_world import git
 FILES = {
     "code-rules/agents/rules-reviewer.md": "---\nname: rules-reviewer\n---\nReview.\n",
     "code-rules/skills/rules/SKILL.md": "rules\n",
+    "code-rules/skills/adr/SKILL.md": "adr\n",
     "code-rules/NOTICE.md": "notice\n",
     "odoo-rules/skills/rules/SKILL.md": "odoo rules\n",
     "ticket/skills/ticket/SKILL.md": "ticket\n",

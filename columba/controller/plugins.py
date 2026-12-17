@@ -48,6 +48,15 @@ _MANIFEST = {
 # The front matter fields of an agent or a skill that start something of
 # their own: the hooks of a skill; a plugin's agent has both ignored today.
 _FRONT_MATTER_REFUSED = ("hooks", "mcpServers")
+# What the orchestrator's prompt names of each plugin.
+USED = {
+    "code-rules": (
+        "agents/rules-reviewer.md",
+        "skills/rules/SKILL.md",
+        "skills/adr/SKILL.md",
+    ),
+    "odoo-rules": ("skills/rules/SKILL.md",),
+}
 
 
 def _as_stack(cfg: Config) -> Config:
@@ -105,9 +114,10 @@ def given(dest: Path) -> tuple[list[str], str | None]:
 
 
 def _checked(cfg: Config, root: Path) -> list[Path]:
-    """The configured plugins in the checkout at `root`, each with skills
-    and agents only, and no symbolic link: in the review's container one
-    could make the PR's files pass for the team's rules."""
+    """The configured plugins in the checkout at `root`, each with what the
+    prompt names, skills and agents only, and no symbolic link: in the
+    review's container one could make the PR's files pass for the team's
+    rules."""
     home = root / cfg.review.plugins_repo / "plugins"
     found = [home / name for name in cfg.review.plugins]
     inside = (path for plugin in found for path in plugin.rglob("*"))
@@ -118,6 +128,9 @@ def _checked(cfg: Config, root: Path) -> list[Path]:
             )
     for plugin in found:
         name = plugin.name
+        for file in USED.get(name, ()):
+            if not (plugin / file).is_file():
+                raise stack.StackError(f"the toolkit has no {name}/{file}")
         try:
             manifest = json.loads(
                 (plugin / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")

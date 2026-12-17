@@ -127,6 +127,19 @@ def test_hooks_and_mcp_servers_in_a_front_matter_are_refused(
     assert toolkit.rules() == "rules\n"
 
 
+@pytest.mark.parametrize(
+    "file", [f"{name}/{file}" for name, files in plugins.USED.items() for file in files]
+)
+def test_a_toolkit_without_a_file_the_prompt_names_is_refused(toolkit, file):
+    plugins.sync(toolkit.cfg)
+    path = toolkit.work / "plugins" / file
+    path.rename(path.with_name("renamed.md"))
+    toolkit.push()
+    with pytest.raises(StackError, match=f"the toolkit has no {file}"):
+        plugins.sync(toolkit.cfg)
+    assert toolkit.rules() == "rules\n"
+
+
 def test_without_plugins_nothing_is_cloned_nor_given(toolkit, tmp_path):
     none = replace(toolkit.cfg, review=replace(toolkit.cfg.review, plugins=()))
     assert not plugins.is_stale(none)

@@ -10,7 +10,7 @@ import pytest
 
 from columba import config as columba_config
 from columba.config import DEFAULT_HUMAN_NEEDED, HumanNeededRule
-from columba.controller import launcher, rules
+from columba.controller import launcher, plugins, rules
 from columba.controller.diff import Diff
 from columba.controller.render import render_review
 from columba.controller.triage import triage
@@ -349,8 +349,10 @@ def test_the_orchestrator_names_agent_docs_and_rules_reviewer_conditionally():
     assert "are code under review" in text
     assert "`code-rules:rules-reviewer`" in text
     assert "When that agent is available and the pull request changes code" in text
-    for folder in ("code-rules/skills/rules", "odoo-rules/skills/rules"):
-        assert f"`{launcher.PLUGINS_DIR}/{folder}/`" in text
+    for name, used in plugins.USED.items():
+        for skill in (file for file in used if file.startswith("skills/")):
+            folder = skill.removesuffix("SKILL.md")
+            assert f"`{launcher.PLUGINS_DIR}/{name}/{folder}`" in text
     assert "quotes that line" in " ".join(orchestrator_instructions().split())
 
 
