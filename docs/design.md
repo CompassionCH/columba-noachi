@@ -301,8 +301,8 @@ the final reserve, its session resumes as a new attempt in the same
 directory with the environment rebuilt and the checkpoint carried forward,
 or its last checkpoint is published unfinished (`interrupted`). So is one
 that Columba stopped and whose head came back (a draft labelled again, a
-branch put back): what it had collected when it was stopped is no result, so
-its session resumes first. Publishing after a restart launches nothing: it
+branch put back): what it had collected when it was stopped before its final
+turn is no result, so its session resumes first. Publishing after a restart launches nothing: it
 needs no exact head, credential or session, and judges the PR against the
 branch and the push stored at the launch. A claim whose cleanup could not be confirmed keeps its slot and is
 recovered on a later iteration; one that never spent then counts as a worker

@@ -561,16 +561,27 @@ def test_a_live_directory_is_a_live_checkpoint(state, cfg):
 
 
 @pytest.mark.parametrize(
-    ("stop", "collected"), [(None, True), ("time_limit", True), ("stopped", False)]
+    ("stop", "wrap_up", "collected"),
+    [
+        (None, None, True),
+        ("time_limit", "time", True),
+        ("stopped", None, False),
+        ("stopped", "time", True),
+        ("stopped", "final_due", True),
+    ],
 )
 def test_what_a_stopped_review_left_is_no_result_of_its_own(
-    state, cfg, stop, collected
+    state, cfg, stop, wrap_up, collected
 ):
     """Story 9.1 D4: Columba stopped it because the PR was a draft. Once the
-    PR is eligible again the session goes on; nothing unfinished is posted."""
+    PR is eligible again the session goes on; nothing unfinished is posted.
+    One already in its final turn has had its time or its money (ADR 0011):
+    what it left is its result."""
     job = paused(state, cfg)
     root = live_dir(cfg, job, collected=True)
-    (root / "collected" / "stop.json").write_text(json.dumps({"stop": stop}))
+    (root / "collected" / "stop.json").write_text(
+        json.dumps({"stop": stop, "wrap_up": wrap_up})
+    )
     job = with_dir(state, job, root, session_id=SESSION)
     assert resumes.checkpoint(job, cfg) == Checkpoint(
         resumes.LIVE, collected=collected, session=True, checkpoint=True
