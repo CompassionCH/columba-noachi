@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -13,14 +16,12 @@ from pathlib import Path
 import httpx
 import pytest
 
-from columba import session
 from columba.config import RepoConfig
-from columba.controller import launcher
 from columba.controller.delta import Since
 from columba.controller.diff import Diff
 from columba.controller.eligibility import Launched, PullHead, recheck
 from columba.controller.github import GitHub, GitHubApp, GitHubError, role_scopes
-from columba.controller.publisher import Outcome, Publisher, guard_hits, step_label
+from columba.controller.publisher import Outcome, Publisher, guard_hits
 from columba.controller.render import PauseReason, Reason, Status, Verdict
 from columba.controller.sanitize import sanitize
 from columba.controller.state import State
@@ -74,25 +75,15 @@ URL = "https://github.com/acme/site/pull/1#pullrequestreview-99"
 class Clock:
     def __init__(self):
         self.now = 0.0
-        self.callbacks = []
 
     def __call__(self):
         return self.now
 
-    def later(self, delay, callback):
-        from threading import Event
-
-        cancelled = Event()
-        self.callbacks.append((self.now + delay, callback, cancelled))
-        return cancelled.set
-
     def advance(self, seconds):
         self.now += seconds
-        while self.callbacks and min(row[0] for row in self.callbacks) <= self.now:
-            self.callbacks.sort(key=lambda row: row[0])
-            _, callback, cancelled = self.callbacks.pop(0)
-            if not cancelled.is_set():
-                callback()
+
+
+PAGE = ("Reading the changes (step 2 of 6), 8 min", "| Step | State | Time |")
 
 
 def pr_data(number=1, sha=SHA, ref="18.0", state="open", **fields):
@@ -236,8 +227,6 @@ def publisher(setup, mode="live", *, clock=None, state=None, sample=False):
         or State(
             cfg.state_dir / "samples" / cfg.db_path.name if sample else cfg.db_path
         ),
-        monotonic=clock,
-        call_later=clock.later,
         now=lambda: datetime.fromtimestamp(clock.now, UTC),
         sample=sample,
     )
@@ -280,7 +269,7 @@ def test_closed_gate_writes_equivalent_files(setup, fake, mode, number):
     pub = publisher(setup, mode)
     pub.start(head, 2)
     pub.set_status(head, Status.RUNNING)
-    pub.progress(head, "Analyse en cours", secrets=(), diff_text="")
+    pub.show_page(head, *PAGE)
     assert pub.publish_review(head, result(finding()), secrets=()) == Outcome.PUBLISHED
     pub.finish(head, Verdict.CHANGES_REQUESTED, None)
     pub.set_status(head, Status.DONE, verdict=Verdict.CHANGES_REQUESTED)
@@ -365,42 +354,9 @@ def test_paused_uses_the_configured_runaway_factor_and_can_resume(setup, fake):
     assert remote.comments[1][0]["body"].startswith("Columba is reviewing")
 
 
-@pytest.mark.parametrize(
-    "raw",
-    [
-        "mail private@hidden.test",
-        "www.private.test",
-        "https://private.test",
-        "sk-ant-synthetic",
-        "exact secret here",
-        "two\nlines",
-        "emoji 😀",
-        "a" * 200,
-        None,
-        {"step": "Unexpected object"},
-    ],
-)
-def test_untrusted_progress_cannot_change_last_valid_step(raw):
-    assert step_label(raw, secrets=("exact secret",), diff_text="") is None
-    assert step_label("  Vérifié 3 (日本語) - lint / tests.  ") == (
-        "Vérifié 3 (日本語) - lint / tests."
-    )
-
-
-@pytest.mark.parametrize(
-    "step", [*session.PROGRESS_LABELS, "reviewing my_compassion", "reviewing (root)"]
-)
-def test_every_label_the_launcher_shows_passes_the_publisher(step):
-    """Two were dropped without a trace: an apostrophe, and a module's `_`."""
-    label = launcher.progress_label(step, areas=("my_compassion", "(root)"))
-    assert label == step
-    assert step_label(label) == step
-
-
-def test_check_has_one_run_and_coalesces_to_latest_valid_step(setup, fake):
+def test_a_check_has_one_run_from_the_queue_to_its_verdict(setup, fake):
     _, _, remote = setup
-    clock = Clock()
-    pub = publisher(setup, clock=clock)
+    pub = publisher(setup)
     head = PullHead.from_api("site", pr_data())
     pub.start(head, 2)
     check = remote.checks[0]
@@ -412,28 +368,134 @@ def test_check_has_one_run_and_coalesces_to_latest_valid_step(setup, fake):
 
     pub.set_queue_position(head, 1)
     assert check["output"]["summary"] == "Position 1 in the queue."
-    patch_path = f"{CHECKS}/{check['id']}"
-    pub.progress(head, "first", secrets=(), diff_text="")
+    pub.show_page(head, *PAGE)
     assert check["status"] == "in_progress"
-    assert check["output"]["title"] == "first"
-    clock.advance(5)
-    pub.progress(head, "obsolete", secrets=(), diff_text="")
-    pub.progress(head, "latest", secrets=(), diff_text="")
-    pub.progress(head, "bad@private.test", secrets=(), diff_text="")
-    assert len(fake.calls("PATCH", patch_path)) == 2
-    clock.advance(5)
-    assert check["output"]["title"] == "latest"
-    pub.progress(head, "too late", secrets=(), diff_text="")
+    assert (check["output"]["title"], check["output"]["summary"]) == PAGE
+    pub.show_page(head, "Testing the changes (step 4 of 6), 27 min", "later")
+    assert check["output"]["title"].startswith("Testing")
     pub.finish(head, None, Reason.PR_CLOSED)
-    assert check["status"] == "completed"
-    assert check["conclusion"] == "neutral"
+    ended = {**check, "output": dict(check["output"])}
+    assert (check["status"], check["conclusion"]) == ("completed", "neutral")
     assert check["output"]["title"] == "No verdict: PR closed"
-    pub.progress(head, "after finish", secrets=(), diff_text="")
+    pub.show_page(head, *PAGE)
     pub.set_queue_position(head, 1)
     pub.finish(head, Verdict.NO_BLOCKING_ISSUES, None)
-    clock.advance(20)
-    assert len(fake.calls("PATCH", patch_path)) == 4
+    assert check == ended
+    assert len(fake.calls("PATCH", f"{CHECKS}/{check['id']}")) == 4
     assert len(fake.calls("POST", CHECKS)) == 1
+
+
+# --- story 9.4: the page of a running review ------------------------------------
+
+
+def hold_page(fake, path):
+    """GitHub's answer to the next page update waits for `release`."""
+    sent, release = threading.Event(), threading.Event()
+    update = fake.routes["PATCH", path]
+
+    def slow(request):
+        if json.loads(request.content)["status"] == "in_progress":
+            sent.set()
+            assert release.wait(20)
+        return update(request)
+
+    fake.on("PATCH", path, slow)
+    return sent, release
+
+
+def test_a_page_stuck_at_github_holds_back_neither_the_review_nor_the_rest(setup, fake):
+    """D7: the review is posted meanwhile; the verdict alone waits for the
+    page's request to be over, so that it cannot land after it."""
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, status=Status.RUNNING)
+    check = remote.checks[0]
+    sent, release = hold_page(fake, f"{CHECKS}/{check['id']}")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        late = pool.submit(pub.show_page, head, *PAGE)
+        assert sent.wait(5)
+        began = time.monotonic()
+        publish = pub.publish_review(head, result(finding()), secrets=())
+        assert publish == Outcome.PUBLISHED and len(remote.reviews[1]) == 1
+        assert time.monotonic() - began < 2
+        verdict = (head, Verdict.CHANGES_REQUESTED, None)
+        assert pub.finalize(*verdict, status=Status.DONE) == Outcome.PENDING
+        assert time.monotonic() - began < 5
+        assert check["status"] == "in_progress"
+        release.set()
+        late.result(5)
+        assert pub.finalize(*verdict, status=Status.DONE) is None
+    assert (check["status"], check["conclusion"]) == ("completed", "failure")
+    assert check["output"]["title"] == "Changes requested"
+
+
+def test_a_page_never_follows_the_verdict_sent_while_it_read_the_check(setup, fake):
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, status=Status.RUNNING)
+    check = remote.checks[0]
+    path = f"{CHECKS}/{check['id']}"
+    read = fake.routes["GET", path]
+
+    def finished_meanwhile(request):
+        fake.on("GET", path, read)
+        running = dict(check)
+        pub.finish(head, Verdict.NO_BLOCKING_ISSUES, None)
+        return running
+
+    fake.on("GET", path, finished_meanwhile)
+    pub.show_page(head, *PAGE)
+    assert (check["status"], check["conclusion"]) == ("completed", "success")
+    assert check["output"]["title"] == "No blocking issues"
+
+
+def test_a_page_never_reopens_a_check_only_github_knows_ended(setup, fake, tmp_path):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    first = publisher(setup)
+    first.start(head, 1)
+    first.finish(head, Verdict.CHANGES_REQUESTED, None)
+    shutil.rmtree(setup[0].state_dir / "publication")  # the local record is lost
+    fresh = publisher(setup, state=State(tmp_path / "new.sqlite"))
+    fresh.start(head, status=Status.RUNNING)
+    fresh.show_page(head, *PAGE)
+    assert remote.checks[0]["status"] == "completed"
+    assert remote.checks[0]["output"]["title"] == "Changes requested"
+
+
+@pytest.mark.parametrize("status", [403, 429, 502])
+def test_a_refused_page_raises_at_once_and_is_not_sent_again(
+    setup, fake, rsa_key, status
+):
+    """The next page replaces it; waiting here would hold the page lock."""
+    cfg, _, remote = setup
+    clock = Clock()
+    pub = publisher((cfg, make_app(cfg, fake, rsa_key, clock), remote))
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, status=Status.RUNNING)
+    path = f"{CHECKS}/{remote.checks[0]['id']}"
+    fake.on("PATCH", path, status)
+    before = clock.now
+    with pytest.raises(GitHubError):
+        pub.show_page(head, *PAGE)
+    assert len(fake.calls("PATCH", path)) == 1
+    assert clock.now - before <= 1
+
+
+def test_the_check_state_of_the_version_before_is_read(setup, fake):
+    """It kept a progress deadline and event there."""
+    cfg, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    publisher(setup).start(head, status=Status.RUNNING)
+    (path,) = (cfg.state_dir / "publication").rglob(".check-state.json")
+    data = json.loads(path.read_text())
+    path.write_text(json.dumps({**data, "last_progress": 12.5, "latest_event": "x"}))
+    pub = publisher(setup)
+    pub.show_page(head, *PAGE)
+    assert remote.checks[0]["output"]["title"] == PAGE[0]
+    assert not pub.shown_final("site", 1, SHA)
 
 
 @pytest.mark.parametrize(
@@ -662,7 +724,7 @@ def test_remote_objects_reused_with_empty_state_and_left_final(setup, fake, tmp_
 
     fresh.start(head, 13)
     fresh.set_status(head, Status.RUNNING)
-    fresh.progress(head, "restarted", secrets=(), diff_text="")
+    fresh.show_page(head, *PAGE)
     assert fresh.publish_review(head, data, secrets=()) == Outcome.ALREADY_PUBLISHED
     fresh.finish(head, None, Reason.INVALID_RESULT)
     fresh.set_status(head, Status.HELD)
@@ -846,19 +908,16 @@ def publish_test(setup, fake, monkeypatch):
         cli.GitHubApp, "from_config", classmethod(lambda cls, cfg, http: app)
     )
 
-    def run(source, *, mode="live", steps=None):
+    def run(source, *, mode="live"):
         monkeypatch.setattr(
             cli.config_mod, "load", lambda path: replace(cfg, mode=mode)
         )
-        args = ["publish-test", "--pr", "1", "--findings", str(source)]
-        if steps:
-            args.extend(["--steps", steps])
-        return cli.main(args)
+        return cli.main(["publish-test", "--pr", "1", "--findings", str(source)])
 
     return run
 
 
-def test_cli_sample_dry_run_runs_steps_and_writes_body_only(setup, fake, publish_test):
+def test_cli_sample_dry_run_writes_body_only(setup, fake, publish_test):
     cfg, _, _ = setup
     fake.on(
         "GET",
@@ -870,7 +929,7 @@ def test_cli_sample_dry_run_runs_steps_and_writes_body_only(setup, fake, publish
             }
         ],
     )
-    assert publish_test("sample", mode="dry-run", steps="Indexing,Linting") == 0
+    assert publish_test("sample", mode="dry-run") == 0
     assert not publication_requests(fake)
     directory = cfg.state_dir / "samples" / "dry-run" / "site" / "1" / SHA
     payload = json.loads((directory / "review.json").read_text())
@@ -883,7 +942,6 @@ def test_cli_sample_dry_run_runs_steps_and_writes_body_only(setup, fake, publish
     ]
     assert [item["output"]["title"] for item in history] == [
         "Queued",
-        "Indexing",
         "Changes requested",
     ]
 
@@ -898,7 +956,7 @@ def test_cli_sample_live_run_is_idempotent(setup, fake, publish_test):
     assert remote.checks[0]["conclusion"] == "failure"
     assert URL in remote.comments[1][0]["body"]
     before = publication_bodies(fake)
-    assert publish_test("sample", steps="Different step") == 0
+    assert publish_test("sample") == 0
     assert publication_bodies(fake) == before
 
 
@@ -1129,7 +1187,7 @@ def test_cli_does_not_echo_github_error_or_finalize_pending_review(
     assert "REMOTE-PRIVATE-SENTINEL" not in caplog.text
     assert "REMOTE-PRIVATE-SENTINEL" not in capsys.readouterr().out
     before = publication_bodies(fake)
-    assert publish_test("sample", steps="Retry step") == 3
+    assert publish_test("sample") == 3
     assert publication_bodies(fake) == before
     assert remote.checks[0]["status"] == "queued"
     assert remote.comments[1][0]["body"].startswith("Columba is reviewing")
@@ -1247,11 +1305,11 @@ def test_restarted_publisher_updates_known_check_missing_from_listing(setup, fak
     path = f"{CHECKS}/{check['id']}"
     fake.on("GET", CHECK_LIST, {"check_runs": []})
 
-    publisher(setup).progress(head, "Resumed", secrets=(), diff_text="")
+    publisher(setup).show_page(head, *PAGE)
 
     assert fake.calls("GET", path)
     assert check["status"] == "in_progress"
-    assert check["output"]["title"] == "Resumed"
+    assert check["output"]["title"] == PAGE[0]
     assert len(fake.calls("POST", CHECKS)) == 1
 
 
@@ -1269,7 +1327,7 @@ def test_confirmed_check_completion_survives_stale_github_reads(setup, fake):
     before = publication_bodies(fake)
 
     restarted = publisher(setup)
-    restarted.progress(head, "Late step", secrets=(), diff_text="")
+    restarted.show_page(head, *PAGE)
     restarted.set_queue_position(head, 2)
     restarted.finish(head, None, Reason.PR_CLOSED)
 
@@ -1315,33 +1373,14 @@ def test_unconfirmed_check_finish_retries_its_original_payload(setup, fake):
     fake.on("PATCH", path, update)
 
     restarted = publisher(setup)
-    restarted.progress(head, "Late step", secrets=(), diff_text="")
+    restarted.show_page(head, *PAGE)
+    assert check["status"] == "queued"  # its end is owed, not a page
+    restarted.set_queue_position(head, 1)
     assert check["status"] == "completed"
     assert check["conclusion"] == "failure"
     assert [
         json.loads(request.content)["status"] for request in fake.calls("PATCH", path)
     ] == ["completed", "completed"]
-
-
-def test_publishers_share_progress_deadline_and_keep_only_latest_step(setup, fake):
-    _, _, remote = setup
-    clock = Clock()
-    first = publisher(setup, clock=clock)
-    second = publisher(setup, clock=clock)
-    head = PullHead.from_api("site", pr_data())
-    first.start(head, 1)
-    path = f"{CHECKS}/{remote.checks[0]['id']}"
-    first.progress(head, "First", secrets=(), diff_text="")
-    clock.advance(2)
-    second.progress(head, "Intermediate", secrets=(), diff_text="")
-    clock.advance(1)
-    first.progress(head, "Latest", secrets=(), diff_text="")
-
-    assert len(fake.calls("PATCH", path)) == 1
-    clock.advance(7)
-    assert [
-        json.loads(req.content)["output"]["title"] for req in fake.calls("PATCH", path)
-    ] == ["First", "Latest"]
 
 
 def test_independent_apps_share_one_second_publication_deadline(setup, fake, rsa_key):
@@ -1392,7 +1431,7 @@ def test_cli_resumes_unconfirmed_check_completion_before_marking_done(
     assert publish_test("sample") == 3
     assert remote.checks[0]["status"] == "queued"
     assert remote.comments[1][0]["body"].startswith("Columba is reviewing")
-    assert publish_test("sample", steps="Retry step") == 0
+    assert publish_test("sample") == 0
     assert remote.checks[0]["status"] == "completed"
     assert remote.checks[0]["conclusion"] == "failure"
     assert remote.comments[1][0]["body"].startswith("Columba finished reviewing")
@@ -1495,7 +1534,7 @@ def test_cli_validates_file_before_existing_dry_review_shortcut(
     }
     source.write_text(bad[invalid], encoding="utf-8")
 
-    assert publish_test(source, steps="Different step") == 1
+    assert publish_test(source) == 1
     after = {
         path.relative_to(cfg.state_dir): path.read_bytes()
         for path in (cfg.state_dir / "dry-run").rglob("*")
@@ -1505,8 +1544,8 @@ def test_cli_validates_file_before_existing_dry_review_shortcut(
     assert not publication_requests(fake)
 
 
-@pytest.mark.parametrize("interleave_before", ["start", "set_status", "progress"])
-def test_cli_rechecks_pending_before_overlapping_status_or_progress(
+@pytest.mark.parametrize("interleave_before", ["start", "set_status"])
+def test_cli_rechecks_pending_before_an_overlapping_status(
     setup, fake, publish_test, monkeypatch, interleave_before
 ):
     head = PullHead.from_api("site", pr_data())
@@ -1524,34 +1563,9 @@ def test_cli_rechecks_pending_before_overlapping_status_or_progress(
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(Publisher, interleave_before, interleave)
-    assert publish_test("sample", steps="First step") == 3
+    assert publish_test("sample") == 3
     assert len(snapshots) == 1
     assert publication_bodies(fake) == snapshots[0]
-
-
-def test_progress_retries_latest_step_after_transient_check_read(setup, fake):
-    _, _, remote = setup
-    clock = Clock()
-    pub = publisher(setup, clock=clock)
-    head = PullHead.from_api("site", pr_data())
-    pub.start(head, 1)
-    check = remote.checks[0]
-    path = f"{CHECKS}/{check['id']}"
-    direct = fake.routes["GET", path]
-
-    def fail_once(request):
-        fake.on("GET", path, direct)
-        return httpx.Response(503)
-
-    fake.on("GET", path, fail_once)
-    pub.progress(head, "Indexing", secrets=(), diff_text="")
-    assert check["status"] == "queued"
-    assert not fake.calls("PATCH", path)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        pool.submit(clock.advance, 30).result()
-    assert check["status"] == "in_progress"
-    assert check["output"]["title"] == "Indexing"
-    assert len(fake.calls("PATCH", path)) == 1
 
 
 def test_cli_edits_verified_comment_even_when_listing_omits_it(
@@ -1630,25 +1644,19 @@ def test_confirmed_final_comment_survives_stale_direct_read(setup, fake):
     assert comment["body"].startswith("Columba finished reviewing")
 
 
-def test_timed_progress_rechecks_pending_review_before_sending(setup, fake):
+def test_no_page_while_a_review_is_being_posted(setup, fake):
     _, _, remote = setup
     head = PullHead.from_api("site", pr_data())
-    clock = Clock()
-    pub = publisher(setup, clock=clock)
+    pub = publisher(setup)
     pub.start(head, 1)
-    pub.progress(head, "First step", secrets=(), diff_text="")
-    clock.advance(2)
-    pub.progress(head, "Queued step", secrets=(), diff_text="")
+    pub.show_page(head, *PAGE)
     fake.on("POST", REVIEWS, 503)
     with pytest.raises(GitHubError):
-        publisher(setup, clock=clock).publish_review(
-            head, result(finding()), secrets=()
-        )
-
+        publisher(setup).publish_review(head, result(finding()), secrets=())
     before = publication_bodies(fake)
-    clock.advance(10)
+    pub.show_page(head, "Publishing the review (step 6 of 6), 30 min", "later")
     assert publication_bodies(fake) == before
-    assert remote.checks[0]["output"]["title"] == "First step"
+    assert remote.checks[0]["output"]["title"] == PAGE[0]
 
 
 # --- story 1.6: start in a given status, local accessors -----------------------
@@ -1765,18 +1773,16 @@ def test_the_check_follows_each_waiting_running_and_paused_state(setup, fake):
     assert shown()[1] == "Queued"
 
 
-def test_an_unchanged_running_check_keeps_its_live_progress(setup, fake):
+def test_an_unchanged_running_check_keeps_its_page(setup, fake):
     _, _, remote = setup
     head = PullHead.from_api("site", pr_data())
-    clock = Clock()
-    pub = publisher(setup, clock=clock)
+    pub = publisher(setup)
     pub.start(head, status=Status.RUNNING)
-    clock.advance(20)
-    pub.progress(head, "reviewing an area", secrets=(), diff_text="")
-    assert remote.checks[0]["output"]["title"] == "reviewing an area"
+    pub.show_page(head, *PAGE)
+    assert remote.checks[0]["output"]["title"] == PAGE[0]
     writes = len(publication_requests(fake))
     pub.set_check(head, Status.RUNNING)
-    assert remote.checks[0]["output"]["title"] == "reviewing an area"
+    assert remote.checks[0]["output"]["title"] == PAGE[0]
     assert len(publication_requests(fake)) == writes
 
 

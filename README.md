@@ -57,6 +57,8 @@ One review gives the verdict, ranks findings on the changed lines, and records w
 - **Must fix** · Preserve the donor’s choice when redisplaying the form after a validation error.
 - **Browser check** · Selected *Monthly*, left a required field empty, and submitted. The form reopened with *One-time* selected.
 
+While a review runs, its check lists the steps, their times and what runs now. An agent reads the same page with `gh api "repos/CompassionCH/<repo>/commits/pull/<number>/head/check-runs?check_name=Columba%20review" --jq '.check_runs[0].output | .title, .summary'`.
+
 A new push gets a review of what changed. If time or budget runs out, Columba posts its findings so far and says what remains unchecked. A person decides whether to approve and merge.
 
 [Operations](docs/operations.md) · [System design](docs/design.md) · [Requirements](docs/prd.md) · [Decisions](docs/adr/) · [Build stories](docs/stories/) · [Contributor instructions](AGENTS.md)

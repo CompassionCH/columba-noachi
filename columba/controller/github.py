@@ -141,7 +141,7 @@ class _WritePacer:
         send: Callable[[], httpx.Response],
         before_send: Callable[[], None] | None,
         timing: WriteTiming | None,
-        retry_interval: float,
+        retry: bool,
     ) -> httpx.Response:
         with self.lock:
             delay = 0
@@ -170,16 +170,13 @@ class _WritePacer:
                     self.last_write = self.clock()
                     if timing is not None:
                         timing.record(self.last_write)
-                if attempt or response.status_code not in (403, 429):
+                if attempt or not retry or response.status_code not in (403, 429):
                     return response
                 retry_after = response.headers.get("retry-after", "")
-                delay = max(
-                    retry_interval,
-                    (
-                        int(retry_after)
-                        if retry_after.isascii() and retry_after.isdigit()
-                        else 60
-                    ),
+                delay = (
+                    int(retry_after)
+                    if retry_after.isascii() and retry_after.isdigit()
+                    else 60
                 )
             raise AssertionError("unreachable")
 
@@ -330,14 +327,14 @@ class GitHub:
         path: str,
         json: dict[str, Any],
         before_send: Callable[[], None] | None = None,
-        retry_interval: float = 0,
+        retry: bool = True,
     ) -> Any:
         headers = {"Authorization": f"Bearer {self._token()}"}
         response = self._writes.send(
             lambda: self._http.request(method, path, headers=headers, json=json),
             before_send,
             self._timing,
-            retry_interval,
+            retry,
         )
         return _check(response).json()
 
@@ -350,15 +347,9 @@ class GitHub:
     ) -> Any:
         return self._write("POST", path, json, before_send)
 
-    def patch(
-        self,
-        path: str,
-        json: dict[str, Any],
-        *,
-        before_send: Callable[[], None] | None = None,
-        retry_interval: float = 0,
-    ) -> Any:
-        return self._write("PATCH", path, json, before_send, retry_interval)
+    def patch(self, path: str, json: dict[str, Any], *, retry: bool = True) -> Any:
+        """`retry`: wait and send again when GitHub limits the write."""
+        return self._write("PATCH", path, json, retry=retry)
 
     def paginate(
         self, path: str, params: dict[str, Any] | None = None, *, key: str | None = None

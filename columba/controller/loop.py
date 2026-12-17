@@ -70,6 +70,7 @@ from columba.controller.jobs import (
     load_jobs,
 )
 from columba.controller.ledger import TokenStore, usd
+from columba.controller.live_page import LivePage
 from columba.controller.names import CopyCheck, rendered_texts
 from columba.controller.poller import poll_once
 from columba.controller.publisher import Outcome, Publisher, guard_hits
@@ -1213,7 +1214,11 @@ class _Worker:
         claim = self.claim
         self._record_queue()
         if claim.resume_from == resumes.PUBLISH:
-            return self.publish_checkpoint()
+            head = job_head(claim)
+            with LivePage(self.cfg, claim, head, self.publisher.show_page) as page:
+                if claim.review_dir:
+                    page.follow(Path(claim.review_dir))
+                return self.publish_checkpoint()
         try:
             ready = self.prepare()
         except Exception as error:  # nothing issued yet: free the slot
@@ -1232,18 +1237,28 @@ class _Worker:
 
         # 3. The run. A launch error propagates: the scheduler frees the
         # slot only when nothing was issued (AC7).
+        with LivePage(self.cfg, claim, head, self.publisher.show_page) as page:
+            return self._review(head, reader_token, previous, page)
+
+    def _review(
+        self,
+        head: PullHead,
+        reader_token: str,
+        previous: dict[str, Any] | None,
+        page: LivePage,
+    ) -> Ending:
+        """Steps 3 and 4, with their page on the check (story 9.4)."""
+        claim = self.claim
         areas = _areas(claim.triage)
 
         def on_progress(step: str) -> None:
             label = launcher.progress_label(step, areas=areas)
-            if label is None:
-                return
-            try:
-                self.publisher.progress(head, label, secrets=(), diff_text="")
-            except Exception as error:
-                log.warning(
-                    "job %d: progress not shown (%s)", claim.id, _describe(error)
-                )
+            if label is not None:
+                page.say(label)
+
+        def on_review_dir(root: Path) -> None:
+            page.follow(root)
+            self._record_review_dir(root)
 
         try:
             result = self.c.launch(
@@ -1260,7 +1275,7 @@ class _Worker:
                 should_stop=self.stop,
                 state=self.state,
                 resume=self._resume(),
-                on_review_dir=self._record_review_dir,
+                on_review_dir=on_review_dir,
                 on_session=self._record_session,
                 previous_findings=previous,
                 staging=self.c.staging,
@@ -1273,11 +1288,6 @@ class _Worker:
             if not self._cancelled():
                 self._report([incidents.of_preparation(error, self.review_id)])
             raise
-        finally:
-            try:
-                self.publisher.cancel_progress(head)
-            except Exception:
-                log.warning("job %d: progress not cancelled", claim.id)
 
         # 4. After the run.
         try:

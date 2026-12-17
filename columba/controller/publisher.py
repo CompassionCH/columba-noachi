@@ -16,13 +16,11 @@ from enum import StrEnum
 from functools import cached_property, partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Timer
 from typing import Any, Literal, TypedDict
-from uuid import uuid4
 
 import httpx
 
-from columba.config import Config, GuardConfig
+from columba.config import Config
 from columba.controller import inputs
 from columba.controller.delta import (
     UNCITED_CASES,
@@ -62,7 +60,7 @@ from columba.controller.render import (
     verdict_title,
 )
 from columba.controller.report import BASE, STOP, Report
-from columba.controller.sanitize import plain_text, sanitize
+from columba.controller.sanitize import plain_text
 from columba.controller.state import BUSY_TIMEOUT_SECONDS, State
 from columba.schemas import SchemaError, read_findings_archive, validate_findings
 
@@ -82,7 +80,10 @@ CHECK_CONCLUSIONS: dict[Verdict | None, str] = {
     None: "neutral",
 }
 PENDING_WINDOW = timedelta(minutes=10)
-PROGRESS_INTERVAL = 10.0
+# An end of a check waits this long for a page update on its way, in steps of
+# PAGE_LOCK_PAUSE; then it is tried again later, as one GitHub refused.
+PAGE_LOCK_SECONDS = 2.0
+PAGE_LOCK_PAUSE = 0.05
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 FINAL_STATUSES = frozenset(
     {
@@ -97,7 +98,6 @@ FINAL_STATUSES = frozenset(
 Kind = Literal["started", "check", "review"]
 HeadKey = tuple[str, int, str]
 Payload = dict[str, Any]
-CallLater = Callable[[float, Callable[[], None]], Callable[[], None]]
 BeforeSend = Callable[[], None]
 
 
@@ -134,31 +134,6 @@ class _Held(Exception):
     """The rendered review holds a name or an address of the copy."""
 
 
-def step_label(
-    raw: object,
-    *,
-    secrets: Iterable[str] = (),
-    diff_text: str = "",
-    allowed_email_domains: Iterable[str] = GuardConfig().allowed_email_domains,
-) -> str | None:
-    if not isinstance(raw, str):
-        return None
-    label = raw.strip()
-    if not 1 <= len(label) <= 80 or any(
-        not (char.isalpha() or char.isdigit() or char in " -:,.()/'_") for char in label
-    ):
-        return None
-    # a check's title is plain text: a module's `_` needs no escape there
-    if sanitize(label).replace("\\_", "_") != label or scan(
-        {"step": label},
-        diff_text=diff_text,
-        secrets=secrets,
-        allowed_email_domains=allowed_email_domains,
-    ):
-        return None
-    return label
-
-
 def valid_findings(head: PullHead, findings: Any) -> bool:
     try:
         validate_findings(findings)
@@ -173,13 +148,6 @@ def valid_findings(head: PullHead, findings: Any) -> bool:
 
 def _now() -> datetime:
     return datetime.now(UTC)
-
-
-def _call_later(delay: float, callback: Callable[[], None]) -> Callable[[], None]:
-    timer = Timer(delay, callback)
-    timer.daemon = True
-    timer.start()
-    return timer.cancel
 
 
 def _key(head: PullHead) -> HeadKey:
@@ -220,8 +188,8 @@ Query = Callable[[str, tuple[Any, ...]], "sqlite3.Row | None"]
 
 
 def _query_reader(state: State) -> Query:
-    """One-row reads of committed state on a connection of their own (timer
-    threads call them), or on the state's own when it is in memory."""
+    """One-row reads of committed state on a connection of their own (a
+    page's thread calls them), or on the state's own when it is in memory."""
     filename = state.db.execute("PRAGMA database_list").fetchone()["file"]
     if not filename:
         return lambda sql, params: state.db.execute(sql, params).fetchone()
@@ -318,12 +286,6 @@ def _model_fields(value: Any, path: str = "") -> Iterator[tuple[str, str]]:
             yield from _model_fields(child, f"{path}/{index}")
 
 
-@dataclass
-class _Progress:
-    latest: tuple[str, str] | None = None
-    cancel: Callable[[], None] | None = None
-
-
 class _PendingComment(TypedDict):
     body: str
     requires_completion: bool
@@ -337,13 +299,17 @@ class _CheckState:
     comment_final: bool = False
     pending_finish: Payload | None = None
     pending_comment: _PendingComment | None = None
-    last_progress: float | None = None
-    latest_event: str | None = None
     # Story 9.1 D4, a head whose ended job came back (`reopen`): the check runs
     # completed before, never taken for its new one, and whether its comment
     # may leave its final text.
     ended_checks: list[int] = field(default_factory=list)
     reopened: bool = False
+
+    @classmethod
+    def read(cls, path: Path) -> _CheckState:
+        """Without the keys of an older version."""
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
 
 
 @dataclass(frozen=True)
@@ -401,8 +367,6 @@ class Publisher:
         state: State,
         *,
         now: Callable[[], datetime] = _now,
-        monotonic: Callable[[], float] = time.monotonic,
-        call_later: CallLater = _call_later,
         allow_inline: bool = True,
         sample: bool = False,
     ):
@@ -415,13 +379,11 @@ class Publisher:
             Role.PUBLISHER,
             write_timing=WriteTiming(self._read_write_time, self._record_write_time),
         )
+        self._page_writer = app.client(Role.PUBLISHER, own_pace=True)
         self._state = state
         self._query = _query_reader(state)
         self._now = now
-        self._monotonic = monotonic
-        self._call_later = call_later
         self._allow_inline = allow_inline
-        self._progress: dict[HeadKey, _Progress] = {}
         self._review_urls: dict[tuple[str, int, str, int], str] = {}
 
     def may_write(self, repo: str, pr: int) -> bool:
@@ -677,7 +639,6 @@ class Publisher:
         (`comment` False: the review waits, story 8.2 D2). Created in
         `status` (queued needs a position >= 1 or a time); an existing one
         is left as it is. `judge`: as in `publish_review`."""
-        key = _key(head)
         status = Status(status)
         if status == Status.QUEUED:
             details["position"] = position
@@ -722,7 +683,6 @@ class Publisher:
                 for path, content in files if comment else files[1:]:
                     if not path.exists():
                         _write_file(path, content)
-            self._progress.setdefault(key, _Progress())
         return None
 
     def reopen(self, head: PullHead) -> bool:
@@ -889,8 +849,8 @@ class Publisher:
         and its check is completed (story 8.2 D2)."""
         path = self._check_state_path_of(_key_of(repo, pr, sha))
         try:
-            state = _CheckState(**json.loads(path.read_text(encoding="utf-8")))
-        except (FileNotFoundError, TypeError, ValueError):
+            state = _CheckState.read(path)
+        except (FileNotFoundError, AttributeError, TypeError, ValueError):
             return False
         if state.comment_final:
             return state.pending_finish is None
@@ -1129,9 +1089,8 @@ class Publisher:
     def _read_check_state(
         self, head: PullHead, *, recover_id: bool = False
     ) -> _CheckState:
-        path = self._check_state_path(head)
         try:
-            state = _CheckState(**json.loads(path.read_text(encoding="utf-8")))
+            state = _CheckState.read(self._check_state_path(head))
         except FileNotFoundError:
             state = _CheckState()
         if (
@@ -1139,7 +1098,7 @@ class Publisher:
             and state.github_id is None
             and self.may_write(head.repo, head.number)
         ):
-            row = self._state.get_post(*_key(head), "check", rerun=self._rerun(head))
+            row = self._read_post(*_key(head), "check", self._rerun(head))
             if row is not None:
                 state.github_id = row["github_id"]
         return state
@@ -1154,8 +1113,30 @@ class Publisher:
     def _confirm_completion(self, head: PullHead, state: _CheckState) -> None:
         state.completed = True
         state.pending_finish = None
-        state.latest_event = None
         self._save_check_state(head, state)
+
+    @contextmanager
+    def _page_lock(self, head: PullHead, wait: float = 0) -> Iterator[bool]:
+        """Whether this head's page lock was free within `wait` seconds; held
+        while inside if so. A page update holds it while its request runs, and
+        the end of a check takes it: no update is then on its way to land on
+        the verdict (a request whose time here ran out is over on GitHub too,
+        which ends one after 10 seconds)."""
+        path = self._check_state_path(head).with_name(".page.lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + wait
+        with path.open("a") as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        yield False
+                        return
+                    time.sleep(PAGE_LOCK_PAUSE)
+                else:
+                    break
+            yield True
 
     def _update_check(
         self,
@@ -1167,12 +1148,6 @@ class Publisher:
         should_update = should_update or self._should_update
         if state.completed:
             return True
-        progress = payload["status"] == "in_progress"
-
-        def record_progress() -> None:
-            state.last_progress = self._monotonic()
-            self._save_check_state(head, state)
-
         if self.may_write(head.repo, head.number):
             if state.github_id is not None:
                 current = self._remote_by_id(head, "check", state.github_id)
@@ -1192,12 +1167,13 @@ class Publisher:
             if not should_update(current, payload):
                 return True
             path = self._object_path(head, "check", current["id"])
-            response = self._writer.patch(
-                path,
-                payload,
-                before_send=record_progress if progress else None,
-                retry_interval=PROGRESS_INTERVAL if progress else 0,
-            )
+            if payload["status"] == "completed":
+                with self._page_lock(head, PAGE_LOCK_SECONDS) as free:
+                    if not free:
+                        return False
+                    response = self._writer.patch(path, payload)
+            else:
+                response = self._writer.patch(path, payload)
             if response.get("id") != current["id"] or not self._matches(
                 head, "check", response
             ):
@@ -1216,8 +1192,6 @@ class Publisher:
         history = path.read_text(encoding="utf-8")
         current = json.loads(history.splitlines()[-1])
         if should_update(current, payload):
-            if progress:
-                record_progress()
             _write_file(path, history + json.dumps(payload) + "\n")
             current = payload
         if current["status"] == "completed":
@@ -1227,7 +1201,7 @@ class Publisher:
     @staticmethod
     def _follows_job(current: Payload, update: Payload) -> bool:
         """AC4: the check follows the job, back to queued too; a running
-        check keeps its live progress step."""
+        check keeps its page."""
         if current["status"] == "completed":
             return False
         if update["status"] == "in_progress" and current["status"] == "in_progress":
@@ -1266,82 +1240,37 @@ class Publisher:
             else:
                 self._update_check(head, state, _check_queued(n))
 
-    def _flush_progress(
-        self, head: PullHead, slot: _Progress, state: _CheckState
-    ) -> None:
-        if state.completed or slot.latest is None or slot.cancel is not None:
-            return
-        if self._writes_blocked(head):
-            return
-        event, title = slot.latest
-        if event != state.latest_event:
-            slot.latest = None
-            return
-        remaining = 0.0
-        now = self._monotonic()
-        if state.last_progress is not None and state.last_progress <= now:
-            remaining = PROGRESS_INTERVAL - (now - state.last_progress)
-        if remaining > 0:
-            slot.cancel = self._call_later(
-                remaining, lambda: self._timed_progress(head, slot)
-            )
-            return
-        try:
-            confirmed = self._update_check(
-                head, state, _check_update("in_progress", title, "Review in progress.")
-            )
-        except (GitHubError, httpx.HTTPError):
-            confirmed = False
-        if confirmed:
-            slot.latest = None
-            state.latest_event = None
-            self._save_check_state(head, state)
-        else:
-            slot.cancel = self._call_later(
-                PROGRESS_INTERVAL, lambda: self._timed_progress(head, slot)
-            )
-
-    def _timed_progress(self, head: PullHead, slot: _Progress) -> None:
-        try:
+    def show_page(self, head: PullHead, title: str, summary: str) -> None:
+        """Story 9.4: the page of a running review on its check, sent by the
+        review's page thread. It neither waits for the publisher lock nor
+        holds it while GitHub answers, so a slow GitHub holds back nothing
+        else. Nothing is sent once the check has ended, or is about to, or
+        while a review is being posted. A failure raises: the next page
+        replaces this one."""
+        payload = _check_update("in_progress", title, summary)
+        if not self.may_write(head.repo, head.number):
             with self._locked():
-                slot.cancel = None
-                self._flush_progress(head, slot, self._read_check_state(head))
-        except GitHubError as error:
-            log.warning("Check progress update failed (HTTP %d)", error.status)
-        except (OSError, httpx.HTTPError):
-            log.warning("Check progress update failed")
-
-    def progress(
-        self,
-        head: PullHead,
-        raw_step: str,
-        *,
-        secrets: Iterable[str],
-        diff_text: str,
-    ) -> None:
-        key = _key(head)
-        label = step_label(
-            raw_step,
-            secrets=secrets,
-            diff_text=diff_text,
-            allowed_email_domains=self.cfg.guard.allowed_email_domains,
-        )
-        if label is None:
+                state = self._read_check_state(head)
+                if state.pending_finish is None:
+                    self._update_check(head, state, payload)
             return
-        with self._locked():
-            if self._writes_blocked(head):
-                return
+
+        def check_id() -> int | None:
             state = self._read_check_state(head, recover_id=True)
-            if state.pending_finish or state.pending_comment:
-                self._resume_finalization(head, state)
-                return
-            if state.completed:
-                return
-            slot = self._progress.setdefault(key, _Progress())
-            state.latest_event = uuid4().hex
-            slot.latest = (state.latest_event, label)
-            self._save_check_state(head, state)
-            self._flush_progress(head, slot, state)
+            review = self._read_post(*_key(head), "review", self._rerun(head))
+            posting = review is not None and review["state"] == "pending"
+            ending = state.completed or state.pending_finish is not None
+            return None if ending or posting else state.github_id
+
+        if (github_id := check_id()) is None:
+            return
+        path = self._object_path(head, "check", github_id)
+        if self._page_writer.get(path).get("status") == "completed":
+            return
+        with self._page_lock(head) as free:
+            # read again: the check may have ended meanwhile
+            if free and check_id() == github_id:
+                self._page_writer.patch(path, payload, retry=False)
 
     def _resume_finalization(
         self, head: PullHead, state: _CheckState
@@ -1408,9 +1337,6 @@ class Publisher:
                 reason=reason,
                 review_url=review_url,
             )
-        if slot := self._progress.get(_key(head)):
-            self._clear_progress(slot)
-        state.latest_event = None
         self._save_check_state(head, state)
         return self._resume_finalization(head, state)
 
@@ -1434,22 +1360,6 @@ class Publisher:
             return self._finalize(
                 head, verdict, reason, status=status, review_url=review_url
             )
-
-    @staticmethod
-    def _clear_progress(slot: _Progress) -> None:
-        if slot.cancel is not None:
-            slot.cancel()
-            slot.cancel = None
-        slot.latest = None
-
-    def cancel_progress(self, head: PullHead) -> None:
-        with self._locked():
-            if slot := self._progress.pop(_key(head), None):
-                state = self._read_check_state(head)
-                if slot.latest is not None and slot.latest[0] == state.latest_event:
-                    state.latest_event = None
-                    self._save_check_state(head, state)
-                self._clear_progress(slot)
 
     def _assert_target(self, head: PullHead, judge: Judge | None = None) -> bool:
         """Raise when the PR is no longer what `head` is reviewed for, else
