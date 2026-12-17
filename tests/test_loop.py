@@ -980,8 +980,9 @@ def test_a_failed_poll_changes_no_job_but_the_other_steps_run(h, fake):
         c.alert = lambda: ran.append("alert")
         c.refresh_image = lambda: ran.append("image")
         c.refresh_stack = lambda: ran.append("stack")
+        c.refresh_plugins = lambda: ran.append("plugins")
         c.iteration()
-        assert ran == ["image", "stack", "tick", ("display", False), "alert"]
+        assert ran == ["image", "stack", "plugins", "tick", ("display", False), "alert"]
         assert [(j.pr, j.state) for j in h.jobs()] == [
             (1, JobState.QUEUED),
             (2, JobState.QUEUED),
@@ -2194,6 +2195,30 @@ def test_a_failed_sync_waits_an_hour_and_is_told_after_a_day(h, fake):
             h.clock.now += 12 * 3600
             c.iteration()
         assert alerts.titles() == ["Columba: the stack sync has been failing for a day"]
+    finally:
+        c.close()
+
+
+def test_the_rules_plugins_are_synced_before_anything_is_claimed(h, monkeypatch):
+    """Story 9.2 D1: with the stack's rules; a failure does not stop reviews."""
+    from columba.controller.stack import StackError
+
+    synced, at_launch = [], []
+
+    def sync(cfg):
+        synced.append(cfg.review.plugins)
+        raise StackError("git clone failed")
+
+    monkeypatch.setattr("columba.controller.plugins.sync", sync)
+    review = replace(h.cfg.review, plugins=("code-rules",))
+    h.cfg = replace(h.cfg, review=review)
+    h.launches.during = lambda kw: at_launch.append(len(synced))
+    h.world.add(1)
+    c = h.started()
+    try:
+        cycle(c)
+        cycle(c)
+        assert synced == [("code-rules",)] and at_launch == [1]
     finally:
         c.close()
 
@@ -3695,6 +3720,7 @@ def test_a_review_that_starts_over_keeps_its_companions(h, retargeted):
         assert first["companion_pins"] is None
         assert second["review_id"] == first["review_id"] and second["resume"] is None
         assert second["companion_pins"] == (None if retargeted else pins)
+        assert (second["last_launch"] is None) == retargeted  # its rules plugins
     finally:
         c.close()
 

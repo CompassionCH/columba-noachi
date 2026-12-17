@@ -330,9 +330,9 @@ def test_settings_are_inline_flag_settings(job, paths):
 
 def test_plugins_are_passed_only_when_set(job, paths):
     assert runner.build_options(job, paths, context7=False).plugins == []
-    with_plugins = Job(**{**job.__dict__, "plugin_dirs": ("/columba/plugins/0",)})
+    with_plugins = Job(**{**job.__dict__, "plugin_dirs": ("/columba/plugins/rules",)})
     o = runner.build_options(with_plugins, paths, context7=False)
-    assert o.plugins == [{"type": "local", "path": "/columba/plugins/0"}]
+    assert o.plugins == [{"type": "local", "path": "/columba/plugins/rules"}]
 
 
 def test_report_progress_appends_a_line(paths):

@@ -110,6 +110,7 @@ STOP_READ_WARN_SECONDS = 60.0
 # this often (a failed renewal is tried again a minute later).
 GITHUB_RENEW_SECONDS = 40 * 60
 GITHUB_RETRY_SECONDS = 60
+PLUGINS_DIR = "/columba/plugins"  # the rules plugins, read-only (story 9.2)
 GITHUB_DIR = "/review/github"  # the token file, read-only to the container
 GITHUB_TOKEN_FILE = "token"
 
@@ -241,6 +242,12 @@ class ReviewDirs:
         """The previous review's findings (story 3.3 D3, 8.7 D4),
         read-only to the container."""
         return self.root / "previous"
+
+    @property
+    def plugins(self) -> Path:
+        """Story 9.2: the review's own copy of the team's rules plugins,
+        read-only to the container."""
+        return self.root / "plugins"
 
     @property
     def github(self) -> Path:
@@ -381,6 +388,7 @@ def prepare(
     companion_search: Any = None,
     companion_pins: list[dict[str, Any]] | None = None,
     inputs: texts.Inputs | None = None,
+    last_launch: Path | None = None,
 ) -> ReviewDirs:
     """Lay out a private directory for a live session's first attempt
     (story 7.2 D7): `attempts/1/out/`, `env/`, `evidence/`, `odoo-data/`,
@@ -396,7 +404,9 @@ def prepare(
     its latest. `companion_search` (story 7.3, a `companions.Search`): find
     the PR's companions, check them out under `companions/` and pin them in
     `job.json`. `companion_pins`: those an earlier attempt of this review
-    pinned; they are taken again and nothing is searched (story 8.1 D7)."""
+    pinned; they are taken again and nothing is searched (story 8.1 D7).
+    `last_launch`: that attempt's directory, whose rules plugins are kept
+    (story 9.2 D2)."""
     if e2e is None:
         e2e = _no_e2e()
     _check_launchable(head, cfg, e2e)
@@ -475,9 +485,27 @@ def prepare(
         if inputs is not None and inputs.answers:
             text = json.dumps(inputs.answers, indent=2, ensure_ascii=False) + "\n"
             (dirs.previous / session.ANSWERS).write_text(text, encoding="utf-8")
+    _take_plugins(cfg, dirs, last_launch)
     _write_job(dirs, model=model, triage=triage, state=state, inputs=inputs)
     _grant_reviewer(dirs)
     return dirs
+
+
+def _take_plugins(cfg: Config, dirs: ReviewDirs, last_launch: Path | None) -> None:
+    """Story 9.2: the team's rules plugins as they are now, or as the
+    review's last launch had them. Without a usable checkout the review goes
+    on without them."""
+    from columba.controller import plugins, stack
+
+    if last_launch is not None:
+        if (last_launch / "plugins").is_dir():
+            shutil.copytree(last_launch / "plugins", dirs.plugins, symlinks=True)
+        return
+    try:
+        plugins.give(cfg, dirs.plugins)
+    except (stack.StackError, OSError) as error:
+        _remove(dirs.plugins)
+        log.warning("review %s: no rules plugins (%s)", dirs.review_id, error)
 
 
 def _checkout(
@@ -668,8 +696,10 @@ def _write_job(
     databases, the attempt, its limits and the invocation ids of the
     earlier attempts its carried checkpoint may name. A resume adds its
     session (3.2)."""
+    from columba.controller import plugins
+
     cfg, head, e2e = dirs.cfg, dirs.pull, dirs.e2e
-    plugin_dirs = [f"/columba/plugins/{i}" for i in range(len(cfg.review.plugin_dirs))]
+    names, plugins_commit = plugins.given(dirs.plugins)
     job = {
         "review_id": dirs.review_id,
         "owner": cfg.github.org,
@@ -683,8 +713,10 @@ def _write_job(
         "effort": cfg.review.effort,
         "background_model": cfg.review.background_model,
         "retention_days": cfg.retention_days,
-        "plugin_dirs": plugin_dirs,
+        "plugin_dirs": [f"{PLUGINS_DIR}/{name}" for name in names],
     }
+    if plugins_commit is not None:
+        job["plugins_commit"] = plugins_commit
     if triage is not None:
         from columba.controller import impact
 
@@ -1322,6 +1354,8 @@ def _grant_reviewer(dirs: ReviewDirs) -> None:
     readable = [dirs.base, dirs.github]
     if dirs.previous.is_dir():
         readable.append(dirs.previous)
+    if dirs.plugins.is_dir():
+        readable.append(dirs.plugins)
     if dirs.companions.is_dir():
         readable.append(dirs.companions)
     writable += [dirs.evidence, dirs.odoo_data]
@@ -1422,8 +1456,8 @@ def container_args(dirs: ReviewDirs) -> list[str]:
     ]
     if dirs.previous.is_dir():  # the previous review's files (story 3.3 D3)
         mounts.append((dirs.previous, PREVIOUS_DIR, True))
-    for i, plugin in enumerate(review.plugin_dirs):
-        mounts.append((Path(plugin).resolve(), f"/columba/plugins/{i}", True))
+    if dirs.plugins.is_dir():
+        mounts.append((dirs.plugins, PLUGINS_DIR, True))
     # D7: the E7 mounts, whatever the E2E decision (a tree that does not
     # exist, the stack missing or no merge, is left out).
     memory = dirs.cfg.e2e.memory
@@ -2547,6 +2581,7 @@ def launch(
     companion_search: Any = None,
     companion_pins: list[dict[str, Any]] | None = None,
     inputs: texts.Inputs | None = None,
+    last_launch: Path | None = None,
     final_signals: Any = None,
     **run_kwargs: Any,
 ) -> RunResult:
@@ -2562,7 +2597,8 @@ def launch(
     (story 5.2). `replay`: a past commit of the PR (story 6.1).
     `companion_search` (a `companions.Search`) finds and checks out the
     companion PRs, or fetches them again at their pinned SHAs on a resume
-    (`companion_pins` when that resume starts the review over); `inputs`
+    (`companion_pins` when that resume starts the review over, and
+    `last_launch` the directory whose rules plugins it keeps); `inputs`
     what people wrote about the PR (story 8.7), for a new directory only;
     `final_signals` (default: the ledger at `cfg.db_path`) the proxy's
     final reserve the supervisor watches."""
@@ -2598,6 +2634,7 @@ def launch(
                     companion_search=companion_search,
                     companion_pins=companion_pins,
                     inputs=inputs,
+                    last_launch=last_launch,
                 )
             else:
                 assert review_id is not None

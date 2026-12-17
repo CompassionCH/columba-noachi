@@ -223,6 +223,14 @@ def test_one_session_that_completes_needs_no_final_turn(paths, tmp_path):
     assert session.current_checkpoint(paths.out) is not None
 
 
+def test_the_rules_plugins_commit_is_in_the_run_record(paths, tmp_path):
+    commit = "c" * 40
+    paths.job.write_text(json.dumps({**JOB, "plugins_commit": commit}))
+    sessions = Sessions(paths, [Turn(write=write_files)])
+    _, record, *_ = run(paths, sessions, tmp_path)
+    assert record["tool_versions"]["rules-plugins"] == commit
+
+
 def test_a_new_session_holds_with_its_own_session_id(paths, tmp_path):
     sessions = Sessions(paths, [Turn(write=write_files)])
     run(paths, sessions, tmp_path)

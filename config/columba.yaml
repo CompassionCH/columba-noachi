@@ -121,7 +121,10 @@ review:
      compassion-switzerland, ebilling-postfinance, hr, l10n-switzerland,
      mis-builder, paid-addons, partner-contact, report-print-send,
      tools, translation-platform-web]
-  plugin_dirs: []
+  # The team's rules plugins (ADR 0008, story 9.2): from this public
+  # repository of the org, synced with the Odoo stack.
+  plugins_repo: compassion-agent-toolkit
+  plugins: [code-rules, odoo-rules]
   # Critical paths (story 3.4): a changed path matching a pattern adds its
   # reason to the review's human-needed block. `**/` is any number of
   # directories, none included; `*` stays within one path segment.

@@ -498,6 +498,15 @@ def sync(cfg: Config, app, *, on_step: Callable[[str], None] = print) -> dict[st
     only the time is recorded. Raises StackInUse while something uses the
     stack."""
     pin = _read_odoo_pin(cfg.state_dir.resolve())
+    with _renewing(cfg) as (root, staged, old):
+        return _sync(cfg, app, pin, root, staged, old, on_step)
+
+
+@contextlib.contextmanager
+def _renewing(cfg: Config) -> Iterator[tuple[Path, Path, Path]]:
+    """One sync at a time, and `_places` ready for it: a replacement that was
+    killed is undone, and nothing is left of an earlier sync nor, at the end,
+    of this one's next stack."""
     root, staged, old = _places(cfg)
     with contextlib.ExitStack() as held:
         try:
@@ -512,7 +521,7 @@ def sync(cfg: Config, app, *, on_step: Callable[[str], None] = print) -> dict[st
             if left.exists():
                 shutil.rmtree(left)
         try:
-            return _sync(cfg, app, pin, root, staged, old, on_step)
+            yield root, staged, old
         finally:
             shutil.rmtree(staged, ignore_errors=True)
 
