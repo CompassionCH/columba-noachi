@@ -362,9 +362,9 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   approval question; anything they can't do is reported as blocked in the
   review.
 - **FR43** — While a review runs, the PR shows a GitHub check ("Columba
-  review") updated live with the current step (e.g. "installing modules",
-  "running donation tour", "browser: checkout as a Polish user"); it ends with
-  the verdict. The full agent transcripts stay on the machine, readable by the
+  review") updated about every minute with its steps, the time each took, what
+  runs now and the last activity, in the controller's fixed words only (story
+  9.4); it ends with the verdict. The full agent transcripts stay on the machine, readable by the
   IT team, kept per FR39. While queued, the check shows the queue position.
   Step names carry nothing from the anonymized DB.
 - **FR44** — Reviews share one database server and run at most N at a time
@@ -521,6 +521,15 @@ from the code).
   maintainer).
 
 ## Decisions Log
+
+- 2026-12-17 — **A review is no longer a black box (story 9.4).** The
+  maintainer could not tell what a running review was doing, nor whether it
+  was stuck. The check shows six steps with their times, what runs now, the
+  last activity and how long recent reviews took, about every minute. The page
+  is public, so it holds only the controller's fixed phrases, numbers and the
+  modules the PR changes. No failure and no finding is shown before the
+  review, because the reviewer is still correcting them. Left out: a dashboard
+  or a link to the transcript, which would open the machine to the outside.
 
 - 2026-12-17 — **The roadmap after v1.** The maintainer agreed to finish v1
   (E9), automate the anonymized copy in January (E10), make reviews cheaper

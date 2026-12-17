@@ -962,10 +962,12 @@ numbers migrations at the merge. No story changes which PRs are reviewed.
 ## E9: finish v1
 
 Agreed 2026-12-17 (PRD, Epic list and Decisions Log). Three small stories,
-built in parallel. Each is reviewed before it merges.
+built in parallel, then 9.4, asked for the same day. Each is reviewed before it
+merges.
 
 | Story | Builder | Status | Depends on |
 |---|---|---|---|
 | [9.1 Review the drafts that are on stage](9.1-drafts-on-stage.md) | Opus 5.5 high | Done 2026-12-17 (a51ce3b) | — |
 | [9.2 The team's rules plugins](9.2-rules-plugins.md) | Opus 5.5 medium | Done 2026-12-17 (fa6224c) | — |
 | [9.3 An outside check that Columba still polls](9.3-outside-check.md) | Opus 5.5 medium | Done 2026-12-17 (d36384d) | — |
+| [9.4 The check says where a review is](9.4-step-list.md) | Opus 5.5 high | Building | — |
