@@ -35,15 +35,15 @@ def seed(db, review_id="r1", offset=0):
 
     phase("queue", 0, 5)
     phase("review", 5, 300)
-    phase("bring_up", 310, 400)
+    phase("upgrade", 310, 400, "ok", "anon")
     phase("test", 312, 353, "pass", "T1")
     phase("rehearsal", 400, 520)
-    phase("browser_case", 405, 500, "fail", "E1")
+    phase("install", 405, 500, "cancelled", "scratch")
     phase("publish", 530, 535)
     call(10, 0.25)
     call(200, 0.10, "incomplete")
     call(250, 0.05, "pending")  # not spent yet: never counted
-    call(450, 0.20)  # inside rehearsal and browser_case
+    call(450, 0.20)  # inside rehearsal and install
     call(600, 9.0, "settled")  # after every phase: only the total
 
 
@@ -73,17 +73,19 @@ def test_a_review_report_has_each_phase_its_cases_and_cost_per_window():
     assert "0.3500 $" in rows["review"]  # 0.25 settled + 0.10 incomplete
     assert "295.0 s" in rows["review"]
     assert "0.2000 $" in rows["rehearsal"]
-    assert "0.2000 $" in rows["browser_case E1"] and "fail" in rows["browser_case E1"]
+    install = rows["install scratch"]
+    assert "0.2000 $" in install and "cancelled" in install
+    assert len({len(line) for line in rows.values()}) == 1  # the columns line up
     assert "41.0 s" in rows["test T1"]
     # cases sit right under their phase
     order = [line.split()[0] for line in lines[2:]]
     assert order == [
         "queue",
         "review",
-        "bring_up",
+        "upgrade",
         "test",
         "rehearsal",
-        "browser_case",
+        "install",
         "publish",
         "total",
     ]

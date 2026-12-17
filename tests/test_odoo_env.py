@@ -202,6 +202,7 @@ def test_run_with_an_update_takes_the_lock_isolates_and_records(fake):
     assert any("ir_cron" in c["script"] for c in fake.calls("psql"))
     record = fake.history()[-1]
     assert (record["command"], record["upgraded"]) == ("run", ["website_compassion"])
+    assert fake.events() == [("upgrade", ANON, "ok")]
 
 
 def write(fake, name, text="print('hi')\n", where=None):
@@ -481,6 +482,7 @@ def test_fresh_resets_installs_l10n_ch_first_then_fixtures_and_isolates(fake):
         ("fresh", "install", "ok"),
         ("fresh", "fixtures", "ok"),
     ]
+    assert fake.events() == [("install", SCRATCH, "ok"), ("fixtures", SCRATCH, "ok")]
     install = fake.history()[1]
     assert install["installed"][0] == "l10n_ch" and install["demo"] is True
     assert fake.history()[2]["fixtures"]["made"] == list(odoo_env.FIXTURES)
@@ -522,6 +524,7 @@ def test_a_stack_failure_on_scratch_exits_7_and_marks_it_failed(fake, capsys):
     code = odoo(fake, "fresh", SCRATCH, "-i", "my_compassion", "--code", "base")
     assert code == odoo_env.EXIT_STACK_FAILED
     assert "partner_compassion" in capsys.readouterr().err
+    assert fake.events() == [("install", SCRATCH, "failed")]  # its end all the same
     state = fake.runtime().state(SCRATCH)
     assert (state["state"], state["failed_step"]) == ("failed", "install")
     record = fake.history()[-1]
@@ -633,6 +636,11 @@ def test_rehearse_installs_at_base_then_upgrades_to_the_pr(fake):
         "upgrade",
     ]
     assert {r["command"] for r in fake.history()} == {"rehearse"}
+    assert [phase for phase, _, _ in fake.events()] == [
+        "install",
+        "fixtures",
+        "rehearsal",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -658,6 +666,7 @@ def test_order_deploys_only_the_first_side(fake, first, profile, module):
     assert records[1]["profile"] == "base"
     assert records[-1]["first"] == first and records[-1]["profile"] == profile
     assert all("first" not in r for r in records[:-1])
+    assert [phase for phase, _, _ in fake.events()] == ["install", "fixtures", "order"]
 
 
 def test_a_failing_order_exits_failed_with_its_record(fake):
@@ -1149,6 +1158,7 @@ def test_sigterm_stops_the_odoo_child_and_records_cancelled(fake):
     while not fake.calls() and time.monotonic() < deadline:
         time.sleep(0.05)
     child = fake.calls()[0]["pid"]
+    assert fake.events() == [("upgrade", ANON, None)]  # story 9.4: what runs now
     proc.send_signal(signal.SIGTERM)
     out, err = proc.communicate(timeout=30)
     assert proc.returncode == odoo_env.EXIT_FAILED, err
@@ -1157,6 +1167,7 @@ def test_sigterm_stops_the_odoo_child_and_records_cancelled(fake):
     with pytest.raises(ProcessLookupError):
         os.kill(child, 0)
     assert fake.history()[-1]["result"] == "cancelled"
+    assert fake.events() == [("upgrade", ANON, "cancelled")]
 
 
 # --- the fixture script ------------------------------------------------------

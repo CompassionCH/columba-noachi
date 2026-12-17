@@ -144,6 +144,7 @@ ANY_AREA = "reviewing an area"
 # could read as a mention, a link or markup.
 _SHOWN_AREA = re.compile(r"^[A-Za-z0-9_.()-]{1,100}$")
 CROSS_AREA_STEP = "cross_area"  # the cross-area pass's step id, shown as above
+CHECKS_STEP = "required_checks"  # the runner's: the session goes on for them
 
 
 class LaunchError(RuntimeError):
@@ -1430,6 +1431,8 @@ def progress_label(step: str, areas: Collection[str] = ()) -> str | None:
         return text
     if text == CROSS_AREA_STEP:
         return "checking how the areas interact"
+    if text == CHECKS_STEP:
+        return "finishing the planned checks"
     if text.startswith(REVIEWING):
         area = words[len(REVIEWING) :]
         if area in areas and _SHOWN_AREA.fullmatch(area):
@@ -2026,17 +2029,7 @@ class _Live:
             )
 
     def _final_turn_recorded(self) -> bool:
-        try:
-            dir_fd = _open_out(self.dirs.out)
-        except OSError:
-            return False
-        try:
-            raw, _ = _read_limited(dir_fd, phases.EVENTS_FILE, LIMITS["phases.jsonl"])
-        finally:
-            os.close(dir_fd)
-        if raw is None:
-            return False
-        events, _ = phases.read_events(raw)
+        events, _ = container_events(self.dirs.out)
         return any(event.phase == "final_turn" for event in events)
 
     def ended_signals(self) -> tuple[str | None, bool]:
@@ -2197,6 +2190,7 @@ def _run(
     if ended.kind == "start_failed":
         return result("error", "docker_start_failed", cleanup=problems)
     # The container is confirmed gone: nothing writes.
+    _import_events(db, dirs)
     return _live_result(dirs, ended, live, result, problems)
 
 
@@ -2296,6 +2290,36 @@ def _phase_finish(db: Any, row: int | None, outcome: str) -> None:
         phases.finish(db, row, outcome)
     except Exception as error:  # noqa: BLE001
         log.warning("phase row %d not finished (%s)", row, type(error).__name__)
+
+
+def container_events(out: Path) -> tuple[list[phases.Event], list[str]]:
+    """The steps of out/phases.jsonl, and a problem per refused line: the
+    container writes it, so it is read without following links, at most
+    LIMITS bytes, and only its own phases count."""
+    raw, _ = cp.read_bytes(out, phases.EVENTS_FILE, LIMITS["phases.jsonl"])
+    events, problems = phases.read_events(raw or b"")
+    own = [event for event in events if event.phase in phases.CONTAINER_PHASES]
+    if len(own) < len(events):
+        problems.append("a phase of the controller's")
+    return own, problems
+
+
+def _import_events(db: Any, dirs: ReviewDirs) -> None:
+    """The container's steps into `phases`, for `columba stats`; best effort,
+    the refused lines counted in the log, never printed."""
+    if db is None:
+        return
+    events, problems = container_events(dirs.out)
+    if problems:
+        log.warning("review %s: %d phase events refused", dirs.review_id, len(problems))
+    try:
+        phases.record(db, dirs.review_id, *events)
+    except Exception as error:  # noqa: BLE001 - timing never fails a review
+        log.warning(
+            "review %s: phase events not imported (%s)",
+            dirs.review_id,
+            type(error).__name__,
+        )
 
 
 class _ReviewPhase:
@@ -3095,7 +3119,7 @@ def carried_invocations(root: Path, attempt: int) -> set[str]:
     return found
 
 
-def _env_data(dirs: ReviewDirs) -> dict[str, Any] | None:
+def env_data(dirs: ReviewDirs) -> dict[str, Any] | None:
     raw, _ = cp.read_bytes(dirs.env, session.ENV_JSON, cp.MAX_BYTES)
     try:
         data = json.loads(raw) if raw is not None else None
@@ -3113,7 +3137,7 @@ def choose_checkpoint(dirs: ReviewDirs) -> Chosen | None:
     out = dirs.out
     generation = cp.current(out)
     invocations = cp.invocations_of(out) | carried_invocations(dirs.root, dirs.attempt)
-    changes = cp.changes_modules(_env_data(dirs))
+    changes = cp.changes_modules(env_data(dirs))
     previous = cp.read_previous(job_triage(dirs), dirs.previous)
     files = cp.read_set(out)
     if (

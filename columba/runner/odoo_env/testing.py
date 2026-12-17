@@ -43,6 +43,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from columba import phases as timing
 from columba import schemas, session
 from columba.runner import odoo_env, tours
 from columba.runner.odoo_env import Runtime
@@ -120,7 +121,14 @@ def run(args: argparse.Namespace, runtime: Runtime) -> int:
         if install:
             extra += ["-i", ",".join(install)]
         argv = runtime.odoo_argv(database, profile, extra)
-        outcome = execute(argv, runtime.odoo_environ(), log_path, log, timeout)
+        with timing.step(Path(OUT), "test", invocation) as ended:
+            outcome = execute(argv, runtime.odoo_environ(), log_path, log, timeout)
+            if outcome.completion == "timeout":
+                ended("timeout")
+            elif outcome.signalled:
+                ended("cancelled")
+            elif outcome.completion == "completed" and outcome.exit_status == 0:
+                ended("ok")
         records = test_records(
             invocation,
             log,
