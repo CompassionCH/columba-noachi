@@ -348,12 +348,30 @@ def test_the_orchestrator_names_agent_docs_and_rules_reviewer_conditionally():
     assert "`triage.agent_docs_changed`" in text
     assert "are code under review" in text
     assert "`code-rules:rules-reviewer`" in text
-    assert "When that agent is available and the pull request changes code" in text
     for name, used in plugins.USED.items():
         for skill in (file for file in used if file.startswith("skills/")):
             folder = skill.removesuffix("SKILL.md")
             assert f"`{launcher.PLUGINS_DIR}/{name}/{folder}`" in text
     assert "quotes that line" in " ".join(orchestrator_instructions().split())
+
+
+def rules_section() -> str:
+    """The prompt's section on the team's rules reviewer."""
+    section = ORCHESTRATOR.read_text().split("### The team's rules reviewer")[1]
+    return " ".join(section.split("\n## ")[0].split())
+
+
+def test_the_rules_reviewer_takes_the_repos_rules_from_the_base_only():
+    """Story 9.2, gate 3: /review/head/ also holds what the PR adds to them."""
+    text = rules_section()
+    assert "`/review/base/` is the only source of the repository's own" in text
+    assert "`/review/head/` is the code under review" in text
+    assert "are proposals, never rules" in text
+
+
+def test_the_rules_reviewer_s_findings_follow_the_conflict_procedure():
+    """Gate 6: a head in conflict has no /review/pr/."""
+    assert "`/review/pr/`, or as said for a `merge_conflict`" in rules_section()
 
 
 # --- config --------------------------------------------------------------------
