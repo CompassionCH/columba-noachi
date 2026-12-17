@@ -324,8 +324,9 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   review image has failed for a day, when a review slot stays taken because
   its cleanup has not been confirmed for 30 minutes, when the roster can't be
   read, and at
-  75% spend; an outside check notices when Columba itself has not polled for
-  2 h. An environment problem has one open issue at a time, whatever the
+  75% spend. An outside check alerts about Columba itself, at the first
+  successful scheduled check that finds its recorded poll over 2 h old or
+  missing. An environment problem has one open issue at a time, whatever the
   number of reviews it hits; if it comes back after its issue was closed, a
   new one is opened (story 8.5). Alerts are issues in the private columba-noachi repo,
   so the IT team sees them; the outside check is a scheduled workflow of that
@@ -386,8 +387,10 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 - **NFR3 — Volume.** ≈24 merged PRs per 30 days on the pilot (87 merged
   2026-08-01 → 2026-11-18), plus unmerged PRs and repeated heads, not yet
   measured. [E] (GitHub search, 2026-11-18)
-- **NFR4 — Availability.** Best effort, no guarantee; an alert after 2 h
-  without a successful poll.
+- **NFR4 — Availability.** Best effort, no guarantee; an alert at the first
+  successful scheduled check that finds the recorded poll over 2 h old or
+  missing (FR38). The record can be half an hour behind the last poll, and
+  GitHub can run the check late.
 - **NFR5 — Security.** Zero Columba secrets or workflows in source repos.
   GitHub access only through App installation tokens (1-hour lifetime): the
   reader has Contents, Pull requests and Members read (agents get a read-only

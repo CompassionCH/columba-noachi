@@ -251,10 +251,12 @@ does not count.
 In `live` mode the controller writes the time of its last successful poll
 into the issue "Columba: last poll" of `github.alerts_repo`, at most every 30
 minutes. The workflow
-[`outside-check.yml`](../.github/workflows/outside-check.yml) reads it every
-hour with its own token. When the time is more than 2 hours old, or cannot be
-found, it opens the issue "Columba has stopped polling". `github.alerts_repo`
-must therefore stay the repository that holds the workflow.
+[`outside-check.yml`](../.github/workflows/outside-check.yml), scheduled every
+hour, reads it with its own token. The first successful check that finds the
+recorded poll more than 2 hours old, or missing, opens the issue "Columba has
+stopped polling". The record can be half an hour behind the last poll, so this
+can come before 2 hours without a poll. `github.alerts_repo` must stay the
+repository that holds the workflow.
 
 When that issue opens:
 
@@ -266,11 +268,15 @@ When that issue opens:
 3. If polls succeed but the log says `sign of life failed`, reviews go on and
    only the issue could not be written: check that the App may still write
    issues in `github.alerts_repo`.
+4. If "Columba: last poll" is up to date all the same, the check does not take
+   it for Columba's: it counts only when the App in `COLUMBA`
+   (`columba/last_poll.py`) wrote it, so a renamed App needs its new login
+   there.
 
-The issue closes by itself at the first check after Columba polls again; to
-check at once, start the workflow "Outside check" from the repository's Actions
-tab. While Columba is stopped on purpose, leave it open: closed by hand, it is
-opened again an hour later.
+The issue closes by itself at the next successful check after Columba polls
+again; to check at once, start the workflow "Outside check" from the
+repository's Actions tab. While Columba is stopped on purpose, leave it open:
+closed by hand, it is opened again at the next successful check.
 
 GitHub promises no time for a scheduled workflow, and runs some of them hours
 late (story 9.3, "Measured"); the Actions tab shows when the check really ran.
