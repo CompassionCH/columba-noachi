@@ -13,7 +13,9 @@ from pathlib import Path
 import httpx
 import pytest
 
+from columba import session
 from columba.config import RepoConfig
+from columba.controller import launcher
 from columba.controller.delta import Since
 from columba.controller.diff import Diff
 from columba.controller.eligibility import Launched, PullHead, recheck
@@ -383,6 +385,16 @@ def test_untrusted_progress_cannot_change_last_valid_step(raw):
     assert step_label("  Vérifié 3 (日本語) - lint / tests.  ") == (
         "Vérifié 3 (日本語) - lint / tests."
     )
+
+
+@pytest.mark.parametrize(
+    "step", [*session.PROGRESS_LABELS, "reviewing my_compassion", "reviewing (root)"]
+)
+def test_every_label_the_launcher_shows_passes_the_publisher(step):
+    """Two were dropped without a trace: an apostrophe, and a module's `_`."""
+    label = launcher.progress_label(step, areas=("my_compassion", "(root)"))
+    assert label == step
+    assert step_label(label) == step
 
 
 def test_check_has_one_run_and_coalesces_to_latest_valid_step(setup, fake):

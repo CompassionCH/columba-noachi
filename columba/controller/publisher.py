@@ -145,10 +145,11 @@ def step_label(
         return None
     label = raw.strip()
     if not 1 <= len(label) <= 80 or any(
-        not (char.isalpha() or char.isdigit() or char in " -:,.()/") for char in label
+        not (char.isalpha() or char.isdigit() or char in " -:,.()/'_") for char in label
     ):
         return None
-    if sanitize(label) != label or scan(
+    # a check's title is plain text: a module's `_` needs no escape there
+    if sanitize(label).replace("\\_", "_") != label or scan(
         {"step": label},
         diff_text=diff_text,
         secrets=secrets,
