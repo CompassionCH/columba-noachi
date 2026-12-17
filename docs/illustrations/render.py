@@ -42,8 +42,8 @@ STYLE = """
   text { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif }
   .title, .hub { fill: #132b4f; font-size: 21px; font-weight: 640;
     letter-spacing: -.55px }
-  .hub { fill: #fff; font: italic 26.5px Georgia, "Times New Roman", serif;
-    letter-spacing: -.65px }
+  .hub { fill: #fff; font: 500 26px Futura, "Century Gothic", sans-serif;
+    letter-spacing: -.45px }
   .row-title { fill: #132b4f; font-size: 18px; font-weight: 640 }
   .body { fill: #344d6d; font-size: 16px }
   .prep { fill: #425b7b; font-size: 15px; font-weight: 520 }

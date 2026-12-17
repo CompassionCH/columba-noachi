@@ -7,19 +7,21 @@
 
 <sub>*Latin for "Noah's dove"*</sub>
 
+**An AI code reviewer that reads your changes, tests them in Odoo and reports back before you merge.**
+
 In the well-known Bible story, after the flood, Noah sent a dove out over
 the water, and the bird came back with a leaf, so Noah knew the land was
 dry. Columba Noachi has the same purpose. It is sent into each proposed code
 change, across our ocean of code, to see whether it is safe, and it comes
 back with what it found before anyone merges.
 
-> Our team went from 65 pull requests in August 2026 to 142 in October. AI coding agents could write changes faster than we could review them. I built Columba to help us keep up with a reviewer that knows our stack.
->
-> _Noé Berdoz_
-
 ## How a review runs
 
-**Live since 8 December 2026** on `compassion-website`. Columba picks up open pull requests targeting `18.0`, drafts only once they are labelled `on-stage`, when the author and whoever pushed the latest commit both belong to the `compassion-odoo-contributors` team. Related changes in other repositories are called *companion PRs*.
+**Live since 8 December 2026** on [compassion-website](https://github.com/CompassionCH/compassion-website).
+
+Columba reviews open pull requests targeting [`18.0`](https://github.com/CompassionCH/compassion-website/tree/18.0). Both the author and the person who pushed the latest commit must belong to the `compassion-odoo-contributors` team. Drafts also need the `on-stage` label.
+
+Related changes in other repositories are called *companion PRs*.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-reduced-motion: reduce)" srcset="docs/illustrations/review-flight-phone.svg#still">
@@ -27,8 +29,6 @@ back with what it found before anyone merges.
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/illustrations/review-flight.svg#still">
   <img src="docs/illustrations/review-flight.svg" width="100%" alt="Columba verifies the push and budget, queues the commit, and merges the PR and its companions in a test checkout. It saves findings and required checks at the static checkpoint, then tests the upgrade on an anonymized copy and the installation on a fresh database. The controller verifies the evidence and posts one GitHub review.">
 </picture>
-
-Columba can merge a donation-form change and its linked payment-addon change into their respective bases, then try the combined checkout in Odoo 18 with sandbox payments. The controller holds the publishing credentials and caps spending per review and per month. After publication it removes the container and drops both working databases.
 
 ## The review team
 
@@ -48,17 +48,33 @@ A second opinion gets the disputed finding and its evidence. A browser tester ge
 
 </details>
 
-## What comes back to GitHub
+## What you see on GitHub
 
-One review gives the verdict, ranks findings on the changed lines, and records which checks ran. Here’s an illustrative excerpt for the donation form.
+Follow the *Columba review* check on your pull request to see which step is running.
 
-### Changes requested
+Columba posts one review with a verdict, comments on the lines you changed and a summary of the checks. If time or budget runs out, it tells you what it couldn’t check.
 
-- **Must fix** · Preserve the donor’s choice when redisplaying the form after a validation error.
-- **Browser check** · Selected *Monthly*, left a required field empty, and submitted. The form reopened with *One-time* selected.
+When you push again, Columba reviews what changed. Your team decides whether to approve and merge.
 
-While a review runs, its check lists the steps, their times and what runs now. An agent reads the same page with `gh api "repos/CompassionCH/<repo>/commits/pull/<number>/head/check-runs?check_name=Columba%20review" --jq '.check_runs[0].output | .title, .summary'`.
+<details>
+<summary>Check review progress with the GitHub CLI</summary>
 
-A new push gets a review of what changed. If time or budget runs out, Columba posts its findings so far and says what remains unchecked. A person decides whether to approve and merge.
+Replace `<repo>` with the repository name and `<number>` with the pull request number.
 
-[Operations](docs/operations.md) · [System design](docs/design.md) · [Requirements](docs/prd.md) · [Decisions](docs/adr/) · [Build stories](docs/stories/) · [Contributor instructions](AGENTS.md)
+```sh
+gh api "repos/CompassionCH/<repo>/commits/pull/<number>/head/check-runs?check_name=Columba%20review" \
+  --jq '.check_runs[0].output | .title, .summary'
+```
+
+</details>
+
+## Explore further
+
+| Guide | What you'll find |
+| --- | --- |
+| [System design](docs/design.md) | How Columba works under the hood |
+| [Operations](docs/operations.md) | How to deploy and maintain Columba |
+| [Requirements](docs/prd.md) | What Columba promises to do |
+| [Decisions](docs/adr/) | Why Columba works the way it does |
+| [Build stories](docs/stories/) | How the project evolved |
+| [Contributing](AGENTS.md) | How to work on the codebase |
