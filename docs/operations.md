@@ -63,6 +63,14 @@ runs) refuses to start.
   only those, and other eligible PRs are polled and logged, never queued, so
   no money is spent on them. Eligibility and the money rules apply either
   way.
+- **Drafts.** A draft is eligible while it has one of its repo's
+  `draft_labels` (compassion-website: `on-stage`, which a workflow of that
+  repo sets when the PR's commits reach `stage`); empty or left out, no draft
+  is. `stage-required` is left out on purpose: a person sets it while the
+  author still pushes. Taking the label off a draft stops its review. Setting
+  it again, or marking the PR ready, queues the same head again with a new
+  check, and a review that had started goes on with the money it had. A head
+  already reviewed is not reviewed again.
 - **A head already reviewed is adopted.** When the controller first sees an
   eligible head with no job in its state, it looks on GitHub for the App's
   reviews of that commit. If any finished, it records the highest finished

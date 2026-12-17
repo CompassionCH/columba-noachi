@@ -675,6 +675,13 @@ class Controller:
                 )
                 queue.supersede_pr(head.repo, head.number, head.head_sha, finishing)
                 return False
+        if job is not None and job.state in (JobState.SUPERSEDED, JobState.CANCELLED):
+            # Story 9.1 D4: what the PR shows of it starts over. Before the
+            # job: a crash in between leaves it ended, for the next poll.
+            if not self.publisher.reopen(head):
+                queue.supersede_pr(head.repo, head.number, head.head_sha, finishing)
+                return False
+            self._settled.discard(job.id)
         queue.enqueue(
             head,
             found,
@@ -1094,7 +1101,8 @@ def _review_url(url: str | None) -> str | None:
 
 def job_head(job: Job) -> PullHead:
     """The head a job reviews, from what is stored of it. Its title is not,
-    nor whether its author is a bot: nothing that publishes needs them."""
+    nor whether its author is a bot, nor whether it is a draft and its labels:
+    what publishes judges the PR as read then (`recheck`), never this."""
     return PullHead(
         repo=job.repo,
         number=job.pr,
@@ -1106,6 +1114,7 @@ def job_head(job: Job) -> PullHead:
         base=job.base_ref or "",
         base_sha=job.review_base or job.base_sha,
         draft=False,
+        labels=frozenset(),
         title="",
     )
 
@@ -1816,6 +1825,7 @@ class _Worker:
     ) -> Ending | None:
         publisher = self.publisher
         if not self.published:
+            key = (head.repo, head.number, head.head_sha)
             repo = self.cfg.repo(head.repo)
             launched = self._launched()
 
@@ -1845,6 +1855,15 @@ class _Worker:
                 return Ending(JobState.FAILED, "stopped before publication", result)
             if self._pauses(result):
                 return self.paused(head, result)
+            if not publisher.shown(*key, comment=False):
+                # Story 9.1 D4: a head that came back with its result never
+                # goes through `prepare`, where its new check is made.
+                blocked = publisher.start(
+                    head, status=Status.RUNNING, comment=False, judge=judge
+                )
+                if blocked is not None:
+                    return None
+                publisher.set_status(head, Status.RUNNING, **_attempt(self.claim))
             outcome = publisher.publish_review(
                 head,
                 findings,

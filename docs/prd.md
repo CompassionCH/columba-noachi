@@ -28,16 +28,21 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 ### Trigger and eligibility
 
 - **FR1** — Columba watches the repos on its allowlist (v1:
-  `CompassionCH/compassion-website`) and starts work when a PR becomes ready
-  for review or a ready PR gets a new head.
+  `CompassionCH/compassion-website`) and starts work when a PR becomes
+  eligible (FR2) or an eligible PR gets a new head.
 - **FR2** — Columba works on a PR only if its author is in the employee roster
-  (a GitHub team, read through the API on every run), the PR is open and not a
-  draft, and its base is an approved branch (v1: `18.0`). The review runs on
-  that branch's tip at the moment the review is first claimed; the branch
-  advancing afterwards changes nothing, while a PR that targets another
-  branch is triaged and reviewed again. Bots are refused
+  (a GitHub team, read through the API on every run), the PR is open and ready
+  for review, and its base is an approved branch (v1: `18.0`). A draft counts
+  as ready while it has one of its repo's `draft_labels` (`on-stage` on the
+  pilot: its code is being tested on stage and barely moves). The review never
+  looks at `stage`: it runs on the base branch's tip at the moment it is first
+  claimed; the branch advancing afterwards changes nothing, while a PR that
+  targets another branch is triaged and reviewed again. Bots are refused
   unless allowlisted. If membership can't be read, Columba does nothing. An
-  ineligible PR gets no model call and no comment.
+  ineligible PR gets no model call and no comment. A head whose review was
+  cancelled because its PR was not eligible is queued again once it is: an
+  interrupted review goes on with the money it had, and nothing reviewed is
+  reviewed twice.
 - **FR3** — Columba runs PR code (any E2E) only if, on top of FR2, the latest
   push of that exact repo, branch and head SHA came from a roster member; it
   re-checks this before starting E2E and again before publishing. Neither
@@ -52,7 +57,9 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   its place in the queue or the budget it waits for. When the review starts,
   or when an approver must release it, Columba posts one comment naming the
   head SHA. It edits that same comment from then on (paused, waiting again,
-  superseded by a newer head, finished) and never deletes it.
+  superseded by a newer head, finished) and never deletes it. A head queued
+  again after its review had ended gets a new check, and its comment is edited
+  again.
 - **FR5** — Columba publishes one final `COMMENT` review per completed head.
   It never approves, never uses GitHub's "request changes" state, and never
   merges; the pilot branch already requires one human approval to merge.
@@ -170,8 +177,8 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   the newer head's history contains its own. It is published on its own
   commit, its verdict line says that newer commits exist and that it covers
   only this one, and it has no inline comments. The newer head waits for it
-  and is then reviewed from the delta. A rewritten history, a closed PR, a
-  return to draft or a refusal stops it as before. A review says
+  and is then reviewed from the delta. A rewritten history, a closed PR or a
+  PR no longer eligible (FR2) stops it as before. A review says
   which commit of the base branch it was made on and keeps that commit
   through every resume. A head that conflicts with it is read without
   tests: the review says so first, names the files and gives no clean

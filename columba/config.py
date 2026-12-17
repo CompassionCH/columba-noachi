@@ -70,6 +70,8 @@ class RepoConfig:
     # of PR numbers (a staged rollout; empty: none), or None for every
     # eligible PR (`live_prs: all`, go-live 2026-12-08).
     live_prs: tuple[int, ...] | None = ()
+    # The labels that make a draft eligible (FR2); empty: no draft is.
+    draft_labels: tuple[str, ...] = ()
 
     def is_live(self, pr: int) -> bool:
         return self.live_prs is None or pr in self.live_prs
@@ -390,13 +392,25 @@ def parse(data: dict[str, Any], *, secrets_dir: str | None = None) -> Config:
         raise ConfigError("repos: at least one repo is required")
     repos = []
     for name, spec in dict(top["repos"]).items():
-        spec = _take(dict(spec or {}), f"repos.{name}", {"base_branches", "live_prs"})
+        spec = _take(
+            dict(spec or {}),
+            f"repos.{name}",
+            {"base_branches", "live_prs", "draft_labels"},
+        )
         _require(spec, f"repos.{name}", "base_branches")
         branches = tuple(str(b) for b in spec["base_branches"])
         if not branches:
             raise ConfigError(f"repos.{name}: base_branches is empty")
         live = _live_prs(spec.get("live_prs"), f"repos.{name}.live_prs")
-        repos.append(RepoConfig(name=str(name), base_branches=branches, live_prs=live))
+        labels = tuple(str(label) for label in spec.get("draft_labels") or ())
+        repos.append(
+            RepoConfig(
+                name=str(name),
+                base_branches=branches,
+                live_prs=live,
+                draft_labels=labels,
+            )
+        )
 
     sp = _take(
         dict(top["spend"]),

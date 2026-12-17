@@ -94,6 +94,7 @@ def head(base="b" * 40, sha="a" * 40, author="contributor"):
         base="18.0",
         base_sha=base,
         draft=False,
+        labels=frozenset(),
         title="Change",
     )
 

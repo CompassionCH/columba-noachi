@@ -1,8 +1,9 @@
 """Who and what Columba works on (FR2).
 
-A PR is eligible when it is open, not a draft, targets an approved base
-branch, and its author is in the roster team (or is an allowlisted bot). The
-push proof before running PR code (FR3) comes on top of this.
+A PR is eligible when it is open, ready or a draft with one of its repo's
+`draft_labels` (story 9.1), targets an approved base branch, and its author is
+in the roster team (or is an allowlisted bot). The push proof before running
+PR code (FR3) comes on top of this.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ class PullHead:
     # base here (story 8.1: the branch's tip at its first claim).
     base_sha: str
     draft: bool
+    labels: frozenset[str]
     title: str
     state: str = "open"
 
@@ -57,6 +59,7 @@ class PullHead:
             base=pr["base"]["ref"],
             base_sha=pr["base"]["sha"],
             draft=bool(pr.get("draft")),
+            labels=frozenset(label["name"] for label in pr.get("labels") or ()),
             title=pr.get("title", ""),
             state=pr.get("state", "open"),
         )
@@ -99,7 +102,7 @@ def refusal(
     bot_allowlist: tuple[str, ...],
 ) -> str | None:
     """Why Columba won't work on this PR, or None if it is eligible."""
-    if head.draft:
+    if head.draft and head.labels.isdisjoint(repo.draft_labels):
         return "draft"
     if head.base not in repo.base_branches:
         return f"base {head.base} is not an approved branch"

@@ -96,15 +96,21 @@ controller publishes whatever coherent result it last saved.
 
 ## 2. One review, step by step
 
-1. **Poll** (every 2 min, FR1). For each allowlisted repo: open, non-draft PRs
-   on an approved base. A head SHA not yet seen is a candidate. Merged or
-   closed PRs cancel their work (FR40).
+1. **Poll** (every 2 min, FR1). For each allowlisted repo: open PRs on an
+   approved base, ready or a draft with one of the repo's `draft_labels`. A
+   head SHA not yet seen is a candidate. Merged or closed PRs cancel their
+   work (FR40).
 2. **Eligibility** (FR2, FR3). Author in the roster team (API, every run;
    unreadable → skip); bots only if allowlisted. Push proof: the head repo's
    activity for that branch (force-pushes included) shows a push whose
    `after` is the head SHA by a roster member; checked before the container
    starts and again before publishing. A head without it is not run. That
-   push and who made it are stored with the job at launch.
+   push and who made it are stored with the job at launch. One function
+   (`eligibility.refusal`) judges the PR as GitHub gives it now, its draft
+   state and labels included, for the poll, before a launch and before each
+   send; nothing about it is remembered. A head that was cancelled and is
+   eligible again is queued again, with the quiet time of its last push: GitHub
+   gets a new check for it, since a completed one stays as it is.
 3. **Admission** (FR32–FR34). Estimate = base cost + per-changed-line cost
    + per-child cost for a PR that fans out; a delta session's base is
    `review.delta_base_usd`. The budget is `spend.runaway_factor` times the
@@ -293,10 +299,12 @@ again with the same review id and the unspent part of its budget: its
 collected result is published, or, when the remainder holds one call and
 the final reserve, its session resumes as a new attempt in the same
 directory with the environment rebuilt and the checkpoint carried forward,
-or its last checkpoint is published unfinished (`interrupted`). Publishing
-after a restart launches nothing: it needs no exact head, credential or
-session, and judges the PR against the branch and the push stored at the
-launch. A claim whose cleanup could not be confirmed keeps its slot and is
+or its last checkpoint is published unfinished (`interrupted`). So is one
+that Columba stopped and whose head came back (a draft labelled again, a
+branch put back): what it had collected when it was stopped before its final
+turn is no result, so its session resumes first. Publishing after a restart launches nothing: it
+needs no exact head, credential or session, and judges the PR against the
+branch and the push stored at the launch. A claim whose cleanup could not be confirmed keeps its slot and is
 recovered on a later iteration; one that never spent then counts as a worker
 retry.
 Columba never retries an unfinished head by itself; an approver's
@@ -311,9 +319,9 @@ GitHub's comparison status) says what a newer head is to a running review: the
 same, a descendant, a rewrite, or unreadable, which stops nothing and
 publishes nothing until it is read. A descendant does not stop a review that
 has run for `review.finish_after_minutes`; the job notes the head that
-overtook it, and the PR's newest head waits. The whole judgement (open, not a
-draft, same branches, roster, launch pusher and the current head's own proof)
-is made again right before every send, a rate-limited one and the fallback
+overtook it, and the PR's newest head waits. The whole judgement (open, ready
+or a labelled draft, same branches, roster, launch pusher and the current
+head's own proof) is made again right before every send, a rate-limited one and the fallback
 without inline comments included, and the text follows it. A newer head pushed
 by someone outside the roster stops the review at once, since it could not be
 published. Before the review has run that long, and on a rewrite, it stops and
