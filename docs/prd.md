@@ -328,8 +328,9 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   2 h. An environment problem has one open issue at a time, whatever the
   number of reviews it hits; if it comes back after its issue was closed, a
   new one is opened (story 8.5). Alerts are issues in the private columba-noachi repo,
-  so the IT team sees them; the team's existing monitoring watches that
-  Columba is alive. Alerts carry no infrastructure details and nothing from
+  so the IT team sees them; the outside check is a scheduled workflow of that
+  repo, which reads the time of the last successful poll the controller leaves
+  there (story 9.3). Alerts carry no infrastructure details and nothing from
   the anonymized DB.
 - **FR39** — Agent transcripts, E2E evidence (screenshots, logs, query
   results), review results and the spend ledger are kept 1 year on the
@@ -391,7 +392,8 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   GitHub access only through App installation tokens (1-hour lifetime): the
   reader has Contents, Pull requests and Members read (agents get a read-only
   token); the publisher has Pull requests and Checks write on the pilot, plus
-  Issues write on columba-noachi for alerts. No Actions token. The GitHub
+  Issues write on columba-noachi for alerts. No Actions token; the outside
+  check (FR38) runs on its own workflow token, with no secret. The GitHub
   App keys and the Anthropic key are never in the agents' environment. The
   dedicated machine has no route to production systems or the internal
   network; the open web is reachable.

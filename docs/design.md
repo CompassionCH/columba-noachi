@@ -486,8 +486,10 @@ worst-case call plus the reserve left.
   controller, never containing infrastructure details or anonymized data; a
   local file in the other modes. The spend alert is raised once a month. An
   environment problem (`columba/controller/incidents.py`) has one open issue
-  at a time and opens a new one if it comes back after that. A health status
-  (last successful poll) for the team's existing monitoring.
+  at a time and opens a new one if it comes back after that. A stopped
+  controller raises none, so it leaves the time of its last successful poll in
+  an issue, and an hourly workflow of this repo (`columba/last_poll.py`) opens
+  an alert when that time is more than 2 h old (story 9.3).
 - **Capacity** (FR46): per review, queue wait, run time, peak CPU, memory and
   disk; an alert issue when waits pass one working day.
 - **Deploy:** containers on the dedicated machine (controller, PostgreSQL,
@@ -514,6 +516,7 @@ deploy/            compose.yaml for columba-pg
 config/            columba.yaml
 tests/
 docs/              prd, design, adr, stories, operations
+.github/workflows/ the outside check that Columba still polls
 ```
 
 ## 8. E1 build plan — a review on a test PR
