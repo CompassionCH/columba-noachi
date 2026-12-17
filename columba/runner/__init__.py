@@ -158,6 +158,7 @@ class Job:
     background_model: str
     retention_days: int
     plugin_dirs: tuple[str, ...] = ()
+    plugins_commit: str | None = None  # the toolkit's (story 9.2)
     triage: dict[str, Any] | None = None
     effort: ReviewEffort = DEFAULT_REVIEW_EFFORT
     resume_session: str | None = None  # the session to resume (story 3.2)
@@ -237,6 +238,11 @@ def _live_job(data: dict[str, Any], triage: dict[str, Any] | None) -> Job:
             retention_days=_int(data, "retention_days"),
             plugin_dirs=tuple(
                 _str({"p": p}, "p") for p in data.get("plugin_dirs") or ()
+            ),
+            plugins_commit=(
+                _str(data, "plugins_commit", _SHA)
+                if data.get("plugins_commit") is not None
+                else None
             ),
             triage=triage,
             effort=effort,
@@ -426,6 +432,8 @@ def build_options(
         disallowed_tools=[WEB_SEARCH] if final else [],
         permission_mode="bypassPermissions",
         setting_sources=[],
+        # No skill is offered to the model: rules-reviewer reads the rules
+        # plugins' skills as files (story 9.2).
         skills=[],
         strict_mcp_config=True,
         cwd=paths.review,

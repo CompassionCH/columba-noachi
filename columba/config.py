@@ -198,7 +198,10 @@ class ReviewConfig:
     # Repos the agents' read-only GitHub token may read, besides the watched
     # ones (the Odoo stack). Empty: the watched repos only.
     read_repos: tuple[str, ...] = ()
-    plugin_dirs: tuple[str, ...] = ()
+    # The team's rules plugins (ADR 0008, story 9.2): the org's public
+    # repository that holds them, and those every review gets. Empty: none.
+    plugins_repo: str = "compassion-agent-toolkit"
+    plugins: tuple[str, ...] = ()
     # Story 3.2: how many times an interrupted review may resume before it
     # fails (`resume_limit`).
     max_resumes: int = 2
@@ -528,7 +531,8 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
             "proxy_url_in_container",
             "budget_usd",
             "read_repos",
-            "plugin_dirs",
+            "plugins_repo",
+            "plugins",
             "image_max_age_hours",
             "large_change_lines",
             "fan_out_min_areas",
@@ -541,7 +545,7 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
         },
     )
     kwargs: dict[str, Any] = {}
-    for key in ("image", "model", "background_model"):
+    for key in ("image", "model", "background_model", "plugins_repo"):
         if key in data:
             kwargs[key] = str(data[key])
     if "effort" in data:
@@ -574,7 +578,7 @@ def _review(data: dict[str, Any]) -> ReviewConfig:
             if not math.isfinite(value) or value < 0:
                 raise ConfigError(f"review.{key} must be a finite number >= 0")
             kwargs[key] = value
-    for key in ("read_repos", "plugin_dirs"):
+    for key in ("read_repos", "plugins"):
         if key in data:
             kwargs[key] = tuple(str(x) for x in data[key] or ())
     if "human_needed" in data:

@@ -920,8 +920,9 @@ def cmd_template(cfg: Config, args: argparse.Namespace) -> int:
 
 def cmd_stack_sync(cfg: Config) -> int:
     """Bring the Odoo stack the E2E tests run on up to date (stories 2.2,
-    8.5). Refused while a review or `odoo-run` uses it."""
-    from columba.controller import stack
+    8.5), then the team's rules plugins (9.2). Refused while a review or
+    `odoo-run` uses them."""
+    from columba.controller import plugins, stack
 
     started = time.monotonic()
     try:
@@ -935,6 +936,13 @@ def cmd_stack_sync(cfg: Config) -> int:
         f"Stack in {cfg.e2e.stack_dir}: {trees} trees and submodules, "
         f"{time.monotonic() - started:.0f}s"
     )
+    if cfg.review.plugins:
+        try:
+            commit = plugins.sync(cfg)
+        except (stack.StackError, OSError) as e:
+            log.error("rules plugins sync failed: %s", e)
+            return 1
+        print(f"Rules plugins: {', '.join(cfg.review.plugins)} at {commit[:7]}")
     return 0
 
 

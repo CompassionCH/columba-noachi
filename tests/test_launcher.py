@@ -25,13 +25,14 @@ import pytest
 
 from columba import cli, runner, session
 from columba.config import parse
-from columba.controller import launcher
+from columba.controller import launcher, plugins
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubApp, Role, role_scopes
 from columba.controller.launcher import LaunchError, PRMoved
 from columba.runner import QUIET_ENV
 from tests.conftest import BASE_CONFIG, orchestrator_instructions
 from tests.test_github import _expiry
+from tests.toolkit_world import Toolkit
 
 SAMPLE = json.loads(
     files("columba.schemas").joinpath("findings-sample.json").read_text()
@@ -911,17 +912,60 @@ def test_linux_reaches_the_host_through_host_gateway(remote, config, monkeypatch
     assert docker.args[i + 1] == "host.docker.internal:host-gateway"
 
 
-def test_plugin_dirs_are_mounted_read_only(remote, config, tmp_path):
-    plugin = tmp_path / "team-rules"
-    plugin.mkdir()
-    cfg = dataclasses.replace(
-        config, review=dataclasses.replace(config.review, plugin_dirs=(str(plugin),))
-    )
-    dirs = prepare(remote, cfg)
-    assert json.loads(dirs.job.read_text())["plugin_dirs"] == ["/columba/plugins/0"]
+@pytest.fixture
+def toolkit(config, tmp_path, monkeypatch):
+    return Toolkit(config, tmp_path, monkeypatch)
+
+
+def test_a_review_mounts_its_own_copy_of_the_rules_plugins(remote, toolkit):
+    commit = plugins.sync(toolkit.cfg)
+    dirs = prepare(remote, toolkit.cfg)
+    job = json.loads(dirs.job.read_text())
+    assert job["plugin_dirs"] == [
+        "/columba/plugins/code-rules",
+        "/columba/plugins/odoo-rules",
+    ]
+    assert job["plugins_commit"] == commit
     docker = FakeDocker(run_ok_steps(dirs, remote))
     do_run(dirs, docker)
-    assert mounts(docker.args)["/columba/plugins/0"] == (str(plugin), True)
+    assert mounts(docker.args)["/columba/plugins"] == (str(dirs.plugins), True)
+    assert (dirs.plugins / "code-rules/agents/rules-reviewer.md").is_file()
+
+
+def test_a_review_keeps_its_rules_plugins_through_its_resumes(remote, toolkit):
+    commit = plugins.sync(toolkit.cfg)
+    first = prepare(remote, toolkit.cfg)
+    toolkit.write("code-rules/skills/rules/SKILL.md", "newer rules\n")
+    toolkit.push()
+    assert plugins.sync(toolkit.cfg) != commit
+    resumed = launcher.reuse(
+        pull_head(remote),
+        toolkit.cfg,
+        "reader",
+        launcher.Resume(first.root, "sess-1"),
+        review_id=first.review_id,
+        remote_url=remote.url,
+    )
+    # started over in a new directory: the last launch's too
+    again = prepare(remote, toolkit.cfg, last_launch=first.root)
+    for dirs in (resumed, again):
+        assert json.loads(dirs.job.read_text())["plugins_commit"] == commit
+        rules = dirs.plugins / "code-rules/skills/rules/SKILL.md"
+        assert rules.read_text() == "rules\n"
+
+
+def test_a_review_goes_on_without_rules_plugins(remote, toolkit, caplog):
+    """No checkout, or one whose plugin is refused."""
+    missing = prepare(remote, toolkit.cfg)
+    plugins.sync(toolkit.cfg)
+    review = dataclasses.replace(toolkit.cfg.review, plugins=("code-rules", "ticket"))
+    refused = prepare(remote, dataclasses.replace(toolkit.cfg, review=review))
+    for dirs in (missing, refused):
+        job = json.loads(dirs.job.read_text())
+        assert job["plugin_dirs"] == [] and "plugins_commit" not in job
+        assert "/columba/plugins" not in mounts(launcher.container_args(dirs))
+    assert caplog.text.count("no rules plugins") == 2
+    assert "plugin ticket brings more than skills and agents: hooks" in caplog.text
 
 
 def test_a_delta_review_mounts_the_previous_findings_read_only(remote, config):

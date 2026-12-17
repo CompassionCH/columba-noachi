@@ -40,6 +40,7 @@ from columba.controller import (
     incidents,
     launcher,
     money,
+    plugins,
     retention,
     rules,
     stack,
@@ -261,7 +262,7 @@ class Controller:
             now=lambda: self.now(),
             slot_lost=self._slot_lost,
         )
-        # when a failed refresh (image, stack) is tried again
+        # when a failed refresh (image, stack, plugins) is tried again
         self._retry_at: dict[str, float] = {}
         self._failing = incidents.Failing(cfg.state_dir / "failing.json")
         self._sign_at = float("-inf")  # when the next sign of life is due
@@ -524,6 +525,7 @@ class Controller:
             self._step("sign of life", self.sign_of_life)
         self._step("image", self.refresh_image)
         self._step("stack", self.refresh_stack)
+        self._step("rules plugins", self.refresh_plugins)
         if not self.stopping.is_set():
             self._step("recovery", self.scheduler.recover, again=True)  # 8.2 D9
             self._step("scheduler tick", self.tick)
@@ -766,6 +768,14 @@ class Controller:
             refresh=lambda: self.sync_stack(
                 self.cfg, self.app, on_step=lambda step: log.info("stack: %s", step)
             ),
+        )
+
+    def refresh_plugins(self) -> None:
+        """Story 9.2 D1: the team's rules plugins, kept as the stack is."""
+        self._refresh(
+            "rules plugins sync",
+            stale=lambda: plugins.is_stale(self.cfg),
+            refresh=lambda: plugins.sync(self.cfg),
         )
 
     def _refresh(
@@ -1256,6 +1266,7 @@ class _Worker:
                 staging=self.c.staging,
                 companion_search=self.search,
                 companion_pins=self._companion_pins(),
+                last_launch=self._last_launch(),
                 inputs=self.inputs,
             )
         except launcher.EnvironmentFailed as error:

@@ -274,6 +274,8 @@ class Live:
         self.interrupt_wait = interrupt_wait
         self.shell_idle_left = shell_wait
         self.record = RunRecord(review_id=job.review_id, effort=job.effort)
+        if job.plugins_commit is not None:
+            self.record.tool_versions["rules-plugins"] = job.plugins_commit
         self.stderr = _StderrCounter(self.record)
         self.session_id = job.resume_session or str(uuid.uuid4())
         self.started = job.resume_session is not None  # the session exists

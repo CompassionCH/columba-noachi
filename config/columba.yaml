@@ -105,7 +105,8 @@ review:
   large_change_lines: 1500 # triage flags a larger change as large (E3 fan-out)
   # Fan-out (story 3.1): a large change or one of fan_out_min_areas areas is
   # reviewed by one code-reviewer subagent per area; areas under
-  # fan_out_min_lines changed lines share a child with their neighbour.
+  # fan_out_min_lines changed lines share a child with their neighbour. The
+  # orchestrator's prompt skips rules-reviewer for a delta below the same value.
   fan_out_min_areas: 3
   fan_out_min_lines: 30
   estimate_per_child_usd: 0.30 # added to the estimate per child (calibrate after a live run)
@@ -124,7 +125,10 @@ review:
      compassion-switzerland, ebilling-postfinance, hr, l10n-switzerland,
      mis-builder, paid-addons, partner-contact, report-print-send,
      tools, translation-platform-web]
-  plugin_dirs: []
+  # The team's rules plugins (ADR 0008, story 9.2): from this public
+  # repository of the org, synced with the Odoo stack.
+  plugins_repo: compassion-agent-toolkit
+  plugins: [code-rules, odoo-rules]
   # Critical paths (story 3.4): a changed path matching a pattern adds its
   # reason to the review's human-needed block. `**/` is any number of
   # directories, none included; `*` stays within one path segment.
