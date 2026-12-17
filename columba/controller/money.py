@@ -37,6 +37,7 @@ from columba.controller.github import GitHub, GitHubApp, GitHubError, Role
 from columba.controller.jobs import UNFINISHED_STATES, Job, JobState
 from columba.controller.render import PauseReason
 from columba.controller.state import State
+from columba.last_poll import wrote
 
 log = logging.getLogger("columba.money")
 
@@ -728,27 +729,14 @@ class IssueAlertSink:
     def from_app(cls, cfg: Config, state: State, app: GitHubApp) -> IssueAlertSink:
         """Asks GitHub nothing before there is an alert to deliver."""
 
-        def login() -> str:
-            return f"{app.app_info()['slug']}[bot]"
-
-        return cls(cfg, state, app.client(Role.ALERTS), bot_login=login)
+        return cls(cfg, state, app.client(Role.ALERTS), bot_login=app.bot_login)
 
     def delivered(self, kind: str, period: str) -> bool:
         row = _alert_row(self._db, kind, period)
         return row is not None and row["state"] == "done"
 
     def _ours(self, item: Any, marker: str) -> bool:
-        if not isinstance(item, dict) or "pull_request" in item:
-            return False
-        user, body = item.get("user"), item.get("body")
-        lines = body.strip().splitlines() if isinstance(body, str) else []
-        return (
-            isinstance(user, dict)
-            and user.get("type") == "Bot"
-            and user.get("login") == self._login
-            and bool(lines)
-            and lines[-1].strip() == marker
-        )
+        return wrote(self._login, item, marker)
 
     def _existing(self, alert: Alert, state: str = "all") -> list[Any]:
         """Numbers of the App's issues (open and closed unless `state` says

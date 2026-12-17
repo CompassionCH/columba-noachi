@@ -231,6 +231,10 @@ class GitHubApp:
     def app_info(self) -> dict[str, Any]:
         return self._as_app("GET", "/app").json()
 
+    def bot_login(self) -> str:
+        """The author GitHub shows on what the App writes."""
+        return f"{self.app_info()['slug']}[bot]"
+
     def installation_id(self) -> int:
         if self._installation_id is None:
             data = self._as_app("GET", f"/orgs/{self._org}/installation").json()
@@ -275,11 +279,22 @@ class GitHubApp:
             )
         )
 
-    def client(self, role: Role, *, write_timing: WriteTiming | None = None) -> GitHub:
+    def client(
+        self,
+        role: Role,
+        *,
+        write_timing: WriteTiming | None = None,
+        own_pace: bool = False,
+    ) -> GitHub:
+        """`own_pace`: when GitHub makes this client's write wait, no other
+        client's write waits with it."""
+        paced = self._writes
+        if own_pace:
+            paced = _WritePacer(paced.sleep, paced.clock)
         return GitHub(
             self._http,
             lambda: self.token(role),
-            _writes=self._writes,
+            _writes=paced,
             write_timing=write_timing,
         )
 

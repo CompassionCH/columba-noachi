@@ -1,5 +1,5 @@
 """Environment incidents: what stops Columba itself, told to people (FR38,
-story 8.5).
+story 8.5), and the sign of life an outside check reads (story 9.3).
 
 An incident is one problem, named by its `key`: while its issue is open
 nothing is added, and the next occurrence after it was closed opens another
@@ -18,14 +18,16 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from columba import last_poll
 from columba.config import Config
 from columba.controller import money
-from columba.controller.github import GitHubApp
+from columba.controller.github import GitHubApp, Role
 from columba.controller.state import State
 
 log = logging.getLogger(__name__)
 
 _KEY = re.compile(r"[a-z0-9-]{1,60}")
+SIGN_EVERY = timedelta(minutes=30)
 CLOSING = (
     "Close this issue once it is fixed. Nothing is added while it is open;"
     " if the problem comes back after that, a new issue is opened."
@@ -176,3 +178,25 @@ class Failing:
 
     def _write(self, since: dict[str, str]) -> None:
         money.write_atomically(self._path, json.dumps(since) + "\n")
+
+
+# --- the sign of life ---------------------------------------------------------------
+
+
+def sign_of_life(cfg: Config, app: GitHubApp, polled_at: datetime) -> None:
+    """Story 9.3 D1: the time of a successful poll, in one issue of the
+    alerts repository. The issue is looked up every time, open or closed, so
+    a restart or a create in doubt never makes a second one; its own time
+    says whether the controller that just stopped wrote recently. Runs on a
+    thread of its own (`Controller.sign_of_life`): nothing waits for it."""
+    client = app.client(Role.ALERTS, own_pace=True)
+    login = app.bot_login()
+    path = f"/repos/{cfg.github.org}/{cfg.github.alerts_repo}/issues"
+    body = last_poll.sign(polled_at)
+    for issue in client.paginate(path, {"state": "all"}):
+        if last_poll.wrote(login, issue, last_poll.SIGN_MARKER):
+            written = last_poll.time_of(issue["body"])
+            if written is None or polled_at - written >= SIGN_EVERY:
+                client.patch(f"{path}/{issue['number']}", {"body": body})
+            return
+    client.post(path, {"title": last_poll.TITLE, "body": body})
