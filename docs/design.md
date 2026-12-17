@@ -155,7 +155,11 @@ controller publishes whatever coherent result it last saved.
    read-only, and with `out/`, `evidence/` and the session directory writable
    (transcripts survive the container). The Odoo stack is held from before
    this step to the end of step 11: no sync replaces it meanwhile. The attempt
-   keeps the stack's revisions (`attempts/<n>/stack.json`).
+   keeps the stack's revisions (`attempts/<n>/stack.json`). The team's rules
+   plugins ([ADR 0008](adr/0008-team-rules-no-columba-rules.md), story 9.2)
+   are copied into the review's directory at its first launch, from the
+   controller's checkout of the toolkit, and mounted read-only; every later
+   attempt keeps that copy, and `run.json` records its commit.
 7. **Run** (FR14–FR28, FR42). The runner starts three things at minute 0:
    - **the session**: the orchestrator as the main Agent SDK session,
      `bypassPermissions`, `setting_sources=[]` (nothing from the checkout),
@@ -342,7 +346,7 @@ Columba release that runs. The session's model is `review.model` at
 | orchestrator | the main session: reads the diff and the rules, writes the static checkpoint, reviews a small change itself or fans out a large one, runs the code on both databases through `odoo-env`, decides what to test, reproduces before it claims, keeps the result files current | `review.model` |
 | code reviewer (one per area, large PRs only) | deep review of one area: Odoo 18 conventions, callers and dependents across the stack, security, migrations; may try things on `scratch` | the session's |
 | E2E tester | runs browser scenarios with `agent-browser` on one database, code profile, company context and website, and reports one line per scenario | latest Opus, medium effort |
-| `code-rules:rules-reviewer` | the team's rules and ADRs, sibling paths ([ADR 0008](adr/0008-team-rules-no-columba-rules.md)) | as its plugin says |
+| `code-rules:rules-reviewer` | once, after the static checkpoint, on changes to code: the team's rules and ADRs, sibling paths ([ADR 0008](adr/0008-team-rules-no-columba-rules.md)); the orchestrator checks each finding before it reports it | as its plugin says (none today: the session's) |
 | second opinion | a consequential, ambiguous finding only | latest Opus |
 
 Rules every agent gets: read `AGENTS.md`, ADRs and rule docs from `base/`,
@@ -397,7 +401,8 @@ controller tells later reviews of the PR what was declined and why
   reads it. A launch holds the stack from its first look to the end of its
   cleanup, and so do `review-local`, replays and `odoo-run`: the controller
   and `columba stack sync` replace nothing meanwhile. The review says how
-  old its stack was.
+  old its stack was. The checkout of the rules plugins follows the same
+  rules.
 - **Anonymized template** (FR29, FR30): the sanitized dump arrives from the
   trusted side (built there with the anonymizer and its CI profile; raw
   production data never reaches this machine). Columba's import first runs

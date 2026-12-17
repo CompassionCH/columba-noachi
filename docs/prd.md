@@ -225,8 +225,9 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
 - **FR19** — Columba reads the repo's agent docs (ADRs, coding rules, business
   rules) from the base branch, never from the PR head, as they are, with no
   Columba-specific configuration, and runs the team's `code-rules` /
-  `odoo-rules` plugins and their `rules-reviewer` once released. It keeps no
-  business rules of its own; with no docs, it judges from the code.
+  `odoo-rules` plugins' `rules-reviewer` once per review, on changes to code,
+  checking what it reports before it is a finding. It keeps no business rules
+  of its own; with no docs, it judges from the code.
 - **FR20** — Columba asks a business-rule question in the review only when the
   answer is needed to judge the change, quoting the file and line.
 - **FR21** — For changes to shared or company-dependent code, the review

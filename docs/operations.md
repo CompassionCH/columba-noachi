@@ -17,7 +17,7 @@ only: `github-app.pem` (the GitHub App's private key), `anthropic.key`,
 uv sync
 uv run columba check-setup   # secrets, Anthropic, PostgreSQL, App, repos, tokens, roster
 uv run columba image-build   # the review image, with the latest tools
-uv run columba stack sync    # Columba's checkout of the Odoo stack
+uv run columba stack sync    # Columba's checkouts of the Odoo stack and the rules plugins
 uv run columba poll --once   # the PRs Columba would review; writes nothing
 uv run pytest && uv run ruff check .
 ```
@@ -39,7 +39,9 @@ timeouts (`clone_timeout_minutes`, `catch_up_timeout_minutes`,
 `fixtures_timeout_minutes`, `server_start_timeout_minutes`); each has a
 default. `review.timeout_minutes` is now the live session's hard stop
 (120), `e2e.memory` the whole container's memory (9g), and
-`review.delta_base_usd` the base of a delta session's estimate (3.5).
+`review.delta_base_usd` the base of a delta session's estimate (3.5). E9
+replaced `review.plugin_dirs` with `review.plugins_repo` and
+`review.plugins` (see "The rules plugins").
 
 ## Run the controller
 
@@ -80,7 +82,8 @@ runs) refuses to start.
   once a month. The others say that Columba's own environment fails: the
   production copy or the scratch database does not come up for a reason that
   is not the PR's, a review's environment cannot be prepared, the stack is
-  missing, or the stack sync or the image build has failed for a day. Such
+  missing, or the sync of the stack or of the rules plugins or the image
+  build has failed for a day. Such
   an issue names the failed step, the module and the first review that met
   it, whose directory has the logs (`evidence/odoo/`). Nothing is added
   while it is open. Close it once the cause is fixed: if the problem comes
@@ -575,6 +578,25 @@ Never use `--pr-head` on code from outside the team: Odoo runs that code in
 a container where the build role's password is readable.
 Each step prints how long it took. Drop a database you no longer need with
 `docker exec columba-pg dropdb -U columba NAME`.
+
+## The rules plugins
+
+Every review gets the team's plugins of `review.plugins`, taken from
+`plugins/` in the org's public repository `review.plugins_repo` (its default
+branch). Columba keeps a clone in `<state_dir>/toolkit/`, with its commit in
+`revisions.json`. `columba run` refreshes it at the same age as the stack
+and under the same rules, and `columba stack sync` after the stack; run it
+by hand once on a machine that only does `review-local` or replays. A
+sync that fails leaves the current clone in use. It also fails when a plugin
+brings anything but skills and agents (hooks, an MCP server, settings): the
+log names what it brings. Fix it in the toolkit, or remove the plugin from
+`review.plugins`.
+
+A review copies the plugins to its directory (`plugins/`) when it starts and
+keeps that version through its resumes. A replay uses today's rules. The
+commit is in `run.json` (`tool_versions`, `rules-plugins`). A review that
+finds no usable clone goes on without them, and the log says "no rules
+plugins".
 
 ## Staging Connect (E2E)
 
