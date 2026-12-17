@@ -100,10 +100,18 @@ def given(dest: Path) -> tuple[list[str], str | None]:
 
 def _checked(cfg: Config, root: Path) -> list[Path]:
     """The configured plugins in the checkout at `root`, each with skills
-    and agents only."""
-    found = []
-    for name in cfg.review.plugins:
-        plugin = root / cfg.review.plugins_repo / "plugins" / name
+    and agents only, and no symbolic link: in the review's container one
+    could make the PR's files pass for the team's rules."""
+    home = root / cfg.review.plugins_repo / "plugins"
+    found = [home / name for name in cfg.review.plugins]
+    inside = (path for plugin in found for path in plugin.rglob("*"))
+    for path in (home, *found, *inside):
+        if path.is_symlink():
+            raise stack.StackError(
+                f"the toolkit's {path.relative_to(home.parent)} is a symbolic link"
+            )
+    for plugin in found:
+        name = plugin.name
         try:
             manifest = json.loads(
                 (plugin / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")
@@ -117,5 +125,4 @@ def _checked(cfg: Config, root: Path) -> list[Path]:
                 f"plugin {name} brings more than skills and agents:"
                 f" {', '.join(refused)}"
             )
-        found.append(plugin)
     return found

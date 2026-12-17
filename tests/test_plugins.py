@@ -79,6 +79,33 @@ def test_a_plugin_that_brings_more_than_skills_and_agents_is_refused(
         plugins.sync(toolkit.cfg)
 
 
+@pytest.mark.parametrize(
+    "link, target",
+    [
+        ("code-rules/skills/rules/tests.md", "/review/head/tests.md"),
+        ("code-rules/skills/more", "/review/head"),
+        ("code-rules/.claude-plugin/plugin.json", "../../ticket/plugin.json"),
+        ("code-rules", "ticket"),
+        (".", "elsewhere"),  # the folder that holds the plugins
+    ],
+)
+def test_a_plugin_with_a_symbolic_link_is_refused_unread(
+    toolkit, monkeypatch, link, target
+):
+    plugins.sync(toolkit.cfg)
+    path = toolkit.work / "plugins" / link
+    if path.is_dir():
+        path.rename(toolkit.work / "elsewhere")
+    path.unlink(missing_ok=True)
+    path.symlink_to(target)
+    toolkit.push()
+    with monkeypatch.context() as patch:
+        patch.setattr(plugins.json, "loads", lambda *a: pytest.fail("read"))
+        with pytest.raises(StackError, match="symbolic link"):
+            plugins.sync(toolkit.cfg)
+    assert toolkit.rules() == "rules\n"
+
+
 def test_without_plugins_nothing_is_cloned_nor_given(toolkit, tmp_path):
     none = replace(toolkit.cfg, review=replace(toolkit.cfg.review, plugins=()))
     assert not plugins.is_stale(none)
