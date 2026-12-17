@@ -588,9 +588,10 @@ branch). Columba keeps a clone in `<state_dir>/toolkit/`, with its commit in
 and under the same rules, and `columba stack sync` after the stack; run it
 by hand once on a machine that only does `review-local` or replays. A
 sync that fails leaves the current clone in use. It also fails when a plugin
-brings anything but skills and agents (hooks, an MCP server, settings): the
-log names what it brings. Fix it in the toolkit, or remove the plugin from
-`review.plugins`.
+brings anything but skills and agents (hooks, an MCP server, settings),
+holds a symbolic link, or lacks a file the prompt names (`USED` in
+`plugins.py`): the log says which. Fix it in the toolkit, or remove the
+plugin from `review.plugins`.
 
 A review copies the plugins to its directory (`plugins/`) when it starts and
 keeps that version through its resumes. A replay uses today's rules. The
