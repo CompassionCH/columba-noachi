@@ -1144,7 +1144,11 @@ class Publisher:
         return state
 
     def _save_check_state(self, head: PullHead, state: _CheckState) -> None:
-        _write_file(self._check_state_path(head), json.dumps(asdict(state)) + "\n")
+        data = asdict(state)
+        for name in ("ended_checks", "reopened"):
+            if not data[name]:  # readable by the version before story 9.1
+                del data[name]
+        _write_file(self._check_state_path(head), json.dumps(data) + "\n")
 
     def _confirm_completion(self, head: PullHead, state: _CheckState) -> None:
         state.completed = True

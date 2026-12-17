@@ -4673,10 +4673,8 @@ def test_a_head_cancelled_as_a_draft_is_reviewed_once_labelled(h, day):
     old = h.world.check()
     assert old["output"]["title"] == "No verdict: the PR is no longer eligible"
     (path,) = h.cfg.state_dir.rglob(".check-state.json")
-    stored = json.loads(path.read_text())
-    for name in ("ended_checks", "reopened"):  # not in the version that ran then
-        stored.pop(name, None)
-    path.write_text(json.dumps(stored))
+    # as the version that ran then wrote it, and can read it again
+    assert not {"ended_checks", "reopened"} & json.loads(path.read_text()).keys()
     d.c.close()
     d.c = h.started(**d.kwargs)
     d.to(60)
