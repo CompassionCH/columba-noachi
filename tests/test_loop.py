@@ -2695,6 +2695,9 @@ def test_gate_8_the_check_follows_the_job_state(h):
         set_job(h, 1, state="paused")
         assert title() == ("queued", "Paused")
         assert "interrupted" in h.world.check()["output"]["summary"]
+        # a page that lands after its review stopped: the next round corrects it
+        h.world.check().update(status="in_progress", output={"title": "Testing"})
+        assert title() == ("queued", "Paused")
     finally:
         c.close()
 

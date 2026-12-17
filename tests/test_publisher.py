@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from columba.config import RepoConfig
+from columba.controller import publisher as publisher_module
 from columba.controller.delta import Since
 from columba.controller.diff import Diff
 from columba.controller.eligibility import Launched, PullHead, recheck
@@ -428,6 +429,37 @@ def test_a_page_stuck_at_github_holds_back_neither_the_review_nor_the_rest(setup
         assert pub.finalize(*verdict, status=Status.DONE) is None
     assert (check["status"], check["conclusion"]) == ("completed", "failure")
     assert check["output"]["title"] == "Changes requested"
+
+
+def test_a_page_without_an_answer_keeps_the_verdict_back(setup, fake, monkeypatch):
+    """Its connection died after it was sent: GitHub may still land it."""
+    monkeypatch.setattr(publisher_module, "PAGE_LOCK_SECONDS", 0.05)
+    _, _, remote = setup
+    pub = publisher(setup)
+    head = PullHead.from_api("site", pr_data())
+    pub.start(head, status=Status.RUNNING)
+    check = remote.checks[0]
+    path = f"{CHECKS}/{check['id']}"
+    update = fake.routes["PATCH", path]
+    verdict = (head, Verdict.NO_BLOCKING_ISSUES, None)
+    waited = []
+
+    def lost(request):
+        fake.on("PATCH", path, update)
+        raise httpx.ReadError("connection reset", request=request)
+
+    def still_at_it(seconds):
+        if seconds == publisher_module.GITHUB_REQUEST_SECONDS:
+            waited.append(pub.finish(*verdict))
+            assert check["status"] == "in_progress"
+
+    fake.on("PATCH", path, lost)
+    monkeypatch.setattr(publisher_module.time, "sleep", still_at_it)
+    with pytest.raises(httpx.ReadError):
+        pub.show_page(head, *PAGE)
+    assert waited == [Outcome.PENDING]
+    assert pub.finish(*verdict) is None
+    assert (check["status"], check["conclusion"]) == ("completed", "success")
 
 
 def test_a_page_never_follows_the_verdict_sent_while_it_read_the_check(setup, fake):

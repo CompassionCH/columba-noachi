@@ -84,6 +84,7 @@ PENDING_WINDOW = timedelta(minutes=10)
 # PAGE_LOCK_PAUSE; then it is tried again later, as one GitHub refused.
 PAGE_LOCK_SECONDS = 2.0
 PAGE_LOCK_PAUSE = 0.05
+GITHUB_REQUEST_SECONDS = 10.0  # GitHub ends a request it took longer over
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 FINAL_STATUSES = frozenset(
     {
@@ -1120,8 +1121,7 @@ class Publisher:
         """Whether this head's page lock was free within `wait` seconds; held
         while inside if so. A page update holds it while its request runs, and
         the end of a check takes it: no update is then on its way to land on
-        the verdict (a request whose time here ran out is over on GitHub too,
-        which ends one after 10 seconds)."""
+        the verdict."""
         path = self._check_state_path(head).with_name(".page.lock")
         path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + wait
@@ -1270,7 +1270,11 @@ class Publisher:
         with self._page_lock(head) as free:
             # read again: the check may have ended meanwhile
             if free and check_id() == github_id:
-                self._page_writer.patch(path, payload, retry=False)
+                try:
+                    self._page_writer.patch(path, payload, retry=False)
+                except httpx.TransportError:  # no answer: GitHub may be at it
+                    time.sleep(GITHUB_REQUEST_SECONDS)
+                    raise
 
     def _resume_finalization(
         self, head: PullHead, state: _CheckState
