@@ -1797,6 +1797,7 @@ class _Worker:
     ) -> Ending | None:
         publisher = self.publisher
         if not self.published:
+            key = (head.repo, head.number, head.head_sha)
             repo = self.cfg.repo(head.repo)
             launched = self._launched()
 
@@ -1826,6 +1827,15 @@ class _Worker:
                 return Ending(JobState.FAILED, "stopped before publication", result)
             if self._pauses(result):
                 return self.paused(head, result)
+            if not publisher.shown(*key, comment=False):
+                # Story 9.1 D4: a head that came back with its result never
+                # goes through `prepare`, where its new check is made.
+                blocked = publisher.start(
+                    head, status=Status.RUNNING, comment=False, judge=judge
+                )
+                if blocked is not None:
+                    return None
+                publisher.set_status(head, Status.RUNNING, **_attempt(self.claim))
             outcome = publisher.publish_review(
                 head,
                 findings,

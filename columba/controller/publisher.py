@@ -669,12 +669,13 @@ class Publisher:
         *,
         status: Status = Status.QUEUED,
         comment: bool = True,
+        judge: Judge | None = None,
         **details: Any,
     ) -> Outcome | None:
         """Ensure the started comment and the check, or the check alone
         (`comment` False: the review waits, story 8.2 D2). Created in
         `status` (queued needs a position >= 1 or a time); an existing one
-        is left as it is."""
+        is left as it is. `judge`: as in `publish_review`."""
         key = _key(head)
         status = Status(status)
         if status == Status.QUEUED:
@@ -695,7 +696,7 @@ class Publisher:
         }
         with self._locked():
             if self._writes_blocked(head):
-                return self._target_outcome(head) or Outcome.PENDING
+                return self._target_outcome(head, judge) or Outcome.PENDING
             if self.may_write(head.repo, head.number):
                 creates = (("started", {"body": body}), ("check", payload))
                 for kind, data in creates if comment else creates[1:]:
@@ -704,7 +705,7 @@ class Publisher:
                         head, kind, partial(self._create_object, path, data)
                     )
                     if item is None:
-                        return self._target_outcome(head) or Outcome.PENDING
+                        return self._target_outcome(head, judge) or Outcome.PENDING
                     if kind == "check":
                         check = self._read_check_state(head)
                         check.github_id = item["id"]

@@ -4739,3 +4739,62 @@ def test_a_review_stopped_as_a_draft_goes_on_once_labelled(h, day):
     assert h.job(1).state == JobState.DONE and len(h.world.reviews[1]) == 1
     assert h.world.body(1).startswith("Columba finished reviewing")
     assert h.world.checks[-1]["output"]["title"] == "Changes requested"
+
+
+@pytest.mark.parametrize(
+    ("stop", "wrap_up"), [(None, None), ("stopped", "time")], ids=["ended", "final"]
+)
+def test_a_returning_result_is_published_with_its_own_check(h, day, stop, wrap_up):
+    """D4: the label went after the review had its result, or in its final
+    turn. Nothing is launched again, and no text says that Columba stopped."""
+    on_stage(h)
+    d = running(h, day, minutes=30)
+    leave_result(h)
+    record = {"schema_version": 1, "stop": stop, "wrap_up": wrap_up, "minutes": 120}
+    (Path(h.job(1).review_dir) / "collected" / "stop.json").write_text(
+        json.dumps(record)
+    )
+    draft(h)
+    d.look()
+    d.look()
+    assert h.job(1).state == JobState.CANCELLED
+    assert h.world.body(1).startswith("Columba stopped reviewing")
+    during = []
+    send = h.world.fake.routes["POST", f"{REPO}/pulls/1/reviews"]
+
+    def watched(request):
+        during.append((len(h.world.checks), h.world.body(1)))
+        return send(request)
+
+    h.world.fake.on("POST", f"{REPO}/pulls/1/reviews", watched)
+    label(h, "on-stage")
+    assert d.look() == 0
+    d.c.scheduler.wait()
+    d.look()
+    assert (h.job(1).state, h.job(1).resume_from) == (JobState.DONE, "publish")
+    assert len(h.world.reviews[1]) == 1
+    ((checks, body),) = during
+    assert checks == 2 and body.startswith("Columba is reviewing `aaaaaaa`.")
+    assert [c["status"] for c in h.world.checks] == ["completed"] * 2
+    assert "eligible" not in h.world.checks[1]["output"]["title"]
+    assert h.world.body(1).startswith("Columba finished reviewing")
+
+
+def test_a_result_whose_label_went_again_gets_no_check(h, day):
+    """The eligibility recheck comes first."""
+    on_stage(h)
+    d = running(h, day, minutes=30)
+    leave_result(h)
+    draft(h)
+    d.look()
+    d.look()
+    label(h, "on-stage")
+    d.c.poll()
+    label(h)
+    d.c.scheduler.tick()
+    d.c.scheduler.wait()
+    d.c.reconcile()
+    d.c.display(NO_POLL)
+    assert (h.job(1).state, h.job(1).reason) == (JobState.CANCELLED, "draft")
+    assert len(h.world.checks) == 1 and h.world.reviews[1] == []
+    assert h.world.body(1).startswith("Columba stopped reviewing")
