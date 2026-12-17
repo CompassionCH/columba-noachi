@@ -49,7 +49,7 @@ del WITHOUT_TESTS[Step.SET_UP], WITHOUT_TESTS[Step.TEST]
 # What runs now, from a recorded phase (`columba.phases`).
 DOING = {
     "environment": "preparing the databases",
-    "cleanup": "removing the test databases",
+    "cleanup": "cleaning up",
     "check": "checking the findings",
     "publish": "posting the review",
     "catch_up": "bringing the copy up to date",
@@ -158,6 +158,8 @@ def page(facts: Facts, now: datetime) -> Page:
     ]
     reached = _reached(facts, steps, running, now)
     current = max(reached)
+    if current in (Step.PREPARE, Step.PUBLISH):  # the controller's own steps
+        running = [s for s in facts.phases if s.end is None and s.phase in DOING]
     doing = _doing(facts, running, reached)
     rows = ["| Step | State | Time |", "|---|---|---|"]
     for step, (name, _) in names.items():
@@ -269,15 +271,10 @@ def _doing(
 ) -> str:
     """What runs now: a recorded step, else what the agent said last."""
     current = max(reached)
-    recorded = running
-    if current in (Step.PREPARE, Step.PUBLISH):
-        recorded = [s for s in facts.phases if s.end is None and s.phase in DOING]
-    latest = max(recorded, key=lambda span: span.start, default=None)
+    latest = max(running, key=lambda span: span.start, default=None)
     doing = DOING[latest.phase] if latest is not None else None
-    if current in (Step.PREPARE, Step.PUBLISH):
-        return doing or OTHERWISE[current]
     said = None
-    if facts.labels:
+    if facts.labels and current not in (Step.PREPARE, Step.PUBLISH):
         when, label = facts.labels[-1]
         step, text = _said(label, facts.modules)
         if step == current or when >= reached[current]:
@@ -328,9 +325,8 @@ def _extras(
 def _last_activity(
     facts: Facts, steps: Iterable[Span], running: Collection[Span], now: datetime
 ) -> datetime:
-    if running or any(
-        span.end is None and span.phase != "review" for span in facts.phases
-    ):
+    """D8: the last model call or recorded step; now while a step runs."""
+    if running:
         return now
     times = [facts.started, facts.last_call]
     for span in (*facts.phases, *steps):

@@ -21,6 +21,7 @@ from columba.controller.github import GitHubError
 from columba.controller.jobs import load_job
 from columba.controller.live_page import LivePage
 from columba.controller.state import State
+from tests.odoo_env_fakes import sample_env
 
 CLAIMED = datetime(2026, 12, 17, 14, 30, 25, tzinfo=UTC)
 SHA = "a" * 40
@@ -89,20 +90,15 @@ class World:
                 replace(event, finished_at=after(end), outcome=outcome),
             )
 
-    def env(self, changed, *, attempt=1, **fields):
-        """The minimal env.json: the fields the page reads are the same."""
-        data = {
-            "schema_version": 1,
-            "review_id": "r-470",
-            "attempt": attempt,
-            "replay": False,
-            "e2e": "no_stack",
-            "changed_modules": {
-                module: {"repo": repo, "present_in": [], "installed_on_anon": False}
-                for module, repo in changed.items()
-            },
-            "companions": [],
-            **fields,
+    def env(self, changed, *, attempt=1, e2e="runs"):
+        data = sample_env()
+        if e2e != "runs":
+            keys = ("schema_version", "review_id", "replay", "companions")
+            data = {key: data[key] for key in keys}
+        data |= {"attempt": attempt, "e2e": e2e}
+        data["changed_modules"] = {
+            module: {"repo": repo, "present_in": ["pr"], "installed_on_anon": False}
+            for module, repo in changed.items()
         }
         (self.root / "env" / "env.json").write_text(json.dumps(data))
 
@@ -143,9 +139,8 @@ def world(cfg, tmp_path):
     world.state.db.close()
 
 
-def test_the_facts_come_from_the_records(world, monkeypatch):
+def test_the_facts_come_from_the_records(world):
     """#470 in short, from the rows and the files the review leaves."""
-    env = {"my_compassion": "site", "partner_compassion": "accounting"}
     page = world.page
     world.phase("queue", -20, 0)
     world.phase("prepare", 0.1, 0.3)
@@ -177,9 +172,7 @@ def test_the_facts_come_from_the_records(world, monkeypatch):
     assert runs.title == "Testing the changes (step 4 of 6), 26 min"
     assert runs.news[1] == "running tests, 6 run so far"  # env.json not read yet
     # only the PR's own repository: a companion may be a private one
-    data = {"e2e": "runs", "attempt": 1, "changed_modules": {}}
-    data["changed_modules"] = {m: {"repo": repo} for m, repo in env.items()}
-    monkeypatch.setattr(launcher, "env_data", lambda dirs: data)
+    world.env({"my_compassion": "site", "partner_compassion": "accounting"})
     assert world.at(26).news[1] == (
         "running tests, 6 run so far in `my_compassion` and other modules"
     )
@@ -191,9 +184,10 @@ def test_the_facts_come_from_the_records(world, monkeypatch):
 def test_without_a_database_the_page_has_four_steps(world):
     world.phase("review", 1)
     world.page.follow(world.root)
-    world.env({"my_compassion": "site"}, attempt=2)  # not this attempt's
+    changed = {"my_compassion": "site"}
+    world.env(changed, attempt=2, e2e="no_stack")  # not this attempt's
     assert "of 6" in world.at(2).title
-    world.env({"my_compassion": "site"})
+    world.env(changed, e2e="no_stack")
     world.page.say("reviewing my_compassion")
     page = world.at(3)
     assert page.title == "Reading the changes (step 2 of 4), 3 min"

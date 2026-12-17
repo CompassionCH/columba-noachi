@@ -147,7 +147,7 @@ def test_the_page_of_470_as_the_story_shows_it():
         ("14:59", "Writing the findings (step 5 of 6), 29 min",
          "writing the findings"),
         ("15:02:10", "Publishing the review (step 6 of 6), 32 min",
-         "removing the test databases"),
+         "cleaning up"),
         ("15:02:25", "Publishing the review (step 6 of 6), 32 min",
          "posting the review"),
     ],
