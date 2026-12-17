@@ -374,6 +374,16 @@ def test_the_rules_reviewer_s_findings_follow_the_conflict_procedure():
     assert "`/review/pr/`, or as said for a `merge_conflict`" in rules_section()
 
 
+def test_the_rules_reviewer_skips_small_and_documentation_deltas():
+    """Gate 4: below what is worth a child of the fan-out (one value)."""
+    lines = columba_config.load(
+        Path(__file__).parent.parent / "config" / "columba.yaml"
+    ).review.fan_out_min_lines
+    text = rules_section()
+    assert "if what this review covers" in text
+    assert f"a delta of fewer than {lines} changed lines of code" in text
+
+
 # --- config --------------------------------------------------------------------
 
 

@@ -346,7 +346,7 @@ Columba release that runs. The session's model is `review.model` at
 | orchestrator | the main session: reads the diff and the rules, writes the static checkpoint, reviews a small change itself or fans out a large one, runs the code on both databases through `odoo-env`, decides what to test, reproduces before it claims, keeps the result files current | `review.model` |
 | code reviewer (one per area, large PRs only) | deep review of one area: Odoo 18 conventions, callers and dependents across the stack, security, migrations; may try things on `scratch` | the session's |
 | E2E tester | runs browser scenarios with `agent-browser` on one database, code profile, company context and website, and reports one line per scenario | latest Opus, medium effort |
-| `code-rules:rules-reviewer` | once, after the static checkpoint, on changes to code: the team's rules and ADRs, sibling paths ([ADR 0008](adr/0008-team-rules-no-columba-rules.md)); the orchestrator checks each finding before it reports it | as its plugin says (none today: the session's) |
+| `code-rules:rules-reviewer` | once, after the static checkpoint, when what the review covers changes code, except a delta of fewer than 30 changed lines of code: the team's rules and ADRs, sibling paths ([ADR 0008](adr/0008-team-rules-no-columba-rules.md)); the orchestrator checks each finding before it reports it | as its plugin says (none today: the session's) |
 | second opinion | a consequential, ambiguous finding only | latest Opus |
 
 Rules every agent gets: read `AGENTS.md`, ADRs and rule docs from `base/`,
