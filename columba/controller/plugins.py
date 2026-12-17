@@ -14,9 +14,12 @@ servers, settings or any other component is refused.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from dataclasses import replace
 from pathlib import Path
+
+import yaml
 
 from columba.config import Config
 from columba.controller import stack
@@ -42,6 +45,9 @@ _MANIFEST = {
     "skills",
     "agents",
 }
+# The front matter fields of an agent or a skill that start something of
+# their own: the hooks of a skill; a plugin's agent has both ignored today.
+_FRONT_MATTER_REFUSED = ("hooks", "mcpServers")
 
 
 def _as_stack(cfg: Config) -> Config:
@@ -125,4 +131,20 @@ def _checked(cfg: Config, root: Path) -> list[Path]:
                 f"plugin {name} brings more than skills and agents:"
                 f" {', '.join(refused)}"
             )
+        for path in sorted(plugin.rglob("*.md")):
+            where = path.relative_to(home)
+            try:
+                fields = _front_matter(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, yaml.YAMLError) as e:
+                raise stack.StackError(f"{where}: unreadable front matter") from e
+            refused = [field for field in _FRONT_MATTER_REFUSED if field in fields]
+            if refused:
+                raise stack.StackError(f"{where} declares {', '.join(refused)}")
     return found
+
+
+def _front_matter(text: str) -> dict:
+    """The YAML between the `---` lines that open an agent or a skill."""
+    found = re.match(r"---[ \t]*\n(.*?)^---", text, re.DOTALL | re.MULTILINE)
+    data = yaml.safe_load(found[1]) if found else None
+    return data if isinstance(data, dict) else {}

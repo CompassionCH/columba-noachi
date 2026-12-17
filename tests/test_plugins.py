@@ -106,6 +106,27 @@ def test_a_plugin_with_a_symbolic_link_is_refused_unread(
     assert toolkit.rules() == "rules\n"
 
 
+@pytest.mark.parametrize("file", ["agents/rules-reviewer.md", "skills/rules/SKILL.md"])
+@pytest.mark.parametrize(
+    "fields, refused",
+    [
+        ("hooks:\n  PreToolUse: []", "hooks"),
+        ("mcpServers: [tool]", "mcpServers"),
+        ('{"name": x, "hooks": {}}', "hooks"),
+        ("name: [unclosed", "front matter"),
+    ],
+)
+def test_hooks_and_mcp_servers_in_a_front_matter_are_refused(
+    toolkit, file, fields, refused
+):
+    plugins.sync(toolkit.cfg)
+    toolkit.write(f"code-rules/{file}", f"---\n{fields}\n---\nhooks: in the text\n")
+    toolkit.push()
+    with pytest.raises(StackError, match=f"code-rules.*{refused}"):
+        plugins.sync(toolkit.cfg)
+    assert toolkit.rules() == "rules\n"
+
+
 def test_without_plugins_nothing_is_cloned_nor_given(toolkit, tmp_path):
     none = replace(toolkit.cfg, review=replace(toolkit.cfg.review, plugins=()))
     assert not plugins.is_stale(none)
