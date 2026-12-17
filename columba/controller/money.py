@@ -37,6 +37,7 @@ from columba.controller.github import GitHub, GitHubApp, GitHubError, Role
 from columba.controller.jobs import UNFINISHED_STATES, Job, JobState
 from columba.controller.render import PauseReason
 from columba.controller.state import State
+from columba.last_poll import carries
 
 log = logging.getLogger("columba.money")
 
@@ -738,17 +739,7 @@ class IssueAlertSink:
         return row is not None and row["state"] == "done"
 
     def _ours(self, item: Any, marker: str) -> bool:
-        if not isinstance(item, dict) or "pull_request" in item:
-            return False
-        user, body = item.get("user"), item.get("body")
-        lines = body.strip().splitlines() if isinstance(body, str) else []
-        return (
-            isinstance(user, dict)
-            and user.get("type") == "Bot"
-            and user.get("login") == self._login
-            and bool(lines)
-            and lines[-1].strip() == marker
-        )
+        return carries(item, marker) and item["user"].get("login") == self._login
 
     def _existing(self, alert: Alert, state: str = "all") -> list[Any]:
         """Numbers of the App's issues (open and closed unless `state` says

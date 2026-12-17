@@ -85,7 +85,8 @@ runs) refuses to start.
   it, whose directory has the logs (`evidence/odoo/`). Nothing is added
   while it is open. Close it once the cause is fixed: if the problem comes
   back, a new issue is opened. (Deleting the file does the same for a local
-  one.)
+  one.) One alert does not come from the controller: "Columba has stopped
+  polling" (below).
 - **Stopping.** Ctrl-C or `SIGTERM` once: no new polls or reviews; the
   running reviews finish and publish, then it exits. A second signal exits
   at once, and the next start recovers what was running (see "When a
@@ -244,6 +245,37 @@ was one) with a new review id and budget; it posts a new
 review beside the unfinished one (its markers carry `rerun=<n>`). An edited
 comment, an older one, or the comment that approved the head's spending
 does not count.
+
+## When Columba has stopped polling
+
+In `live` mode the controller writes the time of its last successful poll
+into the issue "Columba: last poll" of `github.alerts_repo`, at most every 30
+minutes. The workflow
+[`outside-check.yml`](../.github/workflows/outside-check.yml) reads it every
+hour with its own token. When the time is more than 2 hours old, or cannot be
+found, it opens the issue "Columba has stopped polling". `github.alerts_repo`
+must therefore stay the repository that holds the workflow.
+
+When that issue opens:
+
+1. See whether the dedicated machine answers and `columba run` is running on
+   it. If it stopped, its log says why; start it again.
+2. If it runs, look in its log for `poll failed`. `GitHub connection failed`
+   is the network or GitHub itself. An HTTP status is the App, its key, its
+   installation or the roster team: `uv run columba check-setup` says which.
+3. If polls succeed but the log says `sign of life failed`, reviews go on and
+   only the issue could not be written: check that the App may still write
+   issues in `github.alerts_repo`.
+
+The issue closes by itself at the first check after Columba polls again; to
+check at once, start the workflow "Outside check" from the repository's Actions
+tab. While Columba is stopped on purpose, leave it open: closed by hand, it is
+opened again an hour later.
+
+GitHub promises no time for a scheduled workflow, and runs some of them hours
+late (story 9.3, "Measured"); the Actions tab shows when the check really ran.
+When the check itself fails, GitHub mails the person who last changed its
+schedule.
 
 ## Look inside
 

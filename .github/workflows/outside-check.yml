@@ -1,0 +1,36 @@
+# Story 9.3 (FR38): notices when Columba itself has stopped polling. Reads the
+# sign of life the controller leaves in an issue of this repository, and opens
+# or closes one alert issue. See "When Columba has stopped polling" in
+# docs/operations.md.
+name: Outside check
+
+on:
+  schedule:
+    # Away from the start of the hour, when GitHub delays or drops runs.
+    - cron: "37 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read # the checkout
+  issues: write # the alert issue
+  actions: write # the last step
+
+# Two late runs at once would open two alerts.
+concurrency: outside-check
+
+jobs:
+  check:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 -m columba.last_poll
+      # GitHub disables the schedules of a public repository after 60 days
+      # without activity, and nothing would then watch Columba. Enabling an
+      # active workflow starts the 60 days again: not documented, but seen to
+      # work (story 9.3, "Measured").
+      - run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/outside-check.yml/enable"

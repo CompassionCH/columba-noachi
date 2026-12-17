@@ -263,6 +263,7 @@ class Controller:
         # when a failed refresh (image, stack) is tried again
         self._retry_at: dict[str, float] = {}
         self._failing = incidents.Failing(cfg.state_dir / "failing.json")
+        self._sign_at = float("-inf")  # when the next sign of life is due
         # Story 7.9 D3: the last UTC day swept; a restart may sweep again.
         self._retention_day: date | None = None
         # Caches only: what they hold is found again from durable records
@@ -515,6 +516,8 @@ class Controller:
         """D3: one iteration on the main thread. A failed poll skips step 1
         only; every other step runs, and none stops the loop."""
         poll = self._step("poll", self.poll) or NO_POLL
+        if poll.ok:
+            self._step("sign of life", self.sign_of_life)
         self._step("image", self.refresh_image)
         self._step("stack", self.refresh_stack)
         if not self.stopping.is_set():
@@ -806,6 +809,15 @@ class Controller:
             self.app,
             incidents.Incident(key, title, text),
         )
+
+    def sign_of_life(self) -> None:
+        """Story 9.3 D1: what tells the outside check that Columba polls. A
+        failed write waits for the next half hour too: the check allows for
+        several."""
+        if self.cfg.mode != "live" or self.monotonic() < self._sign_at:
+            return
+        self._sign_at = self.monotonic() + incidents.SIGN_EVERY.total_seconds()
+        incidents.sign_of_life(self.cfg, self.app, self.now())
 
     # --- D3.5: spend alert ---------------------------------------------------------
 

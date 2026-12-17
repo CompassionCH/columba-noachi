@@ -14,15 +14,15 @@ import threading
 import time
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 
-from columba import cli
+from columba import cli, last_poll
 from columba.config import ProxyConfig, RepoConfig
-from columba.controller import launcher, proxy, stats
+from columba.controller import incidents, launcher, proxy, stats
 from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
 from columba.controller.jobs import REPLAY, Job, JobState, load_jobs
@@ -2104,6 +2104,8 @@ class Alerts:
             "user": BOT,
             **json.loads(request.content),
         }
+        if issue["title"] == last_poll.TITLE:  # story 9.3: its own tests below
+            return httpx.Response(201, json=issue)
         self.opened.append(issue)
         self.fake.on("GET", f"{self.path}/{issue['number']}", lambda r: issue)
         return httpx.Response(201, json=issue)
@@ -2320,6 +2322,70 @@ def test_an_alerts_repo_that_fails_never_stops_the_review(h, fake):
     try:
         cycle(c)
         assert h.job(1).state == JobState.DONE
+    finally:
+        c.close()
+
+
+# --- story 9.3: the sign of life ----------------------------------------------------
+
+
+def signs_at(monkeypatch):
+    """The times at which the controller leaves a sign of life."""
+    times = []
+    monkeypatch.setattr(
+        incidents, "sign_of_life", lambda cfg, app, when: times.append(when)
+    )
+    return times
+
+
+def test_a_sign_of_life_at_most_every_half_hour(h, monkeypatch):
+    times = signs_at(monkeypatch)
+    c = h.started(now=h.clock.utc)
+    try:
+        start = h.clock.utc()
+        for _ in range(31):  # an hour of polls
+            c.iteration()
+            h.clock.now += 120
+        assert [t - start for t in times] == [timedelta(minutes=m) for m in (0, 30, 60)]
+    finally:
+        c.close()
+
+
+def test_no_sign_of_life_after_a_failed_poll_or_outside_live_mode(h, fake, monkeypatch):
+    times = signs_at(monkeypatch)
+    c = h.started()
+    try:
+        pulls = fake.routes[("GET", f"{REPO}/pulls")]
+        fake.on("GET", f"{REPO}/pulls", 500)
+        assert not c.iteration().ok and times == []
+        fake.on("GET", f"{REPO}/pulls", pulls)
+        assert c.iteration().ok and len(times) == 1
+    finally:
+        c.close()
+    h.cfg = replace(h.cfg, mode="dry-run")
+    c = h.started()
+    try:
+        assert c.iteration().ok and len(times) == 1
+    finally:
+        c.close()
+
+
+def test_a_sign_of_life_that_cannot_be_written_never_stops_the_poll(h, fake, caplog):
+    """GitHub refuses it: logged, tried again half an hour later only."""
+    issues = "/repos/acme/columba/issues"
+    fake.on("GET", issues, [])
+    fake.on("POST", issues, 500)
+    h.world.add(1)
+    c = h.started()
+    try:
+        poll = cycle(c)
+        assert poll.ok and h.job(1).state == JobState.DONE
+        assert "sign of life failed: GitHub HTTP 500" in caplog.text
+        c.iteration()
+        assert len(fake.calls("POST", issues)) == 1
+        h.clock.now += 30 * 60
+        c.iteration()
+        assert len(fake.calls("POST", issues)) == 2
     finally:
         c.close()
 
