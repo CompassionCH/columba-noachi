@@ -724,14 +724,20 @@ class Publisher:
             self._progress.setdefault(key, _Progress())
         return None
 
-    def reopen(self, head: PullHead) -> None:
+    def reopen(self, head: PullHead) -> bool:
         """Story 9.1 D4: the head's job had ended and is queued again. A
         completed check stays as it is and GitHub gets a new one of the same
         name, which a PR shows in its place (as for a rerun); one that was
         not completed yet goes on. Its started comment, if it has one, is
-        edited again. Local records only: the next display writes."""
+        edited again. Local records only: the next display writes. False,
+        and nothing changed: whether GitHub ended the check is unknown."""
         with self._locked():
             state = self._read_check_state(head, recover_id=True)
+            if state.pending_finish and state.github_id is not None:
+                check = self._remote_by_id(head, "check", state.github_id)
+                if check is None:
+                    return False
+                state.completed = check["status"] == "completed"
             opened = _CheckState(
                 github_id=state.github_id,
                 ended_checks=state.ended_checks,
@@ -747,6 +753,7 @@ class Publisher:
                     opened.ended_checks = [*state.ended_checks, state.github_id]
                 opened.github_id = None
             self._save_check_state(head, opened)
+            return True
 
     def _write_status(self, head: PullHead, body: str, *, reopened: bool) -> bool:
         """Edit the started comment. A final text stays, unless the head was

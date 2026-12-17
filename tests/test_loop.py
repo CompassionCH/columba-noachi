@@ -4798,3 +4798,36 @@ def test_a_result_whose_label_went_again_gets_no_check(h, day):
     assert (h.job(1).state, h.job(1).reason) == (JobState.CANCELLED, "draft")
     assert len(h.world.checks) == 1 and h.world.reviews[1] == []
     assert h.world.body(1).startswith("Columba stopped reviewing")
+
+
+def test_a_check_whose_end_is_unknown_is_read_before_the_head_comes_back(h, day, fake):
+    """D4: GitHub ended the check, but its answer and the next reads were
+    lost. The head waits for a read, then gets a new check."""
+    on_stage(h)
+    d = day()
+    h.world.add(1)
+    d.push(SHA)
+    d.look()
+    path = f"{REPO}/check-runs/{h.world.check()['id']}"
+    update, read = fake.routes["PATCH", path], fake.routes["GET", path]
+
+    def lost(request):
+        update(request)
+        fake.on("GET", path, 503)
+        raise httpx.ReadError("lost", request=request)
+
+    fake.on("PATCH", path, lost)
+    draft(h)
+    d.look()
+    assert h.world.check()["status"] == "completed"
+    label(h, "on-stage")
+    d.to(30)
+    assert h.job(1).state == JobState.CANCELLED and h.launches.calls == []
+    fake.on("GET", path, read)
+    d.look()
+    assert h.job(1).state == JobState.RUNNING
+    d.finish()
+    assert [c["output"]["title"] for c in h.world.checks] == [
+        "No verdict: the PR is no longer eligible",
+        "Changes requested",
+    ]
