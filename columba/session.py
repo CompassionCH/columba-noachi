@@ -309,9 +309,10 @@ E2E_REASONS = tuple(E2E_REASON_TEXTS)
 
 # --- progress labels and the final turn (C10) -------------------------------------
 
-# The runner reports progress steps; the controller shows only these. The
-# step `reviewing <area>` shows the area's name when it is one of the
-# job's triage areas, else "reviewing an area".
+# The agent reports progress steps; the controller keeps only these, and
+# `controller/steps.py` words them on the check. The step `reviewing <area>`
+# keeps the area's name when it is one of the job's triage areas, else it is
+# "reviewing an area".
 PROGRESS_LABELS = (
     "preparing the databases",
     "reading the rules",

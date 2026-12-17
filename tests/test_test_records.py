@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from columba import schemas, session
+from columba import phases, schemas, session
 from columba.runner import odoo_env, tours
 from columba.runner.odoo_env import databases, testing
 
@@ -161,6 +161,12 @@ def env(tmp_path, monkeypatch):
             assert problems == []
             return found
 
+        def events(self):
+            raw = (out / phases.EVENTS_FILE).read_bytes()
+            events, problems = phases.read_events(raw)
+            assert problems == []
+            return [(e.phase, e.case_id, e.outcome) for e in events]
+
         def odoo_argv(self):
             return [
                 json.loads(x)
@@ -182,6 +188,7 @@ def methods(records):
 def test_a_full_run_writes_valid_records_errors_apart_from_failures(env, capsys):
     code = env.run("scratch", "--tags", "/demo_alpha,/demo_beta", "-i", "demo_alpha")
     assert code == odoo_env.EXIT_FAILED  # a fail and errors
+    assert env.events() == [("test", "T1", "failed")]  # though Odoo exited 0
     records = env.records()
     head = records[-1]
     assert head["record"] == "invocation"  # written last
@@ -290,6 +297,7 @@ def test_without_modules_a_shared_lock_no_partition_no_isolation(env):
     assert (head["profile"], head["completion"]) == ("base", "completed")
     assert head["counts"] == {"pass": 1, "fail": 0, "error": 0, "skipped": 0}
     assert "-u" not in env.odoo_argv()[0] and "-i" not in env.odoo_argv()[0]
+    assert env.events() == [("test", "T1", "ok")]
     [history] = env.runtime.histories
     assert (history["result"], history["installed"], history["upgraded"]) == (
         "ok",
@@ -319,6 +327,7 @@ def test_tags_outside_odoo_s_syntax_are_refused(env):
 
 def test_odoo_exiting_non_zero_without_a_failure_is_exit_1(env):
     assert env.run("scratch", "--tags", "/x", log=CLEAN, exit_status=1) == 1
+    assert env.events() == [("test", "T1", "failed")]
 
 
 def test_a_run_killed_midway_is_interrupted_with_the_methods_so_far(env):
@@ -356,6 +365,7 @@ def test_a_run_past_its_timeout_is_stopped(env):
         runtime=runtime,
     )  # fmt: skip
     assert code == odoo_env.EXIT_TIMEOUT
+    assert env.events() == [("test", "T1", "timeout")]
     head = env.records()[-1]
     assert head["completion"] == "timeout"
     assert runtime.histories[0]["result"] == "timeout"
@@ -389,6 +399,7 @@ def test_sigterm_stops_odoo_and_still_writes_the_records(env):
     head = env.records()[-1]
     assert head["completion"] == "interrupted"
     assert env.runtime.histories[0]["result"] == "cancelled"
+    assert env.events() == [("test", "T1", "cancelled")]
     # Isolated even when signalled, and db-history written before the
     # server's restart (`changed`).
     assert env.runtime.names()[-4:] == ["isolate", "history", "unlease", "changed"]

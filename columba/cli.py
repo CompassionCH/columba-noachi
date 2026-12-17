@@ -381,8 +381,6 @@ def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
                 if outcome is None:
                     outcome = publisher.set_status(head, Status.RUNNING)
                 if outcome is None:
-                    for step in args.steps.split(","):
-                        publisher.progress(head, step, secrets=(), diff_text="")
                     outcome = publisher.publish_review(head, data, secrets=())
                 match outcome:
                     case Outcome.PUBLISHED:
@@ -410,7 +408,6 @@ def cmd_publish_test(cfg: Config, args: argparse.Namespace) -> int:
                             head, None, Reason.INVALID_RESULT, status=Status.FAILED
                         )
             finally:
-                publisher.cancel_progress(head)
                 state.db.close()
     except GitHubError as error:
         log.error("Publication test failed (GitHub HTTP %d)", error.status)
@@ -977,7 +974,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     publish.add_argument("--pr", required=True, type=int)
     publish.add_argument("--findings", required=True, metavar="sample|FILE")
-    publish.add_argument("--steps", default="", help="comma-separated progress labels")
     review = sub.add_parser(
         "review-local", help="review one PR of the first watched repo locally"
     )

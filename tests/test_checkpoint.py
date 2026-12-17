@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from columba import checkpoint as cp
-from columba import session
+from columba import phases, session
 from columba.runner.checkpoint import Watcher
 
 SAMPLES = Path("columba/schemas")
@@ -272,6 +272,42 @@ def test_carry_forward_seeds_a_resumed_attempt_with_qualified_references(out, tm
     taken = w2.poll()
     assert taken is not None and taken.meta["carried_from"] == 1
     assert cp.referenced_attempts(taken.files) == {1}
+
+
+def reading(out: Path) -> phases.Event:
+    (event,), problems = phases.read_events((out / phases.EVENTS_FILE).read_bytes())
+    assert event.phase == "reading" and problems == []
+    return event
+
+
+def test_the_reading_ends_with_the_first_checkpoint_that_opens_the_gate(out, tmp_path):
+    """Story 9.4: whatever checkpoints follow before anyone looks."""
+    w = watcher(out, tmp_path, poll_seconds=3600)
+    w.start()
+    assert reading(out).finished_at is None
+    put(out, session.NOTES, NOTES)
+    assert w.poll().meta["kind"] == "notes"
+    assert reading(out).finished_at is None
+    put(out, session.FINDINGS, STATIC)
+    first = w.poll()
+    assert first.meta["kind"] == "static"
+    put(out, session.NOTES, {**NOTES, "now": "testing"})
+    assert w.stop() is not None
+    assert reading(out).finished_at == first.meta["taken_at"]
+    assert reading(out).outcome == "ok"
+
+
+def test_a_resumed_attempt_whose_gate_is_open_reads_nothing_again(out, tmp_path):
+    put(out, session.NOTES, NOTES)
+    put(out, session.FINDINGS, STATIC)
+    watcher(out, tmp_path).poll()
+    new_out = tmp_path / "attempt2"
+    new_out.mkdir()
+    cp.seed(new_out, cp.current(out), from_attempt=1, attempt=2)
+    w = Watcher(new_out, attempt=2, env_path=env_json(tmp_path), poll_seconds=3600)
+    w.start()
+    w.stop()
+    assert reading(new_out).finished_at == reading(new_out).started_at
 
 
 def test_stop_takes_a_last_checkpoint(out, tmp_path):

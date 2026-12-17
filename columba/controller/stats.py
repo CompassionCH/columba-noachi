@@ -91,20 +91,20 @@ def review_report(db: sqlite3.Connection, review_id: str) -> list[str]:
         title += f", {attempts} attempts"
     lines = [
         title,
-        f"  {'phase':<30} {'start':<8} {'duration':>10} {'outcome':<8} {'cost':>10}",
+        f"  {'phase':<30} {'start':<8} {'duration':>10} {'outcome':<12} {'cost':>10}",
     ]
     for row in found:  # in time order, a case where it ran
         name = row.phase if row.case_id is None else f"  {row.phase} {row.case_id}"
         lines.append(
             f"  {name:<30} {row.started:%H:%M:%S} {_seconds(row.seconds):>10}"
-            f" {row.outcome or '-':<8} {_usd(row.cost):>10}"
+            f" {row.outcome or '-':<12} {_usd(row.cost):>10}"
         )
     start = min(row.started for row in found)
     ends = [row.finished for row in found if row.finished is not None]
     wall = (max(ends) - start).total_seconds() if ends else None
     total = sum(amount for _, amount in _calls(db, review_id))
     lines.append(
-        f"  {'total':<30} {start:%H:%M:%S} {_seconds(wall):>10} {'':<8}"
+        f"  {'total':<30} {start:%H:%M:%S} {_seconds(wall):>10} {'':<12}"
         f" {_usd(total):>10}"
     )
     return lines

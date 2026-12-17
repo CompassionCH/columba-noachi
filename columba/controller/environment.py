@@ -1170,33 +1170,6 @@ def _finish(db: sqlite3.Connection | None, row: int | None, outcome: str) -> Non
         log.warning("phase row %d not finished (%s)", row, type(error).__name__)
 
 
-def import_events(db: sqlite3.Connection, review_id: str, path: Path | None) -> int:
-    """The container's phase events into `phases`; refused lines are
-    counted in the log, their values never printed."""
-    if path is None:
-        return 0
-    try:
-        raw = path.read_bytes()
-    except OSError:
-        return 0
-    events, problems = phases.read_events(raw)
-    container = [e for e in events if e.phase in phases.CONTAINER_PHASES]
-    refused = len(problems) + len(events) - len(container)
-    for event in container:
-        try:
-            phases.record(db, review_id, event)
-        except Exception as error:  # noqa: BLE001 - timing never fails a review
-            log.warning(
-                "review %s: phase events not imported (%s)",
-                review_id,
-                type(error).__name__,
-            )
-            return 0
-    if refused:
-        log.warning("review %s: %d phase events refused", review_id, refused)
-    return len(container)
-
-
 def drop_orphans(pg: Any, running_review_ids: set[str]) -> list[str]:
     """FR31, D8: drop the roles and both databases (`cr_`, `cs_`) of
     reviews not running."""

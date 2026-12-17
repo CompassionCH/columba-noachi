@@ -36,9 +36,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 import shutil
-import stat
 import subprocess
 import uuid
 from collections.abc import Callable, Mapping
@@ -339,9 +337,8 @@ class Live:
         )
 
     def phase(self, name: str, started_at: str, outcome: str | None = None) -> None:
-        line = phases.event_line(phases.Event(name, started_at, phases.now(), outcome))
-        path = self.paths.out / phases.EVENTS_FILE
-        _append_line(path, line)
+        event = phases.Event(name, started_at, phases.now(), outcome)
+        phases.append(self.paths.out, event)
 
     # --- the session ----------------------------------------------------------------
 
@@ -678,19 +675,6 @@ def _kind(value: Any) -> str:
     if isinstance(value, str) and value and len(value) <= 60:
         return value
     return "task"
-
-
-def _append_line(path: Path, line: str) -> None:
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-    try:
-        fd = os.open(path, flags, 0o644)
-    except OSError:
-        return
-    try:
-        if stat.S_ISREG(os.fstat(fd).st_mode):
-            os.write(fd, line.encode())
-    finally:
-        os.close(fd)
 
 
 async def run_live(

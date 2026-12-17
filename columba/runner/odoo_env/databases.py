@@ -45,11 +45,11 @@ import urllib.request
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any
 
-from columba import session
+from columba import phases, session
 from columba.runner import odoo_env as contract
 from columba.runner.odoo_env import (
     Busy,
@@ -348,6 +348,26 @@ class Outcome:
     @property
     def ok(self) -> bool:
         return self.result == "ok"
+
+
+def recorded(phase: str, database: str | None = None) -> Callable[..., Any]:
+    """Record a `LocalRuntime` step in out/phases.jsonl as it starts and as
+    it ends (story 9.4 D2): as `phase`, or the one the caller gives, on
+    `database`, or the step's first argument."""
+
+    def wrap(step: Callable[..., Outcome]) -> Callable[..., Outcome]:
+        @wraps(step)
+        def run(
+            self: LocalRuntime, *args: Any, phase: str = phase, **kwargs: Any
+        ) -> Outcome:
+            with phases.step(self.paths.out, phase, database or args[0]) as ended:
+                outcome = step(self, *args, **kwargs)
+                ended(outcome.result)
+            return outcome
+
+        return run
+
+    return wrap
 
 
 def loaded_modules(log: Path) -> list[str]:
@@ -1406,6 +1426,7 @@ END IF; END$web$;"""
             return Outcome("stack_failed", log, module)
         return Outcome("failed", log, module)
 
+    @recorded("upgrade")
     def module_step(
         self,
         database: str,
@@ -1465,6 +1486,7 @@ END IF; END$web$;"""
             failed_result=None,
         )
 
+    @recorded("install", SCRATCH)
     def install_scratch(
         self,
         profile: str,
@@ -1515,6 +1537,7 @@ END IF; END$web$;"""
         self.isolate(SCRATCH, profile)
         return Outcome("ok", log, installed=requested)
 
+    @recorded("fixtures", SCRATCH)
     def fixture_step(
         self, profile: str, *, stop: Callable[[], bool] | None = None
     ) -> Outcome:
@@ -1941,18 +1964,25 @@ def cmd_run(args: argparse.Namespace, rt: LocalRuntime) -> int:
         context = rt.lock(db, exclusive=False, deadline=deadline)
     with context:
         log = rt.log_path("run")
-        try:
-            code = rt.run_odoo(argv, log, rt.limit(key))
-        except Cancelled:
-            code = -1
-        if rt.cancelled:
-            outcome = Outcome("cancelled", log)
-        elif changing:
-            outcome = rt.judge(db, code, log, profile=profile, upgrading=bool(update))
-        elif code is None:
-            outcome = Outcome("timeout", log)
-        else:
-            outcome = Outcome("ok" if code == 0 else "failed", log)
+        timed: Any = contextlib.nullcontext(str)  # a query is not recorded
+        if changing:
+            timed = phases.step(rt.paths.out, "upgrade", db)
+        with timed as ended:
+            try:
+                code = rt.run_odoo(argv, log, rt.limit(key))
+            except Cancelled:
+                code = -1
+            if rt.cancelled:
+                outcome = Outcome("cancelled", log)
+            elif changing:
+                outcome = rt.judge(
+                    db, code, log, profile=profile, upgrading=bool(update)
+                )
+            elif code is None:
+                outcome = Outcome("timeout", log)
+            else:
+                outcome = Outcome("ok" if code == 0 else "failed", log)
+            ended(outcome.result)
         outcome.installed, outcome.upgraded = install, update
         if outcome.ok and changing:
             rt.isolate(db, profile)
@@ -2291,7 +2321,9 @@ def cmd_rehearse(args: argparse.Namespace, rt: LocalRuntime) -> int:
                 f" default {row['default']}, not null {row['not_null']}"
             )
         install, upgrade = rt.partition(SCRATCH, PR, [], [])
-        outcome = rt.module_step(SCRATCH, PR, install, upgrade, command="rehearse")
+        outcome = rt.module_step(
+            SCRATCH, PR, install, upgrade, command="rehearse", phase="rehearsal"
+        )
         apply_outcome(rt, SCRATCH, PR, outcome, step="upgrade")
         rt.record(SCRATCH, "rehearse", PR, outcome, step="upgrade")
     return finish(rt, outcome, "rehearsal: upgrade from base to the PR")
@@ -2328,7 +2360,9 @@ def cmd_order(args: argparse.Namespace, rt: LocalRuntime) -> int:
         rt.say(
             f"order: {first} first: install {install or '-'}, upgrade {upgrade or '-'}"
         )
-        outcome = rt.module_step(SCRATCH, profile, install, upgrade, command="order")
+        outcome = rt.module_step(
+            SCRATCH, profile, install, upgrade, command="order", phase="order"
+        )
         if outcome.ok:
             rt.set_state(SCRATCH, installed=True, profile=profile)
         rt.record(SCRATCH, "order", profile, outcome, step="upgrade", first=first)

@@ -20,9 +20,10 @@ from pathlib import Path
 import httpx
 import pytest
 
-from columba import cli, last_poll
+from columba import cli, last_poll, phases
 from columba.config import ProxyConfig, RepoConfig
-from columba.controller import incidents, launcher, proxy, stats
+from columba.controller import incidents, launcher, live_page, proxy, stats
+from columba.controller import publisher as publisher_module
 from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
 from columba.controller.github import GitHubApp, role_scopes
@@ -277,7 +278,7 @@ class Launches:
             kw["tokens"].issue(
                 review_id, budget_usd=float(kw["budget_usd"]), ttl_seconds=600
             )
-            kw["on_progress"]("Reading the diff")
+            kw["on_progress"]("reading the diff")
             kw["on_progress"]("raw agent words about a secret")
             state = State(cfg.db_path)
             with closing(state.db):
@@ -761,8 +762,96 @@ def test_run_once_reviews_a_listed_pr_end_to_end(h, caplog):
         f"job {job.id} site#1 aaaaaaa -> done",
     ]
     assert "sekret" not in caplog.text and "raw agent words" not in caplog.text
-    # only the fixed progress label reached the check, never the raw step
-    assert check["output"]["title"] != "raw agent words about a secret"
+    assert "raw agent words" not in json.dumps(check)
+
+
+def eventually(check, seconds=10):
+    end = time.monotonic() + seconds
+    while not (found := check()):
+        assert time.monotonic() < end
+        time.sleep(0.01)
+    return found
+
+
+def test_a_running_review_shows_its_steps_on_its_check(h, monkeypatch):
+    """Story 9.4: from the claim's start, and what the agent reports since."""
+    monkeypatch.setattr(live_page, "LOOK_SECONDS", 0.01)
+    h.world.add(1)
+    seen = []
+
+    def during(kw):
+        title = eventually(lambda: h.world.check()["output"]["title"])
+        eventually(lambda: "step 1 of 6" in h.world.check()["output"]["title"])
+        root = h.tmp_path / "review"
+        (root / "attempts" / "1" / "out").mkdir(parents=True)
+        (root / "job.json").write_text('{"attempt": 1}')
+        kw["on_review_dir"](root)
+        phases.record(
+            kw["state"].db, kw["review_id"], phases.Event("review", phases.now())
+        )
+        kw["on_progress"]("reading the diff")
+        kw["on_progress"]("raw agent words about a secret")
+        eventually(lambda: "reading the diff" in h.world.check()["output"]["summary"])
+        seen.append((title, dict(h.world.check()["output"])))
+
+    h.launches.during = during
+    assert h.controller().run(once=True) == 0
+    ((_, output),) = seen
+    assert output["title"] == "Reading the changes (step 2 of 6), under 1 min"
+    assert "secret" not in output["summary"]
+    assert h.job(1).review_dir == str(h.tmp_path / "review")
+    check = h.world.check()
+    assert (check["status"], check["output"]["title"]) == (
+        "completed",
+        "Changes requested",
+    )
+
+
+def test_a_page_stuck_at_github_never_replaces_the_verdict(h, fake, monkeypatch):
+    """Story 9.4 D7: the review is posted and its slot freed meanwhile; the
+    verdict follows once the page's request is over."""
+    monkeypatch.setattr(publisher_module, "PAGE_LOCK_SECONDS", 0.05)
+    monkeypatch.setattr(live_page, "CLOSE_SECONDS", 0.05)
+    monkeypatch.setattr(live_page, "LOOK_SECONDS", 0.01)
+    monkeypatch.setattr(live_page, "EVERY_SECONDS", 0.01)
+    h.world.add(1)
+    sent, release = threading.Event(), threading.Event()
+    launch = h.launches
+
+    def launch_with_a_stuck_page(head, cfg, **kw):
+        path = f"{REPO}/check-runs/{h.world.check()['id']}"
+        update = fake.routes["PATCH", path]
+
+        def slow(request):
+            if json.loads(request.content)["status"] == "in_progress":
+                sent.set()
+                assert release.wait(30)
+            return update(request)
+
+        fake.on("PATCH", path, slow)
+        assert sent.wait(10)
+        return launch(head, cfg, **kw)
+
+    c = h.started(launch=launch_with_a_stuck_page)
+    try:
+        c.iteration()
+        c.scheduler.wait()
+        assert len(h.world.reviews[1]) == 1
+        assert h.job(1).state == JobState.DONE
+        assert h.world.check()["status"] == "in_progress"
+        release.set()
+        eventually(lambda: "step" in h.world.check()["output"]["title"])
+        c.reconcile()
+        time.sleep(0.1)
+        check = h.world.check()
+        assert (check["status"], check["output"]["title"]) == (
+            "completed",
+            "Changes requested",
+        )
+        assert "changes requested" in h.world.body(1)
+    finally:
+        release.set()
+        c.close()
 
 
 def test_run_once_returns_only_after_its_reviews_ended(h):
@@ -2598,14 +2687,17 @@ def test_gate_8_the_check_follows_the_job_state(h):
         assert title() == ("queued", "Waiting for approval")
         set_job(h, 1, state="running", review_id="r-1", budget_usd=1.53)
         assert title() == ("in_progress", "Running")
-        # the worker's live progress step on the check
-        h.world.check()["output"] = {"title": "reviewing an area", "summary": "x"}
+        # the worker's page on the check
+        h.world.check()["output"] = {"title": "Testing the changes", "summary": "x"}
         writes = len(h.world.writes())
-        assert title() == ("in_progress", "reviewing an area")  # kept
+        assert title() == ("in_progress", "Testing the changes")  # kept
         assert len(h.world.writes()) == writes
         set_job(h, 1, state="paused")
         assert title() == ("queued", "Paused")
         assert "interrupted" in h.world.check()["output"]["summary"]
+        # a page that lands after its review stopped: the next round corrects it
+        h.world.check().update(status="in_progress", output={"title": "Testing"})
+        assert title() == ("queued", "Paused")
     finally:
         c.close()
 

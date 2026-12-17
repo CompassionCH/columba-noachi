@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from columba import config, schemas, session
+from columba import config, phases, schemas, session
 from columba.controller import odoo_run
 from columba.controller.odoo_run import Request
 from columba.runner import odoo_env
@@ -253,3 +253,9 @@ def test_install_then_rerun_records_every_method_with_its_phase(runtime, paths):
     second = [r for r in records(paths / "out") if r.get("invocation") == "T2"]
     assert {r["phase"] for r in second} == {"at_install", "post_install"}
     assert records(paths / "out")[-1]["phases"] == ["at_install", "post_install"]
+    raw = (paths / "out" / phases.EVENTS_FILE).read_bytes()
+    events, _ = phases.read_events(raw)  # story 9.4: one step per run
+    assert [(e.case_id, e.outcome) for e in events] == [
+        ("T1", "failed"),
+        ("T2", "failed"),
+    ]

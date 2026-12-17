@@ -3796,6 +3796,60 @@ def test_a_session_that_ends_by_itself_publishes_finished(
     assert not (root / "env" / "wrap-up").exists()
 
 
+def test_the_containers_steps_are_in_stats_after_the_run(
+    remote, config, app, tmp_path, caplog
+):
+    """Story 9.4 D2: one row per step, the lines not the runner's refused."""
+    from columba import phases
+    from columba.controller import stats
+    from columba.controller.state import State
+
+    def steps(out, env):
+        def write_phases():
+            write_live(out, remote.head_sha)
+            with phases.step(out, "install", "scratch") as ended:
+                ended("ok")
+            killed = phases.Event("test", phases.now(), case_id="T1")
+            phases.append(out, killed)
+            # the PR's code can write there too
+            phases.append(out, phases.Event("publish", phases.now(), phases.now()))
+            with (out / phases.EVENTS_FILE).open("a") as f:
+                f.write('{"phase": "PRIVATE words"}\n')
+
+        return [write_phases]
+
+    result, _, _ = live_launch(remote, config, app, tmp_path, steps)
+    assert result.outcome == "ok"
+    db = State(tmp_path / "state.sqlite3").db
+    rows = stats.rows(db, result.review_id)
+    assert [(r.phase, r.case_id, r.outcome) for r in rows if r.case_id] == [
+        ("install", "scratch", "ok"),
+        ("test", "T1", None),
+    ]
+    assert "publish" not in [r.phase for r in rows]
+    report = "\n".join(stats.review_report(db, result.review_id))
+    assert "install scratch" in report and "test T1" in report
+    assert "phase events refused (2 problems)" in caplog.text
+    assert "PRIVATE" not in caplog.text + report
+
+
+def test_the_containers_steps_are_read_through_no_link(tmp_path):
+    from columba import phases
+
+    secret = tmp_path / "secret"
+    phases.append(tmp_path, phases.Event("install", phases.now(), case_id="scratch"))
+    (tmp_path / phases.EVENTS_FILE).rename(secret)
+    out = tmp_path / "out"
+    out.mkdir()
+    assert launcher.container_events(out) == ([], [])  # none yet
+    (out / phases.EVENTS_FILE).symlink_to(secret)
+    assert launcher.container_events(out) == ([], ["a symlink"])
+    (out / phases.EVENTS_FILE).unlink()
+    (out / phases.EVENTS_FILE).write_bytes(b"x" * (launcher.LIMITS["phases.jsonl"] + 1))
+    events, (problem,) = launcher.container_events(out)
+    assert events == [] and "larger than" in problem
+
+
 def test_wrap_up_by_time_then_the_hard_stop(remote, config, app, tmp_path):
     seen = {}
 

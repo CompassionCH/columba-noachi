@@ -13,18 +13,21 @@ review-shaped names: the role and the database are `cr_74a...`/`cs_74a...`
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
 import secrets
 import subprocess
+import threading
 from importlib.resources import files
 from pathlib import Path
 
 import pytest
 
-from columba import config, session
-from columba.controller import stack
+from columba import config, phases, session
+from columba.controller import launcher, stack, stats
+from columba.controller.state import State
 
 pytestmark = pytest.mark.e2e
 
@@ -208,11 +211,43 @@ def scalar(sql: str) -> str:
     return _psql(sql, SCRATCH_DB).strip()
 
 
+@contextlib.contextmanager
+def watched(out: Path):
+    """The steps the controller sees running while the block runs."""
+    seen, ended = set(), threading.Event()
+
+    def watch():
+        while not ended.wait(1):
+            events, _ = launcher.container_events(out)
+            seen.update(e.phase for e in events if e.finished_at is None)
+
+    thread = threading.Thread(target=watch)
+    thread.start()
+    try:
+        yield seen
+    finally:
+        ended.set()
+        thread.join()
+
+
 def test_fresh_install_with_demo_and_the_fixtures(box):
-    done = odoo_env(
-        "fresh", "scratch", "-i", "my_compassion", "--code", "base", "--demo"
-    )
+    with watched(box["out"]) as running:
+        done = odoo_env(
+            "fresh", "scratch", "-i", "my_compassion", "--code", "base", "--demo"
+        )
     assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    # Story 9.4: each step known while it runs, and in `columba stats` after
+    assert running == {"install", "fixtures"}
+    events, problems = launcher.container_events(box["out"])
+    assert [(e.phase, e.case_id, e.outcome) for e in events] == [
+        ("install", "scratch", "ok"),
+        ("fixtures", "scratch", "ok"),
+    ]
+    assert problems == []
+    db = State(":memory:").db
+    phases.record(db, "r-1", *events)
+    report = "\n".join(stats.review_report(db, "r-1"))
+    assert "install scratch" in report and "fixtures scratch" in report
     langs = scalar(
         "SELECT string_agg(code, ',' ORDER BY code) FROM res_lang WHERE active"
     )

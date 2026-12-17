@@ -193,10 +193,10 @@ def run(paths, sessions, tmp_path, **kwargs):
 
 
 def phases_of(paths: Paths) -> list[str]:
-    path = paths.out / "phases.jsonl"
-    if not path.exists():
-        return []
-    return [json.loads(line)["phase"] for line in path.read_text().splitlines()]
+    """The session's own phases: `reading` is the watcher's."""
+    lines = (paths.out / "phases.jsonl").read_text().splitlines()
+    found = [json.loads(line)["phase"] for line in lines]
+    return [phase for phase in found if phase != "reading"]
 
 
 def test_the_live_job_reads_attempt_env_and_limits(paths):
@@ -880,13 +880,7 @@ def test_the_wrap_up_during_a_wait_interrupts_then_the_final_turn(paths, tmp_pat
     assert script.clients == 2  # the final turn on a new client
     assert script.prompts[-1] == session.FINAL_TURN_MESSAGE
     assert len(script.prompts) == 3
-    events = [
-        e["phase"]
-        for e in json.loads(
-            "[" + ",".join((paths.out / "phases.jsonl").read_text().splitlines()) + "]"
-        )
-    ]
-    assert events == ["wait_tasks", "final_turn"]
+    assert phases_of(paths) == ["wait_tasks", "final_turn"]
     (event,) = wait_events(paths)
     assert event["outcome"] == "timeout"
 

@@ -387,6 +387,7 @@ class BringUp:
                             [],
                             modules,
                             command="bring_up",
+                            phase="catch_up",
                             timeout=rt.limit("catch_up_timeout_minutes"),
                             stop=self.stopped,
                         )
@@ -492,6 +493,7 @@ class BringUp:
         upgrades the rest); a failure leaves scratch `failed` at `upgrade`
         with its log kept."""
         rt = self.runtime
+        rehearsal = self.entry(SCRATCH)["path"] == REHEARSAL
         try:
             with self.locked(SCRATCH, PR, self.scratch_stop):
                 if self.scratch_taken():  # never upgrade the agent's install
@@ -504,6 +506,7 @@ class BringUp:
                         install,
                         upgrade,
                         command="bring_up",
+                        phase="rehearsal" if rehearsal else "upgrade",
                         timeout=rt.limit("upgrade_timeout_minutes"),
                         stop=self.scratch_stop,
                         isolate=False,

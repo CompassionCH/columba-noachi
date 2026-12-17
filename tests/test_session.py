@@ -76,9 +76,9 @@ def test_live_phases_and_case_ids_are_the_only_ones():
     for phase in session_phases():
         phases.check(phases.Event(phase, phases.now()))
     assert session_phases() == phases.PHASES  # story 7.8
-    for case_id in ("T12", "E3", "anon", "scratch"):
+    for case_id in ("T12", "anon", "scratch"):
         phases.check(phases.Event("test", phases.now(), case_id=case_id))
-    for case_id in ("demo", "T1.test_x@both_ch", "B1"):
+    for case_id in ("demo", "T1.test_x@both_ch", "B1", "E3"):
         with pytest.raises(phases.PhaseError):
             phases.check(phases.Event("test", phases.now(), case_id=case_id))
 
@@ -89,13 +89,14 @@ def session_phases():
 
 def test_live_phase_lists_match_the_plan():
     assert phases.LIVE_CONTAINER_PHASES == (
-        "bring_up",
+        "reading",
         "catch_up",
-        "rehearsal",
         "upgrade",
-        "odoo_start",
+        "install",
+        "fixtures",
+        "rehearsal",
+        "order",
         "test",
-        "browser_case",
         "final_turn",
         "wait_tasks",
     )

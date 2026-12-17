@@ -133,6 +133,12 @@ def test_live_order_on_anon_then_the_lowest_priority_install(fake):
     assert fake.runtime().state(ANON)["state"] == "ready"
     records = fake.history()
     assert {r["command"] for r in records} == {"bring_up"}
+    assert fake.events() == [
+        ("catch_up", ANON, "ok"),
+        ("upgrade", ANON, "ok"),
+        ("install", SCRATCH, "ok"),
+        ("fixtures", SCRATCH, "ok"),
+    ]
     assert [r["step"] for r in records] == [
         "catch_up",
         "upgrade",
@@ -305,6 +311,7 @@ def test_the_rehearsal_path(fake):
     bring_up(fake)
     setup = fake.setup()
     assert setup["databases"][SCRATCH]["path"] == "rehearsal"
+    assert fake.events()[-1] == ("rehearsal", SCRATCH, "ok")
     assert setup["databases"][ANON]["state"] == "ready"
     assert summary(fake.calls())[-1] == (
         "scratch-pr",

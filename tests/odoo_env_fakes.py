@@ -19,7 +19,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-from columba import session
+from columba import phases, session
 from columba.runner.odoo_env import databases
 
 FAKE_ODOO = r"""
@@ -249,6 +249,16 @@ class Fake:
         if not path.exists():
             return []
         return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def events(self) -> list[tuple[str, str | None, str | None]]:
+        """The steps of out/phases.jsonl: (phase, case_id, outcome), None as
+        the outcome of one that has not ended."""
+        path = self.out / phases.EVENTS_FILE
+        events, problems = phases.read_events(
+            path.read_bytes() if path.exists() else b""
+        )
+        assert problems == []
+        return [(e.phase, e.case_id, e.outcome) for e in events]
 
     def setup(self) -> dict[str, Any]:
         return json.loads((self.out / session.ENV_SETUP).read_text())
