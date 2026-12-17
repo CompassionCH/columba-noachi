@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from columba.config import Config
-from columba.controller import launcher
+from columba.controller import launcher, report
 from columba.controller.jobs import Job
 from columba.controller.ledger import (
     MICRO,
@@ -133,10 +133,26 @@ def _live(job: Job, cfg: Config, root: Path, recorded: dict[str, Any]) -> Checkp
     session = valid_session_id(job.session_id)
     return Checkpoint(
         LIVE,
-        collected=_regular(root / "collected" / names.NOTES),
+        collected=_regular(root / "collected" / names.NOTES) and not _stopped(root),
         session=session is not None and transcript(root, session) is not None,
         # gate 7.5 A3: what collection would take, live files included
         checkpoint=launcher.live_checkpoint(cfg, root, job.review_id) is not None,
+    )
+
+
+def _stopped(root: Path) -> bool:
+    """Story 9.1 D4: whether Columba itself stopped the run that was
+    collected (the PR became a draft, its head was replaced) before its final
+    turn. Such a review comes back to go on, not to publish what it had; one
+    in its final turn has had its time or its money (ADR 0011)."""
+    try:
+        data = json.loads((root / "collected" / report.STOP).read_text("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("stop") == "stopped"
+        and data.get("wrap_up") is None
     )
 
 

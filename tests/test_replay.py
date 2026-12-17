@@ -331,6 +331,7 @@ def replay_head(history, sha):
         base="18.0",
         base_sha=history.base_sha,
         draft=False,
+        labels=frozenset(),
         title="t",
         state="closed",
     )

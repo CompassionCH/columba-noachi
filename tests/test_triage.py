@@ -67,6 +67,7 @@ HEAD = PullHead(
     "18.0",
     "b" * 40,
     False,
+    frozenset(),
     "Feature",
 )
 

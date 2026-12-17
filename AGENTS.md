@@ -47,6 +47,9 @@ against them.
 - `columba/schemas/`: the result files the agents write, with samples.
 - `columba/cli.py`, `columba/config.py`: the `columba` command and the
   loader for `config/columba.yaml` (settings only, no secrets).
+- `columba/last_poll.py`: the sign of life on GitHub and the outside check
+  that reads it, run by `.github/workflows/outside-check.yml` (standard
+  library only).
 - `images/review/`: the review image. `deploy/`: `columba-pg`.
 - `tests/`: pytest, one file per module; `*_e2e.py` are the integration
   tests.

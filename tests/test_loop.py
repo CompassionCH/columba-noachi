@@ -14,17 +14,18 @@ import threading
 import time
 from contextlib import closing
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 
-from columba import cli
+from columba import cli, last_poll
 from columba.config import ProxyConfig, RepoConfig
-from columba.controller import launcher, proxy, stats
+from columba.controller import incidents, launcher, proxy, stats
 from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
+from columba.controller.github import GitHubApp, role_scopes
 from columba.controller.jobs import REPLAY, Job, JobState, load_jobs
 from columba.controller.ledger import Ledger, TokenStore, Usage
 from columba.controller.loop import (
@@ -115,6 +116,7 @@ class World:
             "title": f"PR {n}",
             "state": "open",
             "draft": False,
+            "labels": [],
             "user": {"login": "person", "type": "User"},
             "head": {
                 "sha": sha,
@@ -295,7 +297,7 @@ class Launches:
             if self.during is not None:
                 self.during(kw)
             frozen_dir = self.tmp_path / "frozen" / review_id
-            frozen_dir.mkdir(parents=True)
+            frozen_dir.mkdir(parents=True, exist_ok=True)  # a resumed review
             path = frozen_dir / "findings.json"
             data = self.findings or result(finding())
             path.write_text(json.dumps({**data, "head_sha": head.head_sha}))
@@ -2105,6 +2107,8 @@ class Alerts:
             "user": BOT,
             **json.loads(request.content),
         }
+        if issue["title"] == last_poll.TITLE:  # story 9.3: its own tests below
+            return httpx.Response(201, json=issue)
         self.opened.append(issue)
         self.fake.on("GET", f"{self.path}/{issue['number']}", lambda r: issue)
         return httpx.Response(201, json=issue)
@@ -2346,6 +2350,122 @@ def test_an_alerts_repo_that_fails_never_stops_the_review(h, fake):
         cycle(c)
         assert h.job(1).state == JobState.DONE
     finally:
+        c.close()
+
+
+# --- story 9.3: the sign of life ----------------------------------------------------
+
+
+def signs_at(monkeypatch):
+    """The times at which the controller leaves a sign of life."""
+    times = []
+    monkeypatch.setattr(
+        incidents, "sign_of_life", lambda cfg, app, polled_at: times.append(polled_at)
+    )
+    return times
+
+
+def test_a_sign_of_life_at_most_every_half_hour(h, monkeypatch):
+    times = signs_at(monkeypatch)
+    c = h.started(now=h.clock.utc)
+    try:
+        start = h.clock.utc()
+        for _ in range(31):  # an hour of polls
+            c.iteration()
+            h.clock.now += 120
+    finally:
+        c.close()
+    assert [t - start for t in times] == [timedelta(minutes=m) for m in (0, 30, 60)]
+
+
+def test_no_sign_of_life_after_a_failed_poll_or_outside_live_mode(h, fake, monkeypatch):
+    times = signs_at(monkeypatch)
+    c = h.started()
+    try:
+        pulls = fake.routes[("GET", f"{REPO}/pulls")]
+        fake.on("GET", f"{REPO}/pulls", 500)
+        assert not c.iteration().ok
+        c.close()
+        assert times == []
+        fake.on("GET", f"{REPO}/pulls", pulls)
+        c = h.started()
+        assert c.iteration().ok
+    finally:
+        c.close()
+    assert len(times) == 1
+    h.cfg = replace(h.cfg, mode="dry-run")
+    c = h.started()
+    try:
+        assert c.iteration().ok
+    finally:
+        c.close()
+    assert len(times) == 1
+
+
+def test_a_sign_of_life_that_cannot_be_written_never_stops_the_poll(h, fake, caplog):
+    """GitHub refuses it: logged, tried again half an hour later only."""
+    issues = "/repos/acme/columba/issues"
+    fake.on("GET", issues, [])
+    fake.on("POST", issues, 500)
+    h.world.add(1)
+    c = h.started()
+    try:
+        poll = cycle(c)
+        assert poll.ok and h.job(1).state == JobState.DONE
+        c.signing.join(10)
+        assert "sign of life failed: GitHub HTTP 500" in caplog.text
+        c.iteration()
+        c.signing.join(10)
+        assert len(fake.calls("POST", issues)) == 1
+        h.clock.now += 30 * 60
+        c.iteration()
+        c.signing.join(10)
+        assert len(fake.calls("POST", issues)) == 2
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("held", ["slow", "rate limited"])
+def test_a_held_up_sign_of_life_delays_neither_polls_nor_reviews(
+    h, fake, rsa_key, held
+):
+    """GitHub does not answer it, or tells it to wait a minute: the polls, the
+    review and its publication go on meanwhile, and no second one starts."""
+    issues = "/repos/acme/columba/issues"
+    waiting, release = threading.Event(), threading.Event()
+
+    def wait():
+        waiting.set()
+        assert release.wait(20), "nothing went on meanwhile"
+
+    def create(request):
+        if held == "slow":
+            wait()
+        return httpx.Response(429, json={"message": "wait"})
+
+    fake.on("GET", issues, [])
+    fake.on("POST", issues, create)
+    h.app = GitHubApp(
+        app_id=42,
+        org="acme",
+        private_key=rsa_key[1],
+        scopes=role_scopes(h.cfg),
+        http=fake.http(),
+        sleep=lambda seconds: wait() if seconds >= 60 else None,
+    )
+    h.world.add(1)
+    c = h.started()
+    try:
+        assert cycle(c).ok
+        assert waiting.wait(5) and not release.is_set()
+        assert len(h.world.reviews[1]) == 1 and h.job(1).state == JobState.DONE
+        h.clock.now += 31 * 60
+        h.world.add(2, NEW)
+        assert cycle(c).ok
+        assert len(h.world.reviews[2]) == 1
+        assert len(fake.calls("POST", issues)) == 1 and c.signing.is_alive()
+    finally:
+        release.set()
         c.close()
 
 
@@ -4545,3 +4665,312 @@ def test_a_rewrite_right_before_the_send_ends_the_check_too(h, day, fake):
     assert h.world.body(1).startswith("A newer commit `ccccccc` replaced")
     assert h.world.check()["status"] == "completed"
     assert h.world.check()["output"]["title"] == "No verdict: superseded"
+
+
+# --- story 9.1: the drafts that are on stage --------------------------------------
+
+
+def on_stage(h):
+    """`draft_labels: [on-stage]` on the repo."""
+    site = replace(h.cfg.repos[0], draft_labels=("on-stage",))
+    h.cfg = replace(h.cfg, repos=(site,))
+
+
+def label(h, *names, n=1):
+    h.world.prs[n]["labels"] = [{"name": name} for name in names]
+
+
+def draft(h, value=True):
+    h.world.prs[1]["draft"] = value
+
+
+def test_a_labelled_draft_is_reviewed(h):
+    on_stage(h)
+    h.world.add(1, draft=True)
+    label(h, "on-stage")
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.job(1).state == JobState.DONE
+        assert len(h.world.reviews[1]) == 1
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("labels", [(), ("stage-required",)])
+def test_a_draft_without_the_label_gets_no_job(h, labels):
+    on_stage(h)
+    h.world.add(1, draft=True)
+    label(h, *labels)
+    c = h.started()
+    try:
+        cycle(c)
+        assert h.jobs() == [] and h.world.writes() == []
+    finally:
+        c.close()
+
+
+def test_a_label_set_long_after_the_push_starts_at_once(h, day):
+    """D5: and one set before the branch was quiet waits for it."""
+    on_stage(h)
+    d = day()
+    h.world.add(1, draft=True)
+    d.push(SHA)
+    d.to(60)
+    assert h.jobs() == []
+    label(h, "on-stage")
+    assert d.look() == 1
+    d.finish()
+    d.push(NEW)
+    d.look()
+    assert h.world.check(NEW)["output"]["title"] == "Waiting for a quiet branch"
+    d.to(d.minute + 19)
+    assert len(h.launches.calls) == 1
+    d.to(d.minute + 1)
+    assert len(h.launches.calls) == 2
+
+
+@pytest.mark.parametrize("when", ["poll", "launch", "publication"])
+def test_a_draft_that_loses_the_label_is_refused(h, day, when):
+    """D2: the same judgement wherever it is made."""
+    on_stage(h)
+    d = day()
+    h.world.add(1, draft=True)
+    h.world.pushed[1] = "2020-01-01T00:00:00Z"
+    label(h, "on-stage")
+    if when == "launch":
+        d.c.poll()
+        label(h)
+        d.c.scheduler.tick()
+        d.c.scheduler.wait()
+        assert h.launches.calls == []
+    else:
+        assert d.look() == 1
+        label(h, "stage-required")
+        if when == "poll":
+            d.look()
+        else:
+            d.finish()
+    assert (h.job(1).state, h.job(1).reason) == (JobState.CANCELLED, "draft")
+    assert h.world.reviews[1] == []
+
+
+def test_ready_on_a_reviewed_head_starts_nothing(h):
+    """D3: then new commits get their delta review."""
+    on_stage(h)
+    h.world.add(1, draft=True)
+    label(h, "on-stage")
+    c = h.started()
+    try:
+        cycle(c)
+        draft(h, False)
+        cycle(c)
+        assert len(h.launches.calls) == len(h.world.reviews[1]) == 1
+        h.world.push(1, NEW, h.clock.utc())
+        cycle(c)
+        assert h.launches.calls[1]["previous_findings"]["head_sha"] == SHA
+    finally:
+        c.close()
+
+
+@pytest.mark.parametrize("labelled", [False, True])
+def test_a_draft_again_with_the_label_stops_nothing(h, day, labelled):
+    """D3: the label may come before or with the change."""
+    on_stage(h)
+    d = day()
+    h.world.add(1)
+    if labelled:
+        label(h, "on-stage")
+    d.push(SHA)
+    d.look()
+    label(h, "on-stage")
+    draft(h)
+    d.look()
+    assert h.job(1).state == JobState.QUEUED
+    d.to(20)
+    draft(h, False)
+    d.look()
+    draft(h)
+    d.look()
+    assert h.job(1).state == JobState.RUNNING
+    d.finish()
+    assert h.job(1).state == JobState.DONE
+    assert len(h.launches.calls) == len(h.world.reviews[1]) == 1
+    assert len(h.world.checks) == len(h.world.comments[1]) == 1
+
+
+def test_a_head_cancelled_as_a_draft_is_reviewed_once_labelled(h, day):
+    """D4, as it happened: ready for 14 minutes, then a draft again, labelled
+    later on the same head. Its job and its check are those an earlier
+    version left."""
+    on_stage(h)
+    d = day()
+    h.world.add(1, draft=True)
+    d.push(SHA)
+    d.to(4)
+    draft(h, False)
+    d.look()
+    assert h.job(1).state == JobState.QUEUED
+    d.to(18)
+    draft(h)
+    d.look()
+    assert (h.job(1).state, h.job(1).reason) == (JobState.CANCELLED, "draft")
+    old = h.world.check()
+    assert old["output"]["title"] == "No verdict: the PR is no longer eligible"
+    (path,) = h.cfg.state_dir.rglob(".check-state.json")
+    # as the version that ran then wrote it, and can read it again
+    assert not {"ended_checks", "reopened"} & json.loads(path.read_text()).keys()
+    d.c.close()
+    d.c = h.started(**d.kwargs)
+    d.to(60)
+    assert h.launches.calls == [] and len(h.world.checks) == 1
+
+    label(h, "stage-required", "on-stage")
+    assert d.look() == 1
+    assert len(h.world.checks) == 2 and h.world.checks[0] is old
+    assert h.world.checks[1]["status"] == "in_progress"
+    d.finish()
+    d.look()
+    assert h.job(1).state == JobState.DONE
+    assert len(h.world.reviews[1]) == 1
+    assert h.world.checks[1]["output"]["title"] == "Changes requested"
+    assert h.world.body(1).startswith("Columba finished reviewing")
+    d.look()
+    assert len(h.launches.calls) == 1 and len(h.world.checks) == 2
+
+
+def test_a_head_back_before_its_quiet_time_says_when_it_starts(h, day):
+    on_stage(h)
+    d = day()
+    h.world.add(1)
+    d.push(SHA)
+    d.look()
+    draft(h)
+    d.look()  # the job and its check end
+    d.look()
+    label(h, "on-stage")
+    d.look()
+    assert h.launches.calls == [] and h.job(1).state == JobState.QUEUED
+    assert [c["status"] for c in h.world.checks] == ["completed", "queued"]
+    assert h.world.checks[1]["output"]["title"] == "Waiting for a quiet branch"
+    assert h.world.comments[1] == []
+    draft(h)
+    label(h)
+    d.look()  # it ends again
+    assert [c["status"] for c in h.world.checks] == ["completed"] * 2
+
+
+def test_a_review_stopped_as_a_draft_goes_on_once_labelled(h, day):
+    """D4: with the money it was given, and its comment says so."""
+    on_stage(h)
+    d = running(h, day, minutes=12)
+    first = h.job(1).review_id
+    draft(h)
+    d.look()
+    d.look()
+    assert h.job(1).state == JobState.CANCELLED
+    assert h.world.body(1).startswith("Columba stopped reviewing")
+    d.entered.clear()  # the same review id enters again
+    label(h, "on-stage")
+    assert d.look() == 1
+    assert (h.job(1).state, h.job(1).review_id) == (JobState.RUNNING, first)
+    assert h.world.body(1).startswith(
+        "Columba is reviewing `aaaaaaa`. Resumed (attempt 2)."
+    )
+    assert h.world.checks[-1]["status"] == "in_progress"
+    d.finish()
+    assert h.job(1).state == JobState.DONE and len(h.world.reviews[1]) == 1
+    assert h.world.body(1).startswith("Columba finished reviewing")
+    assert h.world.checks[-1]["output"]["title"] == "Changes requested"
+
+
+@pytest.mark.parametrize(
+    ("stop", "wrap_up"), [(None, None), ("stopped", "time")], ids=["ended", "final"]
+)
+def test_a_returning_result_is_published_with_its_own_check(h, day, stop, wrap_up):
+    """D4: the label went after the review had its result, or in its final
+    turn. Nothing is launched again, and no text says that Columba stopped."""
+    on_stage(h)
+    d = running(h, day, minutes=30)
+    leave_result(h)
+    record = {"schema_version": 1, "stop": stop, "wrap_up": wrap_up, "minutes": 120}
+    (Path(h.job(1).review_dir) / "collected" / "stop.json").write_text(
+        json.dumps(record)
+    )
+    draft(h)
+    d.look()
+    d.look()
+    assert h.job(1).state == JobState.CANCELLED
+    assert h.world.body(1).startswith("Columba stopped reviewing")
+    during = []
+    send = h.world.fake.routes["POST", f"{REPO}/pulls/1/reviews"]
+
+    def watched(request):
+        during.append((len(h.world.checks), h.world.body(1)))
+        return send(request)
+
+    h.world.fake.on("POST", f"{REPO}/pulls/1/reviews", watched)
+    label(h, "on-stage")
+    assert d.look() == 0
+    d.c.scheduler.wait()
+    d.look()
+    assert (h.job(1).state, h.job(1).resume_from) == (JobState.DONE, "publish")
+    assert len(h.world.reviews[1]) == 1
+    ((checks, body),) = during
+    assert checks == 2 and body.startswith("Columba is reviewing `aaaaaaa`.")
+    assert [c["status"] for c in h.world.checks] == ["completed"] * 2
+    assert "eligible" not in h.world.checks[1]["output"]["title"]
+    assert h.world.body(1).startswith("Columba finished reviewing")
+
+
+def test_a_result_whose_label_went_again_gets_no_check(h, day):
+    """The eligibility recheck comes first."""
+    on_stage(h)
+    d = running(h, day, minutes=30)
+    leave_result(h)
+    draft(h)
+    d.look()
+    d.look()
+    label(h, "on-stage")
+    d.c.poll()
+    label(h)
+    d.c.scheduler.tick()
+    d.c.scheduler.wait()
+    d.c.reconcile()
+    d.c.display(NO_POLL)
+    assert (h.job(1).state, h.job(1).reason) == (JobState.CANCELLED, "draft")
+    assert len(h.world.checks) == 1 and h.world.reviews[1] == []
+    assert h.world.body(1).startswith("Columba stopped reviewing")
+
+
+def test_a_check_whose_end_is_unknown_is_read_before_the_head_comes_back(h, day, fake):
+    """D4: GitHub ended the check, but its answer and the next reads were
+    lost. The head waits for a read, then gets a new check."""
+    on_stage(h)
+    d = day()
+    h.world.add(1)
+    d.push(SHA)
+    d.look()
+    path = f"{REPO}/check-runs/{h.world.check()['id']}"
+    update, read = fake.routes["PATCH", path], fake.routes["GET", path]
+
+    def lost(request):
+        update(request)
+        fake.on("GET", path, 503)
+        raise httpx.ReadError("lost", request=request)
+
+    fake.on("PATCH", path, lost)
+    draft(h)
+    d.look()
+    assert h.world.check()["status"] == "completed"
+    label(h, "on-stage")
+    d.to(30)
+    assert h.job(1).state == JobState.CANCELLED and h.launches.calls == []
+    fake.on("GET", path, read)
+    d.look()
+    assert h.job(1).state == JobState.RUNNING
+    d.finish()
+    assert [c["output"]["title"] for c in h.world.checks] == [
+        "No verdict: the PR is no longer eligible",
+        "Changes requested",
+    ]

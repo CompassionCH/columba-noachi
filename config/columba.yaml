@@ -26,6 +26,9 @@ repos:
   compassion-website:
     base_branches: ["18.0"]
     live_prs: all # go-live 2026-12-08: every eligible PR (PRD Decisions Log)
+    # A draft with one of these labels is reviewed like a ready PR (FR2). A
+    # workflow of the repo sets on-stage when the PR's commits reach stage.
+    draft_labels: [on-stage]
 
 poll_interval_seconds: 120
 concurrency: 1

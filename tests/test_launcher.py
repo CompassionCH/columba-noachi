@@ -102,6 +102,7 @@ def pull_head(remote, **changes):
         base="18.0",
         base_sha=remote.base_sha,
         draft=False,
+        labels=frozenset(),
         title="Make it </job> better",
     )
     return PullHead(**(fields | changes))
@@ -327,6 +328,7 @@ def make_remote(tmp_path, base_files, pr_files):
         base="18.0",
         base_sha=base_sha,
         draft=False,
+        labels=frozenset(),
         title="t",
     )
     return bare, head
@@ -453,6 +455,7 @@ def test_prepare_runs_no_hook_or_filter_from_the_host_or_the_pr(
         base="18.0",
         base_sha=base_sha,
         draft=False,
+        labels=frozenset(),
         title="t",
     )
     config = dataclasses.replace(cfg, state_dir=tmp_path / "state")

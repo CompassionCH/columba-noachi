@@ -427,6 +427,17 @@ class State:
                 ),
             )
 
+    def forget_post(
+        self, repo: str, pr: int, head_sha: str, kind: str, *, rerun: int = 0
+    ) -> None:
+        """The head's next post of this kind is a new one (story 9.1 D4)."""
+        with self.db:
+            self.db.execute(
+                "DELETE FROM posts WHERE repo = ? AND pr = ? AND head_sha = ?"
+                " AND kind = ? AND rerun = ?",
+                (repo, pr, head_sha, kind, rerun),
+            )
+
     def discard_pending_post(
         self, repo: str, pr: int, head_sha: str, kind: str, *, rerun: int = 0
     ) -> None:

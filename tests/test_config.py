@@ -14,6 +14,7 @@ def test_repo_config_loads():
     assert cfg.repo("compassion-website").base_branches == ("18.0",)
     assert cfg.repo("compassion-website").live_prs is None
     assert cfg.live_pr("compassion-website", 999)
+    assert cfg.repo("compassion-website").draft_labels == ("on-stage",)
     assert cfg.github.roster_team == "compassion-odoo-contributors"
     assert cfg.spend.monthly_cap_usd == 300
     assert cfg.review.effort == "high"
@@ -62,6 +63,7 @@ def test_secrets_dir_from_environment(monkeypatch, tmp_path):
 def test_new_sections_have_safe_defaults():
     cfg = config.parse(BASE_CONFIG)
     assert cfg.repo("site").live_prs == ()
+    assert cfg.repo("site").draft_labels == ()
     assert cfg.proxy.listen_host == "127.0.0.1"
     assert cfg.review.budget_usd > 0
     assert cfg.review.effort == "high"

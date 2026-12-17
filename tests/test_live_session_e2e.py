@@ -279,6 +279,7 @@ def test_a_run_killed_after_its_static_checkpoint_collects_it(
         base="18.0",
         base_sha=base_sha,
         draft=False,
+        labels=frozenset(),
         title="t75: a live session killed",
     )
     state = State(cfg.db_path)

@@ -39,6 +39,7 @@ def head(**changes):
         base="18.0",
         base_sha="f" * 40,
         draft=False,
+        labels=frozenset(),
         title="t",
     )
     return PullHead(**(fields | changes))

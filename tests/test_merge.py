@@ -72,6 +72,7 @@ def make_remote(tmp_path, *, base, later, pr):
         base="18.0",
         base_sha=base_sha,
         draft=False,
+        labels=frozenset(),
         title="t",
     )
     return str(bare), head
