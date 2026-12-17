@@ -187,8 +187,9 @@ def sign_of_life(cfg: Config, app: GitHubApp, polled_at: datetime) -> None:
     """Story 9.3 D1: the time of a successful poll, in one issue of the
     alerts repository. The issue is looked up every time, open or closed, so
     a restart or a create in doubt never makes a second one; its own time
-    says whether the controller that just stopped wrote recently."""
-    client = app.client(Role.ALERTS)
+    says whether the controller that just stopped wrote recently. Runs on a
+    thread of its own (`Controller.sign_of_life`): nothing waits for it."""
+    client = app.client(Role.ALERTS, own_pace=True)
     login = app.bot_login()
     path = f"/repos/{cfg.github.org}/{cfg.github.alerts_repo}/issues"
     body = last_poll.sign(polled_at)

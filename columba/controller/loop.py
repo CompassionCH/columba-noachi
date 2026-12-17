@@ -117,6 +117,7 @@ _CENT = Decimal("0.01")
 PUBLICATION_WINDOW_SECONDS = 15 * 60
 REFRESH_RETRY_SECONDS = 60 * 60
 REFRESH_ALERT_AFTER = timedelta(days=1)  # FR38: failing that long, people are told
+SIGN_JOIN_SECONDS = 5.0
 FIRST_RETRY_SECONDS = 5.0
 MAX_RETRY_SECONDS = 120.0
 INVALID_FINDINGS = "findings_invalid"
@@ -264,6 +265,7 @@ class Controller:
         self._retry_at: dict[str, float] = {}
         self._failing = incidents.Failing(cfg.state_dir / "failing.json")
         self._sign_at = float("-inf")  # when the next sign of life is due
+        self.signing: threading.Thread | None = None
         # Story 7.9 D3: the last UTC day swept; a restart may sweep again.
         self._retention_day: date | None = None
         # Caches only: what they hold is found again from durable records
@@ -481,6 +483,8 @@ class Controller:
     def close(self) -> None:
         """Wait for the workers, release the lease, stop the proxy."""
         self.scheduler.close()
+        if self.signing is not None:
+            self.signing.join(SIGN_JOIN_SECONDS)  # else it ends with the process
         if self._state is not None:
             self._state.db.close()
             self._state = None
@@ -811,13 +815,23 @@ class Controller:
         )
 
     def sign_of_life(self) -> None:
-        """Story 9.3 D1: what tells the outside check that Columba polls. A
+        """Story 9.3 D1: what tells the outside check that Columba polls, on a
+        thread of its own so that a slow GitHub holds up nothing else. A
         failed write waits for the next half hour too: the check allows for
         several."""
         if self.cfg.mode != "live" or self.monotonic() < self._sign_at:
             return
+        if self.signing is not None and self.signing.is_alive():
+            return  # one at a time
         self._sign_at = self.monotonic() + incidents.SIGN_EVERY.total_seconds()
-        incidents.sign_of_life(self.cfg, self.app, self.now())
+        signing = threading.Thread(
+            target=self._step,
+            args=("sign of life", incidents.sign_of_life, self.cfg, self.app),
+            kwargs={"polled_at": self.now()},
+            daemon=True,
+        )
+        signing.start()
+        self.signing = signing
 
     # --- D3.5: spend alert ---------------------------------------------------------
 

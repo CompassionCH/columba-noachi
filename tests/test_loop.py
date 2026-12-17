@@ -25,6 +25,7 @@ from columba.config import ProxyConfig, RepoConfig
 from columba.controller import incidents, launcher, proxy, stats
 from columba.controller.diff import Diff
 from columba.controller.eligibility import PullHead
+from columba.controller.github import GitHubApp, role_scopes
 from columba.controller.jobs import REPLAY, Job, JobState, load_jobs
 from columba.controller.ledger import Ledger, TokenStore, Usage
 from columba.controller.loop import (
@@ -2333,7 +2334,7 @@ def signs_at(monkeypatch):
     """The times at which the controller leaves a sign of life."""
     times = []
     monkeypatch.setattr(
-        incidents, "sign_of_life", lambda cfg, app, when: times.append(when)
+        incidents, "sign_of_life", lambda cfg, app, polled_at: times.append(polled_at)
     )
     return times
 
@@ -2346,9 +2347,9 @@ def test_a_sign_of_life_at_most_every_half_hour(h, monkeypatch):
         for _ in range(31):  # an hour of polls
             c.iteration()
             h.clock.now += 120
-        assert [t - start for t in times] == [timedelta(minutes=m) for m in (0, 30, 60)]
     finally:
         c.close()
+    assert [t - start for t in times] == [timedelta(minutes=m) for m in (0, 30, 60)]
 
 
 def test_no_sign_of_life_after_a_failed_poll_or_outside_live_mode(h, fake, monkeypatch):
@@ -2357,17 +2358,22 @@ def test_no_sign_of_life_after_a_failed_poll_or_outside_live_mode(h, fake, monke
     try:
         pulls = fake.routes[("GET", f"{REPO}/pulls")]
         fake.on("GET", f"{REPO}/pulls", 500)
-        assert not c.iteration().ok and times == []
+        assert not c.iteration().ok
+        c.close()
+        assert times == []
         fake.on("GET", f"{REPO}/pulls", pulls)
-        assert c.iteration().ok and len(times) == 1
+        c = h.started()
+        assert c.iteration().ok
     finally:
         c.close()
+    assert len(times) == 1
     h.cfg = replace(h.cfg, mode="dry-run")
     c = h.started()
     try:
-        assert c.iteration().ok and len(times) == 1
+        assert c.iteration().ok
     finally:
         c.close()
+    assert len(times) == 1
 
 
 def test_a_sign_of_life_that_cannot_be_written_never_stops_the_poll(h, fake, caplog):
@@ -2380,13 +2386,60 @@ def test_a_sign_of_life_that_cannot_be_written_never_stops_the_poll(h, fake, cap
     try:
         poll = cycle(c)
         assert poll.ok and h.job(1).state == JobState.DONE
+        c.signing.join(10)
         assert "sign of life failed: GitHub HTTP 500" in caplog.text
         c.iteration()
+        c.signing.join(10)
         assert len(fake.calls("POST", issues)) == 1
         h.clock.now += 30 * 60
         c.iteration()
+        c.signing.join(10)
         assert len(fake.calls("POST", issues)) == 2
     finally:
+        c.close()
+
+
+@pytest.mark.parametrize("held", ["slow", "rate limited"])
+def test_a_held_up_sign_of_life_delays_neither_polls_nor_reviews(
+    h, fake, rsa_key, held
+):
+    """GitHub does not answer it, or tells it to wait a minute: the polls, the
+    review and its publication go on meanwhile, and no second one starts."""
+    issues = "/repos/acme/columba/issues"
+    waiting, release = threading.Event(), threading.Event()
+
+    def wait():
+        waiting.set()
+        assert release.wait(20), "nothing went on meanwhile"
+
+    def create(request):
+        if held == "slow":
+            wait()
+        return httpx.Response(429, json={"message": "wait"})
+
+    fake.on("GET", issues, [])
+    fake.on("POST", issues, create)
+    h.app = GitHubApp(
+        app_id=42,
+        org="acme",
+        private_key=rsa_key[1],
+        scopes=role_scopes(h.cfg),
+        http=fake.http(),
+        sleep=lambda seconds: wait() if seconds >= 60 else None,
+    )
+    h.world.add(1)
+    c = h.started()
+    try:
+        assert cycle(c).ok
+        assert waiting.wait(5) and not release.is_set()
+        assert len(h.world.reviews[1]) == 1 and h.job(1).state == JobState.DONE
+        h.clock.now += 31 * 60
+        h.world.add(2, NEW)
+        assert cycle(c).ok
+        assert len(h.world.reviews[2]) == 1
+        assert len(fake.calls("POST", issues)) == 1 and c.signing.is_alive()
+    finally:
+        release.set()
         c.close()
 
 
