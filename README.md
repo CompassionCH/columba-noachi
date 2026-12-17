@@ -19,7 +19,7 @@ back with what it found before anyone merges.
 
 ## How a review runs
 
-**Live since 8 December 2026** on `compassion-website`. Columba picks up open, non-draft pull requests targeting `18.0` when the author and whoever pushed the latest commit both belong to the `compassion-odoo-contributors` team. Related changes in other repositories are called *companion PRs*.
+**Live since 8 December 2026** on `compassion-website`. Columba picks up open pull requests targeting `18.0`, drafts only once they are labelled `on-stage`, when the author and whoever pushed the latest commit both belong to the `compassion-odoo-contributors` team. Related changes in other repositories are called *companion PRs*.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-reduced-motion: reduce)" srcset="docs/illustrations/review-flight-phone.svg#still">
