@@ -1964,7 +1964,7 @@ def cmd_run(args: argparse.Namespace, rt: LocalRuntime) -> int:
         context = rt.lock(db, exclusive=False, deadline=deadline)
     with context:
         log = rt.log_path("run")
-        timed: Any = contextlib.nullcontext(str)
+        timed: Any = contextlib.nullcontext(str)  # a query is not recorded
         if changing:
             timed = phases.step(rt.paths.out, "upgrade", db)
         try:

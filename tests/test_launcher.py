@@ -3829,7 +3829,7 @@ def test_the_containers_steps_are_in_stats_after_the_run(
     assert "publish" not in [r.phase for r in rows]
     report = "\n".join(stats.review_report(db, result.review_id))
     assert "install scratch" in report and "test T1" in report
-    assert "2 phase events refused" in caplog.text
+    assert "phase events refused (2 problems)" in caplog.text
     assert "PRIVATE" not in caplog.text + report
 
 
@@ -3841,11 +3841,13 @@ def test_the_containers_steps_are_read_through_no_link(tmp_path):
     (tmp_path / phases.EVENTS_FILE).rename(secret)
     out = tmp_path / "out"
     out.mkdir()
+    assert launcher.container_events(out) == ([], [])  # none yet
     (out / phases.EVENTS_FILE).symlink_to(secret)
-    assert launcher.container_events(out) == ([], [])
+    assert launcher.container_events(out) == ([], ["a symlink"])
     (out / phases.EVENTS_FILE).unlink()
     (out / phases.EVENTS_FILE).write_bytes(b"x" * (launcher.LIMITS["phases.jsonl"] + 1))
-    assert launcher.container_events(out) == ([], [])
+    events, (problem,) = launcher.container_events(out)
+    assert events == [] and "larger than" in problem
 
 
 def test_wrap_up_by_time_then_the_hard_stop(remote, config, app, tmp_path):

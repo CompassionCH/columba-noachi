@@ -2293,11 +2293,13 @@ def _phase_finish(db: Any, row: int | None, outcome: str) -> None:
 
 
 def container_events(out: Path) -> tuple[list[phases.Event], list[str]]:
-    """The steps of out/phases.jsonl, and a problem per refused line: the
-    container writes it, so it is read without following links, at most
-    LIMITS bytes, and only its own phases count."""
-    raw, _ = cp.read_bytes(out, phases.EVENTS_FILE, LIMITS["phases.jsonl"])
-    events, problems = phases.read_events(raw or b"")
+    """The steps of out/phases.jsonl, and what was refused, a problem per
+    line or for the whole file: the container writes it, so it is read without
+    following links, at most LIMITS bytes, and only its own phases count."""
+    raw, reason = cp.read_bytes(out, phases.EVENTS_FILE, LIMITS["phases.jsonl"])
+    if raw is None:
+        return [], [] if reason == "missing" else [reason]
+    events, problems = phases.read_events(raw)
     own = [event for event in events if event.phase in phases.CONTAINER_PHASES]
     if len(own) < len(events):
         problems.append("a phase of the controller's")
@@ -2311,7 +2313,11 @@ def _import_events(db: Any, dirs: ReviewDirs) -> None:
         return
     events, problems = container_events(dirs.out)
     if problems:
-        log.warning("review %s: %d phase events refused", dirs.review_id, len(problems))
+        log.warning(
+            "review %s: phase events refused (%d problems)",
+            dirs.review_id,
+            len(problems),
+        )
     try:
         phases.record(db, dirs.review_id, *events)
     except Exception as error:  # noqa: BLE001 - timing never fails a review
