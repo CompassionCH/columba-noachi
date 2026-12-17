@@ -189,10 +189,11 @@ def sign_of_life(cfg: Config, app: GitHubApp, polled_at: datetime) -> None:
     a restart or a create in doubt never makes a second one; its own time
     says whether the controller that just stopped wrote recently."""
     client = app.client(Role.ALERTS)
+    login = app.bot_login()
     path = f"/repos/{cfg.github.org}/{cfg.github.alerts_repo}/issues"
     body = last_poll.sign(polled_at)
     for issue in client.paginate(path, {"state": "all"}):
-        if last_poll.carries(issue, last_poll.SIGN_MARKER):
+        if last_poll.wrote(login, issue, last_poll.SIGN_MARKER):
             written = last_poll.time_of(issue["body"])
             if written is None or polled_at - written >= SIGN_EVERY:
                 client.patch(f"{path}/{issue['number']}", {"body": body})

@@ -231,6 +231,10 @@ class GitHubApp:
     def app_info(self) -> dict[str, Any]:
         return self._as_app("GET", "/app").json()
 
+    def bot_login(self) -> str:
+        """The author GitHub shows on what the App writes."""
+        return f"{self.app_info()['slug']}[bot]"
+
     def installation_id(self) -> int:
         if self._installation_id is None:
             data = self._as_app("GET", f"/orgs/{self._org}/installation").json()

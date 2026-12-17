@@ -23,9 +23,10 @@ ROOT = Path(__file__).parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "outside-check.yml"
 NOW = datetime(2026, 12, 17, 10, 0, tzinfo=UTC)
 PATH = "/repos/acme/columba/issues"
-APP = {"login": "columba-test[bot]", "type": "Bot"}
+APP = {"login": "columba-noachi[bot]", "type": "Bot"}
 ACTIONS = {"login": "github-actions[bot]", "type": "Bot"}
 PERSON = {"login": "mallory", "type": "User"}
+OTHER = {"login": "another-app[bot]", "type": "Bot"}
 
 
 class Repo:
@@ -118,10 +119,20 @@ def test_a_late_poll_opens_one_issue_and_its_return_closes_it(repo):
         None,  # no issue at all
         {"body": f"somebody rewrote it\n\n{last_poll.SIGN_MARKER}"},
         {"user": PERSON},  # anyone may open an issue once the repo is public
+        {"user": OTHER},
+        {"user": ACTIONS},
         {"pull_request": {"url": "x"}},
         {"body": last_poll.sign(NOW) + "\nmore text"},
     ],
-    ids=["none", "no-time", "a-person's", "a-pr", "marker-not-last"],
+    ids=[
+        "none",
+        "no-time",
+        "a-person's",
+        "another-app's",
+        "a-workflow's",
+        "a-pr",
+        "marker-not-last",
+    ],
 )
 def test_a_sign_of_life_that_cannot_be_found_is_an_alert(repo, fields):
     if fields is not None:
@@ -133,6 +144,19 @@ def test_a_sign_of_life_that_cannot_be_found_is_an_alert(repo, fields):
     assert "`2026-12-17 10:00 UTC`" in alert["body"]
     check(repo)
     assert len(repo.alerts()) == 1
+
+
+@pytest.mark.parametrize("user", [OTHER, APP, PERSON], ids=["bot", "app", "person"])
+def test_only_the_workflows_own_issue_is_the_alert(repo, user):
+    """Another's open issue neither silences the alert nor is closed."""
+    life = sign(repo, timedelta(hours=3))
+    other = repo.add(f"text\n\n{last_poll.ALERT_MARKER}", user=user)
+    check(repo)
+    (alert,) = [i for i in repo.alerts() if i is not other]
+    assert alert["user"] == ACTIONS
+    life["body"] = last_poll.sign(NOW)
+    check(repo)
+    assert alert["state"] == "closed" and other["state"] == "open"
 
 
 def test_the_sign_is_found_closed_and_on_any_page(repo):
@@ -258,6 +282,7 @@ def leave(cfg, fake, rsa_key, repo):
 
     fake.on("GET", PATH, listed)
     fake.on("POST", PATH, post)
+    fake.on("GET", "/app", {"id": 42, "slug": "columba-noachi"})
     fake.on("GET", "/orgs/acme/installation", {"id": 7})
     fake.on("POST", "/app/installations/7/access_tokens", TOKEN)
     app = make_app(cfg, fake, rsa_key)
@@ -288,6 +313,17 @@ def test_a_restarted_controller_reads_when_it_last_wrote(repo, leave):
     assert len(repo.writes) == 1
     leave(NOW + timedelta(minutes=30))
     assert repo.writes[1:] == [("PATCH", f"{PATH}/1")]
+
+
+@pytest.mark.parametrize("age", [timedelta(minutes=5), timedelta(days=1)])
+def test_the_controller_leaves_another_apps_issue_alone(repo, leave, age):
+    """Neither taken for its own recent sign of life, nor written over."""
+    theirs = sign(repo, age, user=OTHER)
+    body = theirs["body"]
+    leave(NOW)
+    assert theirs["body"] == body
+    (ours,) = [i for i in repo.issues if i is not theirs]
+    assert ours["user"] == APP and last_poll.time_of(ours["body"]) == NOW
 
 
 def test_a_sign_whose_time_was_lost_is_written_again(repo, leave):

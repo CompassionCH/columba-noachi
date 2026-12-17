@@ -21,6 +21,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 LATE_AFTER = timedelta(hours=2)  # NFR4
+# Who writes each issue. GitHub leaves `performed_via_github_app` empty on an
+# App's issues, so the App's ID in config/columba.yaml cannot tell.
+COLUMBA = "columba-noachi[bot]"
+WORKFLOW = "github-actions[bot]"
 TITLE = "Columba: last poll"
 SIGN_MARKER = "<!-- columba:last-poll -->"
 ALERT_MARKER = "<!-- columba:alert outside last-poll -->"
@@ -52,9 +56,9 @@ def time_of(body: str) -> datetime | None:
         return None
 
 
-def carries(issue: Any, marker: str) -> bool:
-    """An issue an App wrote whose last line is this marker. Not a person's:
-    in a public repository anyone may open an issue."""
+def wrote(login: str, issue: Any, marker: str) -> bool:
+    """Whether this App wrote the issue, and its last line is this marker. In
+    a public repository anyone may open an issue that holds the marker."""
     if not isinstance(issue, dict) or "pull_request" in issue:
         return False
     user, body = issue.get("user"), issue.get("body")
@@ -62,6 +66,7 @@ def carries(issue: Any, marker: str) -> bool:
     return (
         isinstance(user, dict)
         and user.get("type") == "Bot"
+        and user.get("login") == login
         and bool(lines)
         and lines[-1].strip() == marker
     )
@@ -90,10 +95,12 @@ def check(request: Request, repo: str, now: datetime) -> str:
     Raises when GitHub cannot be read: the run fails, and nothing is opened."""
     path = f"/repos/{repo}/issues"
     issues = _issues(request, path)
-    times = [time_of(i["body"]) for i in issues if carries(i, SIGN_MARKER)]
+    times = [time_of(i["body"]) for i in issues if wrote(COLUMBA, i, SIGN_MARKER)]
     last = max((t for t in times if t is not None), default=None)
     alerts = [
-        i["number"] for i in issues if i["state"] == "open" and carries(i, ALERT_MARKER)
+        i["number"]
+        for i in issues
+        if i["state"] == "open" and wrote(WORKFLOW, i, ALERT_MARKER)
     ]
     seen = f"last recorded poll: {last:{_FORMAT}}" if last else "no sign of life"
     if last is not None and now - last <= LATE_AFTER:
