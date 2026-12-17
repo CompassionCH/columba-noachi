@@ -87,7 +87,7 @@ def test_a_step_is_one_event_from_its_start_to_its_end(tmp_path):
     ):
         raise RuntimeError("boom")
     with phases.step(tmp_path, "upgrade", "anon") as ended:
-        ended("stack_failed")  # an outcome of odoo-env's the table has not
+        ended("busy")  # an outcome the table has not
     first, test, last = read()
     assert (first.phase, first.case_id, first.outcome) == ("install", "scratch", "ok")
     assert first.started_at == running.started_at and first.finished_at is not None

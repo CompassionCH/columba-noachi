@@ -188,6 +188,7 @@ def methods(records):
 def test_a_full_run_writes_valid_records_errors_apart_from_failures(env, capsys):
     code = env.run("scratch", "--tags", "/demo_alpha,/demo_beta", "-i", "demo_alpha")
     assert code == odoo_env.EXIT_FAILED  # a fail and errors
+    assert env.events() == [("test", "T1", "failed")]  # though Odoo exited 0
     records = env.records()
     head = records[-1]
     assert head["record"] == "invocation"  # written last

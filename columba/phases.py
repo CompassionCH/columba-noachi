@@ -55,8 +55,8 @@ LIVE_CONTAINER_PHASES = (
 CONTROLLER_PHASES = LIVE_CONTROLLER_PHASES
 CONTAINER_PHASES = LIVE_CONTAINER_PHASES
 PHASES = CONTROLLER_PHASES + CONTAINER_PHASES
-OUTCOMES = ("ok", "failed", "timeout", "cancelled", "skipped", "blocked")
-OUTCOMES += ("pass", "fail", "missing")
+OUTCOMES = ("ok", "failed", "timeout", "cancelled", "stack_failed")
+OUTCOMES += ("skipped", "blocked", "pass", "fail", "missing")
 
 EVENTS_FILE = "phases.jsonl"
 MAX_EVENTS = 500

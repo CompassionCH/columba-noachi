@@ -1967,20 +1967,22 @@ def cmd_run(args: argparse.Namespace, rt: LocalRuntime) -> int:
         timed: Any = contextlib.nullcontext(str)  # a query is not recorded
         if changing:
             timed = phases.step(rt.paths.out, "upgrade", db)
-        try:
-            with timed as ended:
+        with timed as ended:
+            try:
                 code = rt.run_odoo(argv, log, rt.limit(key))
-                ended("timeout" if code is None else "failed" if code else "ok")
-        except Cancelled:
-            code = -1
-        if rt.cancelled:
-            outcome = Outcome("cancelled", log)
-        elif changing:
-            outcome = rt.judge(db, code, log, profile=profile, upgrading=bool(update))
-        elif code is None:
-            outcome = Outcome("timeout", log)
-        else:
-            outcome = Outcome("ok" if code == 0 else "failed", log)
+            except Cancelled:
+                code = -1
+            if rt.cancelled:
+                outcome = Outcome("cancelled", log)
+            elif changing:
+                outcome = rt.judge(
+                    db, code, log, profile=profile, upgrading=bool(update)
+                )
+            elif code is None:
+                outcome = Outcome("timeout", log)
+            else:
+                outcome = Outcome("ok" if code == 0 else "failed", log)
+            ended(outcome.result)
         outcome.installed, outcome.upgraded = install, update
         if outcome.ok and changing:
             rt.isolate(db, profile)

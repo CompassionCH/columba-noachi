@@ -524,7 +524,7 @@ def test_a_stack_failure_on_scratch_exits_7_and_marks_it_failed(fake, capsys):
     code = odoo(fake, "fresh", SCRATCH, "-i", "my_compassion", "--code", "base")
     assert code == odoo_env.EXIT_STACK_FAILED
     assert "partner_compassion" in capsys.readouterr().err
-    assert fake.events() == [("install", SCRATCH, "failed")]  # its end all the same
+    assert fake.events() == [("install", SCRATCH, "stack_failed")]
     state = fake.runtime().state(SCRATCH)
     assert (state["state"], state["failed_step"]) == ("failed", "install")
     record = fake.history()[-1]
@@ -1145,11 +1145,16 @@ def test_wait_with_a_timeout_returns_at_once_when_the_bringup_has_ended(fake, ca
 # --- signals -----------------------------------------------------------------
 
 
-def test_sigterm_stops_the_odoo_child_and_records_cancelled(fake):
+@pytest.mark.parametrize("command", ["upgrade", "run"])
+def test_sigterm_stops_the_odoo_child_and_records_cancelled(fake, command):
     fake.installed(ANON, ["website_compassion"])
     fake.rule("-u website_compassion", sleep=60)
+    update = ["-u", "website_compassion"]
     proc = subprocess.Popen(
-        fake.driver(["upgrade", ANON, "--code", "base", "-u", "website_compassion"]),
+        fake.driver(
+            [command, ANON, "--code", "base", *(["--"] if command == "run" else [])]
+            + update
+        ),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

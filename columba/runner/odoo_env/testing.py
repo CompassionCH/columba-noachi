@@ -123,25 +123,33 @@ def run(args: argparse.Namespace, runtime: Runtime) -> int:
         argv = runtime.odoo_argv(database, profile, extra)
         with timing.step(Path(OUT), "test", invocation) as ended:
             outcome = execute(argv, runtime.odoo_environ(), log_path, log, timeout)
+            records = test_records(
+                invocation,
+                log,
+                outcome,
+                database=database,
+                profile=profile,
+                shas=runtime.shas(profile),
+                tags=tags,
+                update=update,
+                install=install,
+                started=started,
+                log_path=log_path,
+            )
+            head = records[-1]
+            failed = head["counts"]["fail"] + head["counts"]["error"]
             if outcome.completion == "timeout":
-                ended("timeout")
-            elif outcome.signalled:
-                ended("cancelled")
-            elif outcome.completion == "completed" and outcome.exit_status == 0:
-                ended("ok")
-        records = test_records(
-            invocation,
-            log,
-            outcome,
-            database=database,
-            profile=profile,
-            shas=runtime.shas(profile),
-            tags=tags,
-            update=update,
-            install=install,
-            started=started,
-            log_path=log_path,
-        )
+                code, result = odoo_env.EXIT_TIMEOUT, "timeout"
+            elif (
+                outcome.completion == "completed"
+                and not failed
+                and outcome.exit_status == 0
+            ):
+                code, result = odoo_env.EXIT_OK, "ok"
+            else:
+                code = odoo_env.EXIT_FAILED
+                result = "cancelled" if outcome.signalled else "failed"
+            ended(result)
         write_records(Path(OUT) / session.TESTS, records)
         summary(records)
         # D2 step 4, signalled or not: a committed upgrade must not be served
@@ -153,19 +161,6 @@ def run(args: argparse.Namespace, runtime: Runtime) -> int:
                 runtime.isolate(database, profile)
             except odoo_env.OdooEnvError as e:
                 isolation = e  # raised once db-history has the run
-        head = records[-1]
-        failed = head["counts"]["fail"] + head["counts"]["error"]
-        if outcome.completion == "timeout":
-            code, result = odoo_env.EXIT_TIMEOUT, "timeout"
-        elif (
-            outcome.completion == "completed"
-            and not failed
-            and outcome.exit_status == 0
-        ):
-            code, result = odoo_env.EXIT_OK, "ok"
-        else:
-            code = odoo_env.EXIT_FAILED
-            result = "cancelled" if outcome.signalled else "failed"
         history = {
             "database": database,
             "command": "test",
