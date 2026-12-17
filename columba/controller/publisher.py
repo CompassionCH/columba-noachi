@@ -10,7 +10,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import closing, contextmanager, suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import cached_property, partial
@@ -338,6 +338,11 @@ class _CheckState:
     pending_comment: _PendingComment | None = None
     last_progress: float | None = None
     latest_event: str | None = None
+    # Story 9.1 D4, a head whose ended job came back (`reopen`): the check runs
+    # completed before, never taken for its new one, and whether its comment
+    # may leave its final text.
+    ended_checks: list[int] = field(default_factory=list)
+    reopened: bool = False
 
 
 @dataclass(frozen=True)
@@ -541,6 +546,8 @@ class Publisher:
                 {"check_name": CHECK_NAME, "app_id": app_id, "filter": "all"},
                 key="check_runs",
             )
+            ended = self._read_check_state(head).ended_checks
+            items = (item for item in items if item.get("id") not in ended)
         else:
             items = self._reader.paginate(self._remote_path(head, kind))
         return next(
@@ -716,7 +723,30 @@ class Publisher:
             self._progress.setdefault(key, _Progress())
         return None
 
-    def _write_status(self, head: PullHead, body: str) -> bool:
+    def reopen(self, head: PullHead) -> None:
+        """Story 9.1 D4: the head's job had ended and is queued again. A
+        completed check stays as it is and GitHub gets a new one of the same
+        name, which a PR shows in its place (as for a rerun); one that was
+        not completed yet goes on. Its started comment, if it has one, is
+        edited again. Local records only: the next display writes."""
+        with self._locked():
+            state = self._read_check_state(head, recover_id=True)
+            opened = _CheckState(
+                github_id=state.github_id,
+                ended_checks=state.ended_checks,
+                reopened=True,
+            )
+            if state.completed:
+                self._state.forget_post(*_key(head), "check", rerun=self._rerun(head))
+                (self._dry_directory(head) / "check.jsonl").unlink(missing_ok=True)
+                if state.github_id is not None:
+                    opened.ended_checks = [*state.ended_checks, state.github_id]
+                opened.github_id = None
+            self._save_check_state(head, opened)
+
+    def _write_status(self, head: PullHead, body: str, *, reopened: bool) -> bool:
+        """Edit the started comment. A final text stays, unless the head was
+        reopened since."""
         if self.may_write(head.repo, head.number):
             rerun = self._rerun(head)
             row = self._read_post(*_key(head), "started", rerun)
@@ -733,7 +763,8 @@ class Publisher:
                 self._state.save_post(
                     *_key(head), "started", github_id, self._now(), rerun=rerun
                 )
-            if body == comment["body"] or started_is_final(comment["body"]):
+            final = started_is_final(comment["body"]) and not reopened
+            if body == comment["body"] or final:
                 return True
             path = self._object_path(head, "started", github_id)
             updated = self._writer.patch(path, {"body": body})
@@ -746,7 +777,7 @@ class Publisher:
         if not path.is_file():
             return False
         current = path.read_text(encoding="utf-8")
-        if body != current and not started_is_final(current):
+        if body != current and (reopened or not started_is_final(current)):
             _write_file(path, body)
         return True
 
@@ -802,7 +833,8 @@ class Publisher:
                     head, self._resume_finalization(head, state)
                 )
             if self.has_started(*_key(head)):
-                self._write_status(head, self._status_body(head, status, **details))
+                body = self._status_body(head, status, **details)
+                self._write_status(head, body, reopened=state.reopened)
             return None
 
     @staticmethod
@@ -1314,7 +1346,9 @@ class Publisher:
             )
         ):
             try:
-                confirmed = self._write_status(head, comment["body"])
+                confirmed = self._write_status(
+                    head, comment["body"], reopened=state.reopened
+                )
             except (GitHubError, httpx.HTTPError):
                 confirmed = False
             if confirmed:

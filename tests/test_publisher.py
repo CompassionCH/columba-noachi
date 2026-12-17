@@ -2772,3 +2772,79 @@ def test_the_text_for_newer_commits_is_checked_for_names_too(
     assert outcome == Outcome.HELD and pub.held_record(head)
     assert len(sent(fake)) == (1 if when == "after a 429" else 0)
     assert not pub.review_in_doubt("site", 1, SHA)
+
+
+# --- story 9.1 D4: a head whose ended job is queued again ---------------------------
+
+
+def cancel(pub, head):
+    pub.finish(head, None, Reason.NOT_ELIGIBLE)
+    pub.set_status(head, Status.CANCELLED, reason=Reason.NOT_ELIGIBLE)
+
+
+def test_a_reopened_head_gets_a_new_check_and_its_comment_back(setup, tmp_path):
+    """Twice, and after a restart: a completed check is never written again,
+    nor taken for the new one in a listing."""
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, status=Status.RUNNING)
+    for times in (1, 2):
+        cancel(pub, head)
+        assert pub.shown_final("site", 1, SHA)
+        pub.reopen(head)
+        pub = publisher(setup)
+        assert not pub.shown_final("site", 1, SHA)
+        assert not pub.shown("site", 1, SHA, comment=False)
+        pub.start(head, 3, comment=False)
+        pub.set_status(head, Status.QUEUED, position=3)
+        assert [check["status"] for check in remote.checks] == (
+            ["completed"] * times + ["queued"]
+        )
+        (comment,) = remote.comments[1]
+        assert comment["body"].startswith("Columba will review `aaaaaaa`. Position 3")
+    pub.set_status(head, Status.RUNNING)
+    complete(pub, head)
+    assert [check["conclusion"] for check in remote.checks] == [
+        "neutral",
+        "neutral",
+        "failure",
+    ]
+    assert remote.comments[1][0]["body"].startswith("Columba finished reviewing")
+    before = list(remote.comments[1])
+    pub.set_status(head, Status.QUEUED, position=1)  # final again
+    assert remote.comments[1] == before
+
+
+def test_a_head_reopened_before_its_check_ended_keeps_it(setup, fake):
+    _, _, remote = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup)
+    pub.start(head, 1, comment=False)
+    path = f"{CHECKS}/{remote.checks[0]['id']}"
+    patch = fake.routes["PATCH", path]
+    fake.on("PATCH", path, 503)
+    cancel(pub, head)
+    fake.on("PATCH", path, patch)
+    pub.reopen(head)
+    pub.start(head, 2, comment=False)
+    pub.set_check(head, Status.QUEUED, position=2)
+    (check,) = remote.checks
+    assert check["status"] == "queued"
+    assert check["output"]["summary"] == "Position 2 in the queue."
+
+
+def test_a_reopened_head_starts_over_in_a_dry_run(setup, fake):
+    cfg, _, _ = setup
+    head = PullHead.from_api("site", pr_data())
+    pub = publisher(setup, "dry-run")
+    pub.start(head, status=Status.RUNNING)
+    cancel(pub, head)
+    pub.reopen(head)
+    pub.start(head, 1, comment=False)
+    pub.set_status(head, Status.QUEUED, position=1)
+    directory = cfg.state_dir / "dry-run" / "site" / "1" / SHA
+    (check,) = (directory / "check.jsonl").read_text().splitlines()
+    assert json.loads(check)["status"] == "queued"
+    assert "Position 1" in (directory / "started.md").read_text()
+    assert not publication_requests(fake)

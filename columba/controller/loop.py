@@ -668,6 +668,11 @@ class Controller:
                 )
                 queue.supersede_pr(head.repo, head.number, head.head_sha, finishing)
                 return False
+        if job is not None and job.state in (JobState.SUPERSEDED, JobState.CANCELLED):
+            # Story 9.1 D4: what the PR shows of it starts over. Before the
+            # job: a crash in between leaves it ended, for the next poll.
+            self.publisher.reopen(head)
+            self._settled.discard(job.id)
         queue.enqueue(
             head,
             found,
