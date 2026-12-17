@@ -5,14 +5,14 @@ for its epic, and the code. E1's plan is in `docs/design.md` §8.
 
 | Story | Status | Depends on |
 |---|---|---|
-| 1.1 Skeleton, App auth, dry-run poll | Done (f500c8c) | — |
-| 1.2 Eligibility and push proof | Done (c642ad4) | 1.1 |
-| [1.3 Publisher](1.3-publisher.md) | Done (9179484) | 1.1, 1.2 |
-| [1.4a Metering proxy](1.4a-metering-proxy.md) | Done (809c00b) | 1.1 |
-| [1.4b Review image and runner](1.4b-review-image-runner.md) | Done (804143c) | 1.1, 1.2, 1.4a |
-| [1.4c Triage and queue](1.4c-triage-queue.md) | Done (c606c62) | 1.4b |
-| [1.5 Money rules](1.5-money-rules.md): admission, 75% alert, 20% gate, runaway guard | Done (b24a98c) | 1.4a, 1.4c |
-| [1.6 Controller loop](1.6-controller-loop.md) and E1 acceptance on compassion-website#456 | Done (b7bf55b); E1 acceptance passed 2026-11-23 | all |
+| 1.1 Skeleton, App auth, dry-run poll | Done (159ddc8) | — |
+| 1.2 Eligibility and push proof | Done (ce2d27d) | 1.1 |
+| [1.3 Publisher](1.3-publisher.md) | Done (06a0126) | 1.1, 1.2 |
+| [1.4a Metering proxy](1.4a-metering-proxy.md) | Done (d64ee21) | 1.1 |
+| [1.4b Review image and runner](1.4b-review-image-runner.md) | Done (2ef2cd4) | 1.1, 1.2, 1.4a |
+| [1.4c Triage and queue](1.4c-triage-queue.md) | Done (81f06e4) | 1.4b |
+| [1.5 Money rules](1.5-money-rules.md): admission, 75% alert, 20% gate, runaway guard | Done (f49b3fd) | 1.4a, 1.4c |
+| [1.6 Controller loop](1.6-controller-loop.md) and E1 acceptance on compassion-website#456 | Done (c2da906); E1 acceptance passed 2026-11-23 | all |
 | [1.7 A review that reads well](1.7-review-format.md): human needed at the top, Done by line, tone | Done (this merge) | 1.6 |
 
 ```
@@ -48,17 +48,17 @@ how long each phase took. Acceptance on compassion-website#456.
 
 | Story | Builder | Status | Depends on |
 |---|---|---|---|
-| [2.1 Columba's PostgreSQL and the template import](2.1-template-import.md) | Opus 5.5 high | Done (dd879b4) | contracts |
-| [2.2 Odoo and Chrome in the review image, the stack](2.2-odoo-image-stack.md) | Opus 5.5 medium | Done (a23f6cd) | contracts |
-| [2.3 Hand-over and phase B](2.3-handover-phase-b.md) | Opus 5.5 high | Done (b3b8e9b, 26e5fd5) | 2.1, 2.2 (interfaces below) |
-| [2.4 Tours](2.4-tours.md) | Opus 5.5 medium | Done (3cb9452) | 2.3 |
-| [2.5 Browser checks](2.5-browser-checks.md) | Opus 5.5 medium | Done (12e55dc) | 2.3 |
-| [2.6 E2E section, verdict and timing](2.6-e2e-section-timing.md) | Opus 5.5 medium | Done (423b335) | contracts |
-| [2.7 Bring the clone up to the stack](2.7-catch-up-upgrade.md) | Opus 5.5 medium | Done (8fefff8) | 2.1–2.6 |
-| [2.8 Test the PR merged into its base branch](2.8-test-the-merge.md) | Opus 5.5 high | Done (939fd4a) | 2.7 |
+| [2.1 Columba's PostgreSQL and the template import](2.1-template-import.md) | Opus 5.5 high | Done (2632c15) | contracts |
+| [2.2 Odoo and Chrome in the review image, the stack](2.2-odoo-image-stack.md) | Opus 5.5 medium | Done (3eed1b7) | contracts |
+| [2.3 Hand-over and phase B](2.3-handover-phase-b.md) | Opus 5.5 high | Done (05a470a, ced466c) | 2.1, 2.2 (interfaces below) |
+| [2.4 Tours](2.4-tours.md) | Opus 5.5 medium | Done (cd95015) | 2.3 |
+| [2.5 Browser checks](2.5-browser-checks.md) | Opus 5.5 medium | Done (d056874) | 2.3 |
+| [2.6 E2E section, verdict and timing](2.6-e2e-section-timing.md) | Opus 5.5 medium | Done (b674f22) | contracts |
+| [2.7 Bring the clone up to the stack](2.7-catch-up-upgrade.md) | Opus 5.5 medium | Done (52f4c6f) | 2.1–2.6 |
+| [2.8 Test the PR merged into its base branch](2.8-test-the-merge.md) | Opus 5.5 high | Done (26f3ba7) | 2.7 |
 
 **Acceptance run, 2026-11-25, compassion-website#456 at a0c2126** (milestone
-fixes 699133d, template from the anonymized copy of 2026-11-11): one COMMENT
+fixes 5d2c15b, template from the anonymized copy of 2026-11-11): one COMMENT
 review, "Changes requested", with an E2E section. Both browser checks
 confirmed the planted bugs (a visitor can choose the request's
 responsible; a bad `assign_to` gives a server error). The tour
@@ -298,12 +298,12 @@ only.
 
 | Story | Builder | Status | Depends on |
 |---|---|---|---|
-| [3.1 Fan-out with a cross-area pass](3.1-fan-out.md) | Opus 5.5 high | Done (ac12eda) | E2 |
-| [3.2 Resume paused and interrupted reviews](3.2-resume.md) | Opus 5.5 high | Done (ee2494e) | E2 |
-| [3.3 Delta review on a new head](3.3-delta-review.md) | Opus 5.5 medium | Done (6977bd8) | 3.1 |
-| [3.4 Rules from the base, questions, human-needed](3.4-rules-and-human-needed.md) | Opus 5.5 medium | Done (ebd3dfa) | E2 |
-| [3.5 Impact per instance, multi-company hints](3.5-instance-impact.md) | Opus 5.5 medium | Done (349631b) | 3.1, 3.4 |
-| [3.6 Odoo core at production's revision, neutral wording](3.6-odoo-pin-and-wording.md) | Opus 5.5 medium | Done (9e017b5) | 3.5 |
+| [3.1 Fan-out with a cross-area pass](3.1-fan-out.md) | Opus 5.5 high | Done (0da5b1f) | E2 |
+| [3.2 Resume paused and interrupted reviews](3.2-resume.md) | Opus 5.5 high | Done (044b220) | E2 |
+| [3.3 Delta review on a new head](3.3-delta-review.md) | Opus 5.5 medium | Done (511f6cd) | 3.1 |
+| [3.4 Rules from the base, questions, human-needed](3.4-rules-and-human-needed.md) | Opus 5.5 medium | Done (95c97cd) | E2 |
+| [3.5 Impact per instance, multi-company hints](3.5-instance-impact.md) | Opus 5.5 medium | Done (abd7366) | 3.1, 3.4 |
+| [3.6 Odoo core at production's revision, neutral wording](3.6-odoo-pin-and-wording.md) | Opus 5.5 medium | Done (e05773f) | 3.5 |
 | [3.7 A cut call costs what it used](3.7-cut-calls.md) | Opus 5.5 medium | Done (merged 2026-12-02) | E3 runs 5-6 |
 
 Waves: 3.1 and 3.2 in parallel (prompt, triage and render against queue,
@@ -521,15 +521,15 @@ fresh install's. A fresh Odoo 18 Boolean column has no `DEFAULT`
 |---|---|---|---|
 | 7.0 Spike on the dedicated machine | conductor | Done 2026-12-03 (no code) | — |
 | 7.1 Demo template | — | Dropped 2026-12-03 (number kept) | — |
-| [7.2 The review environment](7.2-review-environment.md) | Opus 5.5 medium | Done 2026-12-07 (49359b5) | contracts |
-| [7.3 Companion PRs](7.3-companion-prs.md) | Opus 5.5 medium | Done 2026-12-07 (3f4e2c9) | contracts |
-| [7.4a `odoo-env`: databases and servers](7.4a-odoo-env-databases.md) | Opus 5.5 medium | Done 2026-12-07 (9850acb) | contracts |
-| [7.4b `odoo-env test`: execution and records](7.4b-odoo-env-test.md) | Opus 5.5 medium | Done 2026-12-07 (1f88a28) | contracts (C4's `Runtime`, faked) |
-| [7.5 One live session: runner, launcher, proxy](7.5-live-session.md) | Opus 5.5 medium, Opus high review at the gate | Done 2026-12-08 (0a39f38) | 7.2, 7.4a, 7.4b |
-| [7.6 Results, verdict, unfinished review, guard](7.6-results-verdict.md) | Opus 5.5 medium | Done 2026-12-07 (3958d76) | contracts |
-| [7.7 Prompts](7.7-prompts.md) | Opus 5.5 medium; the maintainer reviews | Done 2026-12-08 (0a39f38, with 7.5) | contracts; merged right after 7.5 |
-| [7.8 Dead code removal](7.8-dead-code.md) | pi (small local model) | Done 2026-12-08 (252c0f8) | 7.5, 7.6, 7.7 merged |
-| [7.9 Retention and disk](7.9-retention.md) | pi (small local model) | Done 2026-12-07 (313718c) | contracts |
+| [7.2 The review environment](7.2-review-environment.md) | Opus 5.5 medium | Done 2026-12-07 (1bc1f39) | contracts |
+| [7.3 Companion PRs](7.3-companion-prs.md) | Opus 5.5 medium | Done 2026-12-07 (26e3822) | contracts |
+| [7.4a `odoo-env`: databases and servers](7.4a-odoo-env-databases.md) | Opus 5.5 medium | Done 2026-12-07 (19f24b9) | contracts |
+| [7.4b `odoo-env test`: execution and records](7.4b-odoo-env-test.md) | Opus 5.5 medium | Done 2026-12-07 (3974741) | contracts (C4's `Runtime`, faked) |
+| [7.5 One live session: runner, launcher, proxy](7.5-live-session.md) | Opus 5.5 medium, Opus high review at the gate | Done 2026-12-08 (18ed97f) | 7.2, 7.4a, 7.4b |
+| [7.6 Results, verdict, unfinished review, guard](7.6-results-verdict.md) | Opus 5.5 medium | Done 2026-12-07 (85c55e2) | contracts |
+| [7.7 Prompts](7.7-prompts.md) | Opus 5.5 medium; the maintainer reviews | Done 2026-12-08 (18ed97f, with 7.5) | contracts; merged right after 7.5 |
+| [7.8 Dead code removal](7.8-dead-code.md) | pi (small local model) | Done 2026-12-08 (b1b35ce) | 7.5, 7.6, 7.7 merged |
+| [7.9 Retention and disk](7.9-retention.md) | pi (small local model) | Done 2026-12-07 (e3b8874) | contracts |
 
 Waves: wave 1 in parallel, 7.3, 7.4a, 7.4b, 7.6 and 7.9; wave 2, 7.2 then
 7.5, with 7.7 alongside; then 7.8, then the docs (the conductor's:
@@ -946,14 +946,14 @@ environment. E8 fixes the causes (Decisions Log 2026-12-16).
 
 | Story | Builder | Status | Depends on |
 |---|---|---|---|
-| [8.1 Review against the base branch as it is now](8.1-live-base.md) | Opus 5.5 high | Done 2026-12-16 (d878b60) | — |
-| [8.2 Start when the work has settled, finish what was started](8.2-when-to-start.md) | Opus 5.5 high | Done 2026-12-16 (d878b60) | 8.1 |
-| [8.3 Hold a name or an address from the copy](8.3-names-guard.md) | Opus 5.5 high | Done 2026-12-16 (4896d73) | — |
-| [8.4 A test database the modules' own tests can pass on](8.4-test-database.md) | Opus 5.5 medium | Done 2026-12-16 (becb5b5) | — |
-| [8.5 A fresh stack, and an alert when the environment fails](8.5-fresh-stack-alerts.md) | Opus 5.5 medium | Done 2026-12-16 (d073695) | — |
-| [8.6 A verdict our own environment does not block](8.6-verdict-and-layout.md) | Opus 5.5 high | Done 2026-12-16 (f4ed768) | — |
-| [8.7 The description, the answers and the previous review](8.7-reviewer-inputs.md) | Opus 5.5 high, fixes by Sol 6.2 | Done 2026-12-16 (038bba8) | 8.2, 8.6 |
-| [8.8 Prompts that waste less time](8.8-prompt-economy.md) | pi (local Qwen) | Done 2026-12-16 (3b59adb) | — |
+| [8.1 Review against the base branch as it is now](8.1-live-base.md) | Opus 5.5 high | Done 2026-12-16 (5d31608) | — |
+| [8.2 Start when the work has settled, finish what was started](8.2-when-to-start.md) | Opus 5.5 high | Done 2026-12-16 (5d31608) | 8.1 |
+| [8.3 Hold a name or an address from the copy](8.3-names-guard.md) | Opus 5.5 high | Done 2026-12-16 (3bdd264) | — |
+| [8.4 A test database the modules' own tests can pass on](8.4-test-database.md) | Opus 5.5 medium | Done 2026-12-16 (7d557b8) | — |
+| [8.5 A fresh stack, and an alert when the environment fails](8.5-fresh-stack-alerts.md) | Opus 5.5 medium | Done 2026-12-16 (19dbbef) | — |
+| [8.6 A verdict our own environment does not block](8.6-verdict-and-layout.md) | Opus 5.5 high | Done 2026-12-16 (fd5a2c5) | — |
+| [8.7 The description, the answers and the previous review](8.7-reviewer-inputs.md) | Opus 5.5 high, fixes by Sol 6.2 | Done 2026-12-16 (3c6675b) | 8.2, 8.6 |
+| [8.8 Prompts that waste less time](8.8-prompt-economy.md) | pi (local Qwen) | Done 2026-12-16 (275580f) | — |
 
 Every story is reviewed by Astra before it merges. Each story adds its own
 configuration keys with their defaults and its own migration; the conductor
@@ -967,7 +967,7 @@ merges.
 
 | Story | Builder | Status | Depends on |
 |---|---|---|---|
-| [9.1 Review the drafts that are on stage](9.1-drafts-on-stage.md) | Opus 5.5 high | Done 2026-12-17 (a51ce3b) | — |
-| [9.2 The team's rules plugins](9.2-rules-plugins.md) | Opus 5.5 medium | Done 2026-12-17 (fa6224c) | — |
-| [9.3 An outside check that Columba still polls](9.3-outside-check.md) | Opus 5.5 medium | Done 2026-12-17 (d36384d) | — |
-| [9.4 The check says where a review is](9.4-step-list.md) | Opus 5.5 high | Done 2026-12-17 (33f1071) | — |
+| [9.1 Review the drafts that are on stage](9.1-drafts-on-stage.md) | Opus 5.5 high | Done 2026-12-17 (5b00478) | — |
+| [9.2 The team's rules plugins](9.2-rules-plugins.md) | Opus 5.5 medium | Done 2026-12-17 (0d2e5df) | — |
+| [9.3 An outside check that Columba still polls](9.3-outside-check.md) | Opus 5.5 medium | Done 2026-12-17 (ba75485) | — |
+| [9.4 The check says where a review is](9.4-step-list.md) | Opus 5.5 high | Done 2026-12-17 (9278efc) | — |
