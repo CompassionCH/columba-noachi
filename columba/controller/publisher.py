@@ -737,8 +737,11 @@ class Publisher:
                 reopened=True,
             )
             if state.completed:
-                self._state.forget_post(*_key(head), "check", rerun=self._rerun(head))
-                (self._dry_directory(head) / "check.jsonl").unlink(missing_ok=True)
+                if self.may_write(head.repo, head.number):
+                    rerun = self._rerun(head)
+                    self._state.forget_post(*_key(head), "check", rerun=rerun)
+                else:
+                    (self._dry_directory(head) / "check.jsonl").unlink(missing_ok=True)
                 if state.github_id is not None:
                     opened.ended_checks = [*state.ended_checks, state.github_id]
                 opened.github_id = None
