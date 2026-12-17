@@ -273,8 +273,8 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   before the first boot and after every upgrade. Every integration with a
   staging system uses it, Compassion's Connect API included;
   only an integration with no staging system is stubbed.
-- **FR28** — Agent-driven checks worth keeping are written as local draft tour
-  tests with invented values. [H] (default)
+- **FR28** — Dropped 2026-12-17 (number kept): draft tour tests written from
+  the agent's checks. Never built, and no review needed them.
 
 ### Anonymized database
 
@@ -368,10 +368,11 @@ fact. No infrastructure details in this repo (see AGENTS.md)._
   and models it used. Spend is priced per model from a price table in config;
   a model not yet in the table is priced as the most expensive known model
   until it is added.
-- **FR46** — Columba records, per review, its queue wait, run time and the
-  machine's peak CPU, memory and disk use. When queue waits pass one working
-  day, it opens an alert issue with those figures, so a bigger machine can be
-  justified.
+- **FR46** — Columba records, per review, its queue wait and run time. When
+  queue waits pass one working day, it opens an alert issue with those
+  figures, so a bigger machine can be justified (the alert is built with the
+  second repo, E11). Peak CPU, memory and disk use are not recorded (dropped
+  2026-12-17).
 
 ## Non-functional requirements
 
@@ -463,21 +464,39 @@ from the code).
    session, checkpoints, final turn (FR10, FR18) · 7.6 Results, verdict,
    unfinished review, guard (FR7, FR8, FR9) · 7.7 Prompts · 7.8 Dead code ·
    7.9 Retention (FR39).
+8. **E8 — What the first live week taught.** Done 2026-12-16
+   ([stories](stories/README.md)).
+9. **E9 — Finish v1** (December 2026). 9.1 Review the drafts that are on
+   stage (FR2) · 9.2 The team's rules plugins (FR19) · 9.3 An outside check
+   that Columba still polls (FR38) · The repository made public.
+10. **E10 — A fresh anonymized copy without anyone's help** (January 2027):
+   what is left of E4 (FR29, FR30). The copy in use is refused from
+   2027-02-09; reviews then run on a fresh database only.
+11. **E11 — Cheaper reviews, then the other Odoo repositories** (from
+   February 2027). First the savings the December cost audit points to, each
+   measured on replays: fewer turns spent waiting, a cheaper model for small
+   low-risk changes. Then compassion-switzerland, compassion-modules,
+   compassion-accounting and compassion-nordic, one at a time through
+   `live_prs`.
+12. **E12 — Nordic, and a verdict that counts towards merging** (2027). An
+   anonymized Nordic copy with its Enterprise setup (FR26) · Columba's
+   verdict as a condition to merge, then merging low-risk changes without a
+   person. The first step there is a human section that is empty when nothing
+   needs a person: all the reviews that record it so far asked for one.
 
 ## Out of scope (v1 anti-scope)
 
 - **Approving or merging.** Self-merge is the long-term direction, not v1.
 - **`/columba review` on outsiders' PRs.**
-- **Repos other than compassion-website.** Next repos come after the pilot.
-- **Nordic E2E.** It needs its own anonymized DB and the Enterprise setup;
-  until then reviews mark Nordic "untested".
+- **Repos other than compassion-website.** They come with E11.
+- **Nordic E2E.** It needs its own anonymized DB and the Enterprise setup
+  (E12); until then reviews mark Nordic "untested".
 - **A static-only release or fallback.** Nothing ships without E2E.
 - **Columba-owned business rules.**
 - **Anything about Greptile.** It is managed separately.
 - **Webhooks.** Polling first.
 - **Automating the manual layer.** Humans keep testing "human needed" PRs;
   Columba hands over what it tested.
-- **Turning draft tour tests into repo PRs.** After go-live.
 - **Screenshots on GitHub.** No official API to attach images, and they could
   show anonymized data.
 - **Metrics dashboards, success or kill criteria.**
@@ -488,6 +507,16 @@ from the code).
   maintainer).
 
 ## Decisions Log
+
+- 2026-12-17 — **The roadmap after v1.** The maintainer agreed to finish v1
+  (E9), automate the anonymized copy in January (E10), make reviews cheaper
+  and open the other Odoo repositories (E11), then add a Nordic copy and let
+  the verdict count towards merging (E12). A draft is reviewed once it is
+  labelled `on-stage`: on the two PRs that had the label, no commit followed
+  it but a merge of the base branch. `stage-required` alone starts nothing: a
+  person sets it before the code is on stage, while the author still pushes.
+  FR28 and FR46's machine figures are dropped. The monthly cap may rise in
+  2027 and is not a reason to spend more per review than it is worth.
 
 - 2026-12-16 — (Build) **After the first live week (E8).** Decided from the
   first 13 live reviews and the push history of 68 PRs. A review starts 20
