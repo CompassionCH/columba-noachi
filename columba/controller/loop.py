@@ -1068,7 +1068,8 @@ def _review_url(url: str | None) -> str | None:
 
 def job_head(job: Job) -> PullHead:
     """The head a job reviews, from what is stored of it. Its title is not,
-    nor whether its author is a bot: nothing that publishes needs them."""
+    nor whether its author is a bot, nor whether it is a draft and its labels:
+    what publishes judges the PR as read then (`recheck`), never this."""
     return PullHead(
         repo=job.repo,
         number=job.pr,
@@ -1080,6 +1081,7 @@ def job_head(job: Job) -> PullHead:
         base=job.base_ref or "",
         base_sha=job.review_base or job.base_sha,
         draft=False,
+        labels=frozenset(),
         title="",
     )
 

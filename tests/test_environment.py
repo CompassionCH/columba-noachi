@@ -636,6 +636,7 @@ def world(cfg, tmp_path):
         base="18.0",
         base_sha=base_sha,
         draft=False,
+        labels=frozenset(),
         title="t",
     )
     start = environment.E2EStart(

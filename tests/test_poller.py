@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -10,11 +11,12 @@ from columba.controller.poller import poll_once
 from columba.controller.state import State
 
 
-def pr(number, author, *, sha=None, base="18.0", draft=False, bot=False):
+def pr(number, author, *, sha=None, base="18.0", draft=False, bot=False, labels=()):
     return {
         "number": number,
         "title": f"PR {number}",
         "draft": draft,
+        "labels": [{"name": name} for name in labels],
         "head": {
             "sha": sha or f"{number:040d}",
             "ref": f"branch-{number}",
@@ -82,6 +84,29 @@ def test_draft_becoming_ready_is_picked_up(cfg, fake, reader, state):
     assert not verdicts_by_number(cfg, reader, state)[1].new
     fake.on("GET", "/repos/acme/site/pulls", [pr(1, "alice")])
     assert verdicts_by_number(cfg, reader, state)[1].new
+
+
+def test_a_draft_is_eligible_with_one_of_its_repos_labels(cfg, fake, reader, state):
+    """Story 9.1 D1: every other condition still holds."""
+    roster(fake, "alice")
+    on_stage = {"draft": True, "labels": ["bug", "on-stage"]}
+    fake.on(
+        "GET",
+        "/repos/acme/site/pulls",
+        [
+            pr(1, "alice", **on_stage),
+            pr(2, "alice", draft=True, labels=["stage-required"]),
+            pr(3, "mallory", **on_stage),
+            pr(4, "alice", base="17.0", **on_stage),
+        ],
+    )
+    assert verdicts_by_number(cfg, reader, state)[1].refusal == "draft"  # no label set
+    cfg = replace(cfg, repos=(replace(cfg.repos[0], draft_labels=("on-stage",)),))
+    v = verdicts_by_number(cfg, reader, state)
+    assert v[1].refusal is None and v[1].new
+    assert v[2].refusal == "draft"
+    assert v[3].refusal == "author mallory is not in the roster"
+    assert v[4].refusal == "base 17.0 is not an approved branch"
 
 
 @pytest.mark.parametrize("status", [403, 404])

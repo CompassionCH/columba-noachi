@@ -1,10 +1,10 @@
 """One poll of the watched repos (FR1, FR2): which heads Columba should review.
 
-Eligibility is judged again on every poll, so a draft that becomes ready, or
-an author added to the roster, is picked up. Only eligible heads are stored;
-a head already stored is not new again. Each eligible head also gets its push
-proof (FR3), which decides whether its code may run or it gets code review
-only.
+Eligibility is judged again on every poll, so a draft that becomes ready or
+gets its label, or an author added to the roster, is picked up. Only eligible
+heads are stored; a head already stored is not new again. Each eligible head
+also gets its push proof (FR3), which decides whether its code may run or it
+gets code review only.
 """
 
 from __future__ import annotations
